@@ -1,0 +1,775 @@
+//! No plain copy of a login key or a join secret is freed by the IPC
+//! server.
+//!
+//! A scanning allocator serves this test binary alone. While a test arms
+//! it, each freed block is searched for the key of the test. A block
+//! that still holds the key at its release is a plain copy that nobody
+//! wiped. A wiped owner zeroes its bytes before the release, so the
+//! search does not find them.
+//!
+//! Each case sends one login or add request through the IPC server of a
+//! real daemon, and reads the answer. The client half builds its bytes before
+//! the arm and keeps them until after it.
+//!
+//! The allocator zeroes each block at its allocation. A freed block thus
+//! holds only bytes that a write put into it after its allocation. The
+//! system allocator recycles a freed chunk with its old bytes. Without the
+//! zeroes, a later block could hold stale bytes of an earlier plain copy,
+//! and the scan would count that block. The encode buffer of the client
+//! half is such a copy: it is freed unwiped before the arm.
+//!
+//! What the scan cannot see: a copy that stays alive, a copy on the
+//! stack, and a freed block that a later write changed before its
+//! release. The cases observe the release of each heap copy only.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use lptr_daemon::Daemon;
+use lptr_daemon::ipc_server::IpcServer;
+use lptr_ipc::{
+    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_JOIN_FAILED,
+    ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams,
+    PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The login key or join secret of every case. No other value of the
+/// process holds it.
+const KEY: &str = "wipe-probe-key-5c1e7a93d0b4f";
+
+/// Whether the allocator searches the freed blocks.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The freed blocks that held the key while the allocator was armed.
+static PLAIN_FREES: AtomicUsize = AtomicUsize::new(0);
+
+/// One case at a time: the arm covers the whole process.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The system allocator with a search of each freed block.
+struct Scanning;
+
+/// Whether the block at `block` of `size` bytes holds [`KEY`].
+///
+/// # Safety
+///
+/// `block` must point to `size` readable bytes.
+unsafe fn holds_key(block: *const u8, size: usize) -> bool {
+    if size < KEY.len() {
+        return false;
+    }
+    // SAFETY: the caller gives `size` readable bytes at `block`, and the
+    // key is a static of `KEY.len()` bytes. `memmem` reads both as
+    // unsigned bytes and writes nothing. It also reads a byte that Rust
+    // treats as undefined, such as padding, without undefined behavior.
+    let found = unsafe { libc::memmem(block.cast(), size, KEY.as_ptr().cast(), KEY.len()) };
+    !found.is_null()
+}
+
+// SAFETY: each method passes its call to the system allocator with the
+// same arguments and returns its answer. `alloc` asks for a zeroed block,
+// which also holds the contract of `alloc`. The system allocator holds the
+// contract of `GlobalAlloc`. The search in `dealloc` reads the block
+// before its release, allocates nothing, takes no lock, and never
+// panics. `realloc` keeps the method of the trait. That method
+// allocates, copies, and frees through the two methods here. The search
+// thus sees the old block too.
+unsafe impl GlobalAlloc for Scanning {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // A recycled chunk keeps no stale byte of an earlier plain copy.
+        // SAFETY: the caller holds the contract of `alloc` for `layout`,
+        // and `alloc_zeroed` has the same contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller holds the contract of `alloc_zeroed`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller gives a live block of this allocator with
+        // its layout, so `layout.size()` bytes at `pointer` are readable.
+        if ARMED.load(Ordering::SeqCst) && unsafe { holds_key(pointer, layout.size()) } {
+            PLAIN_FREES.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: this allocator got each block from the system one.
+        unsafe { System.dealloc(pointer, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Scanning = Scanning;
+
+/// The observations of one served request.
+struct Served {
+    /// The freed blocks that held the key in the armed window.
+    plain_frees: usize,
+    /// The bytes that the server sent back before it closed.
+    reply: Vec<u8>,
+    /// The log lines of the serve.
+    log: Vec<String>,
+}
+
+/// Serve the framed request `bytes` on a real daemon with the arm on.
+///
+/// The arm starts before the server reads the request. It ends after
+/// the task of the connection ended. The task holds a clone of the
+/// daemon, so the count of the clones shows its end.
+fn serve_armed(bytes: Vec<u8>) -> Served {
+    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = tempfile::TempDir::new().expect("a data folder");
+    let uid = std::fs::metadata(folder.path())
+        .expect("the folder has metadata")
+        .uid();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let ((plain_frees, reply), lines) = lptr_log::capture::lines(|| {
+        runtime.block_on(async {
+            let daemon =
+                Arc::new(Daemon::start(folder.path().to_path_buf()).expect("the daemon starts"));
+            let server = IpcServer::new(Arc::clone(&daemon), uid);
+            // Two connected streams: a listener in the data folder, and
+            // one connect to it.
+            let listener = tokio::net::UnixListener::bind(folder.path().join("wipe.sock"))
+                .expect("the listener binds");
+            let mut client = tokio::net::UnixStream::connect(folder.path().join("wipe.sock"))
+                .await
+                .expect("the client connects");
+            let (accepted, _) = listener.accept().await.expect("the listener accepts");
+            let clones = Arc::strong_count(&daemon);
+            PLAIN_FREES.store(0, Ordering::SeqCst);
+            ARMED.store(true, Ordering::SeqCst);
+            server.handle_connection(accepted).await;
+            client.write_all(&bytes).await.expect("the client writes");
+            let mut reply = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut reply))
+                .await
+                .expect("the server closes inside the bound")
+                .expect("the client reads");
+            let bound = Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&daemon) > clones {
+                assert!(Instant::now() < bound, "the connection task ends");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ARMED.store(false, Ordering::SeqCst);
+            (PLAIN_FREES.load(Ordering::SeqCst), reply)
+        })
+    });
+    drop(bytes);
+    Served {
+        plain_frees,
+        reply,
+        log: lines.into_iter().map(|(_, line)| line).collect(),
+    }
+}
+
+/// The params of a login with [`KEY`], encoded.
+fn login_params(network: &str) -> Vec<u8> {
+    encode_body(&NetworkLoginParams {
+        network: network.to_string(),
+        auth_key: Some(KEY.to_string()),
+    })
+    .expect("the params encode")
+}
+
+/// The params of a login with [`KEY`] first and a long network name.
+///
+/// The key ends before byte 64, and the params hold more than 200 bytes.
+/// A buffer of the decode that grows past 64 bytes thus moves the whole
+/// key.
+fn key_first_params() -> Vec<u8> {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("auth_key".to_string()),
+                ciborium::Value::Text(KEY.to_string()),
+            ),
+            (
+                ciborium::Value::Text("network".to_string()),
+                ciborium::Value::Text("n".repeat(200)),
+            ),
+        ]),
+        &mut params,
+    )
+    .expect("the params encode");
+    params
+}
+
+/// The CBOR of an indefinite-length text string of three chunks.
+///
+/// The chunks are the two halves of [`KEY`] and a short tail. The decoder
+/// joins them in a plain string that grows at each chunk. The grow at the
+/// tail frees a block that holds the whole key.
+fn chunked_key() -> Vec<u8> {
+    let (head, rest) = KEY.split_at(10);
+    let mut cbor = vec![0x7f];
+    for chunk in [head, rest, "-tail"] {
+        ciborium::into_writer(&chunk, &mut cbor).expect("the chunk encodes");
+    }
+    cbor.push(0xff);
+    cbor
+}
+
+/// The CBOR of a map: a head of `len` entries, then the encoded `parts`.
+fn raw_map(len: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let mut cbor = vec![0xa0 | len];
+    for part in parts {
+        cbor.extend_from_slice(part);
+    }
+    cbor
+}
+
+/// The CBOR of one text.
+fn text(value: &str) -> Vec<u8> {
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&value, &mut cbor).expect("the text encodes");
+    cbor
+}
+
+/// A frame of the CBOR `payload`: its length, then the bytes.
+fn raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = u32::try_from(payload.len())
+        .expect("a short frame")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// The params of a whole EasyTier add with [`KEY`] as the secret.
+///
+/// The network ID holds a NUL byte. The add thus passes every check of
+/// the Service, and the join refuses it before it reads the secret.
+fn whole_add_params() -> Vec<u8> {
+    encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "wipe-net".to_string(),
+        secret: Some(KEY.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some("wipe\0net".to_string()),
+            peer: None,
+            peers: Some(vec!["tcp://127.0.0.1:9".to_string()]),
+            address: None,
+        }),
+    })
+    .expect("the params encode")
+}
+
+/// The bytes after a valid item: a reserved head, then an indefinite text.
+///
+/// The decoder reads the first item and stops, so it never reads these
+/// bytes. The walk cannot read past the reserved head.
+const RESERVED_SUFFIX: [u8; 3] = [0x1c, 0x7f, 0xff];
+
+/// A framed CBOR map of text keys, in the order of `entries`.
+fn framed_map(entries: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
+    let map = ciborium::Value::Map(
+        entries
+            .into_iter()
+            .map(|(k, v)| (ciborium::Value::Text(k.to_string()), v))
+            .collect(),
+    );
+    encode_frame(&map).expect("the map encodes")
+}
+
+/// Whether `bytes` hold [`KEY`].
+fn holds(bytes: &[u8]) -> bool {
+    bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes())
+}
+
+/// The error of the error final in `reply`.
+fn error_final(reply: &[u8]) -> IpcError {
+    let (msg, _): (ServerMsg, usize) = decode_frame(reply).expect("the reply is one frame");
+    match msg {
+        ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } => error,
+        other => panic!("an error final: {other:?}"),
+    }
+}
+
+/// The code of the error final in `reply`.
+fn error_code(reply: &[u8]) -> String {
+    error_final(reply).code
+}
+
+/// A framed request of `cmd` with the encoded `params`.
+fn framed_request(cmd: &str, params: Vec<u8>) -> Vec<u8> {
+    encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: cmd.to_string(),
+        params,
+    })
+    .expect("the request encodes")
+}
+
+/// The scan finds a plain copy of the key at its release.
+///
+/// The case frees one plain copy in the armed window. The count must be
+/// one. Without this, a scan that never matches would let every other
+/// case pass.
+#[test]
+fn the_scan_sees_a_plain_copy_at_its_release() {
+    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    PLAIN_FREES.store(0, Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
+    let copy = std::hint::black_box(KEY.as_bytes().to_vec());
+    drop(copy);
+    let wiped = std::hint::black_box(zeroize::Zeroizing::new(KEY.as_bytes().to_vec()));
+    drop(wiped);
+    ARMED.store(false, Ordering::SeqCst);
+    assert_eq!(
+        PLAIN_FREES.load(Ordering::SeqCst),
+        1,
+        "the plain copy counts, the wiped one does not"
+    );
+}
+
+/// A request with the key before a missing `v` frees no plain copy.
+///
+/// The map holds `type`, `cmd`, and the `params` with the key, and no
+/// `v`. The decode of the envelope fails after the params came. The
+/// server closes without a reply and logs the missing field. No freed
+/// block holds the key.
+///
+/// Falsification: decode the envelope with the derived decode of an
+/// internally tagged enum. Its buffer of the params is plain, the error
+/// frees it, and the count goes RED.
+#[test]
+fn a_key_before_a_missing_version_leaves_no_plain_copy() {
+    let bytes = framed_map(vec![
+        ("type", ciborium::Value::Text("request".to_string())),
+        ("cmd", ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string())),
+        ("params", ciborium::Value::Bytes(login_params("ts"))),
+    ]);
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("missing field `v`")),
+        "the decode failed on the missing v: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// The array form of a request with an extra element frees no plain copy.
+///
+/// The array holds the tag, the version, the command, the params with
+/// the key, and one more element. The decode of the envelope fails on the
+/// length after the params came. The server closes without a reply. No
+/// freed block holds the key.
+///
+/// Falsification: read the params of the array form into a plain byte
+/// buffer. The error frees that buffer, and the count goes RED.
+#[test]
+fn an_array_request_with_an_extra_element_leaves_no_plain_copy() {
+    let value = ciborium::Value::Array(vec![
+        ciborium::Value::Text("request".to_string()),
+        ciborium::Value::Integer(PROTOCOL_VERSION.into()),
+        ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string()),
+        ciborium::Value::Bytes(login_params("ts")),
+        ciborium::Value::Integer(9.into()),
+    ]);
+    let bytes = encode_frame(&value).expect("the array encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("invalid length")),
+        "the decode failed on the length: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Params as an array of byte values with no length free no plain copy.
+///
+/// The params come as an indefinite-length array of integers, one per
+/// byte. The decode then grows its wiped buffer while the bytes come. The
+/// key comes first in the params, and a long network name follows. A grow
+/// thus moves a buffer that holds the whole key. The map has no `v`, so
+/// the decode fails after the params came. No freed block holds the key.
+///
+/// Falsification: let the byte buffer of the array form grow in place.
+/// A grow frees the old buffer unwiped, and the count goes RED.
+#[test]
+fn params_as_a_growing_byte_array_leave_no_plain_copy() {
+    let params = key_first_params();
+    assert!(holds(&params), "the params hold the key");
+    let mut payload = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("request".to_string()),
+            ),
+            (
+                ciborium::Value::Text("cmd".to_string()),
+                ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string()),
+            ),
+        ]),
+        &mut payload,
+    )
+    .expect("the map encodes");
+    // The map gets a third entry: a 0xa2 head becomes 0xa3. Then the key
+    // `params` and an indefinite-length array (0x9f) of byte values with
+    // its break (0xff).
+    payload[0] = 0xa3;
+    ciborium::into_writer(&"params", &mut payload).expect("the key encodes");
+    payload.push(0x9f);
+    for byte in params {
+        ciborium::into_writer(&byte, &mut payload).expect("the byte encodes");
+    }
+    payload.push(0xff);
+    let served = serve_armed(raw_frame(&payload));
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("missing field `v`")),
+        "the decode failed on the missing v: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A login with the key before a missing `network` frees no plain copy.
+///
+/// The envelope is whole. Its params hold the key and no `network`.
+/// The decode of the params fails after the key came, and the answer is
+/// `invalid_params`. No freed block holds the key.
+///
+/// Falsification: decode the login params with the derived decode. Its
+/// local of the key is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_key_before_a_missing_network_leaves_no_plain_copy() {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![(
+            ciborium::Value::Text("auth_key".to_string()),
+            ciborium::Value::Text(KEY.to_string()),
+        )]),
+        &mut params,
+    )
+    .expect("the params encode");
+    let bytes = encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: CMD_NETWORK_LOGIN.to_string(),
+        params,
+    })
+    .expect("the request encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// The decoded params of a whole login are wiped at their release.
+///
+/// The request decodes, and the login names a network that does not
+/// exist. The answer is `unknown_network`, and the server drops the
+/// decoded params and the key. No freed block holds the key. The case
+/// thus pins the wiped owner of the decoded params in the server.
+///
+/// Falsification: drop the `Zeroizing` owner of the params in
+/// `serve_request`. The plain params are freed at the end of the serve,
+/// and the count goes RED.
+#[test]
+fn the_params_of_a_whole_login_are_wiped_at_their_release() {
+    let bytes = encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: CMD_NETWORK_LOGIN.to_string(),
+        params: login_params("absent"),
+    })
+    .expect("the request encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_UNKNOWN_NETWORK);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// An add with the secret before a missing `name` frees no plain copy.
+///
+/// The envelope is whole. Its params hold the type and the secret, and
+/// no `name`. The decode of the params fails after the secret came, on
+/// the required field. The answer is `invalid_params`. No freed block
+/// holds the secret.
+///
+/// Falsification: decode the add params with the derived decode. Its
+/// local of the secret is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_secret_before_a_missing_name_leaves_no_plain_copy() {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("easytier".to_string()),
+            ),
+            (
+                ciborium::Value::Text("secret".to_string()),
+                ciborium::Value::Text(KEY.to_string()),
+            ),
+        ]),
+        &mut params,
+    )
+    .expect("the params encode");
+    let bytes = framed_request(CMD_NETWORK_ADD, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The secret of a whole add is freed only in a wiped form.
+///
+/// The add decodes and passes every check of the Service. The Service
+/// adds the profile, writes the secret file, and hands the secret to
+/// the join. The network ID holds a NUL byte, so the EasyTier join
+/// refuses it before it reads the secret. A build without the EasyTier
+/// stack refuses the type at the same point. The Service then rolls the
+/// profile back and scrubs the error. The answer is `join_failed`, and
+/// no freed block holds the secret. The case thus covers the secret
+/// from the decode to its last use in the Service.
+///
+/// What it cannot see: the copies of a join that starts a node. The
+/// stack code makes those copies, outside the Service.
+///
+/// Falsification: give the join thread a plain copy of the secret, as
+/// the old code did. The thread frees that copy at its end, and the
+/// count goes RED.
+#[test]
+fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
+    let params = whole_add_params();
+    let bytes = framed_request(CMD_NETWORK_ADD, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_JOIN_FAILED, "{error:?}");
+    let detail = error.args.get("detail").cloned().unwrap_or_default();
+    assert!(
+        detail.contains("NUL") || detail.contains("unknown network"),
+        "the join refused the add: {detail}"
+    );
+    assert!(!detail.contains(KEY), "the detail holds no secret");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// Whether a log line names the refusal of the frame for the `form`.
+fn names_the_refusal(log: &[String], form: &str) -> bool {
+    log.iter()
+        .any(|line| line.contains("IPC connection error") && line.contains(form))
+}
+
+/// Params in two chunks before a missing `v` are refused, with no plain copy.
+///
+/// The map holds `type`, `cmd`, and the params as an indefinite-length
+/// byte string of two chunks. The first chunk holds the key, so a join
+/// of the chunks would move it. The map has no `v`. The server refuses
+/// the frame before the decode, closes without a reply, and logs the
+/// refusal. No freed block holds the key.
+///
+/// Falsification: let the walk pass an indefinite-length string. The
+/// decoder joins the chunks in a plain buffer, the grow frees the first
+/// chunk, and the count goes RED.
+#[test]
+fn chunked_params_before_a_missing_version_are_refused() {
+    let params = key_first_params();
+    let mut chunked = vec![0x5f];
+    for chunk in [&params[..64], &params[64..]] {
+        ciborium::into_writer(&ciborium::Value::Bytes(chunk.to_vec()), &mut chunked)
+            .expect("the chunk encodes");
+    }
+    chunked.push(0xff);
+    let payload = raw_map(
+        3,
+        &[
+            &text("type"),
+            &text("request"),
+            &text("cmd"),
+            &text(CMD_NETWORK_LOGIN),
+            &text("params"),
+            &chunked,
+        ],
+    );
+    let served = serve_armed(raw_frame(&payload));
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        names_the_refusal(&served.log, "indefinite-length"),
+        "the refusal: {:?}",
+        served.log
+    );
+}
+
+/// A chunked key before a missing `network` is refused, with no plain copy.
+///
+/// The envelope is whole. Its params hold the key as an indefinite-length
+/// text string, and no `network`. The answer is `invalid_params`, the
+/// answer of malformed params. No freed block holds the key.
+///
+/// Falsification: let the walk pass an indefinite-length string. The
+/// decoder joins the chunks in a plain string, a grow frees the whole
+/// key, and the count goes RED.
+#[test]
+fn a_chunked_key_before_a_missing_network_is_refused() {
+    let params = raw_map(1, &[&text("auth_key"), &chunked_key()]);
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A chunked secret before a missing `name` is refused, with no plain copy.
+///
+/// The envelope is whole. Its add params hold the type and the secret as
+/// an indefinite-length text string, and no `name`. The answer is
+/// `invalid_params`. No freed block holds the secret.
+///
+/// Falsification: let the add decode its params without the walk. The
+/// decoder joins the chunks in a plain string, and the count goes RED.
+#[test]
+fn a_chunked_secret_before_a_missing_name_is_refused() {
+    let params = raw_map(
+        2,
+        &[
+            &text("type"),
+            &text("easytier"),
+            &text("secret"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_ADD, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A whole login with a chunked key is refused, with no plain copy.
+///
+/// The params hold a network and the key as an indefinite-length text
+/// string. Without the refusal the login would decode, and the answer
+/// would be `unknown_network`. The answer is `invalid_params`. No freed
+/// block holds the key.
+///
+/// Falsification: let the login decode its params without the walk. The
+/// answer is then `unknown_network`, and the test goes RED.
+#[test]
+fn a_whole_login_with_a_chunked_key_is_refused() {
+    let params = raw_map(
+        2,
+        &[
+            &text("network"),
+            &text("absent"),
+            &text("auth_key"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A whole request with a reserved head after it is refused.
+///
+/// The payload holds a whole login to a network that does not exist, then
+/// [`RESERVED_SUFFIX`]. The decoder would read the login and answer
+/// `unknown_network`. The server refuses the frame before the decode,
+/// closes without a reply, and logs the refusal. No freed block holds the
+/// key.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// login is then served, and the reply is `unknown_network`.
+#[test]
+fn a_request_with_a_reserved_head_after_it_is_refused() {
+    let frame = framed_request(CMD_NETWORK_LOGIN, login_params("absent"));
+    let mut payload = frame[4..].to_vec();
+    payload.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(raw_frame(&payload));
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        names_the_refusal(&served.log, "reserved additional information"),
+        "the refusal: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Login params with a reserved head after them are refused.
+///
+/// The params hold a whole login to a network that does not exist, then
+/// [`RESERVED_SUFFIX`]. The decoder would read the login and answer
+/// `unknown_network`. The answer is `invalid_params`. No freed block
+/// holds the key.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// answer is then `unknown_network`, and the test goes RED.
+#[test]
+fn login_params_with_a_reserved_head_after_them_are_refused() {
+    let mut params = login_params("absent");
+    params.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Add params with a reserved head after them are refused.
+///
+/// The params are the whole add of [`whole_add_params`], then
+/// [`RESERVED_SUFFIX`]. The decoder would read the add, and the join would
+/// answer `join_failed`. The answer is `invalid_params`. No freed block
+/// holds the secret.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// answer is then `join_failed`, and the test goes RED.
+#[test]
+fn add_params_with_a_reserved_head_after_them_are_refused() {
+    let mut params = whole_add_params();
+    params.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(framed_request(CMD_NETWORK_ADD, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A key text with a bad UTF-8 tail before a missing `network` is refused.
+///
+/// The params hold `auth_key` as a definite text: [`KEY`] and the byte
+/// 0xff. They hold no `network`. The decoder would keep the valid start
+/// of the text, the whole key, in a plain string, and then fail. The
+/// walk refuses the text first. The answer is `invalid_params`, and no
+/// freed block holds the key.
+///
+/// Falsification: let the walk pass a text that is not UTF-8. The decoder
+/// frees its plain string of the key, and the count goes RED.
+#[test]
+fn a_key_text_with_a_bad_tail_is_refused() {
+    let mut bad = KEY.as_bytes().to_vec();
+    bad.push(0xff);
+    let mut key = vec![0x78, u8::try_from(bad.len()).expect("a short text")];
+    key.extend_from_slice(&bad);
+    let params = raw_map(1, &[&text("auth_key"), &key]);
+    assert!(holds(&params), "the params hold the key");
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+}
