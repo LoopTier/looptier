@@ -10,9 +10,12 @@
 //! The intake checks that descriptor 3 is a listening `AF_UNIX` stream
 //! socket on the socket path of the data directory. A failed check ends
 //! the holder with one error line. The intake always removes
-//! `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` from the environment,
-//! so no shell inherits them. Without the two conditions, the holder binds
-//! the socket itself, as before.
+//! `LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`, and `LISTEN_PIDFDID` from
+//! the environment, so no shell inherits them. systemd v258 and later sets
+//! the last one. Without the two conditions, the holder binds the socket
+//! itself, as before. An absent `LISTEN_FDS` and the value `0` with the
+//! own `LISTEN_PID` count as zero sockets, as sd_listen_fds(3) reads them.
+//! Two or more sockets fail the start.
 //!
 //! An activated holder keeps the socket file at its end, and it never
 //! calls `shutdown(2)` on the socket. systemd owns the socket file and a
@@ -54,6 +57,11 @@ pub const LISTEN_FDS_VAR: &str = "LISTEN_FDS";
 /// The variable that holds the names of the passed descriptors.
 pub const LISTEN_FDNAMES_VAR: &str = "LISTEN_FDNAMES";
 
+/// The variable that names the process by the ID of its pidfd.
+///
+/// systemd v258 and later sets it beside `LISTEN_PID`.
+pub const LISTEN_PIDFDID_VAR: &str = "LISTEN_PIDFDID";
+
 /// The values of the activation variables at the start of the holder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationVars {
@@ -66,10 +74,12 @@ pub struct ActivationVars {
 impl ActivationVars {
     /// Report whether the variables pass one socket to process `pid`.
     ///
-    /// The answer is an error when `LISTEN_PID` names this process and
-    /// `LISTEN_FDS` holds another count than 1. systemd then started the
-    /// holder with a socket unit of another form. A bind of the holder
-    /// would take the path from that unit.
+    /// An absent `LISTEN_FDS` and the value `0` pass no socket, as
+    /// sd_listen_fds(3) reads them. The answer is then false. It is an
+    /// error when `LISTEN_PID` names this process and `LISTEN_FDS` holds
+    /// another value. systemd then started the holder with a socket unit
+    /// of another form. A bind of the holder would take the path from that
+    /// unit.
     pub fn passes_one_socket(&self, pid: u32) -> Result<bool, HolderError> {
         let names_this_process = self
             .pid
@@ -80,11 +90,12 @@ impl ActivationVars {
         if !names_this_process {
             return Ok(false);
         }
-        match self.fds.as_ref().and_then(|value| value.to_str()) {
-            Some("1") => Ok(true),
+        match self.fds.as_ref().map(|value| value.to_str()) {
+            Some(Some("1")) => Ok(true),
+            None | Some(Some("0")) => Ok(false),
             _ => Err(HolderError::Activation {
                 reason: format!(
-                    "{LISTEN_FDS_VAR} must be 1, not {}",
+                    "{LISTEN_FDS_VAR} must be 0 or 1, not {}",
                     self.fds
                         .as_ref()
                         .map(|value| value.to_string_lossy().into_owned())
@@ -99,7 +110,7 @@ impl ActivationVars {
 ///
 /// The answer is the listening socket on descriptor 3 when systemd passed
 /// one to this process. It is nothing when no socket came: the holder
-/// then binds its socket itself. The call removes the three variables in
+/// then binds its socket itself. The call removes the four variables in
 /// each case. It sets close-on-exec on the taken descriptor.
 ///
 /// # Safety
@@ -113,7 +124,12 @@ pub unsafe fn take(data_dir: &Path) -> Result<Option<OwnedFd>, HolderError> {
         pid: std::env::var_os(LISTEN_PID_VAR),
         fds: std::env::var_os(LISTEN_FDS_VAR),
     };
-    for name in [LISTEN_PID_VAR, LISTEN_FDS_VAR, LISTEN_FDNAMES_VAR] {
+    for name in [
+        LISTEN_PID_VAR,
+        LISTEN_FDS_VAR,
+        LISTEN_FDNAMES_VAR,
+        LISTEN_PIDFDID_VAR,
+    ] {
         // SAFETY: the caller guarantees that no other thread reads or
         // writes the environment during this call.
         unsafe { std::env::remove_var(name) };
@@ -254,7 +270,8 @@ mod tests {
     ///
     /// The own process ID with the count 1 takes the socket. Another
     /// process ID, a missing variable, and a value that is no number
-    /// take none. The own process ID with another count fails.
+    /// take none. So does the own process ID with no count or the count 0.
+    /// The own process ID with another count fails.
     #[test]
     fn the_variables_decide_the_intake() {
         let vars = |pid: Option<&str>, fds: Option<&str>| ActivationVars {
@@ -273,7 +290,14 @@ mod tests {
         ] {
             assert_eq!(other.passes_one_socket(42).ok(), Some(false), "{other:?}");
         }
-        for count in [Some("2"), Some("0"), None] {
+        for count in [None, Some("0")] {
+            assert_eq!(
+                vars(Some("42"), count).passes_one_socket(42).ok(),
+                Some(false),
+                "{count:?}"
+            );
+        }
+        for count in [Some("2"), Some("x")] {
             assert!(
                 vars(Some("42"), count).passes_one_socket(42).is_err(),
                 "{count:?}"

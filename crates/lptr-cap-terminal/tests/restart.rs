@@ -3,8 +3,8 @@
 //! A child process plays the holder that systemd starts. The test binary
 //! runs itself again with the filter of [`child_process_entry`], and that
 //! case runs the holder of a temporary data directory. The parent passes
-//! a socket on descriptor 3 and sets `LISTEN_FDS`, as systemd does
-//! (sd_listen_fds(3)). A shell between the two sets `LISTEN_PID` to its
+//! a socket on descriptor 3 and sets `LISTEN_FDS`, `LISTEN_FDNAMES`, and
+//! `LISTEN_PIDFDID`, as systemd v258 and later does (sd_listen_fds(3)). A shell between the two sets `LISTEN_PID` to its
 //! own process ID and then runs the test binary in its place. The process
 //! ID thus stays, as under systemd.
 
@@ -69,8 +69,22 @@ struct HolderChild {
 }
 
 impl HolderChild {
-    /// Start a holder child with `socket` on descriptor 3.
+    /// Start a holder child with `socket` on descriptor 3 and the count 1.
     fn start(data_dir: &Path, socket: RawFd, pid: ListenPid) -> Self {
+        Self::start_with(data_dir, Some(socket), pid, Some("1"))
+    }
+
+    /// Start a holder child with `socket` on descriptor 3 and `fds` as the
+    /// value of `LISTEN_FDS`.
+    ///
+    /// Without `socket`, descriptor 3 stays as the parent left it. Without
+    /// `fds`, the child has no `LISTEN_FDS`.
+    fn start_with(
+        data_dir: &Path,
+        socket: Option<RawFd>,
+        pid: ListenPid,
+        fds: Option<&str>,
+    ) -> Self {
         let exe = std::env::current_exe().expect("the test binary has a path");
         let mut command = Command::new("/bin/sh");
         let script = match pid {
@@ -88,11 +102,22 @@ impl HolderChild {
                 "--test-threads=1",
             ])
             .env(CHILD_VAR, data_dir)
-            .env("LISTEN_FDS", "1")
+            .env_remove("LISTEN_FDS")
             .env("LISTEN_FDNAMES", "lptr-holder.socket")
+            .env("LISTEN_PIDFDID", "4242")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if let Some(fds) = fds {
+            command.env("LISTEN_FDS", fds);
+        }
+        let Some(socket) = socket else {
+            let child = command.spawn().expect("the holder child must start");
+            return Self {
+                child,
+                data_dir: data_dir.to_path_buf(),
+            };
+        };
         // SAFETY: the hook runs in the child between the fork and the exec.
         // It calls `dup2` and `fcntl` alone, which POSIX names
         // async-signal-safe. It reads one plain value of the parent.
@@ -179,6 +204,55 @@ fn data_dir() -> (tempfile::TempDir, PathBuf) {
     let data_dir = std::path::absolute(root.path().join("data")).expect("an absolute path");
     ensure_data_dir(&data_dir).expect("the data directory must exist");
     (root, data_dir)
+}
+
+/// A stream socket bound to `path` that does not listen.
+fn bound_stream_socket(path: &Path) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `socket` takes plain values and touches no memory.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(
+        fd >= 0,
+        "the socket opens: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is a new open descriptor that nothing else owns.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: an all-zero `sockaddr_un` is a valid value of the type.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    assert!(bytes.len() < address.sun_path.len(), "the path fits");
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+    // SAFETY: `address` lives for the call, and `length` does not pass
+    // its size. The kernel only reads the address.
+    let result = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&address as *const libc::sockaddr_un).cast(),
+            length as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "the bind: {}", std::io::Error::last_os_error());
+    fd
+}
+
+/// Connect to the holder of `data_dir` and assert that it lists zero
+/// sessions.
+async fn assert_no_sessions(data_dir: &Path) {
+    let mut connection = connect(data_dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("the request must go out");
+    match tokio::time::timeout(STEP, connection.recv()).await {
+        Ok(Ok(SessionMsg::Sessions { list, .. })) => assert!(list.is_empty(), "{list:?}"),
+        other => panic!("the holder must answer the list: {other:?}"),
+    }
 }
 
 /// Start one terminal session with the standard shell, with no client.
@@ -286,7 +360,8 @@ async fn activation_takes_descriptor_three() {
 /// itself when `LISTEN_PID` names another process.
 ///
 /// A datagram socket on the socket path ends the holder with exit 1 and
-/// one error line. So does a listening stream socket on another path. With
+/// one error line. So does a listening stream socket on another path, and
+/// a stream socket on the socket path that does not listen. With
 /// another `LISTEN_PID`, the holder ignores descriptor 3. It binds the
 /// socket path itself: the socket file gets a new inode, and a connect
 /// lists zero sessions.
@@ -329,6 +404,25 @@ async fn activation_refuses_a_wrong_socket() {
         "a refused holder binds nothing"
     );
 
+    let silent = bound_stream_socket(&socket_path(&data_dir));
+    let mut holder = HolderChild::start(&data_dir, silent.as_raw_fd(), ListenPid::Own);
+    let status = holder.wait();
+    let stderr = holder.stderr();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a socket that does not listen: {stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr}");
+    assert!(
+        stderr.starts_with(
+            "error: the socket of systemd fails its check: descriptor 3 is no listening socket"
+        ),
+        "{stderr}"
+    );
+    drop(silent);
+    std::fs::remove_file(socket_path(&data_dir)).expect("the silent socket file must go");
+
     let passed = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
         .expect("the socket must bind");
     let inode = std::fs::metadata(socket_path(&data_dir))
@@ -360,6 +454,56 @@ async fn activation_refuses_a_wrong_socket() {
     assert!(
         !socket_path(&data_dir).exists(),
         "a holder that bound its socket removes the file at its end"
+    );
+}
+
+/// The holder binds the path itself when its own `LISTEN_PID` comes with
+/// zero sockets, and it refuses two sockets.
+///
+/// With no `LISTEN_FDS`, and then with `LISTEN_FDS=0`, the holder binds
+/// the socket path itself: the socket file appears, and a connect lists
+/// zero sessions. sd_listen_fds(3) reads both forms as zero sockets. The
+/// holder removes the file at its end. With `LISTEN_FDS=2`, the holder
+/// exits 1 with one error line and binds nothing.
+///
+/// Falsification: let `passes_one_socket` refuse an absent `LISTEN_FDS`.
+/// The first holder then exits 1 before its lock, and the case goes RED.
+#[tokio::test]
+async fn activation_without_listen_fds_binds_itself() {
+    for fds in [None, Some("0")] {
+        let (_root, data_dir) = data_dir();
+        let mut holder = HolderChild::start_with(&data_dir, None, ListenPid::Own, fds);
+        holder.wait_for_lock();
+        let deadline = Instant::now() + STEP;
+        while !socket_path(&data_dir).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{fds:?}: the holder binds the path"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_no_sessions(&data_dir).await;
+        holder.terminate();
+        assert!(holder.wait().success(), "{fds:?}: the holder ends in order");
+        assert!(
+            !socket_path(&data_dir).exists(),
+            "{fds:?}: a holder that bound its socket removes the file at its end"
+        );
+    }
+
+    let (_root, data_dir) = data_dir();
+    let mut holder = HolderChild::start_with(&data_dir, None, ListenPid::Own, Some("2"));
+    let status = holder.wait();
+    let stderr = holder.stderr();
+    assert_eq!(status.code(), Some(1), "two sockets: {stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr}");
+    assert!(
+        stderr.contains("LISTEN_FDS must be 0 or 1, not 2"),
+        "{stderr}"
+    );
+    assert!(
+        !socket_path(&data_dir).exists(),
+        "a refused holder binds nothing"
     );
 }
 
