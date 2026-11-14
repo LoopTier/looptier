@@ -1707,14 +1707,11 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 /// The variable that names the file of the descriptor list of a new image.
 ///
 /// A test build reads it. At the start of the load, the new image writes
-/// four lines into the file:
-///
-/// - `open`: every open descriptor;
-/// - `kept`: the descriptors of the holder state document and the state
-///   pipe;
-/// - `resume`: the state pipe;
-/// - `links`: the target and the close-on-exec flag (`c` or `n`) of each
-///   open descriptor.
+/// four lines into the file. The line `open` names every open descriptor.
+/// The line `kept` names the descriptors of the holder state document and
+/// the state pipe. The line `resume` names the state pipe. The line
+/// `links` names the target and the close-on-exec flag (`c` or `n`) of
+/// each open descriptor.
 /// A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
