@@ -208,8 +208,9 @@ fn restored(grid: &PaneGrid, scrollback_lines: usize) -> PaneGrid {
 /// the cells. After a taller size, the visible rows of both grids are equal.
 ///
 /// Falsification: let `PaneGrid::history` export every line with the
-/// wrap flag off. The wrap flags of the two exports then differ, and that
-/// assertion goes RED.
+/// wrap flag off. The export then holds no wrapped line, and the count
+/// assertion goes RED. A load that drops the flags fails the comparison
+/// of the two exports.
 #[test]
 fn history_round_trips_with_wrap_flags() {
     let mut grid = mixed(DEFAULT_SCROLLBACK_LINES);
