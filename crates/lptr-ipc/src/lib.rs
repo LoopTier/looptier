@@ -5164,8 +5164,8 @@ mod tests {
         },
     }
 
-    /// The hand-written decode of the client envelope gives the result
-    /// of the derived decode for each form that a client sends.
+    /// The hand-written decode of the client envelope matches the derived
+    /// decode. It does so for each form that a client sends.
     ///
     /// The inputs cover the map form in two field orders, an unknown
     /// field, and each missing field. They also cover a duplicate field,
