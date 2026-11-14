@@ -117,6 +117,14 @@ pub enum StateError {
         id: String,
     },
 
+    /// A shell or a running child has the process ID 0.
+    #[error("the holder state names the process ID {0}")]
+    ProcessId(u32),
+
+    /// A running child has a process group ID of 1 or less.
+    #[error("the holder state names the process group {0}")]
+    ProcessGroup(i32),
+
     /// The document does not encode.
     #[error("the holder state does not encode")]
     Encode,
@@ -538,6 +546,8 @@ impl StateDocument {
     /// Check every descriptor number and every ID of the document.
     fn check(&self) -> Result<(), StateError> {
         let mut fds = vec![self.listener_fd, self.lock_fd, self.request_fd];
+        let mut processes = Processes::default();
+        processes.pids.extend(&self.stopped_shells);
         let mut sessions = Ids::new("session");
         let mut panes = Ids::new("pane");
         let mut children = Ids::new("child");
@@ -545,19 +555,31 @@ impl StateDocument {
             sessions.add(&session.summary.id)?;
             panes.add(&session.pane.pane.to_string())?;
             fds.push(session.pane.master_fd);
+            processes.pids.push(session.pane.shell_pid);
             for child in &session.children {
                 children.add(&child.summary.id)?;
                 child.descriptors(&mut fds);
+                child.processes(&mut processes);
             }
         }
         for ephemeral in &self.ephemeral {
             sessions.add(&ephemeral.session)?;
             children.add(&ephemeral.child.summary.id)?;
             ephemeral.child.descriptors(&mut fds);
+            ephemeral.child.processes(&mut processes);
         }
         for child in &self.orphans {
             children.add(&child.summary.id)?;
             child.descriptors(&mut fds);
+            child.processes(&mut processes);
+        }
+        // A reap of process ID 0 would take any ended child of the group,
+        // and a signal to group 1 or lower reaches other owners.
+        if processes.pids.contains(&0) {
+            return Err(StateError::ProcessId(0));
+        }
+        if let Some(pgid) = processes.groups.iter().find(|pgid| **pgid <= 1) {
+            return Err(StateError::ProcessGroup(*pgid));
         }
         if let Some(fd) = fds.iter().find(|fd| **fd < MIN_DESCRIPTOR) {
             return Err(StateError::Descriptor(*fd));
@@ -581,6 +603,21 @@ impl ChildState {
         }
         fds.extend(self.exec_fd);
     }
+
+    /// Add the process ID and the process group of a running child.
+    fn processes(&self, processes: &mut Processes) {
+        if let Some(running) = &self.running {
+            processes.pids.push(self.summary.pid);
+            processes.groups.push(running.pgid);
+        }
+    }
+}
+
+/// The process IDs and the process groups that a document names.
+#[derive(Default)]
+struct Processes {
+    pids: Vec<u32>,
+    groups: Vec<i32>,
 }
 
 /// A set of the IDs of one kind, which refuses a second copy.
@@ -938,6 +975,24 @@ mod tests {
             matches!(&refused, StateError::DuplicateId { kind: "descriptor", id } if id == "4"),
             "{refused}"
         );
+
+        let mut no_pid = document();
+        no_pid.sessions[1].pane.shell_pid = 0;
+        let mut encoded = no_pid.encode().expect("the document must encode").to_vec();
+        let refused = StateDocument::load(&mut encoded).expect_err("a process ID of 0");
+        assert!(matches!(refused, StateError::ProcessId(0)), "{refused}");
+        assert_eq!(refused.code(), ERR_RESTART_FAILED);
+
+        let mut group_one = document();
+        if let Some(running) = group_one.sessions[0].children[0].running.as_mut() {
+            running.pgid = 1;
+        }
+        let mut encoded = group_one
+            .encode()
+            .expect("the document must encode")
+            .to_vec();
+        let refused = StateDocument::load(&mut encoded).expect_err("a process group of 1");
+        assert!(matches!(refused, StateError::ProcessGroup(1)), "{refused}");
 
         let mut same_child = document();
         same_child.ephemeral[0].child.summary.id = "0000a0a0".to_string();
