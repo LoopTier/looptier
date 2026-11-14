@@ -146,6 +146,12 @@ impl ChildEntry {
         }
     }
 
+    /// The parts that the job task of this child holds: the ask for its
+    /// end, its result, and its end cell.
+    pub(crate) fn task_parts(&self) -> (StopSignal, Option<Arc<ResultCell>>, EndCell) {
+        (self.stop.clone(), self.result.clone(), self.ended.clone())
+    }
+
     /// Build a child from the holder state document.
     ///
     /// The child gets a new ask for its end. A child whose end is known

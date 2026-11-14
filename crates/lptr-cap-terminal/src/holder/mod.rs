@@ -1172,10 +1172,13 @@ impl Holder {
             })?;
             let id = session.summary.id.clone();
             let mut children = std::collections::BTreeMap::new();
+            let mut jobs = Vec::new();
             for saved in &mut session.children {
                 let child = ChildEntry::import(saved);
                 // SAFETY: as above, for the two pipes of the child.
-                unsafe { self.resume_child(&id, saved, &child)? };
+                if let Some(job) = unsafe { Self::adopt_child(saved)? } {
+                    jobs.push((job, child.summary.id.clone(), child.task_parts()));
+                }
                 children.insert(child.summary.id.clone(), child);
             }
             let (handle, inbox) = pane::channels();
@@ -1187,6 +1190,11 @@ impl Holder {
                 clients: session.clients,
                 children,
             });
+            // Each job starts after its entry is in the table. Its end then
+            // always finds the entry.
+            for (job, child, parts) in jobs {
+                self.start_adopted(&id, child, job, parts);
+            }
             let holder = Arc::downgrade(self);
             let leaving = id.clone();
             let facts = PaneFacts {
@@ -1205,39 +1213,59 @@ impl Holder {
         for mut saved in ephemeral {
             let child = ChildEntry::import(&mut saved.child);
             // SAFETY: as above, for the two pipes of the child.
-            unsafe { self.resume_child(&saved.session, &saved.child, &child)? };
-            self.table().add_ephemeral(saved.session, child);
+            let job = unsafe { Self::adopt_child(&saved.child)? };
+            let (id, parts) = (child.summary.id.clone(), child.task_parts());
+            self.table().add_ephemeral(saved.session.clone(), child);
+            if let Some(job) = job {
+                self.start_adopted(&saved.session, id, job, parts);
+            }
         }
         for mut saved in orphans {
             let child = ChildEntry::import(&mut saved);
             // SAFETY: as above, for the two pipes of the child.
-            unsafe { self.resume_child(&saved.summary.session, &saved, &child)? };
+            let job = unsafe { Self::adopt_child(&saved)? };
+            let (id, parts) = (child.summary.id.clone(), child.task_parts());
             self.table().add_orphan(child);
+            if let Some(job) = job {
+                self.start_adopted(&saved.summary.session, id, job, parts);
+            }
         }
         Ok(())
     }
 
-    /// Run one exec child of a holder state document on, when it runs.
+    /// Run the job of one adopted child in a task of its own. The entry of
+    /// the child is in the table already.
+    fn start_adopted(self: &Arc<Self>, session: &str, id: String, job: Job, parts: ChildParts) {
+        let (stop, result, ended) = parts;
+        job::spawn_job(
+            Arc::clone(self),
+            session.to_string(),
+            id,
+            job,
+            stop,
+            result,
+            ended,
+        );
+    }
+
+    /// Take the pipes of one exec child of a holder state document, when it
+    /// runs.
     ///
     /// The job takes the two pipes and reaps the shell itself. A
-    /// descriptor of a streamed connection closes.
+    /// descriptor of a streamed connection closes. A child whose end is
+    /// known gives no job.
     ///
     /// # Safety
     ///
     /// As [`Holder::import_state`]: each descriptor number of `saved` names
     /// an open descriptor of this process that no other value owns.
-    unsafe fn resume_child(
-        self: &Arc<Self>,
-        session: &str,
-        saved: &ChildState,
-        child: &ChildEntry,
-    ) -> Result<(), HolderError> {
+    unsafe fn adopt_child(saved: &ChildState) -> Result<Option<Job>, HolderError> {
         if let Some(fd) = saved.exec_fd {
             // SAFETY: the caller owns the descriptor. The drop closes it.
             drop(unsafe { OwnedFd::from_raw_fd(fd) });
         }
         let Some(running) = saved.running.filter(|_| saved.summary.end.is_none()) else {
-            return Ok(());
+            return Ok(None);
         };
         // SAFETY: the caller owns both descriptors, and nothing else holds
         // them.
@@ -1247,21 +1275,11 @@ impl Holder {
                 OwnedFd::from_raw_fd(running.stderr_fd),
             )
         };
-        let job = Job::adopt(saved.summary.pid, running.pgid, stdout, stderr).map_err(|error| {
-            HolderError::Restore {
+        Job::adopt(saved.summary.pid, running.pgid, stdout, stderr)
+            .map(Some)
+            .map_err(|error| HolderError::Restore {
                 reason: format!("the exec child {}: {error}", saved.summary.id),
-            }
-        })?;
-        job::spawn_job(
-            Arc::clone(self),
-            session.to_string(),
-            saved.summary.id.clone(),
-            job,
-            child.stop.clone(),
-            child.result.clone(),
-            child.ended.clone(),
-        );
-        Ok(())
+            })
     }
 
     /// Write keys to the pane of the session that a selector names.
@@ -2130,6 +2148,10 @@ pub enum HolderError {
         reason: String,
     },
 }
+
+/// The parts of a child entry that its job task holds: the ask for its
+/// end, its result, and its end cell.
+type ChildParts = (StopSignal, Option<Arc<ResultCell>>, EndCell);
 
 /// The descriptors of the holder itself, for the holder state document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
