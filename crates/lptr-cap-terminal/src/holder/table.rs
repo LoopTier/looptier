@@ -48,9 +48,9 @@ use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
 use crate::session_msg::{
-    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ERR_RESOURCE_EXHAUSTED,
-    ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary,
-    split_handle, split_watch_list,
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_HOLDER_LOST, ERR_NAME_IN_USE,
+    ERR_RESOURCE_EXHAUSTED, ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError,
+    SessionSummary, split_handle, split_watch_list,
 };
 
 /// The number of events that may wait for one watcher.
@@ -193,6 +193,8 @@ pub(crate) struct SessionTable {
     watchers: Vec<Watcher>,
     /// The last watcher ID that the table gave.
     last_watcher: u64,
+    /// Whether a holder stop was decided. No session registers after it.
+    stopping: bool,
     /// The ID that the next draw tries first, for a test.
     #[cfg(test)]
     id_hint: Option<String>,
@@ -251,8 +253,12 @@ impl SessionTable {
     /// one of them until the entry registers, or until the start gives
     /// them back with [`SessionTable::release`]. When one draw gives no
     /// ID, the call gives every drawn ID back and answers
-    /// `resource_exhausted`.
+    /// `resource_exhausted`. After a decided holder stop it answers
+    /// `holder_lost` and draws nothing.
     pub fn reserve_ids(&mut self, count: usize) -> Result<Vec<String>, &'static str> {
+        if self.stopping {
+            return Err(ERR_HOLDER_LOST);
+        }
         let mut ids = Vec::with_capacity(count);
         for _ in 0..count {
             let Some(id) = self.free_id() else {
@@ -418,6 +424,17 @@ impl SessionTable {
     pub fn next_pane_id(&mut self) -> u32 {
         self.last_pane = self.last_pane.wrapping_add(1);
         self.last_pane
+    }
+
+    /// Report whether a holder stop was decided.
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Decide a holder stop. Each later reservation of a start fails with
+    /// `holder_lost`, and so does each later registration.
+    pub fn mark_stopping(&mut self) {
+        self.stopping = true;
     }
 
     /// Add one session, and tell every watcher.

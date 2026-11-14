@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::holder::HolderError;
 use crate::holder::socket::{self, Agreed, HOLDER_PROTOCOL};
-use crate::session_msg::SessionMsg;
+use crate::session_msg::{SessionMsg, SessionSummary};
 use crate::spawn::{DescriptorSweep, reset_signals, service_uid};
 
 /// The bound of the wait for a started holder.
@@ -106,6 +106,57 @@ impl HolderConnection {
         }
     }
 
+    /// Ask the holder to stop, and read its answer.
+    ///
+    /// The holder lists its sessions of both kinds and decides in one
+    /// step: with `dry_run` it stops nothing. Else it stops with `force`,
+    /// and also when no session runs. The answer holds the list and the
+    /// decision. A stopped holder closes every pty and then ends. A
+    /// holder before protocol version 4 gets nothing (see
+    /// [`HolderConnection::send`]). An `error` of the holder gives
+    /// [`StopError::Holder`] with its code.
+    pub async fn stop(
+        &mut self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<HolderStopAnswer, StopError> {
+        self.send(&SessionMsg::HolderStop { force, dry_run })
+            .await?;
+        let mut sessions = Vec::new();
+        let mut listed = false;
+        loop {
+            match self.recv().await? {
+                SessionMsg::Sessions { list, more, .. } if !listed => {
+                    listed = true;
+                    sessions.extend(list);
+                    if !more {
+                        break;
+                    }
+                }
+                SessionMsg::SessionsMore { list, more, .. } if listed => {
+                    sessions.extend(list);
+                    if !more {
+                        break;
+                    }
+                }
+                SessionMsg::Error { code, .. } if !listed => return Err(StopError::Holder(code)),
+                other => {
+                    return Err(StopError::Connection(HolderError::Unexpected {
+                        got: other.kind(),
+                        expected: "sessions",
+                    }));
+                }
+            }
+        }
+        match self.recv().await? {
+            SessionMsg::HolderStopped { stopped, .. } => Ok(HolderStopAnswer { sessions, stopped }),
+            other => Err(StopError::Connection(HolderError::Unexpected {
+                got: other.kind(),
+                expected: "holder_stopped",
+            })),
+        }
+    }
+
     /// Receive one message from the holder.
     pub async fn recv(&mut self) -> Result<SessionMsg, HolderError> {
         socket::read_msg(&mut self.stream).await
@@ -115,6 +166,26 @@ impl HolderConnection {
     pub fn into_stream(self) -> UnixStream {
         self.stream
     }
+}
+
+/// The answer of a holder to `holder_stop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderStopAnswer {
+    /// The sessions of the holder, of both kinds, at the decision.
+    pub sessions: Vec<SessionSummary>,
+    /// Whether the holder stops.
+    pub stopped: bool,
+}
+
+/// Why a holder stop got no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum StopError {
+    /// The holder answered an `error` with this code.
+    #[error("the holder refused the stop: {0}")]
+    Holder(String),
+    /// The connection failed or carried a message out of order.
+    #[error(transparent)]
+    Connection(#[from] HolderError),
 }
 
 /// Why a key-sequence input did not reach the pane.

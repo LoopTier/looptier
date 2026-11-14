@@ -188,6 +188,8 @@ pub struct Holder {
     /// The number of open watch connections. A new watch waits until the
     /// earlier ones ended (see [`WATCH_TURN_BOUND`]).
     watch_open: tokio::sync::watch::Sender<usize>,
+    /// The stop that a `holder_stop` decided. The serve loop ends at it.
+    stop: tokio::sync::Notify,
 }
 
 /// What a new terminal session needs.
@@ -379,6 +381,7 @@ impl Holder {
             data_dir,
             last_client: AtomicU32::new(0),
             watch_open: tokio::sync::watch::channel(0).0,
+            stop: tokio::sync::Notify::new(),
         })
     }
 
@@ -530,6 +533,13 @@ impl Holder {
             (client, entry.pane.clone())
         });
         let mut table = self.table();
+        // A stop that came after the reservation decided without this
+        // session. The session thus never starts: the drop of the pane
+        // closes its pty, and the reservation goes back.
+        if table.stopping() {
+            drop(table);
+            return Err(ERR_HOLDER_LOST);
+        }
         table.insert(entry);
         reserved.registered(&mut table);
         drop(table);
@@ -594,6 +604,35 @@ impl Holder {
         // The lock ends before the guard can drop.
         drop(table);
         Some(registration)
+    }
+
+    /// List the sessions of both kinds and decide a holder stop, in one
+    /// lock of the table.
+    ///
+    /// With `dry_run` nothing stops. Else the holder stops with `force`,
+    /// and also when no session runs. A decided stop refuses every later
+    /// start of a session (see [`SessionTable::mark_stopping`]). No session
+    /// thus starts between the list and the stop. The answer is the list
+    /// and the decision. The caller ends the serve loop with
+    /// [`Holder::request_stop`].
+    pub(crate) fn decide_stop(&self, force: bool, dry_run: bool) -> (Vec<SessionSummary>, bool) {
+        let mut table = self.table();
+        #[allow(unused_mut)]
+        let mut list = table.summaries();
+        let stop = !dry_run && (force || list.is_empty());
+        if stop {
+            table.mark_stopping();
+        }
+        drop(table);
+        #[cfg(feature = "test-util")]
+        add_padding(&mut list);
+        (list, stop)
+    }
+
+    /// End the serve loop of this holder. The loop then closes every pty.
+    pub(crate) fn request_stop(&self) {
+        // The permit stays when the loop does not wait at this moment.
+        self.stop.notify_one();
     }
 
     /// The summaries of every terminal session, in the order of creation.
@@ -1223,6 +1262,9 @@ async fn serve_user_until(
 
 /// Accept connections until `stop` ends, then close every pty.
 ///
+/// A decided `holder_stop` ends the loop too (see
+/// [`Holder::request_stop`]).
+///
 /// The drop of the listener closes the descriptor only. The holder never
 /// calls `shutdown(2)` on it, so the copy of systemd stays usable.
 async fn serve(
@@ -1236,6 +1278,7 @@ async fn serve(
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            () = holder.stop.notified() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(serve_connection(Arc::clone(&holder), stream, expected_uid));
@@ -1378,6 +1421,28 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 if !send(&mut stream, &part).await {
                     return;
                 }
+            }
+        }
+        SessionMsg::HolderStop { force, dry_run } => {
+            let (list, stop) = holder.decide_stop(force, dry_run);
+            // The decision stands also when the list does not reach the
+            // client: the stop runs after the answer in each case.
+            if let Ok(parts) = split_sessions(HolderState::Running, list) {
+                for part in parts {
+                    if !send(&mut stream, &part).await {
+                        break;
+                    }
+                }
+            }
+            let answer = SessionMsg::HolderStopped {
+                stopped: stop,
+                running: None,
+                sessions: Vec::new(),
+                more: false,
+            };
+            send(&mut stream, &answer).await;
+            if stop {
+                holder.request_stop();
             }
         }
         SessionMsg::SessionStop { session, .. } => {
@@ -2131,6 +2196,43 @@ mod tests {
         .await
         .expect("the held start must reach its hold")
         .expect("the hold must stay armed");
+    }
+
+    /// A decided holder stop refuses every start that did not register.
+    ///
+    /// The case holds one start at its shell start, after the reservation
+    /// of its name and ID. A stop then decides with no session in the
+    /// table. The held start fails with `holder_lost` at its release, and
+    /// so does a new start. The table holds no session, so no session
+    /// started between the list and the stop.
+    ///
+    /// Falsification: drop the stop check before the insert of
+    /// `start_session`. The held start then registers, and the case goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decided_stop_refuses_a_start_in_flight() {
+        let holder = Holder::for_tests();
+        let (waiting, open) = arm_start_pause("late");
+        let late = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("late")))
+        });
+        wait_for_a_held_start(&waiting).await;
+        let (list, stop) = holder.decide_stop(false, false);
+        assert!(list.is_empty(), "no session registered yet: {list:?}");
+        assert!(stop, "a holder with no session stops without force");
+        open.send_replace(true);
+        let late = late.await.expect("the held start must run");
+        assert_eq!(late.err(), Some(ERR_HOLDER_LOST), "the held start fails");
+        let next = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("next")))
+        })
+        .await
+        .expect("the new start must run");
+        assert_eq!(next.err(), Some(ERR_HOLDER_LOST), "a new start fails");
+        assert_eq!(holder.session_count(), 0, "no session started");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// A slow start of a pane shell holds no other session start.

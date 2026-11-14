@@ -474,6 +474,36 @@ pub struct SessionSummary {
     pub command: Option<String>,
 }
 
+/// One session in the answer of a holder stop on a `terminal` stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    /// The session ID.
+    pub id: String,
+    /// The session name.
+    pub name: String,
+    /// The kind word of the session: `terminal` or `agent`.
+    pub kind: String,
+}
+
+impl SessionRef {
+    /// Check every bound of this reference.
+    fn check(&self) -> Result<(), SessionMsgError> {
+        label("id", &self.id)?;
+        check_session_name(&self.name)?;
+        label("kind", &self.kind)
+    }
+}
+
+impl From<&SessionSummary> for SessionRef {
+    fn from(summary: &SessionSummary) -> Self {
+        Self {
+            id: summary.id.clone(),
+            name: summary.name.clone(),
+            kind: summary.kind.clone(),
+        }
+    }
+}
+
 impl SessionSummary {
     /// Check every bound of this summary.
     fn check(&self) -> Result<(), SessionMsgError> {
@@ -768,9 +798,31 @@ pub enum SessionMsg {
         dry_run: bool,
     },
     /// The end of the answer to `holder_stop`. Holder protocol version 4.
+    ///
+    /// The holder sends `stopped` alone. On a `terminal` stream the Target
+    /// answers with all four fields, and `holder_stopped_more` parts
+    /// follow while `more` is true.
     HolderStopped {
         /// Whether the holder stops.
         stopped: bool,
+        /// Whether a holder ran when the request came. The stream form
+        /// alone carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<bool>,
+        /// The sessions of the holder, of both kinds. The stream form
+        /// alone carries them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<SessionRef>,
+        /// Whether `holder_stopped_more` parts follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// The next part of a split `holder_stopped` of a `terminal` stream.
+    HolderStoppedMore {
+        /// The next sessions.
+        sessions: Vec<SessionRef>,
+        /// Whether more parts follow.
+        more: bool,
     },
     /// The holder restarts: an event before the restart in place. Holder
     /// protocol version 4.
@@ -1096,6 +1148,7 @@ impl SessionMsg {
             Self::HolderRestarted { .. } => "holder_restarted",
             Self::HolderStop { .. } => "holder_stop",
             Self::HolderStopped { .. } => "holder_stopped",
+            Self::HolderStoppedMore { .. } => "holder_stopped_more",
             Self::HolderRestarting { .. } => "holder_restarting",
             Self::Input { .. } => "input",
             Self::Resize { .. } => "resize",
@@ -1146,6 +1199,7 @@ impl SessionMsg {
                 | Self::SessionStop { .. }
                 | Self::ExecStart { .. }
                 | Self::ExecResult { .. }
+                | Self::HolderStop { .. }
         )
     }
 
@@ -1173,6 +1227,7 @@ impl SessionMsg {
             | Self::HolderRestarted { .. }
             | Self::HolderStop { .. }
             | Self::HolderStopped { .. }
+            | Self::HolderStoppedMore { .. }
             | Self::HolderRestarting { .. } => RESTART_VERSION,
             _ => 1,
         }
@@ -1373,9 +1428,11 @@ impl SessionMsg {
             | Self::ChildStopped { id, .. } => label("id", id),
             // The body bound covers the bytes of a snapshot and of the
             // scrollback stream. The other messages carry numbers only.
+            Self::HolderStopped { sessions, .. } | Self::HolderStoppedMore { sessions, .. } => {
+                sessions.iter().try_for_each(SessionRef::check)
+            }
             Self::Watch {}
             | Self::HolderStop { .. }
-            | Self::HolderStopped { .. }
             | Self::HolderRestarting { .. }
             | Self::Resize { .. }
             | Self::Scrollback { .. }
@@ -1940,6 +1997,61 @@ pub fn split_sessions(
     Ok(messages)
 }
 
+/// Split the answer of a holder stop of a `terminal` stream into messages
+/// of one body each.
+///
+/// The first message is a `holder_stopped` with all four fields, and
+/// `holder_stopped_more` messages follow. Every message but the last
+/// carries `more: true`.
+pub fn split_holder_stopped(
+    running: bool,
+    stopped: bool,
+    sessions: Vec<SessionRef>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    // A part without sessions leaves the field out. The plan counts the
+    // field in every part: its key and the head of an empty list.
+    let field = item_len(&"sessions")? + cbor_head_len(0);
+    let first_base = encoded_len(&SessionMsg::HolderStopped {
+        stopped,
+        running: Some(running),
+        sessions: Vec::new(),
+        more: true,
+    })? + field;
+    let next_base = encoded_len(&SessionMsg::HolderStoppedMore {
+        sessions: Vec::new(),
+        more: true,
+    })?;
+    let sizes = sessions
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[sizes]).map_err(item_too_long)?;
+    let mut sessions = sessions.into_iter();
+    let count = plan.len();
+    let messages = plan
+        .into_iter()
+        .enumerate()
+        .map(|(index, taken)| {
+            let part: Vec<SessionRef> = sessions.by_ref().take(taken[0]).collect();
+            let more = index + 1 < count;
+            if index == 0 {
+                SessionMsg::HolderStopped {
+                    stopped,
+                    running: Some(running),
+                    sessions: part,
+                    more,
+                }
+            } else {
+                SessionMsg::HolderStoppedMore {
+                    sessions: part,
+                    more,
+                }
+            }
+        })
+        .collect();
+    Ok(messages)
+}
+
 /// Split the list at the start of a watch feed into messages of one body
 /// each.
 ///
@@ -2384,7 +2496,16 @@ mod tests {
                 force: true,
                 dry_run: false,
             },
-            SessionMsg::HolderStopped { stopped: false },
+            SessionMsg::HolderStopped {
+                stopped: false,
+                running: None,
+                sessions: Vec::new(),
+                more: false,
+            },
+            SessionMsg::HolderStoppedMore {
+                sessions: Vec::new(),
+                more: false,
+            },
             SessionMsg::HolderRestarting { client: Some(9) },
             SessionMsg::HolderRestarting { client: None },
             attach(Some(9)),

@@ -407,7 +407,30 @@ fn every_message() -> Vec<SessionMsg> {
             force: false,
             dry_run: true,
         },
-        SessionMsg::HolderStopped { stopped: true },
+        SessionMsg::HolderStopped {
+            stopped: true,
+            running: None,
+            sessions: Vec::new(),
+            more: false,
+        },
+        SessionMsg::HolderStopped {
+            stopped: false,
+            running: Some(true),
+            sessions: vec![lptr_cap_terminal::session_msg::SessionRef {
+                id: "3fa9c01b".to_string(),
+                name: "alpha".to_string(),
+                kind: "terminal".to_string(),
+            }],
+            more: true,
+        },
+        SessionMsg::HolderStoppedMore {
+            sessions: vec![lptr_cap_terminal::session_msg::SessionRef {
+                id: "0c1d2e3f".to_string(),
+                name: "task-1".to_string(),
+                kind: KIND_AGENT.to_string(),
+            }],
+            more: false,
+        },
         SessionMsg::HolderRestarting { client: Some(3) },
         SessionMsg::HolderRestarting { client: None },
         SessionMsg::SessionAdded {
@@ -423,13 +446,14 @@ fn every_message() -> Vec<SessionMsg> {
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 52] = [
+const TYPE_WORDS: [&str; 53] = [
     "session_input",
     "session_input_done",
     "holder_restart",
     "holder_restarted",
     "holder_stop",
     "holder_stopped",
+    "holder_stopped_more",
     "holder_restarting",
     "session_new",
     "session_attach",
@@ -1834,6 +1858,7 @@ fn set_controller_replaces_a_forged_value() {
             "session_stop",
             "exec_start",
             "exec_result",
+            "holder_stop",
         ]
         .into_iter()
         .collect()

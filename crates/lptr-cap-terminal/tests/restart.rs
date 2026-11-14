@@ -365,6 +365,89 @@ async fn activation_takes_descriptor_three() {
     assert!(holder.wait().success(), "the holder ends in order");
 }
 
+/// Send one `holder_stop` on a new connection and read the answer.
+async fn stop_holder(
+    data_dir: &Path,
+    force: bool,
+    dry_run: bool,
+) -> lptr_cap_terminal::client::HolderStopAnswer {
+    let mut connection = connect(data_dir).await.expect("the holder must answer");
+    tokio::time::timeout(STEP, connection.stop(force, dry_run))
+        .await
+        .expect("the stop must answer inside the bound")
+        .expect("the holder must answer the stop")
+}
+
+/// The names of the sessions of one stop answer, in their order.
+fn names(answer: &lptr_cap_terminal::client::HolderStopAnswer) -> Vec<&str> {
+    answer
+        .sessions
+        .iter()
+        .map(|session| session.name.as_str())
+        .collect()
+}
+
+/// A holder stop lists the sessions and decides in one step.
+///
+/// The holder serves the sessions `alpha` and `beta`. A stop with neither
+/// flag lists both and stops nothing, and so does a dry run. The holder
+/// still runs. A forced stop lists both and stops: the holder exits 0,
+/// and the lock is free. A second holder with no session stops without
+/// a flag.
+///
+/// Falsification: let `decide_stop` stop with sessions and no flag. The
+/// first answer then reads stopped, and the case goes RED.
+#[tokio::test]
+async fn holder_stop_lists_the_sessions_and_decides() {
+    let (_other_root, other) = data_dir();
+    let (_root, data_dir) = data_dir();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let mut holder = HolderChild::start(&data_dir, listener.as_raw_fd(), ListenPid::Own);
+    holder.wait_for_lock();
+    new_session(&data_dir, "alpha").await;
+    new_session(&data_dir, "beta").await;
+
+    for dry_run in [false, true] {
+        let answer = stop_holder(&data_dir, false, dry_run).await;
+        assert_eq!(names(&answer), ["alpha", "beta"], "dry run {dry_run}");
+        assert!(!answer.stopped, "dry run {dry_run}: nothing stops");
+        assert!(
+            answer
+                .sessions
+                .iter()
+                .all(|session| session.kind == "terminal"),
+            "{:?}",
+            answer.sessions
+        );
+    }
+    assert!(
+        lock_held(&data_dir).expect("the lock test must run"),
+        "the holder still runs"
+    );
+
+    let answer = stop_holder(&data_dir, true, false).await;
+    assert_eq!(names(&answer), ["alpha", "beta"]);
+    assert!(answer.stopped, "the forced stop stops");
+    assert!(holder.wait().success(), "the holder ends in order");
+    assert!(
+        !lock_held(&data_dir).expect("the lock test must run"),
+        "the lock is free after the stop"
+    );
+
+    let other_listener =
+        std::os::unix::net::UnixListener::bind(socket_path(&other)).expect("the socket must bind");
+    let mut idle = HolderChild::start(&other, other_listener.as_raw_fd(), ListenPid::Own);
+    idle.wait_for_lock();
+    let answer = stop_holder(&other, false, false).await;
+    assert!(answer.sessions.is_empty(), "{:?}", answer.sessions);
+    assert!(
+        answer.stopped,
+        "a holder with no session stops without a flag"
+    );
+    assert!(idle.wait().success(), "the idle holder ends in order");
+}
+
 /// No exec child of an activated holder keeps the taken socket.
 ///
 /// The holder takes the listening socket on descriptor 3 and sets
