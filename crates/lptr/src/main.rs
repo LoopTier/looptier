@@ -203,11 +203,13 @@ enum HolderAction {
     /// loads the saved state of the old image.
     #[command(hide = true)]
     Run {
-        /// The read end of the pipe of the saved state.
-        #[arg(long, requires = "keeper_pid")]
+        /// The read end of the pipe of the saved state. A number below 3
+        /// names a standard stream and is a usage error.
+        #[arg(long, requires = "keeper_pid", value_parser = clap::value_parser!(i32).range(3..))]
         resume_fd: Option<i32>,
-        /// The process ID of the state keeper.
-        #[arg(long, requires = "resume_fd")]
+        /// The process ID of the state keeper. A number below 1 is a usage
+        /// error.
+        #[arg(long, requires = "resume_fd", value_parser = clap::value_parser!(i32).range(1..))]
         keeper_pid: Option<i32>,
     },
     /// Print the state formats and the holder range of this binary.
