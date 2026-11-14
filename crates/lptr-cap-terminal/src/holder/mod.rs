@@ -47,7 +47,9 @@ pub mod job;
 pub mod pane;
 pub mod procinfo;
 pub mod pty;
+pub mod restart;
 pub mod socket;
+pub mod state;
 pub mod table;
 
 use std::future::Future;
@@ -1106,7 +1108,7 @@ fn remove_session(holder: &Weak<Holder>, id: &str) {
 /// The protocol range that this holder offers in the `hello` exchange.
 ///
 /// A test build takes the range of the test variable when it holds one.
-fn holder_protocol() -> VersionRange {
+pub(crate) fn holder_protocol() -> VersionRange {
     #[cfg(feature = "test-util")]
     if let Some((min, max)) = std::env::var(PROTOCOL_RANGE_VAR).ok().and_then(|value| {
         let (min, max) = value.split_once('-')?;

@@ -660,6 +660,34 @@ fn holder_group_is_in_help() {
     );
 }
 
+/// `holder formats` prints the line of the state check and exits 0. It
+/// starts no holder.
+///
+/// Falsification: let the `formats` action print the state range `2-2`.
+/// The line then differs, and that assertion goes RED.
+#[test]
+fn formats_prints_the_state_and_holder_ranges() {
+    let dir = TempDir::new().expect("a data directory");
+    let output = Command::new(LPTR)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["holder", "formats"])
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env_remove(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the command must run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "state 1-1 holder 1-4\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!socket_path(dir.path()).exists(), "no holder started");
+    assert!(!lock_path(dir.path()).exists(), "no holder took the lock");
+}
+
 /// The variable that turns [`activation_child_entry`] into one case of a
 /// Service under the socket unit. Its value names the case.
 const ACTIVATION_CASE: &str = "LPTR_TEST_ACTIVATION_CASE";

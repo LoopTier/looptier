@@ -3255,10 +3255,10 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
 /// `lptr holder [<action>]`: run, restart, or stop the session holder.
 ///
 /// No action and `run` without `--resume-fd` run the holder of the data
-/// directory. This build cannot load a saved state, and it reads no
-/// state format. A resume and `formats` thus end with one error line
-/// and exit code 1. The state check of a restart then fails. `restart`
-/// sends its IPC command to the Service. `stop` runs
+/// directory. `formats` prints the line of the state check: the state
+/// formats and the holder range of this binary. This build cannot load
+/// a saved state yet, so a resume ends with one error line and exit code
+/// 1. `restart` sends its IPC command to the Service. `stop` runs
 /// [`commands::holder::run_stop`].
 fn cmd_holder_group(
     cat: &Catalog,
@@ -3278,11 +3278,8 @@ fn cmd_holder_group(
             process::exit(EXIT_CODE_ERROR);
         }
         Some(HolderAction::Formats) => {
-            eprintln!(
-                "{}: this build reads no saved holder state",
-                cat.error_prefix()
-            );
-            process::exit(EXIT_CODE_ERROR);
+            println!("{}", lptr_cap_terminal::holder::state::formats_line());
+            Ok(())
         }
         Some(HolderAction::Restart {
             point,
