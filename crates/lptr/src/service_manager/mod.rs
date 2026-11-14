@@ -158,8 +158,8 @@ impl std::fmt::Display for IoOperation {
 /// The cause of a [`ManagerError::HolderUnits`] failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HolderUnitsDetail {
-    /// A holder of the old unit form still held the holder lock at the
-    /// bound of the wait after its stop.
+    /// A holder of the old unit form still held the holder lock after its
+    /// stop, at the bound of the wait.
     HolderLock,
     /// The socket path does not fit `sun_path`: 107 bytes and a closing
     /// zero (unix(7)). The value is the path.
@@ -751,7 +751,7 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 ///
 /// The count comes from the holder mirror of the Service, read with
 /// `process_list` for every kind. It takes the rows of the kinds
-/// `terminal` and `agent`: a terminal session and an Agent session are
+/// `terminal` and `agent`. A terminal session and an Agent session are
 /// each one row without a `session` field. The hidden session of an
 /// ephemeral exec child is such a row as well. The count takes those
 /// rows. An exec child inside a session carries that session and is left

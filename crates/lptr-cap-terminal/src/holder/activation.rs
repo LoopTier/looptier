@@ -30,7 +30,7 @@ use crate::holder::socket;
 /// The variable of the Service unit that names how the holder starts.
 ///
 /// `lptr.service` sets it to [`SERVICE_ACTIVATION_SOCKET`]. The Service
-/// then never starts a holder itself: its connect reaches the socket of
+/// then never starts a holder itself. Its connect reaches the socket of
 /// the socket unit, and systemd starts the holder. Without the variable,
 /// the Service starts the holder at the first request that needs one.
 pub const SERVICE_ACTIVATION_VAR: &str = "LPTR_HOLDER_ACTIVATION";
@@ -125,9 +125,9 @@ pub unsafe fn take(data_dir: &Path) -> Result<Option<OwnedFd>, HolderError> {
     check_descriptor(LISTEN_FDS_START, &expected)?;
     // SAFETY: systemd passed descriptor 3 to this process, and the check
     // above found an open socket there. Nothing else in the process owns
-    // the descriptor: the standard library opens no descriptor before
-    // `main`, and the variables that named it are gone, so no second
-    // intake takes it.
+    // the descriptor. The standard library opens no descriptor before
+    // `main`. The variables that named it are gone, so no second intake
+    // takes it.
     let fd = unsafe { OwnedFd::from_raw_fd(LISTEN_FDS_START) };
     set_cloexec(&fd)?;
     Ok(Some(fd))

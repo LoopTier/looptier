@@ -3257,7 +3257,7 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
 /// No action and `run` without `--resume-fd` run the holder of the data
 /// directory. This build cannot load a saved state, and it reads no
 /// state format. A resume and `formats` thus end with one error line
-/// and exit code 1, so the state check of a restart fails. `restart`
+/// and exit code 1. The state check of a restart then fails. `restart`
 /// and `stop` send their IPC command to the Service.
 fn cmd_holder_group(
     cat: &Catalog,
@@ -3324,8 +3324,8 @@ fn cmd_holder_group(
 
 /// Send one holder command to the Service.
 ///
-/// The Service of this build does not serve the holder commands yet, so
-/// it answers `unknown_command`, and the error line follows. This command
+/// The Service of this build does not serve the holder commands yet. It
+/// answers `unknown_command`, and the error line follows. This command
 /// line has no result lines yet. A final with a result is thus a
 /// protocol error.
 fn cmd_holder_ipc(

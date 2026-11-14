@@ -132,8 +132,8 @@ pub enum InputError {
 ///
 /// The call starts no holder. It tests the holder lock first: a free lock
 /// gives [`HolderError::NotRunning`] with no connect. Under a socket unit
-/// a connect would start a holder, so the test keeps every caller of this
-/// call from a start. A missing socket and a socket without a listener
+/// a connect would start a holder. The test thus keeps every caller of
+/// this call from a start. A missing socket and a socket without a listener
 /// give the same error. The call checks that the holder runs as the user
 /// of this process, then runs the `hello` exchange.
 pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
@@ -147,7 +147,7 @@ pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
 
 /// Connect to the holder socket of a data directory, with no lock test.
 ///
-/// Under a socket unit, this connect starts the holder: systemd holds the
+/// Under a socket unit, this connect starts the holder. systemd holds the
 /// listening socket, and it starts the holder at the first connect. A
 /// caller that may start a holder uses this call. A missing socket and a
 /// socket without a listener give [`HolderError::NotRunning`].
@@ -237,8 +237,8 @@ pub async fn connect_or_start(
     exe: &Path,
 ) -> Result<HolderConnection, HolderError> {
     // The call may start a holder, so it needs no lock test. The test
-    // would also take the shared lock while the started holder takes
-    // its lock, and that holder would then exit.
+    // would also take the shared lock at the lock take of the started
+    // holder. That holder would then exit.
     match connect_socket(data_dir).await {
         Err(HolderError::NotRunning { .. }) => {}
         other => return other,

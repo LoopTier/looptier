@@ -210,12 +210,13 @@ pub fn take_lock(data_dir: &Path) -> Result<Option<HolderLock>, HolderError> {
 /// The call takes the lock in shared mode for an instant and gives it
 /// back. A free lock means that no holder runs, so a caller can answer
 /// "no holder" with no connect. Under a socket unit, a connect starts a
-/// holder, so every connect that must not start one tests the lock first.
+/// holder. Every connect that must not start one thus tests the lock
+/// first.
 ///
 /// A missing lock file is a free lock. The call never creates the file.
 /// The shared lock and the exclusive lock of [`take_lock`] are both
-/// `flock(2)` locks on Linux and on macOS, so the two calls exclude each
-/// other also inside one process.
+/// `flock(2)` locks on Linux and on macOS. The two calls thus exclude each
+/// other, also inside one process.
 pub fn lock_held(data_dir: &Path) -> Result<bool, HolderError> {
     let path = lock_path(data_dir);
     let file = match File::open(&path) {
@@ -265,7 +266,7 @@ pub fn bind(data_dir: &Path, _lock: &HolderLock) -> Result<UnixListener, HolderE
 /// Take the listening socket that systemd passed to the holder.
 ///
 /// The socket unit owns the socket file, so the call removes no file and
-/// sets no mode: the unit sets the mode 0600 (`SocketMode=`). The lock
+/// sets no mode. The unit sets the mode 0600 (`SocketMode=`). The lock
 /// argument proves that this process holds the holder lock, as for
 /// [`bind`]. A holder with this listener never calls [`remove_socket`].
 pub fn inherited_listener(fd: OwnedFd, _lock: &HolderLock) -> Result<UnixListener, HolderError> {

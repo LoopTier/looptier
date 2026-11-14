@@ -163,7 +163,7 @@ pub const ERR_WATCH_FAILED: &str = "watch_failed";
 pub const ERR_RESTART_UNSUPPORTED: &str = "restart_unsupported";
 /// The error code of a new binary that does not read the holder state.
 ///
-/// The state check of the new binary failed: the binary printed another
+/// The state check of the new binary failed. The binary printed another
 /// range, failed, or passed the bound of the check. A binary of an
 /// earlier build fails it too.
 pub const ERR_STATE_VERSION: &str = "state_version";
@@ -2348,9 +2348,9 @@ mod tests {
     /// Each message of holder protocol version 4 round-trips with its
     /// bounds, and each one needs version 4.
     ///
-    /// The samples are the restart, its answer, the stop, its answer, the
-    /// restart event with and without a client, and an attach with
-    /// `rejoin`. An `exe` over the path bound and a build text over the
+    /// The samples are the restart and its answer, and the stop and its
+    /// answer. They also hold the restart event with and without a client,
+    /// and an attach with `rejoin`. An `exe` over the path bound and a build text over the
     /// label bound fail the encode and the decode. An attach without
     /// `rejoin` keeps version 1.
     ///

@@ -671,7 +671,7 @@ const CHILD_BOUND: Duration = Duration::from_secs(180);
 /// test binary.
 ///
 /// The child gets `LPTR_HOLDER_ACTIVATION=socket`, as `lptr.service`
-/// sets it, so the Services of the child read the socket unit form at
+/// sets it. The Services of the child thus read the socket unit form at
 /// their start. A fake `systemctl` comes first on its `PATH`. The fake
 /// writes a marker file at each call. The answer is the marker path,
 /// after a child that passed its case.
@@ -738,7 +738,7 @@ fn run_activation_case(case: &str) -> (TempDir, PathBuf) {
 }
 
 /// A Service under the socket unit makes no systemd call, and it starts
-/// no holder: the holder of the socket unit takes the session.
+/// no holder. The holder of the socket unit takes the session.
 ///
 /// In the child, the test starts a holder on the socket path of the
 /// Target in place of systemd. `terminal new -d` then starts the session
@@ -778,7 +778,7 @@ fn activation_service_without_socket_gives_holder_unavailable() {
 /// The mirror starts no holder under the socket unit.
 ///
 /// In the child, a listening socket at `holder.sock` of the Target counts
-/// its accepts, as a socket unit with no holder does. No process holds
+/// its accepts. A socket unit with no holder has such a socket. No process holds
 /// the holder lock. `terminal list` prints the line of the empty list
 /// and exits 0. `process list` on the Target lists no terminal row. The
 /// socket counts zero accepts.

@@ -20,8 +20,8 @@ use std::path::Path;
 
 /// `lptr service install [--force]`: write the unit or the plist, enable
 /// linger on Linux, and start. The manager check comes first. A reinstall
-/// that ends the session holder follows the session rule: on Linux, the
-/// move from the old unit form to the holder units.
+/// that ends the session holder follows the session rule. On Linux, that
+/// is the move from the old unit form to the holder units.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,

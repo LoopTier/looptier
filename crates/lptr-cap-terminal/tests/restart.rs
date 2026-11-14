@@ -209,7 +209,7 @@ async fn new_session(data_dir: &Path, name: &str) {
 /// standard output.
 ///
 /// The child of a session keeps the environment that the shell of the
-/// pane started with: the environment of the holder.
+/// pane started with. That is the environment of the holder.
 async fn exec_output(data_dir: &Path, session: &str, words: &[&str]) -> String {
     let mut connection = connect(data_dir).await.expect("the holder must answer");
     connection
@@ -243,7 +243,7 @@ async fn exec_output(data_dir: &Path, session: &str, words: &[&str]) -> String {
 /// The holder takes the listening socket on descriptor 3.
 ///
 /// The parent binds a listening `AF_UNIX` stream socket at the socket
-/// path, as the socket unit does, and passes it on descriptor 3. The
+/// path, as the socket unit does. It passes the socket on descriptor 3. The
 /// holder child takes it: a connect lists zero sessions. A new session
 /// then starts its shell. The environment of a child of that session,
 /// the environment that the shell started with, holds no `LISTEN_`
@@ -282,18 +282,18 @@ async fn activation_takes_descriptor_three() {
     assert!(holder.wait().success(), "the holder ends in order");
 }
 
-/// The holder refuses a passed socket of the wrong form, and it binds the
-/// path itself when `LISTEN_PID` names another process.
+/// The holder refuses a passed socket of the wrong form. It binds the path
+/// itself when `LISTEN_PID` names another process.
 ///
-/// A datagram socket on the socket path and a listening stream socket on
-/// another path each end the holder with exit 1 and one error line. With
+/// A datagram socket on the socket path ends the holder with exit 1 and
+/// one error line. So does a listening stream socket on another path. With
 /// another `LISTEN_PID`, the holder ignores descriptor 3. It binds the
 /// socket path itself: the socket file gets a new inode, and a connect
 /// lists zero sessions.
 ///
 /// Falsification: drop the `SO_TYPE` check of `check_descriptor`. The
-/// datagram socket then fails later at its address check with another
-/// line, or it passes, and the line assertion goes RED.
+/// datagram socket then fails later with another line, or it passes. The
+/// line assertion goes RED.
 #[tokio::test]
 async fn activation_refuses_a_wrong_socket() {
     let (_root, data_dir) = data_dir();
@@ -369,7 +369,7 @@ async fn activation_refuses_a_wrong_socket() {
 /// After SIGTERM the holder exits 0. The socket file still exists
 /// (systemd.socket(5), `Accept=`: the daemon "must not unlink" the
 /// socket). The listening socket of the parent, the copy of systemd,
-/// still takes a connect, so the holder called no `shutdown(2)` on it.
+/// still takes a connect. The holder thus called no `shutdown(2)` on it.
 ///
 /// Falsification: let `serve_user_until` remove the socket file of an
 /// activated holder. The file assertion goes RED.

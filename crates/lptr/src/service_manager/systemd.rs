@@ -233,7 +233,7 @@ impl Manager for Systemd {
             SessionCommand::Uninstall => true,
             // Under the holder units the holder lives in its own unit. In
             // the old form it lives in the control group of
-            // `lptr.service`, and an install of the new form ends it.
+            // `lptr.service`. An install of the new form then ends it.
             SessionCommand::Install | SessionCommand::Stop | SessionCommand::Restart => {
                 !self.has_holder_units()
             }

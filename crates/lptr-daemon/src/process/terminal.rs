@@ -125,8 +125,8 @@ impl HolderActivation {
     /// The form that the variable of the Service unit names.
     ///
     /// `lptr.service` sets the variable to `socket`. Every other value,
-    /// and no value, keeps the lazy start: `service run` by hand, macOS,
-    /// and a host without a user manager.
+    /// and no value, keeps the lazy start. That covers `service run` by
+    /// hand, macOS, and a host without a user manager.
     pub fn from_env() -> Self {
         use lptr_cap_terminal::holder::activation::{
             SERVICE_ACTIVATION_SOCKET, SERVICE_ACTIVATION_VAR,

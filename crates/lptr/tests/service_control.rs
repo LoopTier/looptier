@@ -241,11 +241,11 @@ async fn restart_warns_with_sessions_and_forces() {
     );
 }
 
-/// In the old unit form, with sessions open, `stop`, `uninstall`, and a
-/// reinstall refuse in the same way and change nothing. With `--force`
-/// each runs its manager calls. The stop disables. The reinstall moves
-/// the host to the holder units: it stops the Service, ends the old
-/// holder, writes the three units, and restarts. The uninstall then
+/// In the old unit form, sessions are open. `stop`, `uninstall`, and a
+/// reinstall then refuse in the same way and change nothing. With
+/// `--force` each runs its manager calls. The stop disables. The
+/// reinstall moves the host to the holder units. It stops the Service
+/// and ends the old holder. It then writes the three units and restarts. The uninstall then
 /// removes the units. A first install with sessions open does not warn.
 ///
 /// Falsification: let `run_stop` or `run_install` pass `false` for

@@ -510,7 +510,7 @@ mod tests {
 
     /// The service unit of the holder equals the specification block.
     ///
-    /// The unit names the binary and the data directory, each as one word
+    /// The unit names the binary and the data directory. Each is one word
     /// with the quote rule of the Service unit. It has no `[Install]`
     /// section and no `Restart=` line.
     ///

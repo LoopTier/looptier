@@ -1336,8 +1336,8 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 attach_client(creator, stream, false, Some((cols, rows))).await;
             }
         }
-        // A holder of this build keeps no client slot across a restart,
-        // so an attach with `rejoin` joins as a new client.
+        // A holder of this build keeps no client slot across a restart.
+        // An attach with `rejoin` thus joins as a new client.
         SessionMsg::SessionAttach {
             session,
             cols,
