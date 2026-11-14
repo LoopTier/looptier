@@ -2,7 +2,6 @@
 //! builders, the folder rules of each, and the write of either file.
 
 use super::{HolderUnitsDetail, IoOperation, ManagerError};
-use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -200,22 +199,7 @@ fn quote_unit_word(word: &str) -> String {
 /// The folder of the user units: `$XDG_CONFIG_HOME/systemd/user/`, else
 /// `~/.config/systemd/user/`.
 pub fn unit_dir() -> Option<PathBuf> {
-    unit_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-}
-
-/// The unit folder from the two variables.
-///
-/// systemd reads `XDG_CONFIG_HOME` only as an absolute path. A relative
-/// or empty value is ignored, and `HOME/.config` is used.
-fn unit_dir_from(config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let base = match config_home.map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() => dir,
-        _ => PathBuf::from(home?).join(".config"),
-    };
-    Some(base.join("systemd").join("user"))
+    lptr_cap_terminal::holder::activation::user_unit_dir()
 }
 
 /// The LaunchAgent plist for the Service.
@@ -605,25 +589,6 @@ mod tests {
             }
             other => panic!("the holder units refuse the path: {other:?}"),
         }
-    }
-
-    /// `XDG_CONFIG_HOME` counts only as an absolute path; a relative or
-    /// an empty value gives `HOME/.config`.
-    #[test]
-    fn a_relative_config_home_is_ignored() {
-        let home = Some(OsString::from("/home/u"));
-        assert_eq!(
-            unit_dir_from(Some(OsString::from("/etc/x")), home.clone()),
-            Some(PathBuf::from("/etc/x/systemd/user"))
-        );
-        for value in ["cfg", "./cfg", ""] {
-            assert_eq!(
-                unit_dir_from(Some(OsString::from(value)), home.clone()),
-                Some(PathBuf::from("/home/u/.config/systemd/user")),
-                "{value:?} is ignored"
-            );
-        }
-        assert_eq!(unit_dir_from(Some(OsString::from("cfg")), None), None);
     }
 
     /// The plist text equals the specification block. The

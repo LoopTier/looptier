@@ -334,6 +334,9 @@ async fn serve_request(
                 || cmd == CMD_TERMINAL_STOP
             {
                 handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_HOLDER_STOP {
+                let reply = handle_holder_stop(daemon, &params).await;
+                timed_write_msg(&mut writer, &reply).await?;
             } else if cmd == CMD_AGENT_LIST
                 || cmd == CMD_AGENT_SHOW
                 || cmd == CMD_AGENT_ADD
@@ -1768,14 +1771,7 @@ async fn open_agent_session_stream(
     point: Option<&str>,
     network: Option<&str>,
 ) -> Result<StreamHandle, ServerMsg> {
-    let own = point.is_none_or(|point| {
-        lptr_identity::DeviceId::resolve_prefix(
-            point,
-            std::slice::from_ref(daemon.identity().device_id()),
-        )
-        .is_ok()
-    });
-    if own {
+    if is_own_point(daemon, point) {
         if network.is_some() {
             return Err(agent_session_invalid(lptr_cap_agent::DETAIL_NETWORK));
         }
@@ -3342,6 +3338,132 @@ async fn handle_terminal_session_flow(
             result
         }
     }
+}
+
+/// Handle `holder_stop` and give its one final.
+///
+/// The own Point runs the stop with its own holder (see
+/// [`crate::process::terminal::TerminalService::stop_holder`]). So does a
+/// command without a Point. `--network` is then an error: the own Point
+/// takes no network. Every other Point gets one `terminal` stream with
+/// the `holder_stop` request. The gate of the Target needs the terminal
+/// grant for it. A dry run with `force` is an error of the params.
+async fn handle_holder_stop(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{self, SessionMsg};
+    let Ok(p) = decode_body::<HolderStopParams>(params) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    if p.force && p.dry_run {
+        return ServerMsg::err(invalid_params_detail("dry_run"));
+    }
+    if is_own_point(daemon, p.point.as_deref()) {
+        if p.network.is_some() {
+            return ServerMsg::err(invalid_params_detail("network"));
+        }
+        return match daemon.terminal().stop_holder(p.force, p.dry_run).await {
+            Ok(result) => match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            },
+            Err(code) => ServerMsg::err(terminal_error(&code)),
+        };
+    }
+    let point = p.point.unwrap_or_default();
+    let request = SessionMsg::HolderStop {
+        force: p.force,
+        dry_run: p.dry_run,
+    };
+    let Ok(body) = session_msg::encode(&request) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, p.network.as_deref()).await
+    {
+        Ok(opened) => opened,
+        Err(reply) => return reply,
+    };
+    if handle.send(body).await.is_err() {
+        return exec_session_lost();
+    }
+    let reply = collect_holder_stopped(&mut handle).await;
+    handle.close().await;
+    reply
+}
+
+/// Collect the answer of a holder stop of a `terminal` stream into one
+/// final: `holder_stopped` and its `holder_stopped_more` parts.
+async fn collect_holder_stopped(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut result: Option<HolderStopResult> = None;
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (sessions, more) = match (message, result.as_mut()) {
+            (
+                SessionMsg::HolderStopped {
+                    stopped,
+                    running,
+                    sessions,
+                    more,
+                },
+                None,
+            ) => {
+                result = Some(HolderStopResult {
+                    running: running.unwrap_or(true),
+                    stopped,
+                    sessions: Vec::new(),
+                });
+                (sessions, more)
+            }
+            (SessionMsg::HolderStoppedMore { sessions, more }, Some(_)) => (sessions, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a stop answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if let Some(result) = result.as_mut() {
+            result
+                .sessions
+                .extend(sessions.into_iter().map(|session| HolderSessionRef {
+                    id: session.id,
+                    name: session.name,
+                    kind: session.kind,
+                }));
+        }
+        if !more {
+            break;
+        }
+    }
+    match result.map(|result| encode_body(&result)) {
+        Some(Ok(body)) => ServerMsg::ok_result(body),
+        _ => exec_session_lost(),
+    }
+}
+
+/// The `invalid_params` error that names one field.
+fn invalid_params_detail(detail: &str) -> IpcError {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail.to_string());
+    IpcError::with_args(ERR_INVALID_PARAMS, "error-invalid-params-detail", args)
+}
+
+/// Report whether a command runs on this Point.
+///
+/// A command without a Point does. So does a command with a prefix of the
+/// own Device ID.
+fn is_own_point(daemon: &Daemon, point: Option<&str>) -> bool {
+    point.is_none_or(|point| {
+        lptr_identity::DeviceId::resolve_prefix(
+            point,
+            std::slice::from_ref(daemon.identity().device_id()),
+        )
+        .is_ok()
+    })
 }
 
 /// Build the request of one terminal session command.

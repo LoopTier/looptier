@@ -62,6 +62,49 @@ pub const LISTEN_FDNAMES_VAR: &str = "LISTEN_FDNAMES";
 /// systemd v258 and later sets it beside `LISTEN_PID`.
 pub const LISTEN_PIDFDID_VAR: &str = "LISTEN_PIDFDID";
 
+/// The folder of the user units: `$XDG_CONFIG_HOME/systemd/user/`, else
+/// `~/.config/systemd/user/`.
+pub fn user_unit_dir() -> Option<PathBuf> {
+    user_unit_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// The folder of the user units from the two variables.
+///
+/// systemd reads `XDG_CONFIG_HOME` only as an absolute path. A relative
+/// or empty value is ignored, and `HOME/.config` is used.
+pub fn user_unit_dir_from(
+    config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    let base = match config_home.map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => PathBuf::from(home?).join(".config"),
+    };
+    Some(base.join("systemd").join("user"))
+}
+
+/// Report whether the socket unit file of the holder exists in the user
+/// unit folder.
+///
+/// A folder that no variable names counts as no file.
+pub fn socket_unit_file_exists() -> bool {
+    user_unit_dir().is_some_and(|dir| dir.join(SOCKET_UNIT).is_file())
+}
+
+/// The process ID of a socket peer that a holder end may signal: an ID
+/// greater than 1.
+///
+/// The kernel gives 0 for a peer in another PID namespace, and `kill`
+/// with 0 signals the own process group. The ID 1 is the init process. A
+/// caller signals only when the socket unit file is absent too. Under a
+/// socket unit the peer of the socket is the user manager.
+pub fn signal_target(peer: Option<i32>) -> Option<i32> {
+    peer.filter(|pid| *pid > 1)
+}
+
 /// The values of the activation variables at the start of the holder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationVars {
@@ -272,6 +315,35 @@ mod tests {
     /// process ID, a missing variable, and a value that is no number
     /// take none. So does the own process ID with no count or the count 0.
     /// The own process ID with another count fails.
+    /// The signal rule passes an ID greater than 1 alone.
+    #[test]
+    fn signal_target_skips_low_ids() {
+        assert_eq!(signal_target(Some(4242)), Some(4242));
+        assert_eq!(signal_target(Some(2)), Some(2));
+        for low in [Some(1), Some(0), Some(-1), None] {
+            assert_eq!(signal_target(low), None, "{low:?}");
+        }
+    }
+
+    /// `XDG_CONFIG_HOME` counts only as an absolute path; a relative or
+    /// an empty value gives `HOME/.config`.
+    #[test]
+    fn a_relative_config_home_is_ignored() {
+        let home = Some(OsString::from("/home/u"));
+        assert_eq!(
+            user_unit_dir_from(Some(OsString::from("/etc/x")), home.clone()),
+            Some(PathBuf::from("/etc/x/systemd/user"))
+        );
+        for value in ["cfg", "./cfg", ""] {
+            assert_eq!(
+                user_unit_dir_from(Some(OsString::from(value)), home.clone()),
+                Some(PathBuf::from("/home/u/.config/systemd/user")),
+                "{value:?} is ignored"
+            );
+        }
+        assert_eq!(user_unit_dir_from(Some(OsString::from("cfg")), None), None);
+    }
+
     #[test]
     fn the_variables_decide_the_intake() {
         let vars = |pid: Option<&str>, fds: Option<&str>| ActivationVars {

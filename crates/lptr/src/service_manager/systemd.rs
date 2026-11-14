@@ -97,8 +97,9 @@ impl Systemd {
     /// The install calls this only when the socket unit file is absent
     /// before the write. A held lock then names such a holder. The call
     /// sends SIGTERM to the process ID of the peer of the holder socket.
-    /// That ID must be greater than 1 (see [`signal_target`]). It makes no
-    /// query of the user manager for the signal. It then waits up to
+    /// That ID must be greater than 1 (see
+    /// [`lptr_cap_terminal::holder::activation::signal_target`]). It makes
+    /// no query of the user manager for the signal. It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
     /// unit folder. With the free lock, the call removes a stale
@@ -433,7 +434,8 @@ impl Manager for Systemd {
 /// write. The call connects and reads the credentials of the kernel. It
 /// sends no byte. A peer of another user gives nothing, so the install
 /// never signals a process of another user. A missing socket gives
-/// nothing. The answer passes [`signal_target`].
+/// nothing. The answer passes
+/// [`lptr_cap_terminal::holder::activation::signal_target`].
 fn old_holder_pid(data_dir: &Path) -> Option<i32> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -450,18 +452,7 @@ fn old_holder_pid(data_dir: &Path) -> Option<i32> {
         .flatten()
     });
     runtime.shutdown_background();
-    signal_target(pid)
-}
-
-/// The peer process ID that the move may signal: an ID greater than 1.
-///
-/// The move signals only when the socket unit file is absent before the
-/// write. This filter adds the second condition.
-///
-/// The kernel gives 0 for a peer in another PID namespace, and `kill`
-/// with 0 signals the own process group. The ID 1 is the init process.
-fn signal_target(peer: Option<i32>) -> Option<i32> {
-    peer.filter(|pid| *pid > 1)
+    lptr_cap_terminal::holder::activation::signal_target(pid)
 }
 
 /// The property map of one `show` output.
@@ -530,16 +521,6 @@ mod tests {
         assert_eq!(parse_last_exit("2", "9"), Some(LastExit::Signal(9)));
         assert_eq!(parse_last_exit("killed", "15"), Some(LastExit::Signal(15)));
         assert_eq!(parse_last_exit("", ""), None);
-    }
-
-    /// The move signals a peer only when its process ID is greater than 1.
-    #[test]
-    fn signal_target_skips_low_ids() {
-        assert_eq!(signal_target(Some(4242)), Some(4242));
-        assert_eq!(signal_target(Some(2)), Some(2));
-        for low in [Some(1), Some(0), Some(-1), None] {
-            assert_eq!(signal_target(low), None, "{low:?}");
-        }
     }
 
     /// The binary path comes from the `path=` field of `ExecStart`.

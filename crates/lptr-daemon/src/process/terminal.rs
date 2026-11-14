@@ -59,6 +59,19 @@ use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, Str
 /// The `hello` exchange keeps its own bound in the socket module.
 const REQUEST_WRITE_BOUND: Duration = Duration::from_secs(10);
 
+/// The bound of the answer of the holder to a stop or to its list.
+const HOLDER_STOP_ANSWER_BOUND: Duration = Duration::from_secs(10);
+
+/// The bound of the wait for the free holder lock after a stop.
+const HOLDER_STOP_BOUND: Duration = Duration::from_secs(5);
+
+/// The pause between two tests of the holder lock after a stop.
+const HOLDER_STOP_PAUSE: Duration = Duration::from_millis(50);
+
+/// The error code of a holder that still holds its lock at the end of
+/// [`HOLDER_STOP_BOUND`].
+pub(crate) const ERR_HOLDER_LOCK: &str = "holder_lock";
+
 /// The terminal capability of one Service.
 ///
 /// The value serves two roles. The provider registry holds it under the
@@ -549,6 +562,13 @@ impl TerminalService {
                 return;
             };
             match session_msg::decode(&first) {
+                // The Target runs a holder stop with its own Service. No
+                // message of the Controller reaches the holder.
+                Ok(SessionMsg::HolderStop { force, dry_run }) => {
+                    let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
+                    let _ = sender.grant_credit(taken).await;
+                    service.answer_holder_stop(&sender, force, dry_run).await;
+                }
                 Ok(request) if request.is_request() => {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
                     let _ = sender.grant_credit(taken).await;
@@ -1007,6 +1027,127 @@ impl TerminalService {
             });
         };
         connect_or_start(&self.data_dir, &exe).await
+    }
+
+    /// Stop the session holder of this Point and every session.
+    ///
+    /// The call starts no holder: the lock test of [`connect`] comes
+    /// first. No holder gives `running: false`. A holder of protocol
+    /// version 4 lists and decides in one step (see
+    /// [`HolderConnection::stop`]). A holder of the range `1..=3` gives its
+    /// list, and this Service decides by the same rule: a dry run stops
+    /// nothing, and `force` or no session stops. Such a holder ends by
+    /// SIGTERM to the peer of its socket. The signal goes only to a
+    /// process ID greater than 1, and only when the socket unit file is
+    /// absent.
+    ///
+    /// After a stop the call waits up to [`HOLDER_STOP_BOUND`] for the free
+    /// lock. A lock that stays held gives [`ERR_HOLDER_LOCK`]. Every other
+    /// failure gives the code of the session protocol.
+    pub(crate) async fn stop_holder(
+        &self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<lptr_ipc::HolderStopResult, String> {
+        use lptr_cap_terminal::client::StopError;
+        use lptr_cap_terminal::holder::{activation, socket};
+        let mut connection = match connect(&self.data_dir).await {
+            Ok(connection) => connection,
+            Err(HolderError::NotRunning { .. }) => {
+                return Ok(lptr_ipc::HolderStopResult::default());
+            }
+            Err(HolderError::Version { .. }) => return Err(ERR_HOLDER_VERSION.to_string()),
+            Err(error) => {
+                lptr_log::emit!(lptr_log::catalog::HOLDER_UNAVAILABLE, error = error);
+                return Err(ERR_HOLDER_UNAVAILABLE.to_string());
+            }
+        };
+        let answer = async {
+            if connection.version() >= socket::RESTART_VERSION {
+                let answer = connection.stop(force, dry_run).await?;
+                return Ok((answer.sessions, answer.stopped));
+            }
+            let sessions = connection.list().await?;
+            let stop = !dry_run && (force || sessions.is_empty());
+            if stop
+                && !activation::socket_unit_file_exists()
+                && let Some(pid) = activation::signal_target(connection.holder_pid())
+            {
+                // SAFETY: `kill` only sends a signal and touches no memory.
+                // The pid is the peer of the holder socket, and the peer
+                // check of the connection found the user of this process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            Ok((sessions, stop))
+        };
+        let (sessions, stopped) = match tokio::time::timeout(HOLDER_STOP_ANSWER_BOUND, answer).await
+        {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(StopError::Holder(code))) => return Err(code),
+            Ok(Err(StopError::Connection(error))) => {
+                tracing::debug!("the holder stop failed: {error}");
+                return Err(ERR_HOLDER_LOST.to_string());
+            }
+            Err(_) => return Err(ERR_HOLDER_LOST.to_string()),
+        };
+        drop(connection);
+        if stopped {
+            let deadline = tokio::time::Instant::now() + HOLDER_STOP_BOUND;
+            while socket::lock_held(&self.data_dir).unwrap_or(true) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ERR_HOLDER_LOCK.to_string());
+                }
+                tokio::time::sleep(HOLDER_STOP_PAUSE).await;
+            }
+        }
+        Ok(lptr_ipc::HolderStopResult {
+            running: true,
+            stopped,
+            sessions: sessions
+                .iter()
+                .map(|session| lptr_ipc::HolderSessionRef {
+                    id: session.id.clone(),
+                    name: session.name.clone(),
+                    kind: session.kind.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Answer the `holder_stop` request of a `terminal` stream, and close.
+    ///
+    /// The Target runs the stop with its own holder (see
+    /// [`TerminalService::stop_holder`]). The answer is `holder_stopped`
+    /// with its `holder_stopped_more` parts, or one `error`.
+    async fn answer_holder_stop(&self, sender: &StreamSender, force: bool, dry_run: bool) {
+        let answer = match self.stop_holder(force, dry_run).await {
+            Ok(result) => session_msg::split_holder_stopped(
+                result.running,
+                result.stopped,
+                result
+                    .sessions
+                    .into_iter()
+                    .map(|session| session_msg::SessionRef {
+                        id: session.id,
+                        name: session.name,
+                        kind: session.kind,
+                    })
+                    .collect(),
+            )
+            .unwrap_or_else(|_| vec![error_msg(ERR_HOLDER_LOST)]),
+            Err(code) => vec![error_msg(&code)],
+        };
+        for message in answer {
+            let Ok(body) = session_msg::encode(&message) else {
+                break;
+            };
+            if sender.send(body).await.is_err() {
+                break;
+            }
+        }
+        sender.close().await;
     }
 }
 
@@ -3902,6 +4043,63 @@ mod tests {
             .expect("the stream must carry an answer");
         assert_eq!(session.violations.load(Ordering::SeqCst), 0);
         session_msg::decode(&answer).expect("the answer must decode")
+    }
+
+    /// The holder stop of the Service gives each outcome of the rule.
+    ///
+    /// Without a holder the answer reads not running, and no holder
+    /// starts. With the session `load`, a stop with neither flag lists it
+    /// and stops nothing. So does a dry run. A forced stop lists it,
+    /// stops, and returns with the free lock. The holder then ends.
+    ///
+    /// Falsification: let `stop_holder` skip the wait for the free lock.
+    /// The lock assertion after the forced stop can then read a held lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_holder_gives_each_outcome() {
+        use lptr_cap_terminal::holder::socket::lock_held;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let service = TerminalService::new(Arc::new(ProcessRegistry::new()), data_dir.clone());
+        let none = service.stop_holder(false, false).await.expect("an answer");
+        assert_eq!(none, lptr_ipc::HolderStopResult::default(), "no holder");
+        assert!(
+            !lptr_cap_terminal::holder::socket::socket_path(&data_dir).exists(),
+            "the stop starts no holder"
+        );
+
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let load = |result: &lptr_ipc::HolderStopResult| {
+            result
+                .sessions
+                .iter()
+                .map(|session| (session.name.clone(), session.kind.clone()))
+                .collect::<Vec<_>>()
+        };
+        for dry_run in [false, true] {
+            let kept = service
+                .stop_holder(false, dry_run)
+                .await
+                .expect("an answer");
+            assert!(kept.running && !kept.stopped, "dry run {dry_run}: {kept:?}");
+            assert_eq!(load(&kept), [("load".to_string(), "terminal".to_string())]);
+        }
+        let forced = service.stop_holder(true, false).await.expect("an answer");
+        assert!(forced.running && forced.stopped, "{forced:?}");
+        assert_eq!(
+            load(&forced),
+            [("load".to_string(), "terminal".to_string())]
+        );
+        assert!(
+            !lock_held(&data_dir).expect("the lock test runs"),
+            "the lock is free"
+        );
+        tokio::time::timeout(Duration::from_secs(10), holder)
+            .await
+            .expect("the holder must end")
+            .expect("the holder task must end")
+            .expect("the holder must end in order");
+        drop(stop_tx);
     }
 
     /// A failed start of the holder leaves no row in the registry of the

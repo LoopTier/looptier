@@ -122,23 +122,35 @@ impl HolderConnection {
     ) -> Result<HolderStopAnswer, StopError> {
         self.send(&SessionMsg::HolderStop { force, dry_run })
             .await?;
+        let sessions = self.read_list().await?;
+        match self.recv().await? {
+            SessionMsg::HolderStopped { stopped, .. } => Ok(HolderStopAnswer { sessions, stopped }),
+            other => Err(StopError::Connection(HolderError::Unexpected {
+                got: other.kind(),
+                expected: "holder_stopped",
+            })),
+        }
+    }
+
+    /// Ask the holder for its sessions, and read the list.
+    ///
+    /// The list holds the sessions of both kinds, in the order of their
+    /// start. Every holder protocol version serves it. An `error` of the
+    /// holder gives [`StopError::Holder`] with its code.
+    pub async fn list(&mut self) -> Result<Vec<SessionSummary>, StopError> {
+        self.send(&SessionMsg::SessionList { controller: None })
+            .await?;
+        self.read_list().await
+    }
+
+    /// Read one list answer: a `sessions` and its `sessions_more` parts.
+    async fn read_list(&mut self) -> Result<Vec<SessionSummary>, StopError> {
         let mut sessions = Vec::new();
         let mut listed = false;
         loop {
-            match self.recv().await? {
-                SessionMsg::Sessions { list, more, .. } if !listed => {
-                    listed = true;
-                    sessions.extend(list);
-                    if !more {
-                        break;
-                    }
-                }
-                SessionMsg::SessionsMore { list, more, .. } if listed => {
-                    sessions.extend(list);
-                    if !more {
-                        break;
-                    }
-                }
+            let (list, more) = match self.recv().await? {
+                SessionMsg::Sessions { list, more, .. } if !listed => (list, more),
+                SessionMsg::SessionsMore { list, more, .. } if listed => (list, more),
                 SessionMsg::Error { code, .. } if !listed => return Err(StopError::Holder(code)),
                 other => {
                     return Err(StopError::Connection(HolderError::Unexpected {
@@ -146,14 +158,12 @@ impl HolderConnection {
                         expected: "sessions",
                     }));
                 }
+            };
+            listed = true;
+            sessions.extend(list);
+            if !more {
+                return Ok(sessions);
             }
-        }
-        match self.recv().await? {
-            SessionMsg::HolderStopped { stopped, .. } => Ok(HolderStopAnswer { sessions, stopped }),
-            other => Err(StopError::Connection(HolderError::Unexpected {
-                got: other.kind(),
-                expected: "holder_stopped",
-            })),
         }
     }
 
@@ -177,11 +187,11 @@ pub struct HolderStopAnswer {
     pub stopped: bool,
 }
 
-/// Why a holder stop got no answer.
+/// Why a holder stop or a holder list got no answer.
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
     /// The holder answered an `error` with this code.
-    #[error("the holder refused the stop: {0}")]
+    #[error("the holder refused the request: {0}")]
     Holder(String),
     /// The connection failed or carried a message out of order.
     #[error(transparent)]
