@@ -594,3 +594,25 @@ async fn a_lock_that_stays_held_gives_holder_lock() {
         "the holder got SIGTERM and ended"
     );
 }
+
+/// A Service with the socket unit file sends no signal.
+///
+/// The unit folder of the Service holds `lptr-holder.socket`. A holder of
+/// the range `1..=3` serves one session. `holder stop --force` sends it no
+/// SIGTERM, so its lock stays held. The stop exits 1 after the 5 s bound
+/// with the line of `holder_lock`, and the holder runs on.
+///
+/// Falsification: drop the rule of the socket unit file from
+/// `stop_holder`. The holder then gets SIGTERM, and the stop exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_unit_file_blocks_the_signal() {
+    let bench = OldBench::start(true).await;
+    let (forced, took) = bench.force_stop().await;
+    assert_eq!(forced.code, 1, "{}", forced.stderr);
+    assert_eq!(forced.stderr, holder_lock_line(), "the holder_lock line");
+    assert!(
+        took >= STOP_BOUND && took < Duration::from_secs(7),
+        "the stop ends at the bound: {took:?}"
+    );
+    assert!(alive(bench.pid), "the holder got no signal and runs on");
+}
