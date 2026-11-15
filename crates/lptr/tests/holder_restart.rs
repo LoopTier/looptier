@@ -3373,10 +3373,10 @@ async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
 /// restart. Its relay reads the holder only with the credit of the
 /// stream, so it never reads the restart event.
 ///
-/// Falsification: let the restart event keep the output backlog of the
-/// client (`ClientQueue::close_for_restart`). The event then waits behind
-/// the output, the restart fails at the bound of the quiesce, and the
-/// exit code goes RED.
+/// The case is a smoke test of the rejoin under load. The client of this
+/// bench reads fast, so the case also passes when the event keeps the
+/// output backlog. The unit test `the_restart_event_drops_only_the_output`
+/// of the pane decides the drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_reads_slowly_does_not_block_the_restart() {
     let bench = Bench::start(&["flood"]).await;
