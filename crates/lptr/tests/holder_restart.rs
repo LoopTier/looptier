@@ -3114,10 +3114,10 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
 /// A paste larger than the pane input crosses a restart through the relay.
 ///
 /// The program waits for a start file and sleeps 2 s. It then copies its
-/// input into a file. An interactive client under a pty pastes 220 000
-/// bytes, more than the pane input of 64 KiB. The pane input and its key
-/// channel fill, so the holder waits for room while bytes still wait in
-/// the connection of the relay. The restart then runs, and the relay
+/// input into a file. An interactive client under a pty pastes 1 000 000
+/// bytes, far more than the pane input of 64 KiB. The pty, the pane input,
+/// and its key channel fill, so the holder waits for room while bytes
+/// still wait in the connection of the relay. The restart then runs, and the relay
 /// closes its write half at the restart event. The restart exits 0. The
 /// file holds every byte once, in the order of the paste. The client
 /// stays attached.
@@ -3146,11 +3146,11 @@ async fn a_large_paste_crosses_the_restart_through_the_relay() {
         "the client draws the screen"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut paste = Vec::with_capacity(220_000);
-    for number in 0..22_000u32 {
+    let mut paste = Vec::with_capacity(1_000_000);
+    for number in 0..100_000u32 {
         paste.extend_from_slice(format!("{number:09}\n").as_bytes());
     }
-    assert!(paste.len() > 3 * 64 * 1024, "the paste overfills the pane");
+    assert!(paste.len() > 15 * 64 * 1024, "the paste overfills the pane");
     let typed = {
         let paste = paste.clone();
         tokio::task::spawn_blocking(move || {
