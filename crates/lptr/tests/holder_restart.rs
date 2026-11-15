@@ -1820,9 +1820,10 @@ async fn a_stopped_shell_is_reaped_after_the_restart() {
 /// `state_version` line and a line per session with its name and its ID.
 /// Both sessions run on.
 ///
-/// Falsification: let the Target answer with the first part alone. The
-/// sessions of the later part then go missing, and the line assertion
-/// goes RED.
+/// Falsification: let the Target answer that no holder runs. The command
+/// then prints the no-holder line, and the error-line assertion goes RED.
+/// The join of more parts has its own case
+/// (`a_remote_dry_run_joins_more_sessions_than_one_part_holds`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_dry_run_lists_the_sessions() {
     let bench = Bench::start(&["alpha", "beta"]).await;
@@ -2349,4 +2350,191 @@ async fn a_dead_stream_in_the_stop_window_keeps_the_holder() {
         "the new image ends the child: {:?}",
         processes_with(marker)
     );
+}
+
+/// A `terminal result` that waits across the restart gets the result.
+///
+/// The asynchronous child sleeps 4 s and then prints the numbers 1 to 50.
+/// A reader waits for its result, and the restart runs 1 s later. The
+/// restart exits 0. The reader gets every number once and exits 0.
+///
+/// Falsification: let the first reader keep no copy of its connection
+/// (`serve_result`). The exec then closes the connection of the reader,
+/// and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_result_reader_survives() {
+    let bench = Bench::start(&["s"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "s",
+            "--async",
+            "--",
+            "sleep 4; seq 1 50",
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    let mut command = Fixture::command(bench.fixture.controllers[0].dir(), "C");
+    command
+        .env("LPTR_CONFIG_DIR", bench.config.path())
+        .env_remove("LPTR_POINT")
+        .args(["terminal", "result", &prefix, "s:1"]);
+    let reader = Guard::new(command.spawn().expect("the lptr binary must start"));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let read = wait_for_output(reader).await;
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    let expected: String = (1..=50).map(|number| format!("{number}\n")).collect();
+    assert_eq!(
+        read.stdout_text(),
+        expected,
+        "the waiting reader gets the whole result"
+    );
+}
+
+/// An `exec_stop` that the old image saw still ends the child after the
+/// restart.
+///
+/// A synchronous child on the holder socket ignores SIGTERM and prints
+/// on. The Controller sends `exec_stop`. The old image asks for the end,
+/// and its SIGTERM changes nothing. The restart runs 300 ms later, before
+/// the second signal of the group rule, and exits 0. The new image reads
+/// the same message on the kept connection. Its group rule then ends the
+/// child with SIGKILL, and the Controller gets `exec_exit`.
+///
+/// Falsification: let the watch of the Controller take the message out
+/// of the socket (`watch_controller`). The new image then sees no stop,
+/// the child prints for ever, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exec_stop_before_the_restart_ends_the_child() {
+    let bench = Bench::start(&["s"]).await;
+    let mut connection = connect(bench.dir()).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::ExecStart {
+            session: Some("s".to_string()),
+            run_async: false,
+            words: vec!["trap '' TERM; while :; do echo tick; sleep 0.1; done".to_string()],
+            cwd: None,
+            controller: None,
+        })
+        .await
+        .expect("the start must go");
+    loop {
+        match next(&mut connection).await {
+            SessionMsg::ExecStarted { .. } => break,
+            SessionMsg::Error { code, .. } => panic!("the exec must start: {code}"),
+            _ => {}
+        }
+    }
+    loop {
+        if let SessionMsg::ExecOutput { .. } = next(&mut connection).await {
+            break;
+        }
+    }
+    connection
+        .send(&SessionMsg::ExecStop {})
+        .await
+        .expect("the stop must go");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let deadline = tokio::time::Instant::now() + BOUND;
+    let exit = loop {
+        match tokio::time::timeout_at(deadline, connection.recv()).await {
+            Ok(Ok(SessionMsg::ExecExit { code, signal })) => break (code, signal),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("the kept connection must stay open: {error}"),
+            Err(_) => panic!("the child must end after the restart"),
+        }
+    };
+    assert_eq!(exit, (None, Some(libc::SIGKILL)), "the group rule ends it");
+}
+
+/// A remote dry run joins more sessions than one part holds.
+///
+/// The Target holds 300 sessions with long names, more than one message
+/// body holds. The precondition checks that the answer of the Target
+/// splits into two or more parts. The install path fails the state check.
+/// The Controller then lists every session by its ID and exits 0.
+///
+/// Falsification: let the join of the Controller stop after the first part
+/// (`collect_holder_restart_checked`). The sessions of the later parts
+/// then go missing, and the list assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_dry_run_joins_more_sessions_than_one_part_holds() {
+    use lptr_cap_terminal::session_msg::{SessionRef, split_holder_restart_checked};
+    const COUNT: usize = 300;
+    let bench = Bench::start(&["first"]).await;
+    for index in 1..COUNT {
+        let mut connection = connect(bench.dir()).await.expect("the holder must answer");
+        connection
+            .send(&SessionMsg::SessionNew {
+                name: Some(format!("{}{index:04}", "\u{1d538}".repeat(60))),
+                cwd: None,
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+                kind: None,
+                agent: None,
+                program: None,
+            })
+            .await
+            .expect("the start must go");
+        match next(&mut connection).await {
+            SessionMsg::SessionStarted { .. } => {}
+            other => panic!("session {index} must start: {other:?}"),
+        }
+    }
+    let mut connection = connect(bench.dir()).await.expect("the holder must answer");
+    let list = connection.list().await.expect("the list must come");
+    assert_eq!(list.len(), COUNT, "every session runs");
+    let refs: Vec<SessionRef> = list.iter().map(SessionRef::from).collect();
+    let parts = split_holder_restart_checked(
+        true,
+        false,
+        Some("state_version".to_string()),
+        Some("build-a".to_string()),
+        Some("build-a".to_string()),
+        refs,
+    )
+    .expect("the answer must split");
+    assert!(
+        parts.len() >= 2,
+        "the answer needs more parts: {}",
+        parts.len()
+    );
+    let exe = script(
+        bench.scripts.path(),
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr().display()
+        ),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let prefix = bench.fixture.target_prefix();
+    let checked = bench
+        .controller(&["holder", "restart", &prefix, "--dry-run"])
+        .await;
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    let out = checked.stdout_text();
+    assert!(
+        out.contains(&format!("would end {COUNT} sessions")),
+        "{out}"
+    );
+    let missing: Vec<&str> = list
+        .iter()
+        .map(|session| session.id.as_str())
+        .filter(|id| !out.contains(&format!("(${id})")))
+        .collect();
+    assert!(missing.is_empty(), "every session is listed: {missing:?}");
 }

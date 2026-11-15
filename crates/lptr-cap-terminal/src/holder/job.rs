@@ -1724,4 +1724,104 @@ pub(crate) mod tests {
         assert_eq!(end, ChildEnd::Code(0));
         writer.abort();
     }
+
+    /// A running job holds a pause only after the writer wrote each
+    /// message.
+    ///
+    /// The child prints a burst of 70 000 bytes and sleeps. The loop gives
+    /// every block to the writer, so no message waits in the loop. The
+    /// writer takes one message and blocks. The pause then does not hold.
+    /// After the release of the writer the pause holds.
+    ///
+    /// Falsification: let the loop read the writer as flushed at every
+    /// turn. The first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pause_waits_for_the_writer() {
+        let dir = std::env::temp_dir();
+        let job = Job::start(
+            Path::new("/bin/sh"),
+            &dir,
+            "head -c 70000 /dev/zero | tr '\\0' x; sleep 30",
+            JobEnv::Pane,
+        )
+        .expect("the child must start");
+        let (sender, queue) = mpsc::channel(64);
+        let (count, written) = watch::channel(0_u64);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let writer = slow_writer(queue, count, Arc::clone(&release));
+        let output = Output::Stream(ExecStream {
+            sender,
+            sent: 0,
+            written,
+        });
+        let stop = StopSignal::new();
+        let pause = PauseSignal::new();
+        let runner = tokio::spawn({
+            let (pause, stop) = (pause.clone(), stop.clone());
+            async move { run_with(job, output, &stop, &pause).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        pause.ask();
+        let early = tokio::time::timeout(Duration::from_secs(1), pause.wait_parked())
+            .await
+            .is_ok();
+        assert!(!early, "the pause must not hold while the writer lags");
+        release.notify_one();
+        let late = tokio::time::timeout(Duration::from_secs(3), pause.wait_parked())
+            .await
+            .is_ok();
+        assert!(late, "the pause holds after the writer caught up");
+        pause.release();
+        stop.ask();
+        let ended = tokio::time::timeout(END_BOUND + Duration::from_secs(5), runner)
+            .await
+            .expect("the job must end after the stop")
+            .expect("the job task must not panic");
+        drop(ended);
+        writer.abort();
+    }
+
+    /// The watch of the Controller leaves a message in the socket.
+    ///
+    /// The Controller sends `exec_stop`. The watch asks for the end of the
+    /// child and ends. A copy of the connection then still reads the whole
+    /// `exec_stop`. The new image of a restart in place thus reads the same
+    /// message.
+    ///
+    /// Falsification: let the watch read its byte without `MSG_PEEK`. The
+    /// copy then reads a broken frame, and the last assertion goes RED.
+    #[tokio::test]
+    async fn the_watch_leaves_the_message_in_the_socket() {
+        let (server, mut client) = UnixStream::pair().expect("the pair must open");
+        let copy = server
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("the copy must open");
+        let (reader, _writer) = server.into_split();
+        let stop = StopSignal::new();
+        let mut asked = stop.subscribe();
+        let watcher = tokio::spawn(watch_controller(reader, stop.clone()));
+        socket::write_msg(&mut client, &SessionMsg::ExecStop {})
+            .await
+            .expect("the stop must go out");
+        tokio::time::timeout(Duration::from_secs(5), asked.wait_for(|asked| *asked))
+            .await
+            .expect("the watch must ask for the end")
+            .expect("the signal must stand");
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the watch must end")
+            .expect("the watch must not panic");
+        let copy = std::os::unix::net::UnixStream::from(copy);
+        copy.set_nonblocking(true)
+            .expect("the copy must turn non-blocking");
+        let mut copy = UnixStream::from_std(copy).expect("the copy must join the runtime");
+        let read = tokio::time::timeout(Duration::from_secs(5), socket::read_msg(&mut copy))
+            .await
+            .expect("the message must be there");
+        assert!(
+            matches!(read, Ok(SessionMsg::ExecStop {})),
+            "the whole message stays: {read:?}"
+        );
+    }
 }

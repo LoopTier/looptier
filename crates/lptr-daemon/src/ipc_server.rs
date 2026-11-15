@@ -7800,6 +7800,59 @@ mod tests {
                 .expect("the feeder must not panic");
         }
     }
+
+    /// A dry-run answer in two parts joins into one final.
+    ///
+    /// The head names one session, and one `more` part names the second.
+    /// The final holds both sessions in their order and the count 2.
+    ///
+    /// Falsification: let the join stop after the first part. The final
+    /// then holds one session, and the list assertion goes RED.
+    #[tokio::test]
+    async fn a_dry_run_answer_joins_every_part() {
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let (mut handle, end) = target_stream();
+        target_says(
+            &end,
+            &[
+                SessionMsg::HolderRestartChecked {
+                    passed: false,
+                    code: Some("state_version".to_string()),
+                    running: Some(true),
+                    before: Some("build-a".to_string()),
+                    after: Some("build-b".to_string()),
+                    sessions: vec![session_ref(1)],
+                    more: true,
+                },
+                SessionMsg::HolderRestartCheckedMore {
+                    sessions: vec![session_ref(2)],
+                    more: false,
+                },
+            ],
+        )
+        .await;
+        let reply = collect_holder_restart_checked(&mut handle).await;
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("a dry run in two parts must pass: {reply:?}");
+        };
+        let result: lptr_ipc::HolderRestartResult =
+            decode_body(&body).expect("the result must decode");
+        let check = result.check.expect("the check must come");
+        let ids: Vec<String> = check
+            .sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ids, [session_ref(1).id, session_ref(2).id]);
+        assert_eq!(result.sessions, Some(2));
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
+    }
+
     /// The messages of a Target for the exec tests.
     mod exec_answers {
         use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, ERR_SESSION_NOT_FOUND, SessionMsg};

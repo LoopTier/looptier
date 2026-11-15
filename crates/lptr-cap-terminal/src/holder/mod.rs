@@ -7473,4 +7473,32 @@ mod tests {
         assert!(dropped, "the reader drops its copy after the gate opens");
         holder.close_all().await;
     }
+
+    /// A quiesce that passes leaves the gate sealed.
+    ///
+    /// After the quiesce no one-shot request passes, and the end of an exec
+    /// child waits. The export thus reads a still table. After the undo of
+    /// a failed restart, the end of a child passes again.
+    ///
+    /// Falsification: let the quiesce skip `seal`. The end of a child then
+    /// passes the closed gate, and the second assertion goes RED.
+    #[tokio::test]
+    async fn the_quiesce_seals_the_gate() {
+        let holder = Holder::for_tests();
+        let answer = tokio::time::timeout(Duration::from_secs(5), holder.quiesce())
+            .await
+            .expect("the quiesce must end");
+        assert_eq!(answer, Ok(()));
+        assert!(
+            holder.gate.try_request().is_none(),
+            "no one-shot request passes"
+        );
+        let end = tokio::time::timeout(Duration::from_millis(300), holder.gate.child_end()).await;
+        assert!(end.is_err(), "the end of a child waits");
+        holder.resume_after_failure().await;
+        let pass = tokio::time::timeout(Duration::from_secs(1), holder.gate.child_end())
+            .await
+            .expect("after the undo the end of a child passes");
+        drop(pass);
+    }
 }
