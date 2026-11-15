@@ -281,8 +281,9 @@ impl Keeper {
     ///
     /// The pipe opens with close-on-exec on both ends. The keeper first
     /// closes its copy of the read end. It writes every byte and exits with
-    /// code 0, or with code 1 after a failed write. The parent closes its write end at once. The reader thus meets
-    /// the end of the pipe after the keeper exits.
+    /// code 0, or with code 1 after a failed write. The parent closes its
+    /// write end at once. The reader thus meets the end of the pipe after
+    /// the keeper exits.
     pub fn start(bytes: &[u8]) -> io::Result<Self> {
         let mut ends = [0 as libc::c_int; 2];
         // SAFETY: `ends` is a live array of two numbers, which `pipe`
