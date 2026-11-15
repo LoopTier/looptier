@@ -517,8 +517,9 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
 /// before. A release starts the reads again.
 ///
 /// The end of the loop passes the gate of the pause (see
-/// [`Gate::child_end`]). During the export of a restart the job waits
-/// there, before it closes its pipes and reaps its shell. The holder
+/// [`Gate::child_end`]). Before the pass, an ended job holds a pause only
+/// when the writer wrote each message. During the export of a restart the
+/// job waits at the gate, before it closes its pipes and reaps its shell. The holder
 /// state document thus names open pipes and an unreaped shell, and the
 /// new image takes the end over. The answer carries the pass. The caller
 /// records the end and then drops it.
@@ -667,11 +668,26 @@ pub(crate) async fn run_with(
         }
     }
 
-    // An ended job reads nothing more, so it holds any pause.
+    // An ended job reads nothing more. It holds a pause once the writer
+    // wrote each message that it sent, so no message waits in the old
+    // image of a restart. The quiesce bounds that wait. During the export
+    // of a restart the job waits at the gate. Each reader keeps its pipe
+    // until this point, also after the end of the pipe.
+    let pass = loop {
+        let flushed = written
+            .as_ref()
+            .is_none_or(|written| written.has_changed().is_err() || *written.borrow() == sent);
+        pause.report(flushed);
+        if flushed {
+            break pause.gate.child_end().await;
+        }
+        tokio::select! {
+            pass = pause.gate.child_end() => break pass,
+            () = wait_written(written.as_mut()) => {}
+        }
+    };
+    // A job that passed the gate holds any later pause.
     pause.report(true);
-    // During the export of a restart the job waits here. Each reader keeps
-    // its pipe until this point, also after the end of the pipe.
-    let pass = pause.gate.child_end().await;
     readers.0.abort();
     readers.1.abort();
     drop(readers);
@@ -1621,5 +1637,91 @@ pub(crate) mod tests {
         let imported = ResultCell::import(&mut saved);
         assert_eq!(*imported.subscribe().borrow(), ResultState::Gone);
         assert_eq!(imported.kept_bytes(), 0);
+    }
+
+    /// A writer that takes its first message and then waits for a
+    /// release. After the release it counts each message that it takes.
+    ///
+    /// The writer stands for a Controller that reads slowly. Its count
+    /// sender stays alive until the drop of the task.
+    fn slow_writer(
+        mut queue: mpsc::Receiver<SessionMsg>,
+        count: watch::Sender<u64>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let _first = queue.recv().await;
+            release.notified().await;
+            let mut done = 1_u64;
+            count.send_replace(done);
+            while let Ok(Some(_message)) =
+                tokio::time::timeout(Duration::from_millis(300), queue.recv()).await
+            {
+                done += 1;
+                count.send_replace(done);
+            }
+            std::future::pending::<()>().await;
+        })
+    }
+
+    /// A job that ended holds a pause only after the writer wrote each
+    /// message.
+    ///
+    /// The gate is sealed, as in the quiesce of a restart. The child prints
+    /// 80 000 bytes and ends, so its job waits at the gate. The writer takes
+    /// one message and blocks. The pause then does not hold, because the
+    /// old image would lose the messages at the exec. After the release of
+    /// the writer the pause holds. The job waits at the gate until it
+    /// opens, and the child then gives code 0.
+    ///
+    /// Falsification: let the job report the pause as held at the end of
+    /// its loop, as before. The first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ended_job_holds_the_pause_only_after_the_writer() {
+        let dir = std::env::temp_dir();
+        let job = Job::start(
+            Path::new("/bin/sh"),
+            &dir,
+            "head -c 80000 /dev/zero | tr '\\0' x",
+            JobEnv::Pane,
+        )
+        .expect("the child must start");
+        let (sender, queue) = mpsc::channel(64);
+        let (count, written) = watch::channel(0_u64);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let writer = slow_writer(queue, count, Arc::clone(&release));
+        let output = Output::Stream(ExecStream {
+            sender,
+            sent: 0,
+            written,
+        });
+        let stop = StopSignal::new();
+        let pause = PauseSignal::new();
+        pause.gate.close();
+        pause.gate.seal();
+        let runner = tokio::spawn({
+            let pause = pause.clone();
+            async move { run_with(job, output, &stop, &pause).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        pause.ask();
+        let early = tokio::time::timeout(Duration::from_secs(2), pause.wait_parked())
+            .await
+            .is_ok();
+        assert!(!early, "the pause must not hold while the writer lags");
+        release.notify_one();
+        let late = tokio::time::timeout(Duration::from_secs(3), pause.wait_parked())
+            .await
+            .is_ok();
+        assert!(late, "the pause holds after the writer caught up");
+        assert!(!runner.is_finished(), "the job waits at the sealed gate");
+        pause.gate.open();
+        let (end, pass) = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("the job must end after the gate opens")
+            .expect("the job task must not panic");
+        drop(pass);
+        assert_eq!(end, ChildEnd::Code(0));
+        writer.abort();
     }
 }
