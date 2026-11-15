@@ -7937,6 +7937,126 @@ mod tests {
         holder.close_all().await;
     }
 
+    /// A client that was paused before a restart stays paused after its
+    /// rejoin.
+    ///
+    /// Client P sends `yes` to the shell and reads nothing. A control
+    /// client reads all the time. After the pause bound P gets `pause`, and
+    /// P then stops the flood. After a failed restart P rejoins with its
+    /// ID. P gets no snapshot until its `continue`, and then a snapshot.
+    ///
+    /// Falsification: let the rejoin drop the pause of its slot
+    /// (`PaneCmd::Attach`). P then gets a snapshot at once, and the quiet
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_paused_client_stays_paused_after_its_rejoin() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "paused");
+        let selector = id_selector(&id);
+        let mut paused = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        let mut reading = TestClient::attach(&holder, &selector, true, (80, 24)).await;
+        reading.until("snapshot").await;
+        paused
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"yes flood\r".to_vec(),
+            })
+            .await;
+        let stall = tokio::time::Instant::now() + pane::PAUSE_AFTER + Duration::from_secs(2);
+        while tokio::time::Instant::now() < stall {
+            reading.next().await;
+        }
+        assert!(
+            matches!(paused.until("pause").await, SessionMsg::Pause { pane: 1 }),
+            "the client that reads nothing is paused"
+        );
+        paused
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: vec![0x03],
+            })
+            .await;
+        let quiesce = quiesce_task(&holder);
+        let (paused_id, _) = tokio::join!(paused.follow_restart(&[]), reading.follow_restart(&[]));
+        let answer = tokio::time::timeout(Duration::from_secs(8), quiesce)
+            .await
+            .expect("the quiesce must end")
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()));
+        holder.resume_after_failure().await;
+        let (mut paused, got) = TestClient::rejoin(&holder, &selector, (80, 24), paused_id).await;
+        assert_eq!(got, paused_id, "the client keeps its ID");
+        let quiet = tokio::time::timeout(
+            Duration::from_millis(800),
+            socket::read_msg(&mut paused.stream),
+        )
+        .await;
+        assert!(
+            quiet.is_err(),
+            "a paused client gets nothing after its rejoin: {quiet:?}"
+        );
+        paused.send(&SessionMsg::Continue {}).await;
+        assert!(
+            matches!(paused.next().await, SessionMsg::Snapshot { .. }),
+            "the snapshot comes after continue"
+        );
+        holder.close_all().await;
+    }
+
+    /// A rejoin cannot take the ID of a client that is attached.
+    ///
+    /// Client A attaches at 100 by 30. After a failed restart A rejoins with
+    /// its ID. Client C then attaches at 80 by 24 and names the ID of A as
+    /// its rejoin. C gets a new ID and the last slot, so A gets `resized` to
+    /// 80 by 24. When C detaches, A gets `resized` to 100 by 30.
+    ///
+    /// Falsification: let `Holder::register` keep a rejoin ID that an
+    /// attached client holds. C then gets the ID of A, and the first
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejoin_cannot_take_the_id_of_an_attached_client() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "taken");
+        let selector = id_selector(&id);
+        let mut a = TestClient::attach(&holder, &selector, false, (100, 30)).await;
+        a.until("snapshot").await;
+        let quiesce = quiesce_task(&holder);
+        let a_id = a.follow_restart(&[]).await;
+        let answer = tokio::time::timeout(Duration::from_secs(8), quiesce)
+            .await
+            .expect("the quiesce must end")
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()));
+        holder.resume_after_failure().await;
+        let (mut a, got) = TestClient::rejoin(&holder, &selector, (100, 30), a_id).await;
+        assert_eq!(got, a_id, "A keeps its client ID");
+        a.until("snapshot").await;
+        let (mut c, got) = TestClient::rejoin(&holder, &selector, (80, 24), a_id).await;
+        assert_ne!(got, a_id, "C gets a new ID, not the ID of A");
+        assert!(matches!(
+            a.until("resized").await,
+            SessionMsg::Resized {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        c.until("snapshot").await;
+        c.send(&SessionMsg::Detach {}).await;
+        assert!(
+            matches!(
+                a.until("resized").await,
+                SessionMsg::Resized {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            ),
+            "the slot of A stays after C leaves"
+        );
+        holder.close_all().await;
+    }
+
     /// Keys that wait for room in a full key channel survive the close of
     /// the write half at the restart event.
     ///
