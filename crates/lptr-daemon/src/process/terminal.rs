@@ -4771,4 +4771,479 @@ mod tests {
             }
         }
     }
+
+    /// One connection of the relay on the scripted holder of
+    /// [`relay_holder`].
+    struct HolderSide {
+        /// The first message of the connection after the `hello` exchange.
+        request: SessionMsg,
+        /// The connection.
+        stream: tokio::net::UnixStream,
+    }
+
+    impl HolderSide {
+        /// Send one message to the relay.
+        async fn send(&mut self, message: &SessionMsg) {
+            lptr_cap_terminal::holder::socket::write_msg(&mut self.stream, message)
+                .await
+                .expect("the holder message must go out");
+        }
+
+        /// Read the next message of the relay, with a bound. The answer is
+        /// nothing at the end of the connection.
+        async fn next(&mut self) -> Option<SessionMsg> {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                lptr_cap_terminal::holder::socket::read_msg(&mut self.stream),
+            )
+            .await
+            .expect("the relay must write or close")
+            .ok()
+        }
+
+        /// Read the messages of the relay until the end of the connection.
+        /// The answer holds the messages in order.
+        async fn read_to_end(&mut self) -> Vec<SessionMsg> {
+            let mut messages = Vec::new();
+            while let Some(message) = self.next().await {
+                messages.push(message);
+            }
+            messages
+        }
+    }
+
+    /// Run a scripted holder for the relay on the socket of a data
+    /// directory.
+    ///
+    /// Each connection runs the `hello` exchange and reads its first
+    /// message. A `watch` of the mirror closes at once, so the mirror reads
+    /// no holder. The test gets each other connection and drives it. An
+    /// abort of the task frees the lock, as the end of a holder process
+    /// does. The connections that the test holds stay open.
+    fn relay_holder(
+        data_dir: &Path,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<HolderSide>,
+    ) {
+        use lptr_cap_terminal::holder::socket;
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
+        let (sides_tx, sides) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _lock = lock;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let sides_tx = sides_tx.clone();
+                tokio::spawn(async move {
+                    if socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(request) = socket::read_msg(&mut stream).await else {
+                        return;
+                    };
+                    if !matches!(request, SessionMsg::Watch {}) {
+                        let _ = sides_tx.send(HolderSide { request, stream });
+                    }
+                });
+            }
+        });
+        (task, sides)
+    }
+
+    /// Take the next connection of the relay on the scripted holder, with
+    /// a bound.
+    async fn next_side(sides: &mut mpsc::UnboundedReceiver<HolderSide>) -> HolderSide {
+        tokio::time::timeout(Duration::from_secs(10), sides.recv())
+            .await
+            .expect("the relay must connect")
+            .expect("the scripted holder must run")
+    }
+
+    /// Read the next body of a stream, with a bound. The credit of the
+    /// body goes back. The answer is nothing at the end of the stream.
+    async fn next_body(session: &mut FakeSession, bound: Duration) -> Option<SessionMsg> {
+        let body = tokio::time::timeout(bound, session.data.recv())
+            .await
+            .expect("a body or the end of the stream must come")?;
+        let charge = data_charge(body.len());
+        let _ = session.events.send(StreamEvent::Credit(charge)).await;
+        Some(session_msg::decode(&body).expect("each body must decode"))
+    }
+
+    /// Wait until the relay took every event of the Controller from its
+    /// channel, with a bound. A short pause then lets the relay act on
+    /// the last one.
+    async fn wait_events_taken(session: &FakeSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.events.capacity() < session.events.max_capacity() {
+            assert!(Instant::now() < deadline, "the relay must take the events");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// The session of the scripted holder.
+    const SCRIPTED_SESSION: &str = "abcd1234";
+
+    /// Attach one Controller through the relay to the scripted holder.
+    ///
+    /// The holder answers `attached` with client 7. The Controller reads
+    /// it. The answer holds the service, the Controller, and the holder
+    /// end of the first connection.
+    async fn attach_scripted(
+        data_dir: &Path,
+        sides: &mut mpsc::UnboundedReceiver<HolderSide>,
+        control: bool,
+    ) -> (Arc<TerminalService>, FakeSession, HolderSide) {
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.to_path_buf(),
+        ));
+        let (handle, mut controller) = stream(1);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[7u8; 91]),
+            "rejoin".to_string(),
+        );
+        let request = body(&SessionMsg::SessionAttach {
+            session: "load".to_string(),
+            cols: (!control).then_some(80),
+            rows: (!control).then_some(24),
+            control,
+            controller: None,
+            rejoin: None,
+        });
+        controller
+            .events
+            .send(StreamEvent::Data(request))
+            .await
+            .expect("the request must reach the relay");
+        let mut first = next_side(sides).await;
+        assert!(
+            matches!(
+                &first.request,
+                SessionMsg::SessionAttach { rejoin: None, .. }
+            ),
+            "the first attach: {:?}",
+            first.request
+        );
+        first
+            .send(&SessionMsg::Attached {
+                session: SCRIPTED_SESSION.to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 7,
+            })
+            .await;
+        assert!(
+            matches!(
+                next_body(&mut controller, Duration::from_secs(10)).await,
+                Some(SessionMsg::Attached { client: 7, .. })
+            ),
+            "the Controller reads the first attached"
+        );
+        (service, controller, first)
+    }
+
+    /// Follow one restart event of the scripted holder through the relay.
+    ///
+    /// Before the event the Controller sends `before`. The holder sends
+    /// the event, and the relay closes the old connection after `before`.
+    /// The Controller then sends `held`, and the relay takes it. The holder
+    /// ends the old connection. The answer is the second connection: the
+    /// rejoin of the relay.
+    async fn follow_scripted_restart(
+        sides: &mut mpsc::UnboundedReceiver<HolderSide>,
+        controller: &FakeSession,
+        mut first: HolderSide,
+        before: &SessionMsg,
+        held: &SessionMsg,
+    ) -> HolderSide {
+        controller
+            .events
+            .send(StreamEvent::Data(body(before)))
+            .await
+            .expect("the body must reach the relay");
+        assert_eq!(first.next().await.as_ref(), Some(before));
+        first
+            .send(&SessionMsg::HolderRestarting { client: Some(7) })
+            .await;
+        assert_eq!(
+            first.read_to_end().await,
+            Vec::<SessionMsg>::new(),
+            "the relay closes its write half after the event"
+        );
+        controller
+            .events
+            .send(StreamEvent::Data(body(held)))
+            .await
+            .expect("the body must reach the relay");
+        wait_events_taken(controller).await;
+        drop(first);
+        next_side(sides).await
+    }
+
+    /// A rejoin carries the last size and the client ID, and the held
+    /// bodies follow the second `attached`.
+    ///
+    /// A Controller attaches at 80 by 24 through the relay to a scripted
+    /// holder, and it resizes to 100 by 30. The holder sends the restart
+    /// event, and the relay closes its write half. The Controller then
+    /// types keys, and the relay holds them. The holder ends the old
+    /// connection. The relay connects again with `session_attach`: the
+    /// session ID, 100 by 30, no control flag, and `rejoin` 7. The holder
+    /// answers `attached` and output. The held keys then reach the holder.
+    /// The Controller reads the output, and no second `attached` and no
+    /// restart event.
+    ///
+    /// Falsification: let the relay drop the held bodies at the rejoin. The
+    /// keys then never reach the new connection, and the key assertion
+    /// goes RED. Let the rejoin carry no size. The request assertion then
+    /// goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejoin_carries_the_last_size_and_then_the_held_bodies() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, first) = attach_scripted(&data_dir, &mut sides, false).await;
+        let keys = SessionMsg::Input {
+            pane: 1,
+            data: b"held keys".to_vec(),
+        };
+        let mut second = follow_scripted_restart(
+            &mut sides,
+            &controller,
+            first,
+            &SessionMsg::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            &keys,
+        )
+        .await;
+        assert!(
+            matches!(
+                &second.request,
+                SessionMsg::SessionAttach {
+                    session,
+                    cols: Some(100),
+                    rows: Some(30),
+                    control: false,
+                    controller: Some(_),
+                    rejoin: Some(7),
+                } if *session == format!("${SCRIPTED_SESSION}")
+            ),
+            "the rejoin names the session, the last size, and the client: {:?}",
+            second.request
+        );
+        second
+            .send(&SessionMsg::Attached {
+                session: SCRIPTED_SESSION.to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 7,
+            })
+            .await;
+        let output = SessionMsg::Output {
+            pane: 1,
+            data: b"after the rejoin".to_vec(),
+        };
+        second.send(&output).await;
+        assert_eq!(
+            second.next().await,
+            Some(keys),
+            "the held keys reach the new connection"
+        );
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(10)).await,
+            Some(output),
+            "the Controller reads no second attached and no restart event"
+        );
+        assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
+    }
+
+    /// A control client rejoins with its control flag and no size.
+    ///
+    /// A control Controller attaches through the relay to a scripted
+    /// holder. It sends `continue` before the restart event and after it.
+    /// The relay connects again with `session_attach`: the control flag,
+    /// no size, and `rejoin` 7. After the second `attached` the held
+    /// `continue` reaches the holder.
+    ///
+    /// Falsification: let the rejoin drop the control flag. The request
+    /// assertion then goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_control_rejoin_keeps_its_control_flag() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, controller, first) = attach_scripted(&data_dir, &mut sides, true).await;
+        let mut second = follow_scripted_restart(
+            &mut sides,
+            &controller,
+            first,
+            &SessionMsg::Continue {},
+            &SessionMsg::Continue {},
+        )
+        .await;
+        assert!(
+            matches!(
+                &second.request,
+                SessionMsg::SessionAttach {
+                    cols: None,
+                    rows: None,
+                    control: true,
+                    rejoin: Some(7),
+                    ..
+                }
+            ),
+            "the rejoin keeps the control flag: {:?}",
+            second.request
+        );
+        second
+            .send(&SessionMsg::Attached {
+                session: SCRIPTED_SESSION.to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 7,
+            })
+            .await;
+        assert_eq!(
+            second.next().await,
+            Some(SessionMsg::Continue {}),
+            "the held body reaches the new connection"
+        );
+    }
+
+    /// A free holder lock after the restart event gives `holder_lost` at
+    /// once.
+    ///
+    /// A Controller attaches through the relay to a scripted holder. The
+    /// holder sends the restart event. The holder then ends: its lock is
+    /// free, and the old connection closes. The Controller reads
+    /// `holder_lost` within 2 s, far inside the rejoin bound of 15 s, and
+    /// its stream ends.
+    ///
+    /// Falsification: let a free lock count as a failed try. The relay then
+    /// tries until its bound, and the 2 s assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_free_lock_after_the_restart_event_gives_holder_lost_at_once() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, mut first) =
+            attach_scripted(&data_dir, &mut sides, false).await;
+        first
+            .send(&SessionMsg::HolderRestarting { client: Some(7) })
+            .await;
+        assert!(
+            first.read_to_end().await.is_empty(),
+            "the relay closes its write half after the event"
+        );
+        holder.abort();
+        let _ = holder.await;
+        let ended = Instant::now();
+        drop(first);
+        let answer = next_body(&mut controller, Duration::from_secs(2)).await;
+        assert!(
+            matches!(
+                &answer,
+                Some(SessionMsg::Error { code, .. }) if code == ERR_HOLDER_LOST
+            ),
+            "the Controller reads holder_lost: {answer:?}"
+        );
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "the answer comes at once: {:?}",
+            ended.elapsed()
+        );
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(2)).await,
+            None,
+            "the stream ends after holder_lost"
+        );
+    }
+
+    /// A rejoin that meets `restart_running` until the bound gives
+    /// `holder_lost` at 15 s.
+    ///
+    /// A Controller attaches through the relay to a scripted holder. The
+    /// holder sends the restart event and ends the old connection. The
+    /// first rejoin of the relay reaches the holder. The time of the test
+    /// then stops, and it moves to the next timer when every task waits.
+    /// The holder answers each rejoin with `restart_running`, as a holder
+    /// whose restart never ends. The Controller reads `holder_lost` at the
+    /// rejoin bound of 15 s after the event, within 1 s.
+    ///
+    /// A paused clock moves also while a socket of the test waits. The
+    /// relay sets its bound at the event, so the clock stops only after
+    /// the first rejoin. The same jump can end a try of the relay at its
+    /// bound, so the test counts no tries.
+    ///
+    /// Falsification: let the rejoin bound be one day. The Controller then
+    /// reads nothing within 16 s, and the wait for its answer goes RED.
+    #[tokio::test]
+    async fn a_rejoin_that_meets_restart_running_ends_at_the_bound() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, mut first) =
+            attach_scripted(&data_dir, &mut sides, false).await;
+        let event = Instant::now();
+        first
+            .send(&SessionMsg::HolderRestarting { client: Some(7) })
+            .await;
+        assert!(
+            first.read_to_end().await.is_empty(),
+            "the relay closes its write half after the event"
+        );
+        drop(first);
+        let try_one = next_side(&mut sides).await;
+        tokio::time::pause();
+        let bound = lptr_cap_terminal::holder::pane::REJOIN_BOUND;
+        let refuse = tokio::spawn(async move {
+            let mut next = Some(try_one);
+            while let Some(mut side) = next {
+                assert!(
+                    matches!(
+                        side.request,
+                        SessionMsg::SessionAttach {
+                            rejoin: Some(7),
+                            ..
+                        }
+                    ),
+                    "each try is the rejoin: {:?}",
+                    side.request
+                );
+                side.send(&SessionMsg::Error {
+                    code: ERR_RESTART_RUNNING.to_string(),
+                    id: None,
+                })
+                .await;
+                next = sides.recv().await;
+            }
+        });
+        let answer = next_body(&mut controller, bound + Duration::from_secs(1)).await;
+        let waited = event.elapsed();
+        assert!(
+            matches!(
+                &answer,
+                Some(SessionMsg::Error { code, .. }) if code == ERR_HOLDER_LOST
+            ),
+            "the Controller reads holder_lost: {answer:?}"
+        );
+        assert!(
+            waited >= bound - Duration::from_secs(1) && waited <= bound + Duration::from_secs(1),
+            "the wait ends at the rejoin bound: {waited:?}"
+        );
+        refuse.abort();
+    }
 }
