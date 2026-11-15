@@ -3062,3 +3062,275 @@ fn an_untestable_lock_counts_as_held() {
     assert!(!case.unit_path().exists(), "the install writes no unit");
     assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
 }
+
+/// A Service of the test with one terminal session, for the upgrade step
+/// of the install.
+///
+/// The Service runs inside the test process, so a case can point its
+/// install path at a script. The fake tools answer the manager calls of
+/// the install, so the install never reaches a real manager.
+struct UpgradeBench {
+    fixture: common::services::Fixture,
+    scripts: TempDir,
+    case: Case,
+    tools: FakeTools,
+}
+
+impl UpgradeBench {
+    /// Start the Service. With `build`, the install path is a script that
+    /// runs this build as the holder of that build text. Without it, the
+    /// holder runs the `lptr` binary of this build and reports its own
+    /// build, the build of the Service.
+    async fn start(build: Option<&str>) -> Self {
+        let fixture = common::services::Fixture::start(1).await;
+        let bench = Self {
+            fixture,
+            scripts: TempDir::new().unwrap(),
+            case: Case::new(),
+            tools: FakeTools::builder().write(),
+        };
+        if let Some(build) = build {
+            bench.set_install_path(build, &bench.build_body(build));
+        }
+        bench
+    }
+
+    /// Start the Service with the install path of build `build`, run a
+    /// first install with no holder, and start one session.
+    ///
+    /// The first install comes before the session, as on a host. A first
+    /// install over a held holder lock refuses without `--force`.
+    async fn installed_with_a_session(build: &str) -> Self {
+        let bench = Self::start(Some(build)).await;
+        let (code, stdout, stderr) = bench.install().await;
+        assert_eq!(code, Some(0), "first install: {stdout}\n{stderr}");
+        bench.new_session("keep").await;
+        bench
+    }
+
+    /// The body of a script that runs this build as the holder of build
+    /// `build`.
+    fn build_body(&self, build: &str) -> String {
+        format!(
+            "LPTR_TEST_HOLDER_BUILD={build} exec {} \"$@\"",
+            lptr_bin().display()
+        )
+    }
+
+    /// Write the script `name` with `body`, and make it the install path
+    /// of the holder.
+    fn set_install_path(&self, name: &str, body: &str) {
+        let path = self.scripts.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        self.fixture.target.daemon().terminal().set_holder_exe(path);
+    }
+
+    /// The data directory of the Service.
+    fn dir(&self) -> PathBuf {
+        self.fixture.target.dir().to_path_buf()
+    }
+
+    /// Start the terminal session `name` through the Service.
+    async fn new_session(&self, name: &str) {
+        let prefix = self.fixture.target_prefix();
+        let started = self
+            .fixture
+            .controller_run(
+                0,
+                &[
+                    "terminal", "new", &prefix, "-d", "--name", name, "--shell", "/bin/sh",
+                ],
+            )
+            .await;
+        assert_eq!(started.code, 0, "{}", started.stderr);
+        self.fixture.wait_entries(1).await;
+    }
+
+    /// The ID, the name, and the shell process ID of each session of the
+    /// holder.
+    async fn sessions(&self) -> Vec<(String, String, u32)> {
+        let mut connection = lptr_cap_terminal::client::connect(&self.dir())
+            .await
+            .expect("the holder answers");
+        let list = connection.list().await.expect("the list comes");
+        list.into_iter()
+            .map(|session| (session.id, session.name, session.shell_pid))
+            .collect()
+    }
+
+    /// The one holder process of the Service.
+    fn holder_pid(&self) -> i32 {
+        let pids = common::holders::holder_pids(&self.dir());
+        assert_eq!(pids.len(), 1, "one holder: {pids:?}");
+        pids[0]
+    }
+
+    /// Run `service install`, and answer the exit code, stdout, and
+    /// stderr.
+    async fn install(&self) -> (Option<i32>, String, String) {
+        let mut cmd = self.case.cmd_in(&self.tools, &self.dir());
+        let output =
+            tokio::task::spawn_blocking(move || cmd.args(["service", "install"]).output().unwrap())
+                .await
+                .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+/// The lines of an output that name a move of the session holder.
+fn restart_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("the session holder moved"))
+        .collect()
+}
+
+/// An install of another build restarts the holder in place.
+///
+/// After a first install, the holder runs build `build-a` with one
+/// session. The install path then names build `build-b`. The second
+/// install exits 0 and prints the restart line of `holder restart` with
+/// both builds and the count 1. The holder and the shell keep their
+/// process IDs, and the shell runs on.
+///
+/// Falsification: drop the upgrade step from `run_install`. The install
+/// then prints no restart line, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_of_another_build_restarts_the_holder() {
+    use common::holders::alive;
+    let bench = UpgradeBench::installed_with_a_session("build-a").await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+
+    bench.set_install_path("build-b", &bench.build_body("build-b"));
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let lines = restart_lines(&stdout);
+    assert_eq!(lines.len(), 1, "one restart line: {stdout}");
+    assert!(
+        lines[0].starts_with(
+            "the session holder moved from build-a to build-b in place with 1 session in "
+        ) && lines[0].ends_with(" ms"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        !stderr.contains("error:") && !stderr.contains("warning:"),
+        "{stderr}"
+    );
+    assert_eq!(
+        bench.holder_pid(),
+        holder,
+        "the holder keeps its process ID"
+    );
+    assert_eq!(
+        bench.sessions().await,
+        sessions,
+        "the session keeps its ID and its shell process ID"
+    );
+    let shell = i32::try_from(sessions[0].2).unwrap();
+    assert!(alive(shell), "the shell {shell} runs on");
+}
+
+/// An install with a failed check warns, exits 0, and keeps the old
+/// holder.
+///
+/// After a first install, the holder runs build `build-a` with one
+/// session. The install path then prints `state 2-2 holder 1-4` for
+/// `holder formats`, so the state check fails. The second install exits
+/// 0. Its stderr holds the `state_version` line, then the warning line
+/// with `lptr holder restart --force`. It prints no restart line. The
+/// holder keeps its process ID, and the session runs on.
+///
+/// Falsification: let the install skip the warning line. The stderr
+/// assertion then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_with_a_failed_check_warns_and_exits_zero() {
+    use common::holders::alive;
+    let bench = UpgradeBench::installed_with_a_session("build-a").await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+
+    bench.set_install_path(
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr_bin().display()
+        ),
+    );
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "error: the new binary cannot read the saved state of the running session holder",
+            "warning: the session holder keeps the earlier build, because its check failed; \
+             the sessions stay. To end them and start the new build, run: lptr holder restart --force",
+        ],
+        "the state_version line, then the warning line"
+    );
+    assert!(
+        restart_lines(&stdout).is_empty(),
+        "no restart line: {stdout}"
+    );
+    assert_eq!(bench.holder_pid(), holder, "the old holder runs");
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+    let shell = i32::try_from(sessions[0].2).unwrap();
+    assert!(alive(shell), "the shell {shell} runs on");
+}
+
+/// An install with no holder or with a holder of the same build prints no
+/// restart line.
+///
+/// The first install runs before any session, so no holder runs. It
+/// prints no line about the holder, and it starts no holder. Then a
+/// session starts on the `lptr` binary of this build, the build of the
+/// Service. The second install prints no restart line and no warning,
+/// and the holder keeps its process ID.
+///
+/// Falsification: let the install send `only_other_build: false`. The
+/// second install then restarts the holder and prints the restart line,
+/// and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_of_the_same_build_prints_no_restart_line() {
+    let bench = UpgradeBench::start(None).await;
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(
+            !text.contains("session holder"),
+            "no holder line without a holder: {text}"
+        );
+    }
+    assert!(
+        common::holders::holder_pids(&bench.dir()).is_empty(),
+        "the install starts no holder"
+    );
+
+    bench.new_session("keep").await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        restart_lines(&stdout).is_empty(),
+        "no restart line: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error:") && !stderr.contains("warning:"),
+        "{stderr}"
+    );
+    assert_eq!(
+        bench.holder_pid(),
+        holder,
+        "the holder keeps its process ID"
+    );
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+}
