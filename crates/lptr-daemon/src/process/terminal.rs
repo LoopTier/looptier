@@ -4957,9 +4957,10 @@ mod tests {
     ///
     /// Before the event the Controller sends `before`. The holder sends
     /// the event, and the relay closes the old connection after `before`.
-    /// The Controller then sends `held`, and the relay takes it. The holder
-    /// ends the old connection. The answer is the second connection: the
-    /// rejoin of the relay.
+    /// The Controller then sends `held`, and the relay takes it. The relay
+    /// does not connect again while the holder keeps its end of the old
+    /// connection. The holder then ends the old connection. The answer is
+    /// the second connection: the rejoin of the relay.
     async fn follow_scripted_restart(
         sides: &mut mpsc::UnboundedReceiver<HolderSide>,
         controller: &FakeSession,
@@ -4987,6 +4988,12 @@ mod tests {
             .await
             .expect("the body must reach the relay");
         wait_events_taken(controller).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), sides.recv())
+                .await
+                .is_err(),
+            "the relay connects again only after the old connection ended"
+        );
         drop(first);
         next_side(sides).await
     }
@@ -5120,6 +5127,140 @@ mod tests {
             second.next().await,
             Some(SessionMsg::Continue {}),
             "the held body reaches the new connection"
+        );
+    }
+
+    /// The bodies that the relay holds at the restart event reach the old
+    /// connection before the rejoin.
+    ///
+    /// The scripted holder reads nothing on the old connection, as a holder
+    /// whose pane is full. The Controller sends 24 bodies of 30 000 bytes.
+    /// The holder sends the restart event. The relay does not connect again
+    /// while the holder keeps its write half open. The holder then closes
+    /// its write half. It answers the first rejoin with `restart_running`,
+    /// as a holder whose old attach still holds the client ID. It then
+    /// reads the old connection to its end. Every byte of the 24 bodies is
+    /// there, in order, and the credit of each one went back. The next
+    /// rejoin gets `attached`, and a later body reaches the new connection.
+    ///
+    /// Falsification: let the relay abort its old writer at the restart
+    /// event. The bodies that wait in the writer then go nowhere, and the
+    /// byte count goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bodies_held_at_the_event_reach_the_old_connection_first() {
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, controller, mut first) = attach_scripted(&data_dir, &mut sides, false).await;
+        let mut sent = 0usize;
+        for number in 0..24u8 {
+            let data = vec![number; 30_000];
+            sent += data.len();
+            controller
+                .events
+                .send(StreamEvent::Data(body(&SessionMsg::Input {
+                    pane: 1,
+                    data,
+                })))
+                .await
+                .expect("the body must reach the relay");
+        }
+        wait_events_taken(&controller).await;
+        first
+            .send(&SessionMsg::HolderRestarting { client: Some(7) })
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), sides.recv())
+                .await
+                .is_err(),
+            "the relay connects again only after the end of the old connection"
+        );
+        first
+            .stream
+            .shutdown()
+            .await
+            .expect("the write half must close");
+        let mut try_one = next_side(&mut sides).await;
+        assert!(
+            matches!(
+                try_one.request,
+                SessionMsg::SessionAttach {
+                    rejoin: Some(7),
+                    ..
+                }
+            ),
+            "the first try is the rejoin: {:?}",
+            try_one.request
+        );
+        try_one
+            .send(&SessionMsg::Error {
+                code: ERR_RESTART_RUNNING.to_string(),
+                id: None,
+            })
+            .await;
+        let mut got = 0usize;
+        let mut order = Vec::new();
+        for message in first.read_to_end().await {
+            match message {
+                SessionMsg::Input { data, .. } => {
+                    got += data.len();
+                    order.extend(data.first().copied());
+                }
+                other => panic!("only the keys reach the old connection: {other:?}"),
+            }
+        }
+        assert_eq!(
+            got, sent,
+            "every body of the event reaches the old connection: {got} of {sent} bytes"
+        );
+        assert_eq!(
+            order,
+            (0..24u8).collect::<Vec<_>>(),
+            "the bodies keep their order"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.granted.load(Ordering::SeqCst) < sent as u64 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let granted = controller.granted.load(Ordering::SeqCst);
+        assert!(
+            granted >= sent as u64,
+            "the credit of each body goes back: {granted} of {sent} bytes"
+        );
+        let mut second = next_side(&mut sides).await;
+        assert!(
+            matches!(
+                second.request,
+                SessionMsg::SessionAttach {
+                    rejoin: Some(7),
+                    ..
+                }
+            ),
+            "the next try is the rejoin: {:?}",
+            second.request
+        );
+        second
+            .send(&SessionMsg::Attached {
+                session: SCRIPTED_SESSION.to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 7,
+            })
+            .await;
+        let after = SessionMsg::Input {
+            pane: 1,
+            data: b"after the rejoin".to_vec(),
+        };
+        controller
+            .events
+            .send(StreamEvent::Data(body(&after)))
+            .await
+            .expect("the body must reach the relay");
+        assert_eq!(
+            second.next().await,
+            Some(after),
+            "a later body reaches the new connection"
         );
     }
 
