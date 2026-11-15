@@ -682,7 +682,8 @@ impl TerminalService {
     /// that the holder refused with `restart_running` runs again the same
     /// way, as it came. The wait ends with `holder_lost` at
     /// [`REJOIN_BOUND`](lptr_cap_terminal::holder::pane::REJOIN_BOUND)
-    /// after the event.
+    /// after the event. Only the relay builds a rejoin: it drops the
+    /// `rejoin` field of the first request of the Controller.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay(
         &self,
@@ -720,6 +721,12 @@ impl TerminalService {
             SessionMsg::SessionNew { shell, .. } => shell.clone(),
             _ => None,
         };
+        // Only the relay builds a rejoin, after a restart event. A rejoin
+        // in the first request could name the slot of another client, so
+        // the relay drops it. The holder then gives a new client ID.
+        if let SessionMsg::SessionAttach { rejoin, .. } = &mut request {
+            *rejoin = None;
+        }
         let control = matches!(&request, SessionMsg::SessionAttach { control: true, .. });
         // The size of the client terminal, for a rejoin. Each resize of
         // the Controller changes it.
@@ -5386,5 +5393,72 @@ mod tests {
             "the wait ends at the rejoin bound: {waited:?}"
         );
         refuse.abort();
+    }
+
+    /// A first attach that names a rejoin gets a new client ID.
+    ///
+    /// Controller A attaches through the relay to a scripted holder and
+    /// gets client 7. Controller B then sends `session_attach` with
+    /// `rejoin` 7, the ID of client A. The holder reads the attach of B
+    /// with no `rejoin` and with the Controller of the Service. It answers
+    /// `attached` with client 8, and B reads client 8.
+    ///
+    /// Falsification: let the relay pass the `rejoin` field of the first
+    /// request. The holder then reads `rejoin` 7, and the request
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_attach_that_names_a_rejoin_gets_a_new_client() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (service, _first_controller, _first) =
+            attach_scripted(&data_dir, &mut sides, false).await;
+        let (handle, mut controller) = stream(2);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[8u8; 91]),
+            "forged rejoin".to_string(),
+        );
+        let request = body(&SessionMsg::SessionAttach {
+            session: "load".to_string(),
+            cols: Some(80),
+            rows: Some(24),
+            control: false,
+            controller: None,
+            rejoin: Some(7),
+        });
+        controller
+            .events
+            .send(StreamEvent::Data(request))
+            .await
+            .expect("the request must reach the relay");
+        let mut side = next_side(&mut sides).await;
+        assert!(
+            matches!(
+                &side.request,
+                SessionMsg::SessionAttach {
+                    rejoin: None,
+                    controller: Some(_),
+                    ..
+                }
+            ),
+            "the holder reads the attach with no rejoin: {:?}",
+            side.request
+        );
+        side.send(&SessionMsg::Attached {
+            session: SCRIPTED_SESSION.to_string(),
+            name: "load".to_string(),
+            pane: 1,
+            client: 8,
+        })
+        .await;
+        assert!(
+            matches!(
+                next_body(&mut controller, Duration::from_secs(10)).await,
+                Some(SessionMsg::Attached { client: 8, .. })
+            ),
+            "the Controller reads a new client ID"
+        );
+        assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
     }
 }
