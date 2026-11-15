@@ -588,6 +588,58 @@ async fn restart_in_place_keeps_pids_screens_and_scrollback() {
     }
 }
 
+/// The Service writes the line of a restart and of a failed restart
+/// into its own log.
+///
+/// The holder of the bench writes its lines to its own file, so the log
+/// of the test process holds the lines of the Service alone. A restart
+/// to build `build-b` gives one `info` line with both builds, the count
+/// 1, and the time. A restart whose state check then fails gives one
+/// `warn` line with `state_version`. Neither line names the session.
+///
+/// Falsification: let the Service skip its line of a failed restart. The
+/// count of the `warn` lines then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_logs_each_restart_and_each_failed_restart() {
+    let sink = common::log_sink::LogSink::install();
+    let bench = Bench::start(&["alpha"]).await;
+    let exe = build_script(bench.scripts.path(), "build-b");
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let info = sink
+        .lines_with("session holder restarted from build build-a to build build-b: 1 sessions in ");
+    assert_eq!(info.len(), 1, "one info line of the Service: {info:?}");
+    assert!(
+        info[0].contains("INFO") && info[0].ends_with(" ms"),
+        "{}",
+        info[0]
+    );
+
+    let exe = script(
+        bench.scripts.path(),
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr().display()
+        ),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let refused = bench.target(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    let warned = sink.lines_with("session holder restart failed");
+    assert_eq!(warned.len(), 1, "one warn line of the Service: {warned:?}");
+    assert!(
+        warned[0].contains("WARN")
+            && warned[0].ends_with("session holder restart failed: state_version"),
+        "{}",
+        warned[0]
+    );
+    for line in info.iter().chain(&warned) {
+        assert!(!line.contains("alpha"), "no session name: {line}");
+    }
+}
+
 /// A failed check leaves the old holder; the line names `--force`.
 ///
 /// The install path prints `state 2-2 holder 1-4` for `holder formats`.

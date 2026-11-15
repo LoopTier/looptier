@@ -1425,7 +1425,38 @@ impl TerminalService {
     /// lock and starts a new holder from the install path. A holder of the
     /// range `1..=3` gives `restart_unsupported`, or with `force` the
     /// SIGTERM of the stop path.
+    ///
+    /// The Service writes one line of each restart into its own log, from
+    /// the answer. A restart gives the `info` line with the builds, the
+    /// session count, and the time. A failure gives the `warn` line with
+    /// the code. The holder writes its own lines too. Only the socket unit
+    /// gives them a log, because a lazy start sends the stderr of the
+    /// holder to the null device.
     pub(crate) async fn restart_holder(
+        &self,
+        force: bool,
+        only_other_build: bool,
+    ) -> Result<lptr_ipc::HolderRestartResult, String> {
+        let answer = self.run_holder_restart(force, only_other_build).await;
+        match &answer {
+            Ok(result) if result.restarted => lptr_log::emit!(
+                lptr_log::catalog::HOLDER_RESTARTED,
+                before = result.before.as_deref().unwrap_or_default(),
+                after = result.after.as_deref().unwrap_or_default(),
+                sessions = result.sessions.unwrap_or(0),
+                millis = result.millis.unwrap_or(0)
+            ),
+            Ok(_) => {}
+            Err(code) => {
+                lptr_log::emit!(lptr_log::catalog::HOLDER_RESTART_ANSWER_FAILED, code = code)
+            }
+        }
+        answer
+    }
+
+    /// Run one restart of [`TerminalService::restart_holder`], with no log
+    /// line.
+    async fn run_holder_restart(
         &self,
         force: bool,
         only_other_build: bool,

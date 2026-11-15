@@ -468,6 +468,11 @@ pub const HOLDER_RESTART_FAILED: Line = Line::new(
     Level::WARN,
     "session holder restart failed at the step {step}: {code}",
 );
+/// The Service read a failure in the answer of a restart in place of the
+/// session holder. The line names the error code alone, because the
+/// answer names no step.
+pub const HOLDER_RESTART_ANSWER_FAILED: Line =
+    Line::new(Level::WARN, "session holder restart failed: {code}");
 
 // -- The lines of the client --
 
@@ -698,6 +703,7 @@ pub const LINES: &[&Line] = &[
     &HOLDER_UNAVAILABLE,
     &HOLDER_RESTARTED,
     &HOLDER_RESTART_FAILED,
+    &HOLDER_RESTART_ANSWER_FAILED,
     &NODE_CLOSE_STOPPED,
     &NODE_SERVER_STARTED,
     &NODE_SERVER_CLOSED,
