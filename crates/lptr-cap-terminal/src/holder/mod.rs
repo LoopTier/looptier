@@ -2825,7 +2825,7 @@ impl Drop for WatchOpen<'_> {
 /// scrollback fetch, the next message waits until the answer left the
 /// queue. A message out of order, and the end of the connection, end the
 /// attach. Before the restart event, the end of the connection ends the
-/// attach also while keys wait for room in the key channel.
+/// attach even while keys wait for room.
 ///
 /// `rejoin` takes back the slot of the client ID after a restart (see
 /// [`PaneCmd::Attach`]). The restart event is the last event of a queue
