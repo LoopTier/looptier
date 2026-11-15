@@ -3212,8 +3212,8 @@ fn file_len(path: &Path) -> u64 {
 ///
 /// The program waits for a start file and sleeps 12 s. It then copies its
 /// input into a file. An interactive client under a pty pastes 2 000 000
-/// bytes. This is more than the pty, the pane input, its key channel, and
-/// the socket take, so the old attach waits for room. The restart fails at the quiesce with the stalled input. The
+/// bytes. The pty, the pane input, its key channel, and the socket take
+/// less. The old attach thus waits for room. The restart fails at the quiesce with the stalled input. The
 /// old attach still holds its client ID, so each rejoin of the relay gets
 /// `restart_running`. `terminal list` then shows one attached client. The
 /// client types `MARKA` after the failure. The program reads again within
@@ -3309,8 +3309,8 @@ async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
 /// A failed restart ends a client whose old attach never ends.
 ///
 /// The program sets the pty raw and reads nothing. An interactive client
-/// pastes 2 000 000 bytes. This is more than the pty, the pane input, its
-/// key channel, and the socket take, so the old attach waits for room. The restart fails at the quiesce with the
+/// pastes 2 000 000 bytes. The pty, the pane input, its key channel, and
+/// the socket take less. The old attach thus waits for room. The restart fails at the quiesce with the
 /// stalled input. The old attach still holds its client ID, so each rejoin
 /// of the relay gets `restart_running`. At the rejoin bound of 15 s after
 /// the restart event, the client exits 1 with the `holder_lost` line. The
