@@ -1485,6 +1485,10 @@ impl Holder {
         }
         for mut saved in orphans {
             let child = ChildEntry::import(&mut saved, &self.gate);
+            // Only the end of its session makes an orphan, and that end
+            // asked the child to stop. The new ask starts the group rule
+            // again, so a child that ignores SIGTERM still ends.
+            child.stop.ask();
             // SAFETY: as above, for the two pipes and the connection of the
             // child.
             let adopted = unsafe { Self::adopt_child(&saved)? };

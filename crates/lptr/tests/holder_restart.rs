@@ -2538,3 +2538,55 @@ async fn a_remote_dry_run_joins_more_sessions_than_one_part_holds() {
         .collect();
     assert!(missing.is_empty(), "every session is listed: {missing:?}");
 }
+
+/// The stop of an orphan child crosses a restart in its stop window.
+///
+/// A synchronous child ignores SIGTERM and prints one number each 0.1 s,
+/// up to 150. The end of its session asks the child to stop, so the child
+/// runs on as an orphan. The restart runs 0.5 s after the stop and exits
+/// 0. The new image asks the orphan to stop again, and its group rule ends
+/// it with SIGKILL. The exec thus ends with code 137 within 12 s, before
+/// its last number. Without a restart the old image ends it 6 s after the
+/// stop.
+///
+/// Falsification: let the import give the orphan no new ask to stop
+/// (`Holder::import_state`). The child then prints all 150 numbers and
+/// exits 0 after 15 s, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphan_stop_crosses_the_restart() {
+    let bench = Bench::start(&["s"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let started = std::time::Instant::now();
+    let exec = bench.fixture.start_exec(
+        0,
+        &[
+            "--session",
+            "s",
+            "--",
+            "trap '' TERM; for i in $(seq 1 150); do echo $i; sleep 0.1; done",
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let stopped = bench.controller(&["terminal", "stop", &prefix, "s"]).await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let streamed = wait_for_output(exec).await;
+    let ended = started.elapsed();
+    let lines = streamed.stdout_text().lines().count();
+    assert_eq!(
+        streamed.code, 137,
+        "the group rule ends the orphan after {ended:?} and {lines} lines: {}",
+        streamed.stderr
+    );
+    assert!(
+        lines < 150,
+        "the orphan ends before its last number: {lines}"
+    );
+    assert!(
+        ended < Duration::from_secs(12),
+        "the orphan ends in its stop window: {ended:?}"
+    );
+}
