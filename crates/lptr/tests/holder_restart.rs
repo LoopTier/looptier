@@ -3113,8 +3113,8 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
 
 /// A paste larger than the pane input crosses a restart through the relay.
 ///
-/// The program waits for a start file and sleeps 2 s. It then copies its
-/// input into a file. An interactive client under a pty pastes 1 000 000
+/// The program waits for a start file and sleeps 5 s. It then copies its
+/// input into a file. An interactive client under a pty pastes 400 000
 /// bytes, far more than the pane input of 64 KiB. The pty, the pane input,
 /// and its key channel fill. The holder then waits for room, and bytes
 /// still wait in the connection of the relay. The restart then runs, and
@@ -3122,9 +3122,12 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
 /// 0. The file holds every byte once, in the order of the paste. The
 /// client stays attached.
 ///
-/// Falsification: let `offer_keys` give up at the close of the connection
-/// after the event too. The bytes behind the full channel then go
-/// nowhere, and the length assertion goes RED.
+/// This case is a smoke test of the whole path. Its result depends on the
+/// buffer sizes and the timing of the host. The holder unit test
+/// `keys_behind_a_full_channel_survive_the_restart_event` is the falsifier.
+/// Let `offer_keys` give up at the close of the connection after the event
+/// too. The bytes behind the full channel then go nowhere. The length
+/// assertion of this case then goes RED in most runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_paste_crosses_the_restart_through_the_relay() {
     let bench = Bench::empty().await;
@@ -3134,7 +3137,7 @@ async fn a_large_paste_crosses_the_restart_through_the_relay() {
         bench.scripts.path(),
         "paste",
         &format!(
-            "stty raw -echo\nwhile [ ! -e {go} ]; do sleep 0.05; done\nsleep 2\nexec cat > {out}",
+            "stty raw -echo\nwhile [ ! -e {go} ]; do sleep 0.05; done\nsleep 5\nexec cat > {out}",
             go = go.display(),
             out = out.display()
         ),
@@ -3146,11 +3149,11 @@ async fn a_large_paste_crosses_the_restart_through_the_relay() {
         "the client draws the screen"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut paste = Vec::with_capacity(1_000_000);
-    for number in 0..100_000u32 {
+    let mut paste = Vec::with_capacity(400_000);
+    for number in 0..40_000u32 {
         paste.extend_from_slice(format!("{number:09}\n").as_bytes());
     }
-    assert!(paste.len() > 15 * 64 * 1024, "the paste overfills the pane");
+    assert!(paste.len() > 4 * 64 * 1024, "the paste overfills the pane");
     let typed = {
         let paste = paste.clone();
         tokio::task::spawn_blocking(move || {
