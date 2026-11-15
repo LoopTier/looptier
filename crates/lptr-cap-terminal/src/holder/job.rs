@@ -20,7 +20,7 @@
 //! [`ResultCell`] until one read or the end of its terminal session.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -884,9 +884,6 @@ pub(crate) struct ChildRequest {
     pub cwd: Option<String>,
     /// The Controller that asked.
     pub controller: ControllerInfo,
-    /// The descriptor of the connection of a synchronous child. The child
-    /// entry keeps it for the holder state document.
-    pub stream_fd: Option<RawFd>,
 }
 
 /// A child that started, with what its flow needs.
@@ -926,12 +923,9 @@ pub(crate) struct StartedChild {
 pub(crate) async fn serve_exec(
     holder: Arc<Holder>,
     mut stream: UnixStream,
-    mut request: ChildRequest,
+    request: ChildRequest,
     pass: GatePass,
 ) {
-    if !request.run_async {
-        request.stream_fd = Some(stream.as_raw_fd());
-    }
     let started = match holder.start_child(request).await {
         Ok(started) => started,
         Err(code) => {
@@ -960,6 +954,9 @@ pub(crate) async fn serve_exec(
         send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
         return;
     }
+    // The entry keeps a copy of the stream for a restart in place. The
+    // pass still holds, so no export falls between the start and the copy.
+    holder.keep_exec_fd(&session, &id, stream.as_fd());
     drop(pass);
     let parts = JobParts {
         stop,
@@ -1159,15 +1156,18 @@ pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, ha
         return;
     };
     // The first reader that waits keeps its connection across a restart
-    // in place. The child entry names it in the holder state document.
-    let fd = stream.as_raw_fd();
-    let kept = holder.keep_exec_fd(&session, &id, fd);
+    // in place. The child entry owns a copy, and the holder state document
+    // names that copy.
+    let kept = holder.keep_exec_fd(&session, &id, stream.as_fd());
     let mut state = cell.subscribe();
     let seen = tokio::select! {
         seen = wait_result(&mut state) => seen,
         () = socket::peer_closed(&stream) => {
+            // The copy closes only through the gate. The export of a
+            // restart thus never names a closed descriptor.
+            let _pass = holder.gate().request().await;
             if kept {
-                holder.drop_exec_fd(&session, &id, fd);
+                holder.drop_exec_fd(&session, &id);
             }
             return;
         }
@@ -1176,7 +1176,7 @@ pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, ha
     // read waits, and the new image answers on the kept connection.
     let _pass = holder.gate().request().await;
     if kept {
-        holder.drop_exec_fd(&session, &id, fd);
+        holder.drop_exec_fd(&session, &id);
     }
     let ResultState::Ended(end) = seen else {
         send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;

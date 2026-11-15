@@ -2215,3 +2215,138 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
         ended.stderr
     );
 }
+
+/// The process lines of `ps` whose command line holds a marker.
+fn processes_with(marker: &str) -> Vec<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,args="])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(marker))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A synchronous exec streams on across two restarts in a row.
+///
+/// The child prints the numbers 1 to 100, one each 0.1 s. Two restarts run
+/// 1.5 s apart, and both exit 0. The holder keeps its process ID. The
+/// exec prints every number once and exits 0.
+///
+/// Falsification: let the new image keep no copy of an adopted stream
+/// (`Holder::start_adopted`). The second export then names no connection,
+/// the exec ends with the lost holder, and the output assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_restarts_keep_a_stream() {
+    let bench = Bench::start(&["s"]).await;
+    let holder = bench.holder_pid();
+    let exec = bench.fixture.start_exec(
+        0,
+        &[
+            "--session",
+            "s",
+            "--",
+            "for i in $(seq 1 100); do echo $i; sleep 0.1; done",
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    bench.install("build-b");
+    let first = bench.target(&["holder", "restart"]).await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    bench.install("build-c");
+    let second = bench.target(&["holder", "restart"]).await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert_eq!(bench.holder_pid(), holder, "the holder keeps its process");
+    let streamed = wait_for_output(exec).await;
+    assert_eq!(streamed.code, 0, "{}", streamed.stderr);
+    let expected: String = (1..=100).map(|number| format!("{number}\n")).collect();
+    assert_eq!(
+        streamed.stdout_text(),
+        expected,
+        "the stream survives two restarts"
+    );
+}
+
+/// An ephemeral exec streams on across two restarts in a row.
+///
+/// The exec names no session, so its child runs in an ephemeral session.
+/// The child prints the numbers 1 to 60, one each 0.1 s. Two restarts run
+/// 1.5 s apart, and both exit 0. The exec prints every number once and
+/// exits 0.
+///
+/// Falsification: let `serve_exec` keep no copy of the stream. The first
+/// export then names no connection, and the output assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_restarts_keep_an_ephemeral_stream() {
+    let bench = Bench::start(&["s"]).await;
+    let exec = bench.fixture.start_exec(
+        0,
+        &["--", "for i in $(seq 1 60); do echo $i; sleep 0.1; done"],
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    bench.install("build-b");
+    let first = bench.target(&["holder", "restart"]).await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    bench.install("build-c");
+    let second = bench.target(&["holder", "restart"]).await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    let streamed = wait_for_output(exec).await;
+    assert_eq!(streamed.code, 0, "{}", streamed.stderr);
+    let expected: String = (1..=60).map(|number| format!("{number}\n")).collect();
+    assert_eq!(
+        streamed.stdout_text(),
+        expected,
+        "the stream survives two restarts"
+    );
+}
+
+/// A restart in the stop window of a child whose Controller left keeps
+/// the holder.
+///
+/// A synchronous child ignores SIGTERM and prints on. Its Controller ends,
+/// so the holder writes into a dead stream, and the task drops its
+/// connection. The restart then accepts its own request connection, which
+/// can take the free number. The restart exits 0, and the holder keeps its
+/// process ID and the session. The new image ends the child by the group
+/// rule.
+///
+/// Falsification: let the export name the connection of the task, not the
+/// copy of the entry. The document then names one descriptor twice or a
+/// closed one, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_stream_in_the_stop_window_keeps_the_holder() {
+    let bench = Bench::start(&["s"]).await;
+    let sessions = bench.sessions().await;
+    let holder = bench.holder_pid();
+    let marker = "dead-stream-marker";
+    let mut exec = bench.fixture.start_exec(
+        0,
+        &[
+            "--session",
+            "s",
+            "--",
+            &format!("trap '' TERM; while true; do echo {marker}; sleep 0.2; done"),
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    exec.end();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(
+        restarted.code, 0,
+        "the restart passes: {}",
+        restarted.stderr
+    );
+    assert_eq!(bench.holder_pid(), holder, "the holder keeps its process");
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+    assert!(
+        wait_until(BOUND, || processes_with(marker).is_empty()),
+        "the new image ends the child: {:?}",
+        processes_with(marker)
+    );
+}

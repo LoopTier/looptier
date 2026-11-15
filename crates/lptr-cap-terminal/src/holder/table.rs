@@ -40,7 +40,7 @@
 //! new exec child. It never drops a record.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -133,10 +133,13 @@ pub(crate) struct ChildEntry {
     /// The process group and the pipe descriptors of the child while it
     /// runs, for the holder state document. The job owns the pipes.
     pub running: Option<RunningChild>,
-    /// The connection that a restart in place keeps for this child. It is
-    /// the stream of a synchronous child. For an asynchronous child it is
-    /// the first reader that waits for the result. Its task owns it.
-    pub exec_fd: Option<RawFd>,
+    /// A copy of the connection that a restart in place keeps for this
+    /// child. It is the stream of a synchronous child. For an asynchronous
+    /// child it is the first reader that waits for the result. The task of
+    /// the connection owns the connection itself. The entry owns this copy
+    /// for its whole life. The number of the copy thus never names a closed
+    /// or reused descriptor in the holder state document.
+    pub exec_keep: Option<OwnedFd>,
 }
 
 impl ChildEntry {
@@ -150,7 +153,7 @@ impl ChildEntry {
             summary: self.summary.clone(),
             running: self.running.filter(|_| self.summary.end.is_none()),
             result: self.result.as_ref().map(|cell| cell.export()),
-            exec_fd: self.exec_fd,
+            exec_fd: self.exec_keep.as_ref().map(AsRawFd::as_raw_fd),
         }
     }
 
@@ -169,7 +172,9 @@ impl ChildEntry {
     /// The child gets a new ask for its end and a pause with the gate of
     /// the holder. A child whose end is known gets that end in its end
     /// cell. Its result blocks move out of `saved` with no copy. The kept
-    /// connection stays with the caller, which gives it to a task.
+    /// connection stays with the caller, which gives it to a task. The
+    /// task then gives the entry its copy (see
+    /// [`SessionTable::keep_exec_fd`]).
     pub(crate) fn import(saved: &mut ChildState, gate: &Arc<Gate>) -> Self {
         let ended = EndCell::new();
         if let Some(end) = saved.summary.end {
@@ -182,7 +187,7 @@ impl ChildEntry {
             ended,
             pause: PauseSignal::with_gate(Arc::clone(gate)),
             running: saved.running,
-            exec_fd: None,
+            exec_keep: None,
         }
     }
 }
@@ -804,32 +809,54 @@ impl SessionTable {
         self.sessions.get_mut(session)?.children.remove(child)
     }
 
-    /// Name the connection of a reader that waits for the result of one
-    /// child. The first such reader keeps its connection across a restart
-    /// in place. The answer is true when this reader is that one.
-    pub fn keep_exec_fd(&mut self, session: &str, child: &str, fd: RawFd) -> bool {
-        match self
-            .sessions
-            .get_mut(session)
-            .and_then(|entry| entry.children.get_mut(child))
+    /// Find one exec child by its session and its ID.
+    ///
+    /// The child runs in a terminal session or in an ephemeral one, or
+    /// its session ended before it. The search order is that of
+    /// [`SessionTable::child_ended`].
+    fn child_mut(&mut self, session: &str, child: &str) -> Option<&mut ChildEntry> {
+        if self
+            .ephemeral
+            .get(session)
+            .is_some_and(|entry| entry.summary.id == child)
         {
-            Some(child) if child.exec_fd.is_none() => {
-                child.exec_fd = Some(fd);
-                true
-            }
+            return self.ephemeral.get_mut(session);
+        }
+        match self.sessions.get_mut(session) {
+            Some(entry) => entry.children.get_mut(child),
+            None => self.orphans.get_mut(child),
+        }
+    }
+
+    /// Keep a copy of the connection of one child across a restart in
+    /// place.
+    ///
+    /// The connection streams a synchronous child, or it is a reader that
+    /// waits for the result of an asynchronous child. Only the first such
+    /// connection of a child is kept. The entry owns the copy until it
+    /// leaves the table, or until [`SessionTable::drop_exec_fd`]. The
+    /// answer is true when this connection is the kept one. A copy that
+    /// the system refuses keeps nothing: the exec then closes the
+    /// connection.
+    pub fn keep_exec_fd(&mut self, session: &str, child: &str, fd: BorrowedFd<'_>) -> bool {
+        match self.child_mut(session, child) {
+            Some(child) if child.exec_keep.is_none() => match fd.try_clone_to_owned() {
+                Ok(copy) => {
+                    child.exec_keep = Some(copy);
+                    true
+                }
+                Err(_) => false,
+            },
             _ => false,
         }
     }
 
-    /// Forget the kept connection of one reader of a result.
-    pub fn drop_exec_fd(&mut self, session: &str, child: &str, fd: RawFd) {
-        if let Some(child) = self
-            .sessions
-            .get_mut(session)
-            .and_then(|entry| entry.children.get_mut(child))
-            && child.exec_fd == Some(fd)
-        {
-            child.exec_fd = None;
+    /// Close the kept copy of the connection of one child.
+    ///
+    /// Only the task whose connection is the kept one calls this.
+    pub fn drop_exec_fd(&mut self, session: &str, child: &str) {
+        if let Some(child) = self.child_mut(session, child) {
+            child.exec_keep = None;
         }
     }
 

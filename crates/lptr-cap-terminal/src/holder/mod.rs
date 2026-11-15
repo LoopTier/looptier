@@ -55,7 +55,7 @@ pub mod table;
 
 use std::future::Future;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -385,9 +385,6 @@ struct PreparedChild {
     command: String,
     /// The Controller that asked.
     controller: ControllerInfo,
-    /// The connection of a synchronous child, for the holder state
-    /// document.
-    stream_fd: Option<RawFd>,
 }
 
 /// One client that counts in the `attached` field of its session.
@@ -453,15 +450,16 @@ impl Holder {
         &self.gate
     }
 
-    /// Name the kept connection of a reader of a result (see
-    /// [`SessionTable::keep_exec_fd`]).
-    pub(crate) fn keep_exec_fd(&self, session: &str, child: &str, fd: RawFd) -> bool {
+    /// Keep a copy of the connection of one child across a restart in
+    /// place (see [`SessionTable::keep_exec_fd`]).
+    pub(crate) fn keep_exec_fd(&self, session: &str, child: &str, fd: BorrowedFd<'_>) -> bool {
         self.table().keep_exec_fd(session, child, fd)
     }
 
-    /// Forget the kept connection of a reader of a result.
-    pub(crate) fn drop_exec_fd(&self, session: &str, child: &str, fd: RawFd) {
-        self.table().drop_exec_fd(session, child, fd);
+    /// Close the kept copy of the connection of one child (see
+    /// [`SessionTable::drop_exec_fd`]).
+    pub(crate) fn drop_exec_fd(&self, session: &str, child: &str) {
+        self.table().drop_exec_fd(session, child);
     }
 
     /// The process IDs of the shells of stopped sessions that run on.
@@ -807,7 +805,6 @@ impl Holder {
             cwd,
             command: join_words(&request.words),
             controller: request.controller,
-            stream_fd: request.stream_fd,
         })
         .await
     }
@@ -842,7 +839,6 @@ impl Holder {
             cwd,
             command: join_words(&request.words),
             controller: request.controller,
-            stream_fd: request.stream_fd,
         })
         .await
     }
@@ -889,7 +885,6 @@ impl Holder {
             cwd,
             command,
             controller,
-            stream_fd,
         } = prepared;
         // The first step: the checks, then the reservation, under one
         // lock. A failed check leaves nothing to give back.
@@ -998,7 +993,7 @@ impl Holder {
             ended: ended.clone(),
             pause: pause.clone(),
             running: Some(job.running_state()),
-            exec_fd: stream_fd.filter(|_| !run_async),
+            exec_keep: None,
         };
         if ephemeral {
             table.add_ephemeral(session.clone(), child);
@@ -1515,6 +1510,9 @@ impl Holder {
         let id = summary.id.clone();
         match (job, connection) {
             (Some(job), Some(stream)) if parts.result.is_none() => {
+                // The entry keeps a copy of the stream again, so a second
+                // restart keeps it too.
+                self.keep_exec_fd(&session, &id, stream.as_fd());
                 let holder = Arc::clone(self);
                 tokio::spawn(async move {
                     job::stream_child(holder, stream, session, id, job, parts, None).await;
@@ -2533,7 +2531,6 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 words,
                 cwd,
                 controller: controller.unwrap_or_else(unknown_controller),
-                stream_fd: None,
             };
             // A start request always passes the gate (see `one_shot`).
             if let Some(pass) = pass {
@@ -3763,7 +3760,6 @@ mod tests {
             cwd: PathBuf::from("/"),
             command: PANIC_AFTER_RESERVE.to_string(),
             controller: controller("desk"),
-            stream_fd: None,
         };
         let panicked = tokio::spawn({
             let holder = Arc::clone(&holder);
@@ -7309,6 +7305,169 @@ mod tests {
                 .any(|child| child.id == id && child.end == Some(ChildEnd::Code(4))),
             "the end goes in after the gate opens: {ended:?}"
         );
+        holder.close_all().await;
+    }
+
+    /// A child that ignores SIGTERM and prints until the bound of its end.
+    const STUBBORN: &str = "trap '' TERM; while :; do echo tick; sleep 0.1; done";
+
+    /// Start one synchronous child of [`STUBBORN`] on a new connection, and
+    /// read `exec_started`. No selector starts an ephemeral child.
+    async fn start_streamed(holder: &Arc<Holder>, session: Option<&str>) -> UnixStream {
+        let mut stream = TestClient::connect(holder).await;
+        let request = SessionMsg::ExecStart {
+            session: session.map(str::to_string),
+            run_async: false,
+            words: vec![STUBBORN.to_string()],
+            cwd: None,
+            controller: Some(controller("desk")),
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        let started = tokio::time::timeout(Duration::from_secs(10), socket::read_msg(&mut stream))
+            .await
+            .expect("the start must come")
+            .expect("the connection must stay open");
+        assert!(
+            matches!(started, SessionMsg::ExecStarted { .. }),
+            "{started:?}"
+        );
+        stream
+    }
+
+    /// Report whether a descriptor of this process is an open socket.
+    fn is_socket(fd: RawFd) -> bool {
+        // SAFETY: `libc::stat` holds plain numbers. A zeroed value of that
+        // shape is valid.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `stat` is a live local of the shape that `fstat` writes.
+        // A closed number gives -1 and writes nothing.
+        let answer = unsafe { libc::fstat(fd, &mut stat) };
+        answer == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK
+    }
+
+    /// The holder state document names an open copy of each kept
+    /// connection.
+    ///
+    /// Four Controllers hold a connection that a restart keeps. The first
+    /// streams a child of a session, and the second an ephemeral child. The
+    /// third streams a child whose session stops, so the child becomes an
+    /// orphan. The fourth waits for the result of an asynchronous child.
+    /// The streamed children ignore SIGTERM, so they outlive their stop.
+    /// The gate closes and seals, as in a quiesce, and every Controller
+    /// leaves. The tasks then drop their connections, and new files can
+    /// take the free numbers. The export still names an open socket for
+    /// each child, and the four numbers differ. After the gate opens, the
+    /// reader of the result drops its copy.
+    ///
+    /// Falsification: let `serve_exec` keep no copy of the stream. The
+    /// export then names no connection of the session child, and the
+    /// first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_export_names_an_open_copy_of_each_kept_connection() {
+        use std::os::fd::AsRawFd;
+        let holder = Holder::for_tests();
+        let _work = TestClient::create(&holder, "work", (80, 24)).await;
+        let _gone = TestClient::create(&holder, "gone", (80, 24)).await;
+        let session_child = start_streamed(&holder, Some("work")).await;
+        let ephemeral_child = start_streamed(&holder, None).await;
+        let orphan_child = start_streamed(&holder, Some("gone")).await;
+        let stopped = ask(
+            &holder,
+            &SessionMsg::SessionStop {
+                session: "gone".to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(stopped.first(), Some(SessionMsg::SessionStopped { .. })),
+            "{stopped:?}"
+        );
+        let queued = exec(&holder, "work", true, "sleep 4").await;
+        assert!(
+            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:1"),
+            "{queued:?}"
+        );
+        let mut reader = TestClient::connect(&holder).await;
+        socket::write_msg(
+            &mut reader,
+            &SessionMsg::ExecResult {
+                handle: "work:1".to_string(),
+                controller: None,
+            },
+        )
+        .await
+        .expect("the read must go out");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        holder.gate.close();
+        holder.gate.seal();
+        drop((session_child, ephemeral_child, orphan_child, reader));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        // New files take the numbers that the tasks gave back.
+        let files: Vec<std::fs::File> = (0..8)
+            .map(|_| std::fs::File::open("/dev/null").expect("the null device must open"))
+            .collect();
+        let kept = KeptDescriptors {
+            activated: false,
+            listener_fd: files[0].as_raw_fd(),
+            lock_fd: files[1].as_raw_fd(),
+            request_fd: files[2].as_raw_fd(),
+            quiesced_millis: 0,
+        };
+        let document = holder.export_state(&kept).await;
+        let work = document
+            .sessions
+            .iter()
+            .find(|session| session.summary.name == "work")
+            .expect("the session stays");
+        let streamed = work
+            .children
+            .iter()
+            .find(|child| child.summary.handle.is_none())
+            .expect("the streamed child stays");
+        let waited = work
+            .children
+            .iter()
+            .find(|child| child.summary.handle.as_deref() == Some("work:1"))
+            .expect("the asynchronous child stays");
+        assert_eq!(document.ephemeral.len(), 1, "one ephemeral child");
+        assert_eq!(document.orphans.len(), 1, "one orphan");
+        let named = [
+            ("session child", streamed.exec_fd),
+            ("ephemeral child", document.ephemeral[0].child.exec_fd),
+            ("orphan", document.orphans[0].exec_fd),
+            ("reader of a result", waited.exec_fd),
+        ];
+        let mut numbers = Vec::new();
+        for (what, fd) in named {
+            let fd = fd.unwrap_or_else(|| panic!("the {what} names a connection"));
+            assert!(is_socket(fd), "the {what} names an open socket: {fd}");
+            numbers.push(fd);
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), 4, "four copies: {numbers:?}");
+
+        holder.gate.open();
+        let mut dropped = false;
+        for _ in 0..30 {
+            let again = holder.export_state(&kept).await;
+            dropped = again
+                .sessions
+                .iter()
+                .flat_map(|session| &session.children)
+                .any(|child| {
+                    child.summary.handle.as_deref() == Some("work:1") && child.exec_fd.is_none()
+                });
+            if dropped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(dropped, "the reader drops its copy after the gate opens");
         holder.close_all().await;
     }
 }
