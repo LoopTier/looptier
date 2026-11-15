@@ -2869,6 +2869,10 @@ async fn attach_client(
     let mut writer_task = tokio::spawn(write_queue(Arc::clone(&queue), writer));
     loop {
         tokio::select! {
+            // The end of the writer comes first. When the relay closes its
+            // write half after the restart event, both arms can be ready.
+            // The drain then reads the end, and the slot stays.
+            biased;
             // The pane closed the queue, and the writer sent the last
             // event. A frame that the reader held is no longer needed.
             // After the restart event the reader takes the rest.
