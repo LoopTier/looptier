@@ -2965,7 +2965,8 @@ async fn attach_client(
 /// closes its write half. The keys and the sizes still reach the pane, in
 /// order. A detach makes the slot leave, so no rejoin takes it. A
 /// `continue` ends the pause of the slot. A scrollback fetch gets no
-/// answer: the queue is closed. Any other message, and the end of the
+/// answer here: the queue is closed. The relay of the Service answers
+/// such a fetch with `restart_running` at the event. Any other message, and the end of the
 /// connection, end the read. The slot of the client stays for its
 /// rejoin.
 async fn drain_attach(

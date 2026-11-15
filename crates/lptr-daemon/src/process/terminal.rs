@@ -789,6 +789,13 @@ impl TerminalService {
         let mut held: Option<mpsc::Receiver<Vec<u8>>> = None;
         // Whether the Controller asked to detach.
         let mut detach_asked = false;
+        // Whether the relay holds that detach for the new connection: it
+        // came after a restart event.
+        let mut detach_held = false;
+        // The scrollback fetches that the holder did not answer yet. The
+        // restart event ends the old connection, so a fetch that the old
+        // holder did not answer then gets `restart_running`.
+        let mut fetches: Vec<u32> = Vec::new();
         let sent = tokio::time::timeout(
             REQUEST_WRITE_BOUND,
             lptr_cap_terminal::holder::socket::write_msg(&mut holder_write, &request),
@@ -878,8 +885,10 @@ impl TerminalService {
                     let Some((message, body)) = item else {
                         if let Some(waiting) = rejoin.take() {
                             // A detach that the old holder took ends the
-                            // attach: no slot waits for it.
-                            if detach_asked {
+                            // attach: no slot waits for it. A detach that
+                            // the relay holds goes to the new connection,
+                            // so the slot leaves at the rejoin.
+                            if detach_asked && !detach_held {
                                 if let Ok(body) = session_msg::encode(&SessionMsg::Detached {
                                     reason: lptr_cap_terminal::holder::REASON_DETACH.to_string(),
                                 }) {
@@ -888,11 +897,13 @@ impl TerminalService {
                                 sender.close().await;
                                 break;
                             }
+                            // The size of a slot that leaves at once does
+                            // not count in the size rule.
                             let again = match waiting.client {
                                 Some(client) => rejoin_request(
                                     &request,
                                     attached_session.as_deref().unwrap_or_default(),
-                                    size,
+                                    size.filter(|_| !detach_held),
                                     client,
                                 ),
                                 None => request.clone(),
@@ -932,6 +943,8 @@ impl TerminalService {
                                 sender.clone(),
                             )));
                             writer_done = false;
+                            // The new connection takes the held detach.
+                            detach_held = false;
                             // A refused attach got no `attached` yet, so the
                             // Controller reads this one. A rejoin drops it.
                             if waiting.client.is_none() {
@@ -975,6 +988,19 @@ impl TerminalService {
                         _ => None,
                     };
                     if let Some(client) = restart {
+                        // The Controller reads neither body, so its charge
+                        // goes back to the window.
+                        window.give_back(data_charge(body.len()));
+                        // The old holder answers no fetch after its event.
+                        for id in fetches.drain(..) {
+                            if let Ok(body) = session_msg::encode(&SessionMsg::Error {
+                                code: ERR_RESTART_RUNNING.to_string(),
+                                id: Some(id),
+                            }) && sender.send(body).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                         rejoin = Some(Rejoin {
                             client,
                             until: tokio::time::Instant::now()
@@ -989,6 +1015,11 @@ impl TerminalService {
                         continue;
                     }
                     flow.observe(&message);
+                    if let SessionMsg::ScrollbackLines { id, .. }
+                    | SessionMsg::Error { id: Some(id), .. } = &message
+                    {
+                        fetches.retain(|fetch| fetch != id);
+                    }
                     // A list of a terminal stream names no Agent session.
                     let body = match scope {
                         RelayScope::Terminal => without_agent_rows(&message).unwrap_or(body),
@@ -1117,7 +1148,11 @@ impl TerminalService {
                         }
                         match decoded {
                             Ok(SessionMsg::Resize { cols, rows }) => size = Some((cols, rows)),
-                            Ok(SessionMsg::Detach {}) => detach_asked = true,
+                            Ok(SessionMsg::Detach {}) => {
+                                detach_asked = true;
+                                detach_held |= rejoin.is_some();
+                            }
+                            Ok(SessionMsg::Scrollback { id, .. }) => fetches.push(id),
                             _ => {}
                         }
                         match to_holder.try_send(body) {
@@ -5113,6 +5148,225 @@ mod tests {
             "the Controller reads no second attached and no restart event"
         );
         assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
+    }
+
+    /// A detach that the relay holds at the restart event leaves its slot
+    /// at the rejoin.
+    ///
+    /// A Controller attaches through the relay at 80 by 24 and resizes to
+    /// 100 by 30. After the restart event it sends `detach`, and the relay
+    /// holds it. The relay still connects again: `session_attach` with
+    /// `rejoin` 7 and no size, so the slot does not count in the size
+    /// rule. After the second `attached` the held detach reaches the new
+    /// connection, and the slot leaves there. The Controller then reads
+    /// `detached`.
+    ///
+    /// Falsification: let the relay end the attach at a held detach, as at
+    /// a detach that the old holder took. The relay then never connects
+    /// again, and the wait for the rejoin goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_detach_leaves_its_slot_at_the_rejoin() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, first) = attach_scripted(&data_dir, &mut sides, false).await;
+        let mut second = follow_scripted_restart(
+            &mut sides,
+            &controller,
+            first,
+            &SessionMsg::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            &SessionMsg::Detach {},
+        )
+        .await;
+        assert!(
+            matches!(
+                &second.request,
+                SessionMsg::SessionAttach {
+                    cols: None,
+                    rows: None,
+                    control: false,
+                    rejoin: Some(7),
+                    ..
+                }
+            ),
+            "the rejoin of a held detach carries no size: {:?}",
+            second.request
+        );
+        second
+            .send(&SessionMsg::Attached {
+                session: SCRIPTED_SESSION.to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 7,
+            })
+            .await;
+        assert_eq!(
+            second.next().await,
+            Some(SessionMsg::Detach {}),
+            "the held detach reaches the new connection"
+        );
+        let detached = SessionMsg::Detached {
+            reason: lptr_cap_terminal::holder::REASON_DETACH.to_string(),
+        };
+        second.send(&detached).await;
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(10)).await,
+            Some(detached),
+            "the Controller reads the detach of the new holder"
+        );
+    }
+
+    /// A scrollback fetch that the old holder did not answer gets
+    /// `restart_running` at the restart event.
+    ///
+    /// A control Controller attaches through the relay. Its fetch 4 gets
+    /// an answer. Its fetch 5 reaches the old holder, which sends the
+    /// restart event and no answer. The Controller then reads the error
+    /// `restart_running` with the ID 5, and no error for the fetch 4.
+    ///
+    /// Falsification: let the relay drop the list of the fetches that
+    /// wait. The Controller then reads nothing, and the wait for the
+    /// error goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fetch_without_an_answer_gets_restart_running_at_the_event() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, mut first) =
+            attach_scripted(&data_dir, &mut sides, true).await;
+        let fetch = |id| SessionMsg::Scrollback {
+            id,
+            pane: 1,
+            start: 0,
+            count: 10,
+        };
+        controller
+            .events
+            .send(StreamEvent::Data(body(&fetch(4))))
+            .await
+            .expect("the fetch must reach the relay");
+        assert_eq!(first.next().await, Some(fetch(4)));
+        let answer = SessionMsg::ScrollbackLines {
+            id: 4,
+            pane: 1,
+            data: b"line".to_vec(),
+            more: false,
+        };
+        first.send(&answer).await;
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(10)).await,
+            Some(answer)
+        );
+        let _second = follow_scripted_restart(
+            &mut sides,
+            &controller,
+            first,
+            &fetch(5),
+            &SessionMsg::Continue {},
+        )
+        .await;
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(10)).await,
+            Some(SessionMsg::Error {
+                code: ERR_RESTART_RUNNING.to_string(),
+                id: Some(5),
+            }),
+            "the fetch 5 gets an error, and the fetch 4 none"
+        );
+    }
+
+    /// An `output` message whose body is exactly `len` bytes long.
+    fn output_of_len(len: usize) -> SessionMsg {
+        (0..len)
+            .map(|data| SessionMsg::Output {
+                pane: 1,
+                data: vec![b'x'; data],
+            })
+            .find(|message| encode(message).map(|body| body.len()) == Ok(len))
+            .expect("an output body of that length must exist")
+    }
+
+    /// The relay gives the charge of the restart event back to its window.
+    ///
+    /// A Controller attaches through the relay and rejoins after one
+    /// restart event. It then takes the bodies of the new connection and
+    /// gives no credit back. The new holder sends bodies whose charges
+    /// leave exactly one frame charge in a full window, then one more
+    /// body. That last body reaches the Controller only when the window
+    /// lost no charge to the event.
+    ///
+    /// Falsification: let the relay keep the charge of the event body.
+    /// The window then holds less than one frame charge, and the wait for
+    /// the last body goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_relay_gives_back_the_charge_of_the_event() {
+        use lptr_proto::MIN_DATA_CHARGE;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, first) = attach_scripted(&data_dir, &mut sides, false).await;
+        let mut second = follow_scripted_restart(
+            &mut sides,
+            &controller,
+            first,
+            &SessionMsg::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            &SessionMsg::Continue {},
+        )
+        .await;
+        let spare = INITIAL_STREAM_CREDIT - data_charge(MAX_BODY_BYTES);
+        let small = usize::try_from(MIN_DATA_CHARGE).expect("a length");
+        let rest = usize::try_from(spare % MIN_DATA_CHARGE).expect("a length");
+        let count = usize::try_from(spare / MIN_DATA_CHARGE).expect("a count");
+        let mut bodies: Vec<SessionMsg> = Vec::new();
+        if rest == 0 {
+            bodies.extend((0..count).map(|_| output_of_len(small)));
+        } else {
+            bodies.extend((1..count).map(|_| output_of_len(small)));
+            bodies.push(output_of_len(small + rest));
+        }
+        let charged: u32 = bodies
+            .iter()
+            .map(|message| data_charge(encode(message).expect("encodes").len()))
+            .sum();
+        assert_eq!(charged, spare, "the bodies fill the window to one frame");
+        let last = output_of_len(small);
+        bodies.push(last.clone());
+        let expected = bodies.len();
+        let writer = tokio::spawn(async move {
+            second
+                .send(&SessionMsg::Attached {
+                    session: SCRIPTED_SESSION.to_string(),
+                    name: "load".to_string(),
+                    pane: 1,
+                    client: 7,
+                })
+                .await;
+            for message in &bodies {
+                second.send(message).await;
+            }
+            second
+        });
+        let mut taken = Vec::with_capacity(expected);
+        while taken.len() < expected {
+            let body = tokio::time::timeout(Duration::from_secs(10), controller.data.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the relay read {} of {expected} bodies of the new connection",
+                        taken.len()
+                    )
+                })
+                .expect("the stream must stay open");
+            taken.push(session_msg::decode(&body).expect("each body must decode"));
+        }
+        assert_eq!(taken.last(), Some(&last), "the last body came");
+        let _second = writer.await.expect("the writer must not panic");
     }
 
     /// A control client rejoins with its control flag and no size.
