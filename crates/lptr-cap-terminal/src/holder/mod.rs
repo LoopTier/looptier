@@ -2824,8 +2824,8 @@ impl Drop for WatchOpen<'_> {
 /// The other messages become commands of the pane task. After a
 /// scrollback fetch, the next message waits until the answer left the
 /// queue. A message out of order, and the end of the connection, end the
-/// attach. Before the restart event, the end of the connection also ends
-/// it while keys wait for room in the key channel.
+/// attach. Before the restart event, the end of the connection ends the
+/// attach also while keys wait for room in the key channel.
 ///
 /// `rejoin` takes back the slot of the client ID after a restart (see
 /// [`PaneCmd::Attach`]). The restart event is the last event of a queue
@@ -8057,8 +8057,8 @@ mod tests {
         holder.close_all().await;
     }
 
-    /// Keys that wait for room in a full key channel survive the close of
-    /// the write half at the restart event.
+    /// Keys that wait for room in a full key channel survive the restart
+    /// event. The relay closes its write half at that event.
     ///
     /// The program reads nothing for 2 s, then it writes its input to a
     /// file. After the restart event a client sends about 300 000 bytes and

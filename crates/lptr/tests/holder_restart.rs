@@ -3116,11 +3116,11 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
 /// The program waits for a start file and sleeps 2 s. It then copies its
 /// input into a file. An interactive client under a pty pastes 1 000 000
 /// bytes, far more than the pane input of 64 KiB. The pty, the pane input,
-/// and its key channel fill, so the holder waits for room while bytes
-/// still wait in the connection of the relay. The restart then runs, and the relay
-/// closes its write half at the restart event. The restart exits 0. The
-/// file holds every byte once, in the order of the paste. The client
-/// stays attached.
+/// and its key channel fill. The holder then waits for room, and bytes
+/// still wait in the connection of the relay. The restart then runs, and
+/// the relay closes its write half at the restart event. The restart exits
+/// 0. The file holds every byte once, in the order of the paste. The
+/// client stays attached.
 ///
 /// Falsification: let `offer_keys` give up at the close of the connection
 /// after the event too. The bytes behind the full channel then go

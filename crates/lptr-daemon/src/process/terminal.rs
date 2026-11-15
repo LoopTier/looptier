@@ -4995,7 +4995,7 @@ mod tests {
     /// bodies follow the second `attached`.
     ///
     /// A Controller attaches at 80 by 24 through the relay to a scripted
-    /// holder, and it resizes to 100 by 30. The holder sends the restart
+    /// holder. It then resizes to 100 by 30. The holder sends the restart
     /// event, and the relay closes its write half. The Controller then
     /// types keys, and the relay holds them. The holder ends the old
     /// connection. The relay connects again with `session_attach`: the
