@@ -3213,15 +3213,15 @@ fn file_len(path: &Path) -> u64 {
 /// The program waits for a start file and sleeps 12 s. It then copies its
 /// input into a file. An interactive client under a pty pastes 2 000 000
 /// bytes. The pty, the pane input, its key channel, and the socket take
-/// less. The old attach thus waits for room. The restart fails at the quiesce with the stalled input. The
-/// old attach still holds its client ID, so each rejoin of the relay gets
-/// `restart_running`. `terminal list` then shows one attached client. The
-/// client types `MARKA` after the failure. The program reads again within
-/// the rejoin bound of 15 s. The old attach ends after the last body of
-/// the relay, and the rejoin takes the slot back. The client types `MARKB`
-/// after the rejoin. The file holds the paste, `MARKA`, and `MARKB`, each
-/// byte once and in order. The client stays attached and prints no error.
-/// The list shows one attached client.
+/// less. The old attach thus waits for room. The restart fails at the
+/// quiesce with the stalled input. The old attach still holds its client
+/// ID, so each rejoin of the relay gets `restart_running`. `terminal list`
+/// then shows one attached client. The client types `MARKA` after the
+/// failure. The program reads again within the rejoin bound of 15 s. The
+/// old attach ends after the last body of the relay, and the rejoin takes
+/// the slot back. The client types `MARKB` after the rejoin. The file holds
+/// the paste, `MARKA`, and `MARKB`, each byte once and in order. The client
+/// stays attached and prints no error. The list shows one attached client.
 ///
 /// Falsification: let `Holder::register` give a new ID to a rejoin whose
 /// ID an attached client holds. The relay then drops its old writer with
@@ -3310,11 +3310,12 @@ async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
 ///
 /// The program sets the pty raw and reads nothing. An interactive client
 /// pastes 2 000 000 bytes. The pty, the pane input, its key channel, and
-/// the socket take less. The old attach thus waits for room. The restart fails at the quiesce with the
-/// stalled input. The old attach still holds its client ID, so each rejoin
-/// of the relay gets `restart_running`. At the rejoin bound of 15 s after
-/// the restart event, the client exits 1 with the `holder_lost` line. The
-/// holder keeps its process ID. The session runs on, and its shell lives.
+/// the socket take less. The old attach thus waits for room. The restart
+/// fails at the quiesce with the stalled input. The old attach still holds
+/// its client ID, so each rejoin of the relay gets `restart_running`. At
+/// the rejoin bound of 15 s after the restart event, the client exits 1
+/// with the `holder_lost` line. The holder keeps its process ID. The
+/// session runs on, and its shell lives.
 ///
 /// Falsification: let `Holder::register` give a new ID to a rejoin whose
 /// ID an attached client holds. The rejoin then passes, the client stays
