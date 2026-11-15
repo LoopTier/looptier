@@ -3097,3 +3097,163 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
     client.hang_up();
     assert!(client.wait_exit(BOUND).is_some(), "the client ends");
 }
+
+/// Rejoin one followed client of the holder socket with the client ID of
+/// its restart event. The answer is the new connection and the size of the
+/// pane in its first whole snapshot.
+async fn rejoin_sized(
+    dir: &Path,
+    id: &str,
+    client: u32,
+    size: (u16, u16),
+) -> (lptr_cap_terminal::client::HolderConnection, (u16, u16)) {
+    let mut connection = connect(dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionAttach {
+            session: format!("${id}"),
+            cols: Some(size.0),
+            rows: Some(size.1),
+            control: false,
+            controller: None,
+            rejoin: Some(client),
+        })
+        .await
+        .expect("the rejoin must go");
+    match next(&mut connection).await {
+        SessionMsg::Attached { client: got, .. } => {
+            assert_eq!(got, client, "the client keeps its ID")
+        }
+        other => panic!("the rejoin must attach: {other:?}"),
+    }
+    loop {
+        if let SessionMsg::Snapshot {
+            cols,
+            rows,
+            more: false,
+            ..
+        } = next(&mut connection).await
+        {
+            return (connection, (cols, rows));
+        }
+    }
+}
+
+/// Two clients of different sizes keep the size rule across a restart.
+///
+/// Client A of 100 by 30 attaches first, and client B of 80 by 24 second,
+/// so the pane is 80 by 24. Both follow the restart as the relay does, and
+/// B rejoins 1 s after A. The restart exits 0. The snapshot of the rejoin
+/// of A is 80 by 24: the waiting slot of B keeps its later order. After
+/// both rejoins the pane is 80 by 24. When B detaches, the pane is 100 by
+/// 30.
+///
+/// Falsification: let a rejoin take a new slot (`PaneCmd::Attach`). A then
+/// counts as the last attach, and the snapshot of its rejoin of 100 by 30
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_clients_keep_the_attach_order() {
+    let bench = Bench::start(&["alpha"]).await;
+    let (id, ..) = bench.sessions().await.remove(0);
+    let (a, size) = attach_sized(bench.dir(), &id, Some((100, 30))).await;
+    assert_eq!(size, (100, 30));
+    let (b, size) = attach_sized(bench.dir(), &id, Some((80, 24))).await;
+    assert_eq!(size, (80, 24));
+    let (a, b) = (follow(a), follow(b));
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let a_id = a
+        .await
+        .expect("the follow must not panic")
+        .1
+        .expect("A reads the event");
+    let b_id = b
+        .await
+        .expect("the follow must not panic")
+        .1
+        .expect("B reads the event");
+    let (_a, size) = rejoin_sized(bench.dir(), &id, a_id, (100, 30)).await;
+    assert_eq!(size, (80, 24), "the waiting slot of B keeps the size");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (mut b, size) = rejoin_sized(bench.dir(), &id, b_id, (80, 24)).await;
+    assert_eq!(size, (80, 24), "B attached last before the restart");
+    let (_viewer, size) = attach_sized(bench.dir(), &id, None).await;
+    assert_eq!(size, (80, 24), "the pane after both rejoins");
+    b.send(&SessionMsg::Detach {})
+        .await
+        .expect("the detach must go");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_viewer, size) = attach_sized(bench.dir(), &id, None).await;
+    assert_eq!(size, (100, 30), "A sets the size after B leaves");
+}
+
+/// A new image that fails after the exec gives `holder_lost`.
+///
+/// An interactive client attaches to a session. The install path sets
+/// `LPTR_TEST_HOLDER_RESUME_FAIL`, so the new image fails its load. The
+/// restart exits 1 with the `holder_lost` line. The client exits 1 with
+/// that line too. The shell ended, and the lock is free. `terminal new -d`
+/// then starts a new holder and exits 0.
+///
+/// Falsification: let the relay try its rejoin also when the holder lock
+/// is free (`TerminalService::rejoin_holder`). The client then waits 15 s,
+/// and its exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_load_gives_holder_lost() {
+    let bench = Bench::start(&["alpha"]).await;
+    let holder = bench.holder_pid();
+    let shell = bench.sessions().await.remove(0).3;
+    let shell = i32::try_from(shell).expect("a process ID");
+    let mut client = attach_client(&bench, "alpha");
+    assert!(
+        client.wait_text("line 330 of the scrollback", BOUND),
+        "the client shows the screen: {}",
+        client.screen_text()
+    );
+    let exe = build_script_with(
+        bench.scripts.path(),
+        "build-b",
+        "LPTR_TEST_HOLDER_RESUME_FAIL=1",
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let lost = bench.target(&["holder", "restart"]).await;
+    assert_eq!(lost.code, 1, "{}", lost.stderr);
+    assert!(
+        lost.stderr
+            .contains("the session holder of the target point ended"),
+        "{}",
+        lost.stderr
+    );
+    let status = client
+        .wait_exit(Duration::from_secs(10))
+        .expect("the client ends within 10 s");
+    assert_eq!(status.code(), Some(1), "the client exits 1");
+    assert!(
+        client
+            .raw_text()
+            .contains("the session holder of the target point ended"),
+        "the client prints the holder_lost line: {}",
+        client.raw_text()
+    );
+    assert!(
+        wait_until(BOUND, || common::holders::absent(holder)),
+        "the new image ended"
+    );
+    assert!(wait_until(BOUND, || !alive(shell)), "the shell ended");
+    assert!(
+        common::holders::lock_is_free(bench.dir()),
+        "the lock is free"
+    );
+    let started = bench
+        .controller(&[
+            "terminal",
+            "new",
+            &bench.fixture.target_prefix(),
+            "-d",
+            "--name",
+            "fresh",
+        ])
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(holder_pids(bench.dir()).len(), 1, "a new holder runs");
+}
