@@ -468,6 +468,8 @@ struct QueueItem {
     body: Arc<[u8]>,
     /// Whether the event is a later part of a split message.
     continues: bool,
+    /// Whether the event is output of the pane. A restart drops it.
+    output: bool,
 }
 
 /// The inner state of a [`ClientQueue`].
@@ -501,14 +503,21 @@ impl ClientQueue {
 
     /// Add one encoded event. A closed queue takes none.
     pub(crate) fn push(&self, body: Arc<[u8]>) {
-        self.push_items(vec![(body, false)]);
+        self.push_items(vec![(body, false)], false);
+    }
+
+    /// Add one encoded `output` event of the pane. A restart drops it
+    /// while it waits (see [`ClientQueue::close_for_restart`]).
+    fn push_output(&self, body: Arc<[u8]>) {
+        self.push_items(vec![(body, false)], true);
     }
 
     /// Add encoded events under one lock, in order.
     ///
     /// Each event carries whether it is a later part of a split message.
-    /// A closed queue takes none.
-    fn push_items(&self, bodies: Vec<(Arc<[u8]>, bool)>) {
+    /// `output` tells whether the events are output of the pane. A closed
+    /// queue takes none.
+    fn push_items(&self, bodies: Vec<(Arc<[u8]>, bool)>, output: bool) {
         {
             let mut state = self.state();
             if state.closed {
@@ -522,6 +531,7 @@ impl ClientQueue {
                     at,
                     body,
                     continues,
+                    output,
                 });
             }
             #[cfg(test)]
@@ -572,7 +582,7 @@ impl ClientQueue {
             .map(|part| encode(part).map(|body| (body, continues(part))))
             .collect();
         if let Some(bodies) = bodies {
-            self.push_items(bodies);
+            self.push_items(bodies, false);
         }
     }
 
@@ -611,15 +621,35 @@ impl ClientQueue {
         self.taken.notify_one();
     }
 
-    /// Put the restart event last in the queue, and close it.
+    /// Drop the output that waits, put the restart event last in the
+    /// queue, and close it.
     ///
+    /// The rejoin gives the client a snapshot of the grid, and the grid
+    /// holds every byte of that output. The event thus waits for no
+    /// output of a client that reads slowly. Every other event stays: a
+    /// pause, an answer, a size change, and each part of a split message.
     /// The writer ends after the event. The attach of the client then
     /// reads the connection to its end (see [`ClientQueue::closed_for_restart`]).
     /// The mark of the restart comes before the event. The relay can
     /// close its write half only after it read the event. The attach thus
     /// always sees the mark at that close.
     fn close_for_restart(&self, event: &SessionMsg) {
-        self.state().restart = true;
+        {
+            let mut state = self.state();
+            state.restart = true;
+            let before = state.items.len();
+            let mut dropped_bytes = 0;
+            state.items.retain(|item| {
+                if item.output {
+                    dropped_bytes += item.body.len();
+                }
+                !item.output
+            });
+            let dropped = before - state.items.len();
+            state.bytes = state.bytes.saturating_sub(dropped_bytes);
+            state.left += u64::try_from(dropped).unwrap_or(u64::MAX);
+        }
+        self.taken.notify_one();
         self.push_msg(event);
         self.close();
     }
@@ -1228,7 +1258,7 @@ impl PaneTask {
             };
             if let Some(body) = encode(&event) {
                 for client in self.clients.iter().filter(|client| client.receives()) {
-                    client.queue.push(Arc::clone(&body));
+                    client.queue.push_output(Arc::clone(&body));
                 }
             }
             start = end;
@@ -1720,6 +1750,54 @@ mod tests {
         queue.push_msgs(&parts);
         queue.drop_backlog();
         assert_eq!(queue.len(), 0, "an answer that did not start drops whole");
+    }
+
+    /// The restart event drops the output that waits and keeps every
+    /// other event.
+    ///
+    /// The queue takes output, `pause`, more output, and a scrollback
+    /// answer in three parts. The restart event then closes the queue. The
+    /// client reads `pause`, the three parts, and the event, in that order.
+    /// No output comes.
+    ///
+    /// Falsification: let `close_for_restart` keep the output. The kinds
+    /// then start with `output`, and the assertion goes RED.
+    #[tokio::test]
+    async fn the_restart_event_drops_only_the_output() {
+        let lines = vec![vec![b'x'; 150_000], b"end".to_vec()];
+        let parts = split_scrollback(3, 1, &lines).expect("the split must pass");
+        let queue = ClientQueue::new();
+        let output = |text: &str| {
+            encode(&SessionMsg::Output {
+                pane: 1,
+                data: text.as_bytes().to_vec(),
+            })
+            .expect("the output encodes")
+        };
+        queue.push_output(output("before"));
+        queue.push_msg(&SessionMsg::Pause { pane: 1 });
+        queue.push_output(output("after"));
+        queue.push_msgs(&parts);
+        queue.close_for_restart(&SessionMsg::HolderRestarting { client: Some(7) });
+        let mut kinds = Vec::new();
+        while let Some(body) = queue.next().await {
+            let message = session_msg::decode(&body).expect("an event must decode");
+            kinds.push(message.kind());
+        }
+        assert_eq!(
+            kinds,
+            [
+                "pause",
+                "scrollback_lines",
+                "scrollback_more",
+                "scrollback_more",
+                "holder_restarting"
+            ]
+        );
+        assert!(
+            queue.closed_for_restart(),
+            "the queue closed for the restart"
+        );
     }
 
     /// Output cuts keep UTF-8 characters whole.

@@ -683,7 +683,8 @@ async fn a_failed_check_leaves_the_old_holder() {
         .collect();
     assert_eq!(warned.len(), 1, "one warn line: {log}");
     assert!(
-        warned[0].contains("WARN") && warned[0].ends_with("at the step state_check: state_version"),
+        warned[0].contains("WARN")
+            && warned[0].ends_with("at the step state_check: state_version (open connections: 1)"),
         "{}",
         warned[0]
     );
@@ -3359,6 +3360,70 @@ async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
     assert!(client.wait_exit(BOUND).is_some(), "the client ends");
 }
 
+/// A client that reads slowly while its shell writes much does not block
+/// the restart.
+///
+/// An interactive client attaches, and its shell runs `yes`. The client
+/// then stops its reads, so the output waits for it in the holder. After
+/// 2 s the restart starts, and 1 s later the client reads again. The
+/// restart exits 0 with the restart line. After `^C` the client shows the
+/// output of a new command, so it rejoined, and it stays attached.
+///
+/// A client that reads nothing during the whole quiesce still fails the
+/// restart. Its relay reads the holder only with the credit of the
+/// stream, so it never reads the restart event.
+///
+/// Falsification: let the restart event keep the output backlog of the
+/// client (`ClientQueue::close_for_restart`). The event then waits behind
+/// the output, the restart fails at the bound of the quiesce, and the
+/// exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_reads_slowly_does_not_block_the_restart() {
+    let bench = Bench::start(&["flood"]).await;
+    let mut client = attach_client(&bench, "flood");
+    assert!(
+        client.wait_text("line 330 of the scrollback", BOUND),
+        "the client shows the screen: {}",
+        client.screen_text()
+    );
+    client.type_bytes(b"yes\r");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.hold_reads(true);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    bench.install("build-b");
+    let started = std::time::Instant::now();
+    let restart = bench.target(&["holder", "restart"]);
+    tokio::pin!(restart);
+    let restarted = tokio::select! {
+        restarted = &mut restart => restarted,
+        () = tokio::time::sleep(Duration::from_secs(1)) => {
+            client.hold_reads(false);
+            restart.await
+        }
+    };
+    let took = started.elapsed();
+    client.hold_reads(false);
+    assert_eq!(
+        restarted.code, 0,
+        "the restart passes after {took:?}: {}",
+        restarted.stderr
+    );
+    assert!(
+        restarted.stdout_text().contains("from build-a to build-b"),
+        "{}",
+        restarted.stdout_text()
+    );
+    client.type_bytes(b"\x03");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    client.type_bytes(b"echo ALIVE-$((6*7))\r");
+    assert!(
+        client.wait_text("ALIVE-42", BOUND),
+        "the client rejoined: {}",
+        client.screen_text()
+    );
+    assert!(client.running(), "the client stays attached");
+}
+
 /// A failed restart ends a client whose old attach never ends.
 ///
 /// The program sets the pty raw and reads nothing. An interactive client
@@ -3368,7 +3433,9 @@ async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
 /// its client ID, so each rejoin of the relay gets `restart_running`. At
 /// the rejoin bound of 15 s after the restart event, the client exits 1
 /// with the `holder_lost` line. The holder keeps its process ID. The
-/// session runs on, and its shell lives.
+/// session runs on, and its shell lives. The `warn` line of the holder
+/// names the quiesce, `input_stalled`, and one open connection: the old
+/// attach.
 ///
 /// Falsification: let `Holder::register` give a new ID to a rejoin whose
 /// ID an attached client holds. The rejoin then passes, the client stays
@@ -3435,6 +3502,17 @@ async fn a_failed_restart_with_a_program_that_reads_nothing_ends_the_client() {
         "the session runs on: {list:?}"
     );
     assert!(alive(shell), "the shell lives");
+    let log = holder_log(bench.scripts.path());
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("session holder restart failed at the step"))
+        .collect();
+    assert_eq!(warned.len(), 1, "one warn line: {log}");
+    assert!(
+        warned[0].ends_with("at the step quiesce: input_stalled (open connections: 1)"),
+        "the warn line counts the attach that did not end: {}",
+        warned[0]
+    );
 }
 
 /// Rejoin one followed client of the holder socket with the client ID of

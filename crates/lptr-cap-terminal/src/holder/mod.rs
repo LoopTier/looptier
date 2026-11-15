@@ -1332,6 +1332,12 @@ impl Holder {
         Ok(())
     }
 
+    /// The count of the open attach connections and watch connections.
+    fn open_connections(&self) -> usize {
+        let attaches = *self.attaches.borrow();
+        attaches.saturating_add(*self.watch_open.borrow())
+    }
+
     /// End the quiesce after a restart that failed. Each pane reads its
     /// pty again, and each exec child reads its pipes again. The gate
     /// opens, so the work that waited goes on.
@@ -1950,13 +1956,15 @@ impl RestartFailure {
         Self { step, code }
     }
 
-    /// Write the one `warn` line of the failed restart. It names the step
-    /// and the code alone.
-    fn log(self) {
+    /// Write the one `warn` line of the failed restart. It names the step,
+    /// the code, and the count of `connections` that are open: the attach
+    /// connections and the watch connections.
+    fn log(self, connections: usize) {
         lptr_log::emit!(
             lptr_log::catalog::HOLDER_RESTART_FAILED,
             step = self.step,
-            code = self.code
+            code = self.code,
+            connections = connections
         );
     }
 }
@@ -2021,7 +2029,7 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
         return;
     }
     if let Err(failure) = restart_checks(holder, &exe).await {
-        failure.log();
+        failure.log(holder.open_connections());
         let code = failure.code;
         if force {
             holder.decide_stop(true, false);
@@ -2400,7 +2408,7 @@ async fn serve_with(
                     None => RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED),
                 };
                 let signalled = stopped();
-                failure.log();
+                failure.log(holder.open_connections());
                 if force && !signalled {
                     // With `force`, a failed step stops the old holder by the
                     // stop rule, as a failed check does.

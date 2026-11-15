@@ -463,10 +463,12 @@ pub const HOLDER_RESTARTED: Line = Line::new(
     "session holder restarted from build {before} to build {after}: {sessions} sessions in {millis} ms",
 );
 /// A restart in place of the session holder failed, and the old image
-/// serves on. The line names the step and the error code alone.
+/// serves on. The line names the step, the error code, and the count of
+/// the open attach and watch connections. A connection that does not end
+/// fails the quiesce, so the count tells that cause.
 pub const HOLDER_RESTART_FAILED: Line = Line::new(
     Level::WARN,
-    "session holder restart failed at the step {step}: {code}",
+    "session holder restart failed at the step {step}: {code} (open connections: {connections})",
 );
 /// The Service read a failure in the answer of a restart in place of the
 /// session holder. The line names the error code alone, because the
