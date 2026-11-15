@@ -248,7 +248,7 @@ fn start_headscale(bin: &std::path::Path, dir: &std::path::Path) -> HeadscaleGua
          dns:\n  base_domain: test.local\n  magic_dns: false\n  override_local_dns: false\n\
          \x20 nameservers:\n    global: []\n\
          derp:\n  server:\n    enabled: true\n    region_id: 999\n    region_code: test\n\
-         \x20   region_name: Test\n    stun_listen_addr: 0.0.0.0:0\n\
+         \x20   region_name: Test\n    stun_listen_addr: 127.0.0.1:0\n\
          \x20   automatically_add_embedded_derp_region: true\n\
          \x20   private_key_path: {dk}\n",
         url = url,

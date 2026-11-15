@@ -1358,3 +1358,96 @@ fn exit_codes_of_login_and_logout() {
         );
     }
 }
+
+/// The local addresses of the UDP sockets of one process, as the hex
+/// text of `/proc/net/udp` and `/proc/net/udp6`.
+fn udp_binds(pid: u32) -> Vec<String> {
+    let inodes: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("the descriptors of the server must read")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|link| {
+            let link = link.to_string_lossy().into_owned();
+            Some(
+                link.strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .to_string(),
+            )
+        })
+        .collect();
+    let mut binds = Vec::new();
+    for table in ["udp", "udp6"] {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if let (Some(local), Some(inode)) = (fields.get(1), fields.get(9))
+                && inodes.iter().any(|known| known == inode)
+            {
+                binds.push((*local).to_string());
+            }
+        }
+    }
+    binds
+}
+
+/// Whether one local address of `/proc/net/udp` or `udp6` is a loopback
+/// address.
+fn is_loopback(local: &str) -> bool {
+    let address = local.split(':').next().unwrap_or_default();
+    match address.len() {
+        // The table holds the IPv4 address in the byte order of the
+        // host, so the first byte 127 is the last pair on x86 and ARM.
+        8 => address.ends_with("7F"),
+        32 => address == "00000000000000000000000001000000",
+        _ => false,
+    }
+}
+
+/// A headscale fixture keeps its sockets on the loopback address, and a
+/// failed start names its cause.
+///
+/// The fixture starts a server. Each UDP socket of the server, the STUN
+/// socket of the embedded relay included, binds a loopback address. A
+/// start with a configuration file that does not exist then fails. The
+/// panic names the exit status of the server and its last error line.
+///
+/// Falsification: let the fixture send the error output of the server to
+/// the null device. The panic then holds no error line, and the cause
+/// assertion goes RED.
+#[test]
+fn the_fixture_stays_on_the_loopback_and_names_a_failed_start() {
+    let hs = HeadscaleFixture::start();
+    let binds = udp_binds(hs.pid());
+    assert!(!binds.is_empty(), "the server holds a STUN socket");
+    assert!(
+        binds.iter().all(|local| is_loopback(local)),
+        "every UDP socket binds a loopback address: {binds:?}"
+    );
+    drop(hs);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let missing = dir.path().join("absent.yaml");
+    let errors = dir.path().join("headscale.err");
+    let bin = common::headscale_bin();
+    let failed = std::panic::catch_unwind(|| {
+        common::headscale::serve(&bin, missing.to_str().unwrap(), &errors, 9)
+    });
+    let message = match failed {
+        Ok((mut child, _)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("a start without a configuration must fail");
+        }
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    assert!(
+        message.contains("left with exit status: 1"),
+        "the panic names the exit status: {message}"
+    );
+    assert!(
+        message.contains("absent.yaml"),
+        "the panic names the error line of the server: {message}"
+    );
+}

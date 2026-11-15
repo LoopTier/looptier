@@ -1698,7 +1698,7 @@ impl HeadscaleFixture {
              \x20 override_local_dns: false\n  nameservers:\n    global: []\n\
              derp:\n  server:\n    enabled: true\n    region_id: 999\n\
              \x20   region_code: test\n    region_name: Test\n\
-             \x20   stun_listen_addr: 0.0.0.0:0\n\
+             \x20   stun_listen_addr: 127.0.0.1:0\n\
              \x20   automatically_add_embedded_derp_region: true\n\
              \x20   private_key_path: {dk}\n",
             url = url,
