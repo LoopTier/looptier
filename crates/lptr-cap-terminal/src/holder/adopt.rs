@@ -60,9 +60,9 @@ impl Reaper {
     /// Reap each adopted process that ended, and report its status.
     ///
     /// A process that still runs stays in the set. An ID that names no
-    /// child of this process leaves the set: no reap ever reports it, and
-    /// after a wrap of the process IDs it could name a new child. Its watch
-    /// then closes with no status.
+    /// child of this process leaves the set. No reap ever reports it. After
+    /// a wrap of the process IDs it could name a new child. Its watch then
+    /// closes with no status.
     pub fn pass(&self) {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         waiting.retain(|pid, end| match reap_now(*pid) {

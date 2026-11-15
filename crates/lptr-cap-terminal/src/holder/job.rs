@@ -519,7 +519,8 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
 /// The end of the loop passes the gate of the pause (see
 /// [`Gate::child_end`]). Before the pass, an ended job holds a pause only
 /// when the writer wrote each message. During the export of a restart the
-/// job waits at the gate, before it closes its pipes and reaps its shell. The holder
+/// job waits at the gate. It then has not closed its pipes or reaped its
+/// shell. The holder
 /// state document thus names open pipes and an unreaped shell, and the
 /// new image takes the end over. The answer carries the pass. The caller
 /// records the end and then drops it.
@@ -669,7 +670,7 @@ pub(crate) async fn run_with(
     }
 
     // An ended job reads nothing more. It holds a pause once the writer
-    // wrote each message that it sent, so no message waits in the old
+    // wrote each message that it sent. No message then waits in the old
     // image of a restart. The quiesce bounds that wait. During the export
     // of a restart the job waits at the gate. Each reader keeps its pipe
     // until this point, also after the end of the pipe.

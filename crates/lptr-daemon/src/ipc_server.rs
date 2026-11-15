@@ -7690,9 +7690,9 @@ mod tests {
     /// The three joins of a split answer end at the bound of one reply.
     ///
     /// A hostile Target sends a head and then `more` parts without end.
-    /// Each part holds 100 sessions. The join of a list, a holder stop,
-    /// and a dry run each give the lost Session within the bound of the
-    /// test. One IPC reply holds at most `MAX_MESSAGE_SIZE` bytes, so no
+    /// Each part holds 100 sessions. Three joins read such a Target: the
+    /// list, the holder stop, and the dry run. Each one gives the lost
+    /// Session within the bound of the test. One IPC reply holds at most `MAX_MESSAGE_SIZE` bytes, so no
     /// honest answer is longer.
     ///
     /// Falsification: let `part_fits` always pass. The joins then read
