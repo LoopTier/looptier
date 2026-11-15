@@ -1193,10 +1193,19 @@ async fn output_during_the_restart_is_kept() {
 /// its shell still runs as its process. `terminal result` of the child
 /// exits 3.
 ///
+/// A `process list --watch --json` reader runs across the restart. Its
+/// rows hold no end value, so its `removed` lines mark the ends: one for
+/// each of the first two sessions and one for the child. The end line of
+/// the child in the log of the Service names `code 3`, once. Each of the
+/// first two sessions gets one session end line.
+///
 /// Falsification: let the reaper report no end of an adopted shell. No
-/// `pane_exit` then comes, and the wait goes RED.
+/// `pane_exit` then comes, and the wait goes RED. Let the mirror end its
+/// feed at the restart event and try no new feed. The watch then prints
+/// no `removed` line, and that wait goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shell_end_after_the_restart_reaches_the_reports() {
+    let sink = common::log_sink::LogSink::install_with("info,lptr_daemon=debug");
     let bench = Bench::empty().await;
     let go = bench.file("go").display().to_string();
     let pid_file = bench.file("deaf.pid");
@@ -1211,7 +1220,7 @@ async fn a_shell_end_after_the_restart_reaches_the_reports() {
             &format!("{wait}\nsleep 2\nkill -TERM $$\nsleep 5"),
         )
         .await;
-    bench
+    let third = bench
         .new_session(
             "third",
             &format!(
@@ -1234,6 +1243,14 @@ async fn a_shell_end_after_the_restart_reaches_the_reports() {
         ])
         .await;
     assert_eq!(queued.code, 0, "{}", queued.stderr);
+    let child = bench.child_ids(&third).await.remove(0);
+    let mut watch = common::watch::WatchChild::spawn(
+        bench.dir(),
+        &["process", "list", "--watch", "--json"],
+        "C",
+    );
+    let (_, first_line) = watch.next(BOUND);
+    assert!(first_line.contains("\"snapshot\""), "{first_line}");
     bench.install("build-b");
     let restarted = bench.target(&["holder", "restart"]).await;
     assert_eq!(restarted.code, 0, "{}", restarted.stderr);
@@ -1250,6 +1267,45 @@ async fn a_shell_end_after_the_restart_reaches_the_reports() {
         (None, Some(15)),
         "the second gets signal 15"
     );
+    let mut removed = std::collections::BTreeSet::new();
+    let deadline = std::time::Instant::now() + BOUND;
+    while removed.len() < 3 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Some((_, line)) = watch.try_next(left) else {
+            break;
+        };
+        let value: serde_json::Value = serde_json::from_str(&line).expect("a JSON line");
+        if value["kind"] == "removed"
+            && let Some(id) = value["row"]["id"].as_str()
+        {
+            removed.insert(id.to_string());
+        }
+    }
+    let expected: std::collections::BTreeSet<String> =
+        [first.clone(), second.clone(), child.clone()].into();
+    assert_eq!(
+        removed, expected,
+        "the watch marks each end: {:?}",
+        watch.seen
+    );
+    let ends = sink.lines_with("exec end");
+    let child_ends: Vec<&String> = ends.iter().filter(|line| line.contains(&child)).collect();
+    assert_eq!(child_ends.len(), 1, "one end line of the child: {ends:#?}");
+    assert!(
+        child_ends[0].contains("status=code 3"),
+        "the end line names code 3: {}",
+        child_ends[0]
+    );
+    for session in [&first, &second] {
+        assert_eq!(
+            sink.lines_with("terminal session end")
+                .iter()
+                .filter(|line| line.contains(session.as_str()))
+                .count(),
+            1,
+            "one end line of session {session}"
+        );
+    }
     tokio::time::sleep(Duration::from_millis(1000)).await;
     let deaf: i32 = std::fs::read_to_string(&pid_file)
         .expect("the pid file")
