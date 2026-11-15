@@ -2811,3 +2811,233 @@ async fn an_orphan_streams_across_two_restarts() {
         "each number once and in order"
     );
 }
+
+/// One control client of the first Controller over its IPC socket, which
+/// reads the bodies that reach the Controller.
+struct ControlWire {
+    reader: tokio::net::unix::OwnedReadHalf,
+    _writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl ControlWire {
+    /// Attach to a session of the Target and read `attached`.
+    async fn attach(bench: &Bench, session: &str) -> Self {
+        use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
+        let (mut reader, mut writer) =
+            lptr::client::open_connection(bench.fixture.controllers[0].dir())
+                .await
+                .expect("the Controller must answer");
+        let params = encode_body(&TerminalAttachParams {
+            point: bench.fixture.target_prefix(),
+            session: session.to_string(),
+            cols: None,
+            rows: None,
+            control: true,
+            network: None,
+        })
+        .expect("the params must encode");
+        lptr::client::send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+            .await
+            .expect("the request must go out");
+        let answer = tokio::time::timeout(BOUND, lptr::client::read_server_msg(&mut reader))
+            .await
+            .expect("the attach answers inside its bound")
+            .expect("an answer must come");
+        match answer {
+            ServerMsg::Update { body } => match lptr_cap_terminal::session_msg::decode(&body) {
+                Ok(SessionMsg::Attached { .. }) => {}
+                other => panic!("the control attach must pass, got {other:?}"),
+            },
+            other => panic!("the control attach must pass, got {other:?}"),
+        }
+        Self {
+            reader,
+            _writer: writer,
+        }
+    }
+
+    /// The kind words of the bodies that come until a whole snapshot or
+    /// the bound.
+    async fn kinds_until_snapshot(&mut self, bound: Duration) -> Vec<&'static str> {
+        use lptr_ipc::ServerMsg;
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut kinds = Vec::new();
+        loop {
+            let Ok(read) =
+                tokio::time::timeout_at(deadline, lptr::client::read_server_msg(&mut self.reader))
+                    .await
+            else {
+                return kinds;
+            };
+            let Ok(ServerMsg::Update { body }) = read else {
+                kinds.push("end");
+                return kinds;
+            };
+            let Ok(message) = lptr_cap_terminal::session_msg::decode(&body) else {
+                kinds.push("undecodable");
+                return kinds;
+            };
+            kinds.push(message.kind());
+            if matches!(
+                message,
+                SessionMsg::Snapshot { more: false, .. }
+                    | SessionMsg::SnapshotMore { more: false, .. }
+            ) {
+                return kinds;
+            }
+        }
+    }
+}
+
+/// Start `terminal attach` of the first Controller on a pty of 80 by 24.
+fn attach_client(bench: &Bench, session: &str) -> common::pty::PtyClient {
+    let prefix = bench.fixture.target_prefix();
+    let config = bench.config.path().display().to_string();
+    common::pty::PtyClient::spawn(
+        bench.fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, session],
+        &[("LPTR_CONFIG_DIR", &config)],
+        80,
+        24,
+    )
+}
+
+/// An attached client rejoins the new image and redraws within 5 s.
+///
+/// An interactive client under a pty attaches to a session and prints a
+/// marker. A control client of the same Controller reads its bodies. The
+/// restart exits 0. Within 5 s of its end the interactive client gets a
+/// redraw, and its screen still shows the marker. A key after the redraw
+/// reaches the shell. The client prints no error and stays attached. The
+/// control client reads a snapshot after the restart, and no `attached`
+/// and no restart event.
+///
+/// Falsification: let the relay pass the restart event and the end of the
+/// old connection to the Controller (`TerminalService::relay`). The client
+/// then reads `holder_lost` and exits, and the redraw assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_client_rejoins_and_redraws() {
+    let bench = Bench::start(&["alpha"]).await;
+    let mut client = attach_client(&bench, "alpha");
+    assert!(
+        client.wait_text("line 330 of the scrollback", BOUND),
+        "the client shows the screen: {}",
+        client.screen_text()
+    );
+    client.type_bytes(b"echo marker-$((6*7))\r");
+    assert!(
+        client.wait_text("marker-42", BOUND),
+        "the marker shows: {}",
+        client.screen_text()
+    );
+    let mut wire = ControlWire::attach(&bench, "alpha").await;
+    let first = wire.kinds_until_snapshot(BOUND).await;
+    assert!(first.contains(&"snapshot"), "the first snapshot: {first:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = client.raw_text().len();
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    let ended = std::time::Instant::now();
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let mut redrawn = false;
+    while ended.elapsed() < Duration::from_secs(5) {
+        client.pump();
+        if client.raw_text().len() > before {
+            redrawn = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        redrawn,
+        "the client got a redraw within 5 s of the restart end"
+    );
+    assert!(
+        client.screen_text().contains("marker-42"),
+        "the replica shows the marker: {}",
+        client.screen_text()
+    );
+    client.type_bytes(b"echo after-$((40+2))\r");
+    assert!(
+        client.wait_text("after-42", BOUND),
+        "the key reaches the shell: {}",
+        client.screen_text()
+    );
+    assert!(client.running(), "the client stays attached");
+    let raw = client.raw_text();
+    assert!(!raw.contains("error"), "the client prints no error: {raw}");
+    let kinds = wire.kinds_until_snapshot(BOUND).await;
+    assert!(
+        kinds.last() == Some(&"snapshot") || kinds.last() == Some(&"snapshot_more"),
+        "a snapshot after the restart: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"attached") && !kinds.contains(&"holder_restarting"),
+        "no attached and no restart event on the wire: {kinds:?}"
+    );
+    client.hang_up();
+    assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+}
+
+/// After a restart that fails at the quiesce, a client rejoins the old
+/// holder.
+///
+/// A second session runs a program that reads no input, and a raw client
+/// floods it with keys. An interactive client attaches to the first
+/// session. The restart exits 1 with the stalled input. The interactive
+/// client stays attached, and a key then reaches the shell.
+///
+/// Falsification: let the undo of a failed quiesce drop the waiting slots
+/// and let the relay end at the refused rejoin. The client then exits, and
+/// the key assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
+    let bench = Bench::empty().await;
+    bench.new_session("alpha", "exec /bin/sh").await;
+    let stalled = bench
+        .new_session("stalled", "stty raw -echo\nexec sleep 60")
+        .await;
+    let mut client = attach_client(&bench, "alpha");
+    client.type_bytes(b"echo marker-$((6*7))\r");
+    assert!(
+        client.wait_text("marker-42", BOUND),
+        "the marker shows: {}",
+        client.screen_text()
+    );
+    let (mut flooder, pane) = bench.attach(&stalled, false).await;
+    let flood = tokio::spawn(async move {
+        let keys = vec![b'k'; 8 * 1024];
+        for _ in 0..24 {
+            if flooder
+                .send(&SessionMsg::Input {
+                    pane,
+                    data: keys.clone(),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        flooder
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.install("build-b");
+    let refused = bench.target(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("read no input for 5 seconds"),
+        "{}",
+        refused.stderr
+    );
+    client.type_bytes(b"echo back-$((40+2))\r");
+    assert!(
+        client.wait_text("back-42", BOUND),
+        "the key reaches the shell of the old holder: {}",
+        client.screen_text()
+    );
+    assert!(client.running(), "the client stays attached");
+    flood.abort();
+    client.hang_up();
+    assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+}

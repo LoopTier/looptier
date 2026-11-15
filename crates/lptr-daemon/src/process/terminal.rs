@@ -31,8 +31,8 @@ use lptr_cap_terminal::client::{HolderConnection, connect, connect_or_start, con
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{
     self, ChildEnd, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
-    ERR_PROCESS_NOT_FOUND, ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND, HolderState,
-    MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd, id_selector,
+    ERR_PROCESS_NOT_FOUND, ERR_RESTART_RUNNING, ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND,
+    HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd, id_selector,
 };
 use lptr_cap_terminal::spawn::CreditWindow;
 use lptr_identity::DeviceId;
@@ -70,6 +70,10 @@ const HOLDER_RESTART_BOUND: Duration = Duration::from_secs(20);
 
 /// The pause between two tests of the holder lock after a stop.
 const HOLDER_STOP_PAUSE: Duration = Duration::from_millis(50);
+
+/// The pause between two connects of a rejoin after a restart of the
+/// holder.
+const REJOIN_STEP: Duration = Duration::from_millis(50);
 
 /// The error code of a holder that still holds its lock at the end of
 /// [`HOLDER_STOP_BOUND`].
@@ -667,6 +671,16 @@ impl TerminalService {
     /// A `terminal` stream keeps to the sessions of the kind `terminal`
     /// (see [`RelayScope`]). The agent capability relays the attach of an
     /// Agent session with the scope [`RelayScope::Agent`].
+    ///
+    /// An attach rejoins the holder after its restart event, with no
+    /// message to the Controller. The relay holds each later body of the
+    /// Controller, and the old writer closes the write half of the holder
+    /// connection after the bodies before the event. At the end of the old
+    /// connection the relay connects again and takes the slot of its client
+    /// back (see [`TerminalService::rejoin_holder`]). It drops that second
+    /// `attached` and then sends the held bodies. An attach that the holder
+    /// refused with `restart_running` runs again the same way, as it came.
+    /// The wait ends [`REJOIN_BOUND`] after the event with `holder_lost`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay(
         &self,
@@ -705,6 +719,18 @@ impl TerminalService {
             _ => None,
         };
         let control = matches!(&request, SessionMsg::SessionAttach { control: true, .. });
+        // The size of the client terminal, for a rejoin. Each resize of
+        // the Controller changes it.
+        let mut size = match &request {
+            SessionMsg::SessionAttach { cols, rows, .. } => cols.zip(*rows),
+            SessionMsg::SessionNew {
+                cols,
+                rows,
+                attach: true,
+                ..
+            } => Some((*cols, *rows)),
+            _ => None,
+        };
         request.set_controller(controller);
         let closing = entry.closed();
         tokio::pin!(closing);
@@ -746,6 +772,14 @@ impl TerminalService {
             return;
         }
         let (holder_read, mut holder_write) = connection.into_stream().into_split();
+        // The session of an attach, from its `attached` message.
+        let mut attached_session: Option<String> = None;
+        // The rejoin after a restart event, while it waits.
+        let mut rejoin: Option<Rejoin> = None;
+        // The bodies of the Controller that wait for the new connection.
+        let mut held: Option<mpsc::Receiver<Vec<u8>>> = None;
+        // Whether the Controller asked to detach.
+        let mut detach_asked = false;
         let sent = tokio::time::timeout(
             REQUEST_WRITE_BOUND,
             lptr_cap_terminal::holder::socket::write_msg(&mut holder_write, &request),
@@ -766,7 +800,7 @@ impl TerminalService {
         // also in a write that waits. The holder then reads the close. The
         // guards end both tasks on every end of the relay, also at the
         // drop of its future.
-        let _reader = AbortOnDrop(tokio::spawn(read_holder(
+        let mut _reader = AbortOnDrop(tokio::spawn(read_holder(
             holder_read,
             Arc::clone(&window),
             holder_tx,
@@ -776,7 +810,7 @@ impl TerminalService {
         // keeps its credit thus never fills this channel. A write waits
         // without a time bound, so this bound alone holds the bodies of a
         // Controller over its credit.
-        let (to_holder, bodies) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
+        let (mut to_holder, bodies) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
         let mut writer = AbortOnDrop(tokio::spawn(write_holder(
             holder_write,
             bodies,
@@ -833,6 +867,78 @@ impl TerminalService {
                 }
                 item = holder_rx.recv() => {
                     let Some((message, body)) = item else {
+                        if let Some(waiting) = rejoin.take() {
+                            // A detach that the old holder took ends the
+                            // attach: no slot waits for it.
+                            if detach_asked {
+                                if let Ok(body) = session_msg::encode(&SessionMsg::Detached {
+                                    reason: lptr_cap_terminal::holder::REASON_DETACH.to_string(),
+                                }) {
+                                    let _ = sender.send(body).await;
+                                }
+                                sender.close().await;
+                                break;
+                            }
+                            let again = match waiting.client {
+                                Some(client) => rejoin_request(
+                                    &request,
+                                    attached_session.as_deref().unwrap_or_default(),
+                                    size,
+                                    client,
+                                ),
+                                None => request.clone(),
+                            };
+                            let joined = tokio::select! {
+                                biased;
+                                () = &mut closing => None,
+                                joined = self.rejoin_holder(&again, waiting.until) => Some(joined),
+                            };
+                            let (connection, attached) = match joined {
+                                Some(Ok(joined)) => joined,
+                                Some(Err(code)) => {
+                                    send_error(&sender, &code).await;
+                                    sender.close().await;
+                                    break;
+                                }
+                                None => {
+                                    sender.close().await;
+                                    break;
+                                }
+                            };
+                            let (holder_read, holder_write) = connection.into_stream().into_split();
+                            let (holder_tx, rx) = mpsc::channel(1);
+                            holder_rx = rx;
+                            _reader = AbortOnDrop(tokio::spawn(read_holder(
+                                holder_read,
+                                Arc::clone(&window),
+                                holder_tx,
+                            )));
+                            let Some(bodies) = held.take() else {
+                                sender.close().await;
+                                break;
+                            };
+                            writer = AbortOnDrop(tokio::spawn(write_holder(
+                                holder_write,
+                                bodies,
+                                sender.clone(),
+                            )));
+                            writer_done = false;
+                            // A refused attach got no `attached` yet, so the
+                            // Controller reads this one. A rejoin drops it.
+                            if waiting.client.is_none() {
+                                if let SessionMsg::Attached { session, .. } = &attached {
+                                    attached_session = Some(session.clone());
+                                    attach_log = Some(AttachLog::start(session, &peer, control));
+                                }
+                                flow.observe(&attached);
+                                if let Ok(body) = session_msg::encode(&attached)
+                                    && sender.send(body).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         // The holder closed its connection, or it sent a
                         // body that did not decode.
                         if !flow.finished {
@@ -841,6 +947,38 @@ impl TerminalService {
                         sender.close().await;
                         break;
                     };
+                    // The restart event, and the refusal of an attach during
+                    // a restart, start a rejoin. The Controller reads
+                    // neither.
+                    let restart = match &message {
+                        SessionMsg::HolderRestarting { client: Some(client) }
+                            if flow.attaches() && attached_session.is_some() =>
+                        {
+                            Some(Some(*client))
+                        }
+                        SessionMsg::Error { code, .. }
+                            if code == ERR_RESTART_RUNNING
+                                && matches!(request, SessionMsg::SessionAttach { .. })
+                                && attached_session.is_none() =>
+                        {
+                            Some(None)
+                        }
+                        _ => None,
+                    };
+                    if let Some(client) = restart {
+                        rejoin = Some(Rejoin {
+                            client,
+                            until: tokio::time::Instant::now()
+                                + lptr_cap_terminal::holder::pane::REJOIN_BOUND,
+                        });
+                        // The old writer sends the bodies that it has, and
+                        // its end closes the write half of the connection.
+                        let (later, waiting) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
+                        drop(std::mem::replace(&mut to_holder, later));
+                        held = Some(waiting);
+                        writer_done = true;
+                        continue;
+                    }
                     flow.observe(&message);
                     // A list of a terminal stream names no Agent session.
                     let body = match scope {
@@ -860,6 +998,7 @@ impl TerminalService {
                             log_session_start(session, shell.as_deref());
                         }
                         SessionMsg::Attached { session, .. } => {
+                            attached_session = Some(session.clone());
                             attach_log = Some(AttachLog::start(session, &peer, control));
                         }
                         SessionMsg::Pause { .. } => {
@@ -961,13 +1100,16 @@ impl TerminalService {
                         stream_open = false;
                     }
                     Some(StreamEvent::Data(body)) => {
-                        let admitted = matches!(
-                            session_msg::decode(&body),
-                            Ok(message) if flow.admits(&message)
-                        );
+                        let decoded = session_msg::decode(&body);
+                        let admitted = matches!(&decoded, Ok(message) if flow.admits(message));
                         if !admitted {
                             sender.report_violation().await;
                             break;
+                        }
+                        match decoded {
+                            Ok(SessionMsg::Resize { cols, rows }) => size = Some((cols, rows)),
+                            Ok(SessionMsg::Detach {}) => detach_asked = true,
+                            _ => {}
                         }
                         match to_holder.try_send(body) {
                             Ok(()) => {}
@@ -987,6 +1129,55 @@ impl TerminalService {
                     Some(StreamEvent::Closed) | None => break,
                 },
             }
+        }
+    }
+
+    /// Connect to the holder again for a rejoin, and send its attach.
+    ///
+    /// The connect waits while the holder runs its restart: the listening
+    /// socket keeps the connection until an image accepts it. A holder that
+    /// ended frees its lock, and the answer is `holder_lost` at once. A
+    /// failed connect, a connection that ends, and `restart_running` try
+    /// again after [`REJOIN_STEP`]. Another error of the holder is the
+    /// answer, such as `session_not_found`. The answer holds the new
+    /// connection and its `attached` message. At `until` the answer is
+    /// `holder_lost`.
+    async fn rejoin_holder(
+        &self,
+        request: &SessionMsg,
+        until: tokio::time::Instant,
+    ) -> Result<(HolderConnection, SessionMsg), String> {
+        loop {
+            let attempt = tokio::time::timeout_at(until, async {
+                let mut connection = match connect(&self.data_dir).await {
+                    Ok(connection) => connection,
+                    Err(HolderError::NotRunning { .. }) => {
+                        return Err(Some(ERR_HOLDER_LOST.to_string()));
+                    }
+                    Err(_) => return Err(None),
+                };
+                if connection.send(request).await.is_err() {
+                    return Err(None);
+                }
+                match connection.recv().await {
+                    Ok(attached @ SessionMsg::Attached { .. }) => Ok((connection, attached)),
+                    Ok(SessionMsg::Error { code, .. }) if code != ERR_RESTART_RUNNING => {
+                        Err(Some(code))
+                    }
+                    Ok(_) | Err(_) => Err(None),
+                }
+            })
+            .await;
+            match attempt {
+                Ok(Ok(joined)) => return Ok(joined),
+                Ok(Err(Some(code))) => return Err(code),
+                Ok(Err(None)) => {}
+                Err(_) => return Err(ERR_HOLDER_LOST.to_string()),
+            }
+            if tokio::time::Instant::now() + REJOIN_STEP >= until {
+                return Err(ERR_HOLDER_LOST.to_string());
+            }
+            tokio::time::sleep(REJOIN_STEP).await;
         }
     }
 
@@ -1487,6 +1678,9 @@ async fn read_holder(
     loop {
         let taken = window.take(frame_charge, frame_charge).await;
         let Ok(body) = lptr_ipc::read_frame(&mut reader).await else {
+            // A rejoin reads on with the same window, so the credit of the
+            // read that found the end goes back.
+            window.give_back(taken);
             return;
         };
         window.give_back(taken.saturating_sub(data_charge(body.len())));
@@ -1530,6 +1724,43 @@ async fn write_holder(
 async fn write_body(writer: &mut tokio::net::unix::OwnedWriteHalf, body: &[u8]) -> bool {
     use tokio::io::AsyncWriteExt;
     lptr_ipc::write_frame(writer, body).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// The rejoin of one attach after a restart event of the holder.
+#[derive(Debug, Clone, Copy)]
+struct Rejoin {
+    /// The client ID of the event. Nothing for an attach that the holder
+    /// refused during a restart: that attach runs again as it came.
+    client: Option<u32>,
+    /// The end of the wait for the new connection.
+    until: tokio::time::Instant,
+}
+
+/// The attach of a rejoin: the session by its ID, the last size of the
+/// client, the control flag, and the Controller of the first request.
+fn rejoin_request(
+    request: &SessionMsg,
+    session: &str,
+    size: Option<(u16, u16)>,
+    client: u32,
+) -> SessionMsg {
+    let (control, controller) = match request {
+        SessionMsg::SessionAttach {
+            control,
+            controller,
+            ..
+        } => (*control, controller.clone()),
+        SessionMsg::SessionNew { controller, .. } => (false, controller.clone()),
+        _ => (false, None),
+    };
+    SessionMsg::SessionAttach {
+        session: id_selector(session),
+        cols: size.map(|size| size.0),
+        rows: size.map(|size| size.1),
+        control,
+        controller,
+        rejoin: Some(client),
+    }
 }
 
 /// The sessions that one relay serves.
@@ -1886,6 +2117,11 @@ impl Flow {
     /// Report whether the request of the flow starts a process.
     pub(crate) fn starts(&self) -> bool {
         self.starts
+    }
+
+    /// Report whether the flow is an attach.
+    pub(crate) fn attaches(&self) -> bool {
+        self.operation == Operation::Attach
     }
 
     /// Report whether the flow is in flight now.
