@@ -1793,7 +1793,12 @@ pub(crate) mod tests {
     /// copy then reads a broken frame, and the last assertion goes RED.
     #[tokio::test]
     async fn the_watch_leaves_the_message_in_the_socket() {
-        let (server, mut client) = UnixStream::pair().expect("the pair must open");
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let path = dir.path().join("watch.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket must bind");
+        let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+        let mut client = client.expect("the connect must pass");
+        let (server, _) = accepted.expect("the accept must pass");
         let copy = server
             .as_fd()
             .try_clone_to_owned()
