@@ -374,4 +374,38 @@ mod tests {
         );
         assert_eq!(stopped.code, 0);
     }
+
+    /// Only the codes of a failed check before the exec count as a check
+    /// failure.
+    ///
+    /// `state_version`, `input_stalled`, `restart_unsupported`, and
+    /// `restart_failed` give true. `holder_lost`, `restart_running`,
+    /// `holder_unavailable`, and a missing Service give false.
+    ///
+    /// Falsification: let `is_check_failure` be true for every IPC error.
+    /// The `holder_lost` assertion then goes RED.
+    #[test]
+    fn only_the_codes_of_a_check_count_as_a_check_failure() {
+        use lptr_cap_terminal::session_msg as msg;
+        let ipc = |code: &str| ClientError::IpcError(lptr_ipc::IpcError::simple(code, "error-key"));
+        for code in [
+            msg::ERR_STATE_VERSION,
+            msg::ERR_INPUT_STALLED,
+            msg::ERR_RESTART_UNSUPPORTED,
+            msg::ERR_RESTART_FAILED,
+        ] {
+            assert!(is_check_failure(&ipc(code)), "{code} is a check failure");
+        }
+        for code in [
+            msg::ERR_HOLDER_LOST,
+            msg::ERR_RESTART_RUNNING,
+            msg::ERR_HOLDER_UNAVAILABLE,
+        ] {
+            assert!(!is_check_failure(&ipc(code)), "{code} is no check failure");
+        }
+        assert!(
+            !is_check_failure(&ClientError::NoService),
+            "a missing Service is no check failure"
+        );
+    }
 }

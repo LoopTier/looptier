@@ -3286,6 +3286,45 @@ async fn install_with_a_failed_check_warns_and_exits_zero() {
     assert!(alive(shell), "the shell {shell} runs on");
 }
 
+/// An install whose step fails after the exec prints the error line alone
+/// and exits 0.
+///
+/// After a first install, the holder runs build `build-a` with one
+/// session. The install path then names build `build-b`, whose new image
+/// fails its load. The Service answers `holder_lost`, which is no failed
+/// check. The second install exits 0. Its stderr holds exactly one line:
+/// the `holder_lost` line, with no warning line. It prints no restart
+/// line.
+///
+/// Falsification: let the install print the warning for every IPC error,
+/// or exit 1 on such an error. The stderr assertion or the exit code then
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_with_another_failure_prints_the_error_line_alone() {
+    let bench = UpgradeBench::installed_with_a_session("build-a").await;
+    assert_eq!(bench.sessions().await.len(), 1);
+
+    bench.set_install_path(
+        "fails-its-load",
+        &format!(
+            "LPTR_TEST_HOLDER_BUILD=build-b LPTR_TEST_HOLDER_RESUME_FAIL=1 exec {} \"$@\"",
+            lptr_bin().display()
+        ),
+    );
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "the error line alone: {stderr}");
+    assert!(
+        lines[0].starts_with("error: the session holder of the target point ended"),
+        "the holder_lost line: {stderr}"
+    );
+    assert!(
+        restart_lines(&stdout).is_empty(),
+        "no restart line: {stdout}"
+    );
+}
+
 /// An install with no holder or with a holder of the same build prints no
 /// restart line.
 ///
