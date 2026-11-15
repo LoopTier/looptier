@@ -40,6 +40,14 @@ use crate::session_msg::{ERR_RESTART_FAILED, ERR_STATE_VERSION};
 /// the pty, and each exec child parks its pipe readers.
 pub const QUIESCE_BOUND: Duration = Duration::from_secs(5);
 
+/// The time that the panes get for their drain after a connection did not
+/// end within [`QUIESCE_BOUND`].
+///
+/// A pane whose keys drain answers within this time, and the restart gives
+/// `restart_failed`. A pane whose program reads no keys does not, and the
+/// restart gives `input_stalled`.
+pub const STALL_PROBE: Duration = Duration::from_millis(200);
+
 /// The phase of a [`Gate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {

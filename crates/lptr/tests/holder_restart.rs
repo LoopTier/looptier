@@ -371,23 +371,51 @@ fn snapshot_rows(data: &[u8], cols: u16, rows: u16) -> Vec<String> {
     (0..state.rows).map(|row| state.text(row)).collect()
 }
 
-/// Read a holder connection until its end, and answer whether the
-/// restart event came before it.
+/// Follow one attached client of the holder socket across a restart, as
+/// the relay of the Service does.
 ///
-/// The rejoin of an attached client comes with a later story. A case
-/// thus reads the restart event and the end of the old connection.
-async fn restart_event_then_end(
-    connection: &mut lptr_cap_terminal::client::HolderConnection,
-) -> bool {
-    let mut seen = false;
-    loop {
-        match tokio::time::timeout(BOUND, connection.recv()).await {
-            Ok(Ok(SessionMsg::HolderRestarting { client: Some(_) })) => seen = true,
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => return seen,
-            Err(_) => panic!("the old connection must end"),
+/// The task reads each message. At the restart event it closes its write
+/// half, and it reads on until the holder closes the connection. The
+/// quiesce of the restart waits for that end. The answer holds the
+/// messages before the event and the client ID of the event.
+fn follow(
+    connection: lptr_cap_terminal::client::HolderConnection,
+) -> tokio::task::JoinHandle<(Vec<SessionMsg>, Option<u32>)> {
+    tokio::spawn(async move {
+        let (mut reader, writer) = connection.into_stream().into_split();
+        let mut writer = Some(writer);
+        let mut seen = Vec::new();
+        let mut client = None;
+        loop {
+            match tokio::time::timeout(
+                BOUND,
+                lptr_cap_terminal::holder::socket::read_msg(&mut reader),
+            )
+            .await
+            {
+                Ok(Ok(SessionMsg::HolderRestarting { client: id })) => {
+                    client = id;
+                    // The drop closes the write half.
+                    drop(writer.take());
+                }
+                Ok(Ok(message)) => seen.push(message),
+                Ok(Err(_)) => return (seen, client),
+                Err(_) => panic!("the old connection must end"),
+            }
         }
-    }
+    })
+}
+
+/// Wait for a followed client, and answer whether it read the restart
+/// event before the end of its connection.
+async fn restart_event_then_end(
+    followed: tokio::task::JoinHandle<(Vec<SessionMsg>, Option<u32>)>,
+) -> bool {
+    followed
+        .await
+        .expect("the follow must not panic")
+        .1
+        .is_some()
 }
 
 /// The open descriptors of a process: the number, the target, and
@@ -779,6 +807,9 @@ async fn dry_run_with_a_passing_check_changes_nothing() {
     assert!(client.running(), "the client is still attached");
     client.hang_up();
     assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+    // A restart reads each watch connection to its end. This raw feed
+    // closes no write half, so it goes first.
+    drop(watch);
     // The dry run set no restart flag: a restart runs right after it.
     let restarted = bench.target(&["holder", "restart"]).await;
     assert_eq!(restarted.code, 0, "{}", restarted.stderr);
@@ -893,11 +924,12 @@ async fn queued_keys_reach_the_program_in_order() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(&go, b"").expect("the start file");
+    let client = follow(client);
     bench.install("build-b");
     let restarted = bench.target(&["holder", "restart"]).await;
     assert_eq!(restarted.code, 0, "{}", restarted.stderr);
     assert!(
-        restart_event_then_end(&mut client).await,
+        restart_event_then_end(client).await,
         "the client reads the restart event"
     );
     assert!(
@@ -930,7 +962,8 @@ async fn a_stalled_input_gives_input_stalled() {
         .new_session("stalled", "stty raw -echo\nexec sleep 60")
         .await;
     let holder = bench.holder_pid();
-    let (mut watcher, _) = bench.attach(&id, true).await;
+    let (watcher, _) = bench.attach(&id, true).await;
+    let watcher = follow(watcher);
     let (mut client, pane) = bench.attach(&id, false).await;
     let flood = tokio::spawn(async move {
         let keys = vec![b'k'; 8 * 1024];
@@ -980,7 +1013,7 @@ async fn a_stalled_input_gives_input_stalled() {
         "the session runs on"
     );
     assert!(
-        restart_event_then_end(&mut watcher).await,
+        restart_event_then_end(watcher).await,
         "the client reads the restart event"
     );
     flood.abort();
@@ -1106,16 +1139,8 @@ async fn output_during_the_restart_is_kept() {
             ),
         )
         .await;
-    let (mut client, _) = bench.attach(&id, true).await;
-    let recorder = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        while let Ok(Ok(message)) = tokio::time::timeout(BOUND, client.recv()).await {
-            if let SessionMsg::Output { data, .. } = message {
-                seen.extend_from_slice(&data);
-            }
-        }
-        seen
-    });
+    let (client, _) = bench.attach(&id, true).await;
+    let recorder = follow(client);
     tokio::time::sleep(Duration::from_millis(1000)).await;
     bench.install("build-b");
     let restarted = bench.target(&["holder", "restart"]).await;
@@ -1135,7 +1160,15 @@ async fn output_during_the_restart_is_kept() {
         rows.iter().any(|row| row.trim_end() == "out 600"),
         "the screen holds the last line: {rows:#?}"
     );
-    let recorded = recorder.await.expect("the recorder must not panic");
+    let (messages, _) = recorder.await.expect("the recorder must not panic");
+    let recorded: Vec<u8> = messages
+        .into_iter()
+        .filter_map(|message| match message {
+            SessionMsg::Output { data, .. } => Some(data),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let recorded = numbers_after(&String::from_utf8_lossy(&recorded), "out");
     // The first lines can come in the snapshot of the attach.
     let first = recorded
@@ -1277,6 +1310,7 @@ async fn a_second_restart_gets_restart_running() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(&go, b"").expect("the start file");
+    let _client = follow(client);
     bench.install("build-b");
     let first = bench.target(&["holder", "restart"]);
     let second = async {
@@ -1488,7 +1522,8 @@ async fn only_the_kept_descriptors_cross_the_exec() {
         .await;
     assert_eq!(queued.code, 0, "{}", queued.stderr);
     let (id, ..) = bench.sessions().await.remove(0);
-    let (mut client, _) = bench.attach(&id, true).await;
+    let (client, _) = bench.attach(&id, true).await;
+    let client = follow(client);
     let list = bench.file("fds.txt");
     let exe = build_script_with(
         bench.scripts.path(),
@@ -1499,7 +1534,7 @@ async fn only_the_kept_descriptors_cross_the_exec() {
     let restarted = bench.target(&["holder", "restart"]).await;
     assert_eq!(restarted.code, 0, "{}", restarted.stderr);
     assert!(
-        restart_event_then_end(&mut client).await,
+        restart_event_then_end(client).await,
         "the client reads the restart event"
     );
     let text = std::fs::read_to_string(&list).expect("the new image lists its descriptors");
@@ -1635,7 +1670,8 @@ async fn a_failed_execve_returns_to_the_old_image() {
     let bench = Bench::start(&["alpha", "beta"]).await;
     let holder = bench.holder_pid();
     let sessions = bench.sessions().await;
-    let (mut client, _) = bench.attach(&sessions[0].0, true).await;
+    let (client, _) = bench.attach(&sessions[0].0, true).await;
+    let client = follow(client);
     let exe = vanishing_script(bench.scripts.path());
     bench.fixture.target.daemon().terminal().set_holder_exe(exe);
     let refused = bench.target(&["holder", "restart"]).await;
@@ -1658,7 +1694,7 @@ async fn a_failed_execve_returns_to_the_old_image() {
     assert_eq!(connection.holder_build(), "build-a", "the old build serves");
     assert_eq!(bench.sessions().await, sessions, "both sessions run on");
     assert!(
-        restart_event_then_end(&mut client).await,
+        restart_event_then_end(client).await,
         "the client reads the restart event"
     );
     let shown = bench
@@ -2025,28 +2061,46 @@ async fn attach_sized(
     }
 }
 
-/// A failed restart drops the slot of each client that got the event.
+/// A client of a failed restart takes its slot back in the old holder.
 ///
-/// Client A attaches at 100 by 30, and the restart fails at the exec. B
-/// then attaches at 80 by 24 and leaves. The pane keeps 80 by 24: the slot
-/// of A no longer counts in the size rule.
+/// Client A attaches at 100 by 30, and the restart fails at the exec. A
+/// reads the restart event with its client ID and the end of its
+/// connection. A rejoins with that ID and reads `attached` with the same
+/// ID. B then attaches at 80 by 24 and leaves. The pane returns to 100 by
+/// 30: the slot of A counts in the size rule again.
 ///
-/// Falsification: let the end of a failed quiesce keep the slots. The
-/// pane then returns to 100 by 30, and the size assertion goes RED.
+/// Falsification: let the undo of a failed quiesce drop the slots
+/// (`PaneCmd::Resume`). The rejoin then joins as a new client, the pane
+/// keeps 80 by 24 after B leaves, and the size assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_restart_drops_the_slots_of_its_clients() {
+async fn a_client_of_a_failed_restart_takes_its_slot_back() {
     let bench = Bench::start(&["alpha"]).await;
     let (id, ..) = bench.sessions().await.remove(0);
-    let (mut first, size) = attach_sized(bench.dir(), &id, Some((100, 30))).await;
+    let (first, size) = attach_sized(bench.dir(), &id, Some((100, 30))).await;
     assert_eq!(size, (100, 30));
+    let first = follow(first);
     let exe = vanishing_script(bench.scripts.path());
     bench.fixture.target.daemon().terminal().set_holder_exe(exe);
     let failed = bench.target(&["holder", "restart"]).await;
     assert_eq!(failed.code, 1, "{}", failed.stderr);
-    assert!(
-        restart_event_then_end(&mut first).await,
-        "A reads the restart event"
-    );
+    let (_, client) = first.await.expect("the follow must not panic");
+    let client = client.expect("A reads the restart event");
+    let mut rejoined = connect(bench.dir()).await.expect("the holder must answer");
+    rejoined
+        .send(&SessionMsg::SessionAttach {
+            session: format!("${id}"),
+            cols: Some(100),
+            rows: Some(30),
+            control: false,
+            controller: None,
+            rejoin: Some(client),
+        })
+        .await
+        .expect("the rejoin must go");
+    match next(&mut rejoined).await {
+        SessionMsg::Attached { client: got, .. } => assert_eq!(got, client, "A keeps its ID"),
+        other => panic!("the rejoin must attach: {other:?}"),
+    }
     let (mut second, size) = attach_sized(bench.dir(), &id, Some((80, 24))).await;
     assert_eq!(size, (80, 24));
     second
@@ -2055,7 +2109,7 @@ async fn a_failed_restart_drops_the_slots_of_its_clients() {
         .expect("the detach must go");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_viewer, size) = attach_sized(bench.dir(), &id, None).await;
-    assert_eq!(size, (80, 24), "no ghost slot sets the size");
+    assert_eq!(size, (100, 30), "the slot of A sets the size again");
 }
 
 /// A SIGTERM during the quiesce ends the old holder by the stop rule.
@@ -2094,6 +2148,7 @@ async fn a_sigterm_during_the_quiesce_stops_the_holder() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(&go, b"").expect("the start file");
+    let _client = follow(client);
     bench.install("build-b");
     let restart = bench.target(&["holder", "restart"]);
     let signal = async {

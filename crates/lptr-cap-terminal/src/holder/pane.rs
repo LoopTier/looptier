@@ -435,6 +435,13 @@ const DRAIN_BOUND: Duration = Duration::from_millis(500);
 /// The wait for more output in the read of the last output.
 const DRAIN_STEP: Duration = Duration::from_millis(50);
 
+/// The bound in which a client of a restart takes its slot back.
+///
+/// A slot that no rejoin takes within this bound leaves the pane, as at a
+/// detach. The relay of the Service tries its rejoin within the same
+/// bound.
+pub const REJOIN_BOUND: Duration = Duration::from_secs(15);
+
 /// The events of one attached client that wait for its writer.
 ///
 /// The pane task adds events and never waits. The writer of the client
@@ -476,6 +483,9 @@ struct QueueState {
     left: u64,
     /// Whether the pane closed the queue.
     closed: bool,
+    /// Whether the queue closed for a restart in place. The client then
+    /// reads the restart event last, and it can take its slot back.
+    restart: bool,
 }
 
 impl ClientQueue {
@@ -594,16 +604,26 @@ impl ClientQueue {
         self.taken.notify_one();
     }
 
-    /// Whether the pane closed the queue.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.state().closed
-    }
-
     /// Close the queue. The writer ends after the events that wait.
     pub(crate) fn close(&self) {
         self.state().closed = true;
         self.ready.notify_one();
         self.taken.notify_one();
+    }
+
+    /// Put the restart event last in the queue, and close it.
+    ///
+    /// The writer ends after the event. The attach of the client then
+    /// reads the connection to its end (see [`ClientQueue::closed_for_restart`]).
+    fn close_for_restart(&self, event: &SessionMsg) {
+        self.push_msg(event);
+        self.state().restart = true;
+        self.close();
+    }
+
+    /// Whether the queue closed for a restart in place.
+    pub(crate) fn closed_for_restart(&self) -> bool {
+        self.state().restart
     }
 
     /// Take the next event, or nothing after the close and the last event.
@@ -637,11 +657,19 @@ pub(crate) enum PaneCmd {
     /// when the attach changed the size, then a snapshot, then the events of
     /// the pane. It answers on `ack` when it took the client. After the end
     /// of the pane the client gets the end of the session instead.
+    ///
+    /// With `rejoin`, the client takes back the slot of its ID that waits
+    /// after a restart. The slot keeps its attach order and its pause. A
+    /// client that finds no such slot gets a new one. During a restart the
+    /// client gets `attached` and then the restart event, and its slot
+    /// waits for a rejoin.
     Attach {
         /// The client ID.
         id: u32,
         /// Whether the client is a control client.
         control: bool,
+        /// Whether the client takes back the slot of its ID.
+        rejoin: bool,
         /// The size of the client terminal.
         size: Option<(u16, u16)>,
         /// The event queue of the client.
@@ -689,21 +717,27 @@ pub(crate) enum PaneCmd {
         /// The client ID.
         id: u32,
     },
+    /// Send the restart event to each attached client.
+    ///
+    /// Each client gets `holder_restarting` with its client ID, and its
+    /// queue closes. Its slot stays for the export and waits for a rejoin.
+    /// The pane still takes keys and sizes: the holder reads each attach
+    /// connection to its end. A client that attaches after this command
+    /// gets the event at once.
+    Restarting,
     /// Quiesce the pane for a restart in place.
     ///
-    /// Each attached client gets `holder_restarting` with its client ID,
-    /// and its queue closes. Its slot stays for the export. The pane takes
-    /// the keys that wait in its key channel and no more. It writes every
-    /// waiting key to the pty, in order, and then reads the pty no more.
-    /// The answer comes when no key waits. Output that the shell writes
-    /// after that waits in the pty.
+    /// The pane takes the keys that wait in its key channel and no more. It
+    /// writes every waiting key to the pty, in order, and then reads the
+    /// pty no more. The answer comes when no key waits. Output that the
+    /// shell writes after that waits in the pty.
     Quiesce {
         /// The answer when no key waits.
         done: oneshot::Sender<()>,
     },
     /// End a quiesce after a restart that failed. The pane reads the pty
-    /// and takes keys again. Each client that got the restart event leaves
-    /// its slot.
+    /// and takes keys again. Each slot of a client that got the restart
+    /// event waits for its rejoin within [`REJOIN_BOUND`].
     Resume,
     /// Copy the state of the pane for a restart in place.
     ///
@@ -765,6 +799,10 @@ struct ClientSlot {
     size: Option<(u16, u16)>,
     /// The order of the attach. A later attach has a larger number.
     order: u64,
+    /// Whether the slot waits for the rejoin of its client after a
+    /// restart. The queue of such a slot is closed, so no event reaches
+    /// it. The size of the slot still counts in the size rule.
+    waiting: bool,
 }
 
 /// The state of one pane task.
@@ -785,6 +823,11 @@ struct PaneTask {
     clients: Vec<ClientSlot>,
     /// The order of the next attach.
     next_order: u64,
+    /// Whether the holder sent the restart event. A client that attaches
+    /// then gets the event at once.
+    restarting: bool,
+    /// The end of the wait of the waiting slots for their rejoin.
+    rejoin_until: Option<Instant>,
 }
 
 /// Run the task of one pane until the shell ends or the holder closes it.
@@ -804,6 +847,8 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
         input: Vec::new(),
         clients: Vec::new(),
         next_order: 0,
+        restarting: false,
+        rejoin_until: None,
     };
     run_task(task, child, inbox, on_end).await;
 }
@@ -814,9 +859,9 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
 /// The pane is the adopted form (see [`Pane::adopt`]). The grid takes the
 /// saved snapshot first, then the saved scrollback lines with their wrap
 /// flags. The output and the keys that waited move into the task. The
-/// copies of the screen text in `saved` are wiped. The client slots stay
-/// in `saved`: a client takes its slot back when it attaches again.
-/// The task then runs as [`run`] does.
+/// copies of the screen text in `saved` are wiped. Each saved client slot
+/// waits for the rejoin of its client within [`REJOIN_BOUND`]. The task
+/// then runs as [`run`] does.
 pub(crate) async fn run_restored(
     pane: Pane,
     facts: PaneFacts,
@@ -889,6 +934,10 @@ async fn run_task(
                 };
             }
             _ = check.tick(), if !task.clients.is_empty() => task.check_backlogs(),
+            // A slot that no rejoin took leaves. During a restart the
+            // slots wait on: the new image or the undo sets a new bound.
+            () = tokio::time::sleep_until(task.rejoin_until.unwrap_or_else(Instant::now)),
+                if task.rejoin_until.is_some() && !task.restarting => task.end_rejoin_wait(),
             data = keys.recv(), if keys_open && room => match data {
                 Some(data) => task.input.extend_from_slice(&data),
                 None => keys_open = false,
@@ -918,8 +967,8 @@ async fn run_task(
                         serve_after_end(&facts, PaneEnd::Closed, commands, &shell_watch).await;
                         return;
                     }
+                    Some(PaneCmd::Restarting) => task.restart_clients(),
                     Some(PaneCmd::Quiesce { done }) => {
-                        task.restart_clients();
                         while let Ok(data) = keys.try_recv() {
                             task.input.extend_from_slice(&data);
                         }
@@ -929,18 +978,10 @@ async fn run_task(
                     Some(PaneCmd::Resume) => {
                         quiesced = false;
                         quiesce = None;
-                        // A client that got the restart event has a closed
-                        // queue. Its slot leaves as at a `Leave`, so the
-                        // size rule no longer counts it.
-                        let gone: Vec<u32> = task
-                            .clients
-                            .iter()
-                            .filter(|client| client.queue.is_closed())
-                            .map(|client| client.id)
-                            .collect();
-                        for id in gone {
-                            task.command(PaneCmd::Leave { id, reason: None });
-                        }
+                        // Each client that got the restart event rejoins
+                        // the old image. Its slot waits for it.
+                        task.restarting = false;
+                        task.start_rejoin_wait();
                     }
                     Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
@@ -1038,6 +1079,14 @@ fn push_end(queue: &ClientQueue, facts: &PaneFacts, end: PaneEnd) {
     });
 }
 
+impl ClientSlot {
+    /// Whether the client gets the events of the pane now: it neither
+    /// waits for its rejoin nor is paused.
+    fn receives(&self) -> bool {
+        !self.paused && !self.waiting
+    }
+}
+
 impl PaneTask {
     /// Build the task of a pane from its saved state.
     ///
@@ -1069,16 +1118,38 @@ impl PaneTask {
         let pending = saved.pending.take();
         let input = saved.input.take();
         saved.wipe_text();
-        Self {
+        // Each saved slot waits for its client. Its closed queue takes no
+        // event until the rejoin.
+        let clients = std::mem::take(&mut saved.slots)
+            .into_iter()
+            .map(|slot| {
+                let queue = ClientQueue::new();
+                queue.close();
+                ClientSlot {
+                    id: slot.client,
+                    control: slot.kind == ClientKind::Control,
+                    queue,
+                    paused: slot.paused,
+                    size: slot.size,
+                    order: slot.order,
+                    waiting: true,
+                }
+            })
+            .collect();
+        let mut task = Self {
             facts,
             io,
             shell_pid,
             grid,
             pending,
             input,
-            clients: Vec::new(),
+            clients,
             next_order: saved.next_order,
-        }
+            restarting: false,
+            rejoin_until: None,
+        };
+        task.start_rejoin_wait();
+        task
     }
 
     /// Copy the state of the pane for the holder state document.
@@ -1153,7 +1224,7 @@ impl PaneTask {
                 data: self.pending[start..end].to_vec(),
             };
             if let Some(body) = encode(&event) {
-                for client in self.clients.iter().filter(|client| !client.paused) {
+                for client in self.clients.iter().filter(|client| client.receives()) {
                     client.queue.push(Arc::clone(&body));
                 }
             }
@@ -1169,7 +1240,7 @@ impl PaneTask {
         let pause = SessionMsg::Pause {
             pane: self.facts.pane,
         };
-        for client in self.clients.iter_mut().filter(|client| !client.paused) {
+        for client in self.clients.iter_mut().filter(|client| client.receives()) {
             if client.queue.over_bound(now) {
                 client.queue.drop_backlog();
                 client.queue.push_msg(&pause);
@@ -1184,25 +1255,61 @@ impl PaneTask {
             PaneCmd::Attach {
                 id,
                 control,
+                rejoin,
                 size,
                 queue,
                 attached,
                 ack,
             } => {
                 queue.push_msg(&attached);
-                self.clients.push(ClientSlot {
-                    id,
-                    control,
-                    queue: Arc::clone(&queue),
-                    paused: false,
-                    size: if control { None } else { size },
-                    order: self.next_order,
-                });
-                self.next_order += 1;
+                let size = if control { None } else { size };
+                let waiting = self
+                    .clients
+                    .iter()
+                    .position(|client| rejoin && client.waiting && client.id == id);
+                let paused = match waiting {
+                    // The rejoin takes the slot back with its order and its
+                    // pause.
+                    Some(index) => {
+                        let slot = &mut self.clients[index];
+                        slot.queue = Arc::clone(&queue);
+                        slot.control = control;
+                        slot.size = size;
+                        slot.waiting = false;
+                        slot.paused
+                    }
+                    None => {
+                        self.clients.push(ClientSlot {
+                            id,
+                            control,
+                            queue: Arc::clone(&queue),
+                            paused: false,
+                            size,
+                            order: self.next_order,
+                            waiting: false,
+                        });
+                        self.next_order += 1;
+                        false
+                    }
+                };
+                if self.restarting {
+                    // A client that comes during a restart waits for its
+                    // rejoin like every other client.
+                    if let Some(slot) = self.clients.iter_mut().find(|client| client.id == id) {
+                        slot.waiting = true;
+                    }
+                    queue.close_for_restart(&SessionMsg::HolderRestarting { client: Some(id) });
+                    let _ = ack.send(());
+                    return;
+                }
+                if !self.clients.iter().any(|client| client.waiting) {
+                    self.rejoin_until = None;
+                }
                 // A size change gives every client `resized` and a snapshot,
                 // this client too. Without a change this client gets its
-                // snapshot alone.
-                if !self.apply_size() {
+                // snapshot alone. A paused client gets its snapshot after
+                // its `continue`.
+                if !self.apply_size() && !paused {
                     self.send_snapshot(&queue);
                 }
                 let _ = ack.send(());
@@ -1267,8 +1374,9 @@ impl PaneTask {
             PaneCmd::Export { done } => {
                 let _ = done.send(self.export());
             }
-            // The loop of the task handles the quiesce and its end.
-            PaneCmd::Quiesce { .. } | PaneCmd::Resume => {}
+            // The loop of the task handles the restart, the quiesce, and
+            // its end.
+            PaneCmd::Restarting | PaneCmd::Quiesce { .. } | PaneCmd::Resume => {}
             // The loop of the task handles the close, so no close comes
             // here. The answer drops, and the caller reads a gone pane.
             PaneCmd::Close { .. } => {}
@@ -1309,7 +1417,7 @@ impl PaneTask {
         let queues: Vec<Arc<ClientQueue>> = self
             .clients
             .iter()
-            .filter(|client| !client.paused)
+            .filter(|client| client.receives())
             .map(|client| Arc::clone(&client.queue))
             .collect();
         for queue in queues {
@@ -1349,13 +1457,38 @@ impl PaneTask {
     }
 
     /// Give each client `holder_restarting` with its client ID, and close
-    /// its queue. The slots stay for the export.
+    /// its queue. Each slot stays for the export and waits for its rejoin.
     fn restart_clients(&mut self) {
-        for client in &self.clients {
-            client.queue.push_msg(&SessionMsg::HolderRestarting {
-                client: Some(client.id),
-            });
-            client.queue.close();
+        self.restarting = true;
+        for client in &mut self.clients {
+            if !client.waiting {
+                client
+                    .queue
+                    .close_for_restart(&SessionMsg::HolderRestarting {
+                        client: Some(client.id),
+                    });
+                client.waiting = true;
+            }
+        }
+    }
+
+    /// Start the wait of the waiting slots for their rejoin.
+    fn start_rejoin_wait(&mut self) {
+        self.rejoin_until = self
+            .clients
+            .iter()
+            .any(|client| client.waiting)
+            .then(|| Instant::now() + REJOIN_BOUND);
+    }
+
+    /// End the wait for the rejoins: each slot that waits leaves, as at a
+    /// detach. The size rule then counts the clients that rejoined.
+    fn end_rejoin_wait(&mut self) {
+        self.rejoin_until = None;
+        let before = self.clients.len();
+        self.clients.retain(|client| !client.waiting);
+        if self.clients.len() != before {
+            self.apply_size();
         }
     }
 
@@ -1920,9 +2053,15 @@ mod tests {
 
     /// The attach command of one interactive client of 80 by 24.
     fn late_attach(queue: Arc<ClientQueue>) -> PaneCmd {
+        attach_of(queue, false)
+    }
+
+    /// The attach of client 1 at 80 by 24, with or without `rejoin`.
+    fn attach_of(queue: Arc<ClientQueue>, rejoin: bool) -> PaneCmd {
         PaneCmd::Attach {
             id: 1,
             control: false,
+            rejoin,
             size: Some((80, 24)),
             queue,
             attached: Box::new(SessionMsg::Attached {
@@ -2256,15 +2395,12 @@ mod tests {
             "no order comes twice"
         );
         assert_eq!(restored.shell_pid, shell_pid);
-        assert!(
-            restored.slots.is_empty(),
-            "a client takes its slot back later"
-        );
+        assert_eq!(restored.slots, saved.slots, "the slot waits for its client");
 
         let queue = ClientQueue::new();
         new_handle
             .commands
-            .send(late_attach(Arc::clone(&queue)))
+            .send(attach_of(Arc::clone(&queue), true))
             .await
             .expect("the attach must go");
         new_handle
@@ -2273,6 +2409,15 @@ mod tests {
             .await
             .expect("the keys must go");
         output_until(&queue, "after-42").await;
+        let rejoined = export_of(&new_handle).await;
+        assert_eq!(
+            rejoined.slots, saved.slots,
+            "the rejoin takes the slot back with its order"
+        );
+        assert_eq!(
+            rejoined.next_order, saved.next_order,
+            "the rejoin takes no new order"
+        );
 
         let (done, _closed) = oneshot::channel();
         new_handle

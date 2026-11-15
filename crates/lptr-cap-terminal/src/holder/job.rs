@@ -37,8 +37,8 @@ use crate::holder::restart::{Gate, GatePass};
 use crate::holder::state::{BlockState, ResultPhase, ResultState as SavedResult, RunningChild};
 use crate::holder::{Holder, error, send, socket};
 use crate::session_msg::{
-    ChildEnd, ControllerInfo, ERR_RESOURCE_EXHAUSTED, ERR_RESULT_NOT_FOUND, ERR_SPAWN_FAILED,
-    MAX_DATA_BYTES, SessionMsg,
+    ChildEnd, ControllerInfo, ERR_RESOURCE_EXHAUSTED, ERR_RESTART_RUNNING, ERR_RESULT_NOT_FOUND,
+    ERR_SPAWN_FAILED, MAX_DATA_BYTES, SessionMsg,
 };
 use crate::session_msg::{FD_STDERR, FD_STDOUT};
 use crate::spawn::{
@@ -1177,8 +1177,18 @@ pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, ha
     // names that copy.
     let kept = holder.keep_exec_fd(&session, &id, stream.as_fd());
     let mut state = cell.subscribe();
+    // A later reader keeps no connection across the restart. At the
+    // restart event it gets `restart_running`, so its Controller learns of
+    // the restart and can read again.
+    let mut notice = holder.restart_notice();
     let seen = tokio::select! {
         seen = wait_result(&mut state) => seen,
+        () = async {
+            let _ = notice.wait_for(|sent| *sent).await;
+        }, if !kept => {
+            send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
+            return;
+        }
         () = socket::peer_closed(&stream) => {
             // The copy closes only through the gate. The export of a
             // restart thus never names a closed descriptor.

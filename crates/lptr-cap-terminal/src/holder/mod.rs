@@ -12,7 +12,8 @@
 //!
 //! - `session_new` starts a shell in a new pty, and with `attach` the
 //!   attach flow follows;
-//! - `session_attach` joins a running terminal session;
+//! - `session_attach` joins a running terminal session; with `rejoin` the
+//!   client takes back its slot of a restart in place;
 //! - `session_list` answers the list of the terminal sessions;
 //! - `session_show` answers one terminal session with its clients;
 //! - `session_stop` closes the pty of one terminal session and reports
@@ -205,6 +206,15 @@ pub struct Holder {
     /// The shells of stopped sessions, each with the watch of its end. A
     /// shell that runs on goes into the holder state document.
     stopped: Mutex<Vec<(u32, StoppedShell)>>,
+    /// The number of attach connections: each live [`Registration`]. The
+    /// quiesce of a restart waits until each one read its connection to
+    /// the end.
+    attaches: tokio::sync::watch::Sender<usize>,
+    /// Whether the holder sent the restart event of a restart in place.
+    /// It changes only under the lock of the table. A new attach and a
+    /// new watch then get the restart event or `restart_running` in place
+    /// of a pane, and a second reader of a result gets `restart_running`.
+    restart_notice: tokio::sync::watch::Sender<bool>,
 }
 
 /// The end of the shell of a stopped session.
@@ -397,7 +407,8 @@ struct PreparedChild {
 /// task thus serves its attach also after the end of the shell. The drop
 /// takes the count down again on every path. A session that left the
 /// table keeps no count. Each change of the count gives `session_changed`
-/// to the watch feeds that know it.
+/// to the watch feeds that know it. The value also counts in the attach
+/// connections of the holder (see [`Registration::new`]).
 #[derive(Debug)]
 struct Registration {
     /// The holder of the session.
@@ -415,6 +426,33 @@ struct Registration {
     client: u32,
 }
 
+impl Registration {
+    /// Build the registration of one client, and count its connection.
+    ///
+    /// The caller holds the lock of the table, so the count goes up
+    /// before a restart can send its event.
+    fn new(
+        holder: &Arc<Holder>,
+        session: String,
+        name: String,
+        pane_id: u32,
+        pane: PaneHandle,
+        client: u32,
+    ) -> Self {
+        holder
+            .attaches
+            .send_modify(|count| *count = count.saturating_add(1));
+        Self {
+            holder: Arc::clone(holder),
+            session,
+            name,
+            pane_id,
+            pane,
+            client,
+        }
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut table = self.holder.table();
@@ -424,6 +462,10 @@ impl Drop for Registration {
             entry.leave(self.client);
             table.announce_changed(&self.session);
         }
+        drop(table);
+        self.holder
+            .attaches
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -444,7 +486,14 @@ impl Holder {
             restarts: Mutex::new(None),
             gate: restart::Gate::new(),
             stopped: Mutex::new(Vec::new()),
+            attaches: tokio::sync::watch::channel(0).0,
+            restart_notice: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Read whether the holder sent the restart event, from now on.
+    pub(crate) fn restart_notice(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.restart_notice.subscribe()
     }
 
     /// The gate of the one-shot requests and of the ends of exec
@@ -631,17 +680,12 @@ impl Holder {
         }
         table.insert(entry);
         reserved.registered(&mut table);
-        drop(table);
         // The creator counts in the entry above. The guard takes it out
-        // again, so it comes after the lock.
-        let registration = creator.map(|(client, pane)| Registration {
-            holder: Arc::clone(self),
-            session: id.clone(),
-            name: name.clone(),
-            pane_id,
-            pane,
-            client,
+        // again, so its drop comes after the lock.
+        let registration = creator.map(|(client, pane)| {
+            Registration::new(self, id.clone(), name.clone(), pane_id, pane, client)
         });
+        drop(table);
         let holder = Arc::downgrade(self);
         let leaving = id.clone();
         let facts = PaneFacts {
@@ -665,34 +709,50 @@ impl Holder {
     /// The selector is a name, or `$` and an ID. One lock of the table
     /// finds the session and counts the client with its Controller and its
     /// kind. A shell that ends in between thus cannot take the session away.
-    /// The answer is nothing when no session matches.
+    ///
+    /// `rejoin` names the client ID of an attach before a restart. The
+    /// client keeps that ID when the holder gave it and no attached client
+    /// of the session holds it. Else the client gets a new ID.
+    ///
+    /// No session gives [`ERR_SESSION_NOT_FOUND`]. After the restart event
+    /// the answer is [`ERR_RESTART_RUNNING`]: the quiesce counts no later
+    /// attach, so the relay tries again.
     fn register(
         self: &Arc<Self>,
         selector: &str,
         controller: ControllerInfo,
         kind: ClientKind,
-    ) -> Option<Registration> {
+        rejoin: Option<u32>,
+    ) -> Result<Registration, &'static str> {
         let mut table = self.table();
-        let entry = table.find_mut(selector)?;
-        let client = self.next_client();
+        if *self.restart_notice.borrow() {
+            return Err(ERR_RESTART_RUNNING);
+        }
+        let last = self.last_client.load(Ordering::Relaxed);
+        let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
+        let client = rejoin
+            .filter(|id| {
+                *id != 0 && *id <= last && !entry.clients.iter().any(|info| info.client == *id)
+            })
+            .unwrap_or_else(|| self.next_client());
         entry.join(ClientInfo {
             client,
             controller,
             attached: now_millis(),
             kind,
         });
-        let registration = Registration {
-            holder: Arc::clone(self),
-            session: entry.summary.id.clone(),
-            name: entry.summary.name.clone(),
-            pane_id: entry.pane_id,
-            pane: entry.pane.clone(),
+        let registration = Registration::new(
+            self,
+            entry.summary.id.clone(),
+            entry.summary.name.clone(),
+            entry.pane_id,
+            entry.pane.clone(),
             client,
-        };
+        );
         table.announce_changed(&registration.session);
         // The lock ends before the guard can drop.
         drop(table);
-        Some(registration)
+        Ok(registration)
     }
 
     /// List the sessions of both kinds and decide a holder stop, in one
@@ -1173,14 +1233,25 @@ impl Holder {
     /// and the table changes no more. A request that starts a session or
     /// a child thus ends before the panes and the children are read.
     ///
-    /// Each watch feed then gets the restart event and closes. Each pane
-    /// gets [`PaneCmd::Quiesce`]: its clients get the restart event, and
-    /// the keys that wait reach its pty. Each running exec child parks its
-    /// pipe readers, and a synchronous child writes its last message. One
-    /// bound of [`restart::QUIESCE_BOUND`] covers every step. A pane whose
-    /// keys do not drain gives `input_stalled`. Every other step at the
-    /// bound gives `restart_failed`. The caller opens the gate again after
-    /// a failure (see [`Holder::resume_after_failure`]).
+    /// The restart event follows, under one lock of the table. Each watch
+    /// feed gets it and closes. Each pane gets [`PaneCmd::Restarting`], so
+    /// each attached client gets it too. A later attach or watch gets the
+    /// event or `restart_running` in place of a pane, and a second reader
+    /// of a result gets `restart_running`. The holder then reads each
+    /// attach connection and each watch connection to its end. The keys
+    /// and the sizes of a client reach its pane, and each confirmation of
+    /// a feed reaches the table.
+    ///
+    /// Each pane then gets [`PaneCmd::Quiesce`]: the keys that wait reach
+    /// its pty. Each running exec child parks its pipe readers, and a
+    /// synchronous child writes its last message. One bound of
+    /// [`restart::QUIESCE_BOUND`] covers every step. A pane whose keys do
+    /// not drain gives `input_stalled`. A connection that does not end at
+    /// the bound gives the panes [`restart::STALL_PROBE`] more for their
+    /// drain, so keys that wait still give `input_stalled`. Every other
+    /// step at the bound gives `restart_failed`. The caller
+    /// opens the gate again after a failure (see
+    /// [`Holder::resume_after_failure`]).
     async fn quiesce(&self) -> Result<(), &'static str> {
         let deadline = tokio::time::Instant::now() + restart::QUIESCE_BOUND;
         self.gate.close();
@@ -1195,13 +1266,32 @@ impl Holder {
         }
         let (panes, pauses) = {
             let mut table = self.table();
+            self.restart_notice.send_replace(true);
             table.end_watchers_for_restart();
             (table.pane_channels(), table.pause_signals())
         };
+        let ended = tokio::time::timeout_at(deadline, async {
+            for pane in &panes {
+                let _ = pane.send(PaneCmd::Restarting).await;
+            }
+            let mut attaches = self.attaches.subscribe();
+            let mut watches = self.watch_open.subscribe();
+            let _ = attaches.wait_for(|count| *count == 0).await;
+            let _ = watches.wait_for(|count| *count == 0).await;
+        })
+        .await;
         for pause in &pauses {
             pause.ask();
         }
-        let drained = tokio::time::timeout_at(deadline, async {
+        // A connection that did not end at the bound fails the restart.
+        // Keys that wait in a pane then tell the stall: the panes get a
+        // short probe of their drain.
+        let drain_by = if ended.is_ok() {
+            deadline
+        } else {
+            tokio::time::Instant::now() + restart::STALL_PROBE
+        };
+        let drained = tokio::time::timeout_at(drain_by, async {
             let mut waits = Vec::with_capacity(panes.len());
             for pane in panes {
                 let (done, answer) = oneshot::channel();
@@ -1217,6 +1307,9 @@ impl Holder {
         .await;
         if drained.is_err() {
             return Err(ERR_INPUT_STALLED);
+        }
+        if ended.is_err() {
+            return Err(ERR_RESTART_FAILED);
         }
         let parked = tokio::time::timeout_at(deadline, async {
             for pause in &pauses {
@@ -1237,6 +1330,7 @@ impl Holder {
         self.gate.open();
         let (panes, pauses) = {
             let table = self.table();
+            self.restart_notice.send_replace(false);
             (table.pane_channels(), table.pause_signals())
         };
         for pane in panes {
@@ -2441,18 +2535,18 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             // The creator joins with the size of its request, so that size
             // comes back when a later client leaves.
             if answered && let Some(creator) = creator {
-                attach_client(creator, stream, false, Some((cols, rows))).await;
+                attach_client(creator, stream, false, false, Some((cols, rows))).await;
             }
         }
-        // A holder of this build keeps no client slot across a restart.
-        // An attach with `rejoin` thus joins as a new client.
+        // An attach with `rejoin` takes back the client slot of a restart
+        // (see `Holder::register` and `PaneCmd::Attach`).
         SessionMsg::SessionAttach {
             session,
             cols,
             rows,
             control,
             controller,
-            rejoin: _,
+            rejoin,
         } => {
             let size = cols.zip(rows);
             if let Some((cols, rows)) = size
@@ -2467,10 +2561,10 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 ClientKind::Interactive
             };
             let controller = controller.unwrap_or_else(unknown_controller);
-            match holder.register(&session, controller, kind) {
-                Some(client) => attach_client(client, stream, control, size).await,
-                None => {
-                    send(&mut stream, &error(ERR_SESSION_NOT_FOUND)).await;
+            match holder.register(&session, controller, kind, rejoin) {
+                Ok(client) => attach_client(client, stream, control, rejoin.is_some(), size).await,
+                Err(code) => {
+                    send(&mut stream, &error(code)).await;
                 }
             }
         }
@@ -2653,7 +2747,22 @@ async fn serve_watch(holder: &Arc<Holder>, mut stream: UnixStream, version: u32)
     let _ = tokio::time::timeout(WATCH_TURN_BOUND, open.wait_for(|count| *count == 0)).await;
     let _open = WatchOpen::start(&holder.watch_open);
     let queue = ClientQueue::new();
-    let watched = holder.table().watch(Arc::clone(&queue), version);
+    let watched = {
+        let mut table = holder.table();
+        if *holder.restart_notice.borrow() {
+            None
+        } else {
+            Some(table.watch(Arc::clone(&queue), version))
+        }
+    };
+    // A watch after the restart event gets the event alone. The Service
+    // then opens its feed on the new image.
+    let Some(watched) = watched else {
+        if version >= socket::RESTART_VERSION {
+            send(&mut stream, &SessionMsg::HolderRestarting { client: None }).await;
+        }
+        return;
+    };
     let Ok(watcher) = watched else {
         if version >= socket::WATCH_FAILED_VERSION {
             send(&mut stream, &error(ERR_WATCH_FAILED)).await;
@@ -2715,10 +2824,16 @@ impl Drop for WatchOpen<'_> {
 /// queue. A message out of order, and the end of the connection, end the
 /// attach. The end of the connection also ends it while keys wait for
 /// room in the key channel.
+///
+/// `rejoin` takes back the slot of the client ID after a restart (see
+/// [`PaneCmd::Attach`]). The restart event is the last event of a queue
+/// that the pane closed for a restart. The attach then reads the
+/// connection to its end (see [`drain_attach`]), and the slot stays.
 async fn attach_client(
     registration: Registration,
     stream: UnixStream,
     control: bool,
+    rejoin: bool,
     size: Option<(u16, u16)>,
 ) {
     let pane = &registration.pane;
@@ -2729,6 +2844,7 @@ async fn attach_client(
     let attach = PaneCmd::Attach {
         id: client,
         control,
+        rejoin,
         size,
         queue: Arc::clone(&queue),
         attached: Box::new(SessionMsg::Attached {
@@ -2753,7 +2869,13 @@ async fn attach_client(
         tokio::select! {
             // The pane closed the queue, and the writer sent the last
             // event. A frame that the reader held is no longer needed.
-            _ = &mut writer_task => break,
+            // After the restart event the reader takes the rest.
+            _ = &mut writer_task => {
+                if queue.closed_for_restart() {
+                    drain_attach(&registration, &mut reader, control).await;
+                }
+                break;
+            }
             message = socket::read_msg(&mut reader) => {
                 let mut fetched = None;
                 let command = match message {
@@ -2802,11 +2924,60 @@ async fn attach_client(
                     && let Ok(mark) = mark.await
                 {
                     tokio::select! {
-                        _ = &mut writer_task => break,
+                        _ = &mut writer_task => {
+                            if queue.closed_for_restart() {
+                                drain_attach(&registration, &mut reader, control).await;
+                            }
+                            break;
+                        }
                         () = queue.wait_taken(mark) => {}
                     }
                 }
             }
+        }
+    }
+}
+
+/// Read an attach connection to its end after the restart event.
+///
+/// The relay of the Service sends the bodies that it holds and then
+/// closes its write half. The keys and the sizes still reach the pane, in
+/// order. A detach makes the slot leave, so no rejoin takes it. A
+/// `continue` ends the pause of the slot. A scrollback fetch gets no
+/// answer: the queue is closed. Any other message, and the end of the
+/// connection, end the read. The slot of the client stays for its
+/// rejoin.
+async fn drain_attach(
+    registration: &Registration,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    control: bool,
+) {
+    let pane = &registration.pane;
+    let client = registration.client;
+    loop {
+        let command = match socket::read_msg(reader).await {
+            Ok(SessionMsg::Input { data, .. }) => {
+                if !control && !offer_keys(&pane.keys, data, reader.as_ref()).await {
+                    return;
+                }
+                continue;
+            }
+            Ok(SessionMsg::Resize { cols, rows }) => PaneCmd::Resize {
+                id: client,
+                cols,
+                rows,
+            },
+            Ok(SessionMsg::Continue {}) => PaneCmd::Continue { id: client },
+            Ok(SessionMsg::Detach {}) => PaneCmd::Leave {
+                id: client,
+                reason: None,
+            },
+            Ok(SessionMsg::Scrollback { .. }) => continue,
+            _ => return,
+        };
+        let leaves = matches!(command, PaneCmd::Leave { .. });
+        if pane.commands.send(command).await.is_err() || leaves {
+            return;
         }
     }
 }
@@ -3176,6 +3347,62 @@ mod tests {
             socket::write_msg(&mut self.stream, msg)
                 .await
                 .expect("the message must go out");
+        }
+
+        /// Read until the restart event, as the relay of the Service does.
+        ///
+        /// The client then sends `held`, closes its write half, and reads
+        /// the connection to its end. The answer is the client ID of the
+        /// event.
+        async fn follow_restart(mut self, held: &[SessionMsg]) -> u32 {
+            use tokio::io::AsyncWriteExt;
+            let client = match self.until("holder_restarting").await {
+                SessionMsg::HolderRestarting {
+                    client: Some(client),
+                } => client,
+                other => panic!("the event names the client: {other:?}"),
+            };
+            for message in held {
+                self.send(message).await;
+            }
+            self.stream
+                .shutdown()
+                .await
+                .expect("the write half must close");
+            match tokio::time::timeout(Duration::from_secs(20), socket::read_msg(&mut self.stream))
+                .await
+            {
+                Ok(Ok(message)) => panic!("no message after the event: {message:?}"),
+                Ok(Err(_)) => client,
+                Err(_) => panic!("the old connection must end"),
+            }
+        }
+
+        /// Attach again with the client ID of a restart, and read
+        /// `attached`. The answer holds the client ID of `attached`.
+        async fn rejoin(
+            holder: &Arc<Holder>,
+            session: &str,
+            size: (u16, u16),
+            id: u32,
+        ) -> (Self, u32) {
+            let mut stream = Self::connect(holder).await;
+            let request = SessionMsg::SessionAttach {
+                session: session.to_string(),
+                cols: Some(size.0),
+                rows: Some(size.1),
+                control: false,
+                controller: None,
+                rejoin: Some(id),
+            };
+            socket::write_msg(&mut stream, &request)
+                .await
+                .expect("the request must go out");
+            let mut client = Self { stream };
+            match client.next().await {
+                SessionMsg::Attached { client: got, .. } => (client, got),
+                other => panic!("the rejoin must attach: {other:?}"),
+            }
         }
     }
 
@@ -7504,6 +7731,188 @@ mod tests {
             .await
             .expect("after the undo the end of a child passes");
         drop(pass);
+    }
+
+    /// Run the quiesce of a restart in a task of its own.
+    fn quiesce_task(holder: &Arc<Holder>) -> tokio::task::JoinHandle<Result<(), &'static str>> {
+        let holder = Arc::clone(holder);
+        tokio::spawn(async move { holder.quiesce().await })
+    }
+
+    /// The attached clients of a failed restart rejoin in their old order.
+    ///
+    /// Client A attaches at 100 by 30, then client B at 80 by 24, so the
+    /// pane is 80 by 24. The quiesce gives each client the restart event
+    /// with its client ID. A sends keys after the event and closes its
+    /// write half, and so does B. The quiesce waits for both ends and
+    /// passes. After the undo of the failed restart, A rejoins first with
+    /// its ID. Its snapshot is 80 by 24: the waiting slot of B comes later
+    /// in the order. A then reads the output of its keys. B rejoins with its
+    /// ID at 80 by 24. When B detaches, A gets `resized` to 100 by 30.
+    ///
+    /// Falsification: let a rejoin take a new slot (`PaneCmd::Attach`).
+    /// A then attaches last, and its snapshot of 100 by 30 goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clients_rejoin_after_a_failed_restart_in_their_order() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "rejoin");
+        let selector = id_selector(&id);
+        let mut a = TestClient::attach(&holder, &selector, false, (100, 30)).await;
+        a.until("snapshot").await;
+        let mut b = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        b.until("snapshot").await;
+        let quiesce = quiesce_task(&holder);
+        let keys = SessionMsg::Input {
+            pane: 1,
+            data: b"echo drained-$((40+2))\r".to_vec(),
+        };
+        let held = [keys];
+        let (a_id, b_id) = tokio::join!(a.follow_restart(&held), b.follow_restart(&[]));
+        let answer = tokio::time::timeout(Duration::from_secs(8), quiesce)
+            .await
+            .expect("the quiesce must end")
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()), "the quiesce waits for both ends");
+        holder.resume_after_failure().await;
+        let (mut a, got) = TestClient::rejoin(&holder, &selector, (100, 30), a_id).await;
+        assert_eq!(got, a_id, "A keeps its client ID");
+        assert!(
+            matches!(
+                a.next().await,
+                SessionMsg::Snapshot {
+                    cols: 80,
+                    rows: 24,
+                    ..
+                }
+            ),
+            "the waiting slot of B keeps the size"
+        );
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains("drained-42") {
+            match tokio::time::timeout_at(deadline, socket::read_msg(&mut a.stream)).await {
+                Ok(Ok(SessionMsg::Output { data, .. })) => seen.extend_from_slice(&data),
+                Ok(Ok(_)) => {}
+                other => panic!("the keys after the event reach the shell: {other:?}"),
+            }
+        }
+        let (mut b, got) = TestClient::rejoin(&holder, &selector, (80, 24), b_id).await;
+        assert_eq!(got, b_id, "B keeps its client ID");
+        b.until("snapshot").await;
+        b.send(&SessionMsg::Detach {}).await;
+        assert!(matches!(
+            a.until("resized").await,
+            SessionMsg::Resized {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        holder.close_all().await;
+    }
+
+    /// A slot that no rejoin takes leaves after the rejoin bound.
+    ///
+    /// Client A attaches at 100 by 30, then client B at 80 by 24. After a
+    /// failed restart only A rejoins. The pane stays 80 by 24 while the
+    /// slot of B waits. At the bound of 15 s the slot leaves, and A gets
+    /// `resized` to 100 by 30, not before 14 s.
+    ///
+    /// Falsification: let the pane task skip the end of the wait
+    /// (`PaneTask::end_rejoin_wait`). The slot of B then stays, and the
+    /// wait for `resized` goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slot_with_no_rejoin_leaves_at_the_bound() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "lapse");
+        let selector = id_selector(&id);
+        let mut a = TestClient::attach(&holder, &selector, false, (100, 30)).await;
+        a.until("snapshot").await;
+        let mut b = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        b.until("snapshot").await;
+        let quiesce = quiesce_task(&holder);
+        let (a_id, _) = tokio::join!(a.follow_restart(&[]), b.follow_restart(&[]));
+        let answer = quiesce.await.expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()));
+        holder.resume_after_failure().await;
+        let undone = std::time::Instant::now();
+        let (mut a, _) = TestClient::rejoin(&holder, &selector, (100, 30), a_id).await;
+        assert!(matches!(
+            a.next().await,
+            SessionMsg::Snapshot {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        let deadline = tokio::time::Instant::now() + pane::REJOIN_BOUND + Duration::from_secs(5);
+        let resized = loop {
+            match tokio::time::timeout_at(deadline, socket::read_msg(&mut a.stream)).await {
+                Ok(Ok(SessionMsg::Resized { cols, rows, .. })) => break (cols, rows),
+                Ok(Ok(_)) => {}
+                other => panic!("the slot of B must leave: {other:?}"),
+            }
+        };
+        assert_eq!(resized, (100, 30), "A sets the size again");
+        assert!(
+            undone.elapsed() >= pane::REJOIN_BOUND - Duration::from_secs(1),
+            "the slot waits for the bound: {:?}",
+            undone.elapsed()
+        );
+        holder.close_all().await;
+    }
+
+    /// An attach and a watch that come after the restart event get no
+    /// pane and no feed.
+    ///
+    /// After the quiesce the attach gets `restart_running`, and its relay
+    /// tries again. The watch gets the restart event alone, so the Service
+    /// opens its feed on the new image. After the undo the attach passes
+    /// again.
+    ///
+    /// Falsification: let `Holder::register` skip the restart event. The
+    /// attach then joins the quiesced pane, and the first assertion goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_attach_and_a_late_watch_meet_the_restart() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "late");
+        let selector = id_selector(&id);
+        let answer = quiesce_task(&holder)
+            .await
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()));
+        let mut attach = TestClient {
+            stream: TestClient::connect(&holder).await,
+        };
+        attach
+            .send(&SessionMsg::SessionAttach {
+                session: selector.clone(),
+                cols: Some(80),
+                rows: Some(24),
+                control: false,
+                controller: None,
+                rejoin: None,
+            })
+            .await;
+        assert_eq!(
+            attach.next().await,
+            error(ERR_RESTART_RUNNING),
+            "the late attach is refused"
+        );
+        let mut watch = TestClient {
+            stream: TestClient::connect(&holder).await,
+        };
+        watch.send(&SessionMsg::Watch {}).await;
+        assert_eq!(
+            watch.next().await,
+            SessionMsg::HolderRestarting { client: None },
+            "the late watch gets the event"
+        );
+        holder.resume_after_failure().await;
+        let mut again = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        again.until("snapshot").await;
+        holder.close_all().await;
     }
 
     /// A stopped shell whose watch closed with no status counts as ended.
