@@ -1395,7 +1395,7 @@ fn is_loopback(local: &str) -> bool {
     let address = local.split(':').next().unwrap_or_default();
     match address.len() {
         // The table holds the IPv4 address in the byte order of the
-        // host, so the first byte 127 is the last pair on x86 and ARM.
+        // host. On x86 and ARM the first byte 127 is the last pair.
         8 => address.ends_with("7F"),
         32 => address == "00000000000000000000000001000000",
         _ => false,

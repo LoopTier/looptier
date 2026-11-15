@@ -591,8 +591,8 @@ async fn restart_in_place_keeps_pids_screens_and_scrollback() {
 /// The Service writes the line of a restart and of a failed restart
 /// into its own log.
 ///
-/// The holder of the bench writes its lines to its own file, so the log
-/// of the test process holds the lines of the Service alone. A restart
+/// The holder of the bench writes its lines to its own file. The log of
+/// the test process thus holds the lines of the Service alone. A restart
 /// to build `build-b` gives one `info` line with both builds, the count
 /// 1, and the time. A restart whose state check then fails gives one
 /// `warn` line with `state_version`. Neither line names the session.

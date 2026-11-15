@@ -128,7 +128,7 @@ impl HeadscaleFixture {
             .expect("the path must be text")
             .to_string();
         // The directory of the fixture sits under the temporary folder of
-        // the test run, so the error output stays in the scratch folder.
+        // the test run. The error output thus stays in the scratch folder.
         let errors = dir.path().join("headscale.err");
         let (child, tracked) = serve(&hs_bin, &cfg, &errors, port);
 

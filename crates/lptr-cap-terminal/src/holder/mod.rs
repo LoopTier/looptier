@@ -1957,8 +1957,8 @@ impl RestartFailure {
     }
 
     /// Write the one `warn` line of the failed restart. It names the step,
-    /// the code, and the count of `connections` that are open: the attach
-    /// connections and the watch connections.
+    /// the code, and the count of the open `connections`. These are the
+    /// attach connections and the watch connections.
     fn log(self, connections: usize) {
         lptr_log::emit!(
             lptr_log::catalog::HOLDER_RESTART_FAILED,

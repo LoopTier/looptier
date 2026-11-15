@@ -7870,7 +7870,7 @@ mod tests {
     }
 
     /// Check that a join of endless parts gave the lost Session within the
-    /// bound of the test, and that the feeder then ended.
+    /// bound of the test. Then check that the feeder ended.
     async fn assert_lost_at_the_bound(
         joined: Result<ServerMsg, tokio::time::error::Elapsed>,
         handle: StreamHandle,

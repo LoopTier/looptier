@@ -1465,8 +1465,8 @@ impl TerminalService {
     /// the answer. A restart gives the `info` line with the builds, the
     /// session count, and the time. A failure gives the `warn` line with
     /// the code. The holder writes its own lines too. Only the socket unit
-    /// gives them a log, because a lazy start sends the stderr of the
-    /// holder to the null device.
+    /// gives them a log. A lazy start sends the stderr of the holder to the
+    /// null device.
     pub(crate) async fn restart_holder(
         &self,
         force: bool,
@@ -5156,7 +5156,7 @@ mod tests {
     /// A Controller attaches through the relay at 80 by 24 and resizes to
     /// 100 by 30. After the restart event it sends `detach`, and the relay
     /// holds it. The relay still connects again: `session_attach` with
-    /// `rejoin` 7 and no size, so the slot does not count in the size
+    /// `rejoin` 7 and no size. The slot thus does not count in the size
     /// rule. After the second `attached` the held detach reaches the new
     /// connection, and the slot leaves there. The Controller then reads
     /// `detached`.
