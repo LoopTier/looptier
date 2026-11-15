@@ -2771,7 +2771,8 @@ async fn a_second_reader_that_leaves_keeps_the_first() {
 /// The asynchronous child sleeps 5 s and then prints the numbers 1 to 50.
 /// Two readers wait for its result while the restart runs. The restart
 /// exits 0. The first reader gets every number once and exits 0. The
-/// second reader loses its connection at the exec and exits 1.
+/// second reader gets `restart_running` at the restart event and exits 1.
+/// Its line names the restart, not a lost holder.
 ///
 /// Falsification: let each later reader replace the kept copy
 /// (`SessionTable::keep_exec_fd`). The second reader then keeps its
@@ -2817,6 +2818,18 @@ async fn of_two_waiting_readers_the_first_keeps_its_connection() {
         other.stdout_text().is_empty(),
         "the second reader prints no result: {}",
         other.stdout_text()
+    );
+    assert!(
+        other
+            .stderr
+            .contains("the session holder of the target point restarted"),
+        "the line names the restart: {}",
+        other.stderr
+    );
+    assert!(
+        !other.stderr.contains("terminal sessions are gone"),
+        "the line names no lost holder: {}",
+        other.stderr
     );
 }
 

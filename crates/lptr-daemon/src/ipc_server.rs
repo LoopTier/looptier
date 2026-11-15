@@ -864,7 +864,12 @@ async fn relay_child(
             }
             SessionMsg::Error { code, .. } => {
                 handle.close().await;
-                return timed_write_msg(writer, &ServerMsg::err(terminal_error(&code))).await;
+                let error = if stops_child {
+                    terminal_error(&code)
+                } else {
+                    result_error(&code)
+                };
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
             }
             _ => {
                 handle.report_violation().await;
@@ -4172,6 +4177,19 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
     IpcError::simple(code, key)
 }
 
+/// Map an error code of a result read to the error of the client.
+///
+/// A restart of the holder keeps the connection of the first reader of a
+/// result only. Each later reader gets `restart_running` at the restart
+/// event. Its line names the restart, not a lost holder. Every other code
+/// maps as [`terminal_error`] maps it.
+pub(crate) fn result_error(code: &str) -> IpcError {
+    if code == lptr_cap_terminal::session_msg::ERR_RESTART_RUNNING {
+        return IpcError::simple(code, "error-result-restarted");
+    }
+    terminal_error(code)
+}
+
 /// A Session of a terminal command with the hold of the dial gate.
 ///
 /// The command opens its stream under the hold. Another command reads
@@ -6154,6 +6172,10 @@ mod tests {
         assert_eq!(attach.code, "holder_lost");
         assert_eq!(attach.key, "error-agent-holder-lost");
         assert_eq!(terminal_error(ERR_HOLDER_LOST).key, "error-holder-lost");
+        let restarted = result_error(lptr_cap_terminal::session_msg::ERR_RESTART_RUNNING);
+        assert_eq!(restarted.code, "restart_running");
+        assert_eq!(restarted.key, "error-result-restarted");
+        assert_eq!(result_error(ERR_HOLDER_LOST).key, "error-holder-lost");
 
         for error in [
             agent_session_error(ERR_HOLDER_UNAVAILABLE, None, None),
