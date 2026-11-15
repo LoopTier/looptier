@@ -7505,4 +7505,41 @@ mod tests {
             .expect("after the undo the end of a child passes");
         drop(pass);
     }
+
+    /// A stopped shell whose watch closed with no status counts as ended.
+    ///
+    /// The reaper drops the ID of a process that is no child, and the watch
+    /// of that shell closes with no status. The shell of each form runs
+    /// while its watch is open and empty. After the close it runs no more,
+    /// and the list of the stopped shells for the state forgets it.
+    ///
+    /// Falsification: let `StoppedShell::runs` read the status alone, not
+    /// the close of the watch. A closed watch then still runs, and the
+    /// second assertion goes RED.
+    #[tokio::test]
+    async fn a_stopped_shell_with_a_closed_watch_has_ended() {
+        let holder = Holder::for_tests();
+        let (adopted_end, adopted) = tokio::sync::watch::channel(None);
+        let (pane_end, pane) = tokio::sync::watch::channel(None);
+        {
+            let mut stopped = holder
+                .stopped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            stopped.push((101, StoppedShell::Adopted(adopted)));
+            stopped.push((102, StoppedShell::Pane(pane)));
+        }
+        assert_eq!(holder.stopped_shells(), vec![101, 102], "both shells run");
+        drop(adopted_end);
+        assert_eq!(
+            holder.stopped_shells(),
+            vec![102],
+            "the adopted shell with a closed watch has ended"
+        );
+        drop(pane_end);
+        assert!(
+            holder.stopped_shells().is_empty(),
+            "the shell of a pane with a closed watch has ended"
+        );
+    }
 }

@@ -2590,3 +2590,169 @@ async fn an_orphan_stop_crosses_the_restart() {
         "the orphan ends in its stop window: {ended:?}"
     );
 }
+
+/// Start a `terminal result` of the first Controller that waits for a
+/// result.
+fn result_reader(bench: &Bench, prefix: &str, handle: &str) -> Guard {
+    let mut command = Fixture::command(bench.fixture.controllers[0].dir(), "C");
+    command
+        .env("LPTR_CONFIG_DIR", bench.config.path())
+        .env_remove("LPTR_POINT")
+        .args(["terminal", "result", prefix, handle]);
+    Guard::new(command.spawn().expect("the lptr binary must start"))
+}
+
+/// The output of `seq 1 <count>`.
+fn numbers(count: u32) -> String {
+    (1..=count).map(|number| format!("{number}\n")).collect()
+}
+
+/// A second reader that leaves keeps the connection of the first reader.
+///
+/// The asynchronous child sleeps 5 s and then prints the numbers 1 to 50.
+/// Two readers wait for its result, and the second one ends before the
+/// restart. The restart exits 0. The first reader gets every number once
+/// and exits 0.
+///
+/// Falsification: let the end of a reader drop the kept copy also when it
+/// kept none (`serve_result`). The second reader then closes the copy of
+/// the first, the exec closes its connection, and the exit assertion goes
+/// RED. A copy that takes a later connection (`SessionTable::keep_exec_fd`)
+/// goes RED the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_reader_that_leaves_keeps_the_first() {
+    let bench = Bench::start(&["s"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "s",
+            "--async",
+            "--",
+            "sleep 5; seq 1 50",
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    let first = result_reader(&bench, &prefix, "s:1");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let mut second = result_reader(&bench, &prefix, "s:1");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    second.end();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let read = wait_for_output(first).await;
+    assert_eq!(read.code, 0, "the first reader stays: {}", read.stderr);
+    assert_eq!(
+        read.stdout_text(),
+        numbers(50),
+        "the first reader gets the whole result"
+    );
+}
+
+/// Of two readers that wait across a restart, only the first keeps its
+/// connection.
+///
+/// The asynchronous child sleeps 5 s and then prints the numbers 1 to 50.
+/// Two readers wait for its result while the restart runs. The restart
+/// exits 0. The first reader gets every number once and exits 0. The
+/// second reader loses its connection at the exec and exits 1.
+///
+/// Falsification: let each later reader replace the kept copy
+/// (`SessionTable::keep_exec_fd`). The second reader then keeps its
+/// connection, the first loses it, and the first exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_waiting_readers_the_first_keeps_its_connection() {
+    let bench = Bench::start(&["s"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "s",
+            "--async",
+            "--",
+            "sleep 5; seq 1 50",
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    let first = result_reader(&bench, &prefix, "s:1");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let second = result_reader(&bench, &prefix, "s:1");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let read = wait_for_output(first).await;
+    let other = wait_for_output(second).await;
+    assert_eq!(read.code, 0, "the first reader stays: {}", read.stderr);
+    assert_eq!(
+        read.stdout_text(),
+        numbers(50),
+        "the first reader gets the whole result"
+    );
+    assert_eq!(
+        other.code, 1,
+        "the second reader loses its connection: {}",
+        other.stderr
+    );
+    assert!(
+        other.stdout_text().is_empty(),
+        "the second reader prints no result: {}",
+        other.stdout_text()
+    );
+}
+
+/// An orphan child streams on across two restarts.
+///
+/// A synchronous child ignores SIGTERM and prints the numbers 1 to 40, one
+/// each 0.1 s. The end of its session makes it an orphan. Two restarts run
+/// in its stop window, and both exit 0. The child ends by itself before
+/// the group rule of the last ask ends it. The exec prints every number
+/// once and in order, and exits 0.
+///
+/// Falsification: let `SessionTable::child_mut` skip the orphans. The new
+/// image then keeps no copy of the stream of the orphan, the second exec
+/// closes it, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orphan_streams_across_two_restarts() {
+    let bench = Bench::start(&["s"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let exec = bench.fixture.start_exec(
+        0,
+        &[
+            "--session",
+            "s",
+            "--",
+            "trap '' TERM; for i in $(seq 1 40); do echo $i; sleep 0.1; done",
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let stopped = bench.controller(&["terminal", "stop", &prefix, "s"]).await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bench.install("build-b");
+    let first = bench.target(&["holder", "restart"]).await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.install("build-c");
+    let second = bench.target(&["holder", "restart"]).await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    let streamed = wait_for_output(exec).await;
+    assert_eq!(
+        streamed.code, 0,
+        "the orphan ends by itself: {}",
+        streamed.stderr
+    );
+    assert_eq!(
+        streamed.stdout_text(),
+        numbers(40),
+        "each number once and in order"
+    );
+}
