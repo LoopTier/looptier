@@ -14,7 +14,7 @@ use lptr_ipc::{
 };
 
 use crate::client::ClientError;
-use crate::commands::agent::{fetch, fetch_then, target};
+use crate::commands::agent::{Target, fetch, fetch_then, target};
 use crate::commands::text::visible_one_line;
 
 /// The arguments of `holder stop` after the parser.
@@ -104,10 +104,7 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
     // with the `--force` form prints only without it.
     let force = args.force;
     let old_runs = |error: &ClientError| {
-        if let ClientError::IpcError(error) = error
-            && !force
-            && CHECK_CODES.contains(&error.code.as_str())
-        {
+        if !force && is_check_failure(error) {
             eprintln!("{}", cat.get("msg-holder-old-runs"));
         }
     };
@@ -131,6 +128,48 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
         print_line(&line);
     }
     0
+}
+
+/// Report whether an error is a failed check before the exec. The old
+/// holder then still runs with each session.
+fn is_check_failure(error: &ClientError) -> bool {
+    matches!(error, ClientError::IpcError(error) if CHECK_CODES.contains(&error.code.as_str()))
+}
+
+/// The upgrade step of `service install`: move the holder of this Point to
+/// the build of the Service, when the builds differ.
+///
+/// The step sends `holder_restart` with `only_other_build`. Equal builds
+/// and no holder print nothing. A restart prints the line of `holder
+/// restart`. A failed check prints the error line, then one warning line
+/// that names `lptr holder restart --force`. Every other failure prints its
+/// error line alone. The Service is installed and runs in each case, so the
+/// install keeps exit code 0.
+pub fn upgrade_after_install(cat: &Catalog, data_dir: &Path) {
+    let params = HolderRestartParams {
+        only_other_build: true,
+        ..HolderRestartParams::default()
+    };
+    let warn = |error: &ClientError| {
+        if is_check_failure(error) {
+            eprintln!("{}", cat.get("warn-install-holder-check"));
+        }
+    };
+    let Ok(result) = fetch_then::<_, HolderRestartResult>(
+        cat,
+        data_dir,
+        &Target::Own,
+        CMD_HOLDER_RESTART,
+        &params,
+        warn,
+    ) else {
+        return;
+    };
+    if result.restarted {
+        for line in restart_lines(cat, &result) {
+            print_line(&line);
+        }
+    }
 }
 
 /// The catalog key of the error line of a failed check.

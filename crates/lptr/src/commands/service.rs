@@ -23,7 +23,9 @@ use std::path::Path;
 /// that ends the session holder follows the session rule. On Linux, that
 /// is the move from the old unit form to the holder units. An install
 /// that makes the move also refuses a held holder lock without `--force`.
-/// A session count of the Service lifts that refusal.
+/// A session count of the Service lifts that refusal. After the first
+/// answer of the Service, the install moves a holder of another build to
+/// the new build in place.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -74,6 +76,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     match service_manager::wait_for_service(data_dir, service_manager::START_WAIT) {
         Some(info) => {
             super::status::print_service_info(cat, &info);
+            // The Service is installed and runs, so the upgrade step of the
+            // holder keeps exit code 0 on every result.
+            super::holder::upgrade_after_install(cat, data_dir);
             0
         }
         None => {
