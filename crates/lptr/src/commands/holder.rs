@@ -387,7 +387,9 @@ mod tests {
     #[test]
     fn only_the_codes_of_a_check_count_as_a_check_failure() {
         use lptr_cap_terminal::session_msg as msg;
-        let ipc = |code: &str| ClientError::IpcError(lptr_ipc::IpcError::simple(code, "error-key"));
+        let ipc = |code: &str| {
+            ClientError::IpcError(lptr_ipc::IpcError::simple(code, "error-holder-lost"))
+        };
         for code in [
             msg::ERR_STATE_VERSION,
             msg::ERR_INPUT_STALLED,
