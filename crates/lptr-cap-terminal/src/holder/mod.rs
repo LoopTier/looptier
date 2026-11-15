@@ -712,12 +712,16 @@ impl Holder {
     /// kind. A shell that ends in between thus cannot take the session away.
     ///
     /// `rejoin` names the client ID of an attach before a restart. The
-    /// client keeps that ID when the holder gave it and no attached client
-    /// of the session holds it. Else the client gets a new ID.
+    /// client keeps that ID when the holder gave it. An ID that the holder
+    /// never gave gets a new ID.
     ///
     /// No session gives [`ERR_SESSION_NOT_FOUND`]. After the restart event
     /// the answer is [`ERR_RESTART_RUNNING`]: the quiesce counts no later
-    /// attach, so the relay tries again.
+    /// attach, so the relay tries again. A rejoin whose ID an attached
+    /// client of the session holds gets the same answer. After a failed
+    /// restart, the old attach of that ID can still wait for room for its
+    /// keys. The relay then tries again, and its old writer sends every
+    /// body that it holds first.
     fn register(
         self: &Arc<Self>,
         selector: &str,
@@ -731,10 +735,13 @@ impl Holder {
         }
         let last = self.last_client.load(Ordering::Relaxed);
         let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
+        if let Some(id) = rejoin
+            && entry.clients.iter().any(|info| info.client == id)
+        {
+            return Err(ERR_RESTART_RUNNING);
+        }
         let client = rejoin
-            .filter(|id| {
-                *id != 0 && *id <= last && !entry.clients.iter().any(|info| info.client == *id)
-            })
+            .filter(|id| *id != 0 && *id <= last)
             .unwrap_or_else(|| self.next_client());
         entry.join(ClientInfo {
             client,
@@ -8006,13 +8013,15 @@ mod tests {
     /// A rejoin cannot take the ID of a client that is attached.
     ///
     /// Client A attaches at 100 by 30. After a failed restart A rejoins with
-    /// its ID. Client C then attaches at 80 by 24 and names the ID of A as
-    /// its rejoin. C gets a new ID and the last slot, so A gets `resized` to
-    /// 80 by 24. When C detaches, A gets `resized` to 100 by 30.
+    /// its ID. Client C then names the ID of A as its rejoin, and it gets
+    /// `restart_running`: a relay tries again. C then attaches at 80 by 24
+    /// with no rejoin. C gets a new ID and the last slot, so A gets
+    /// `resized` to 80 by 24. When C detaches, A gets `resized` to 100 by
+    /// 30.
     ///
-    /// Falsification: let `Holder::register` keep a rejoin ID that an
-    /// attached client holds. C then gets the ID of A, and the first
-    /// assertion goes RED.
+    /// Falsification: let `Holder::register` give a new ID to a rejoin whose
+    /// ID an attached client holds. C then attaches, and the assertion on
+    /// the refusal goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rejoin_cannot_take_the_id_of_an_attached_client() {
         let holder = Holder::for_tests();
@@ -8031,8 +8040,26 @@ mod tests {
         let (mut a, got) = TestClient::rejoin(&holder, &selector, (100, 30), a_id).await;
         assert_eq!(got, a_id, "A keeps its client ID");
         a.until("snapshot").await;
-        let (mut c, got) = TestClient::rejoin(&holder, &selector, (80, 24), a_id).await;
-        assert_ne!(got, a_id, "C gets a new ID, not the ID of A");
+        let mut refused = TestClient {
+            stream: TestClient::connect(&holder).await,
+        };
+        refused
+            .send(&SessionMsg::SessionAttach {
+                session: selector.clone(),
+                cols: Some(80),
+                rows: Some(24),
+                control: false,
+                controller: None,
+                rejoin: Some(a_id),
+            })
+            .await;
+        assert_eq!(
+            refused.next().await,
+            error(ERR_RESTART_RUNNING),
+            "a rejoin with the ID of an attached client is refused"
+        );
+        drop(refused);
+        let mut c = TestClient::attach(&holder, &selector, false, (80, 24)).await;
         assert!(matches!(
             a.until("resized").await,
             SessionMsg::Resized {
