@@ -4181,8 +4181,9 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
 ///
 /// A restart of the holder keeps the connection of the first reader of a
 /// result only. Each later reader gets `restart_running` at the restart
-/// event. Its line names the restart, not a lost holder. Every other code
-/// maps as [`terminal_error`] maps it.
+/// event. Its line names the restart, not a lost holder. The restart can
+/// still fail after the event, so the line says only that a restart ran.
+/// Every other code maps as [`terminal_error`] maps it.
 pub(crate) fn result_error(code: &str) -> IpcError {
     if code == lptr_cap_terminal::session_msg::ERR_RESTART_RUNNING {
         return IpcError::simple(code, "error-result-restarted");

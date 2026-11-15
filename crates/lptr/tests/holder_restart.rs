@@ -2822,7 +2822,7 @@ async fn of_two_waiting_readers_the_first_keeps_its_connection() {
     assert!(
         other
             .stderr
-            .contains("the session holder of the target point restarted"),
+            .contains("a restart of the session holder of the target point ran"),
         "the line names the restart: {}",
         other.stderr
     );
