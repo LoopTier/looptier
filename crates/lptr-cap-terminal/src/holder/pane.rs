@@ -615,9 +615,12 @@ impl ClientQueue {
     ///
     /// The writer ends after the event. The attach of the client then
     /// reads the connection to its end (see [`ClientQueue::closed_for_restart`]).
+    /// The mark of the restart comes before the event. The relay can
+    /// close its write half only after it read the event. The attach thus
+    /// always sees the mark at that close.
     fn close_for_restart(&self, event: &SessionMsg) {
-        self.push_msg(event);
         self.state().restart = true;
+        self.push_msg(event);
         self.close();
     }
 

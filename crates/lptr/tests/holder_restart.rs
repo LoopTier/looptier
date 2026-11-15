@@ -3111,6 +3111,78 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
     assert!(client.wait_exit(BOUND).is_some(), "the client ends");
 }
 
+/// A paste larger than the pane input crosses a restart through the relay.
+///
+/// The program waits for a start file and sleeps 2 s. It then copies its
+/// input into a file. An interactive client under a pty pastes 220 000
+/// bytes, more than the pane input of 64 KiB. The pane input and its key
+/// channel fill, so the holder waits for room while bytes still wait in
+/// the connection of the relay. The restart then runs, and the relay
+/// closes its write half at the restart event. The restart exits 0. The
+/// file holds every byte once, in the order of the paste. The client
+/// stays attached.
+///
+/// Falsification: let `offer_keys` give up at the close of the connection
+/// after the event too. The bytes behind the full channel then go
+/// nowhere, and the length assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_paste_crosses_the_restart_through_the_relay() {
+    let bench = Bench::empty().await;
+    let out = bench.file("paste.out");
+    let go = bench.file("go");
+    let reader = bash_script(
+        bench.scripts.path(),
+        "paste",
+        &format!(
+            "stty raw -echo\nwhile [ ! -e {go} ]; do sleep 0.05; done\nsleep 2\nexec cat > {out}",
+            go = go.display(),
+            out = out.display()
+        ),
+    );
+    bench.new_session_with("paste", &reader).await;
+    let mut client = attach_client(&bench, "paste");
+    assert!(
+        wait_until(BOUND, || !client.raw_text().is_empty()),
+        "the client draws the screen"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut paste = Vec::with_capacity(220_000);
+    for number in 0..22_000u32 {
+        paste.extend_from_slice(format!("{number:09}\n").as_bytes());
+    }
+    assert!(paste.len() > 3 * 64 * 1024, "the paste overfills the pane");
+    let typed = {
+        let paste = paste.clone();
+        tokio::task::spawn_blocking(move || {
+            client.type_bytes(&paste);
+            client
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    std::fs::write(&go, b"").expect("the start file");
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let mut client = tokio::time::timeout(BOUND, typed)
+        .await
+        .expect("the paste goes in")
+        .expect("the paste task must not panic");
+    assert!(
+        wait_until(BOUND, || std::fs::metadata(&out)
+            .is_ok_and(|meta| meta.len() >= paste.len() as u64)),
+        "every byte reaches the program: {} of {} bytes",
+        std::fs::metadata(&out).map(|meta| meta.len()).unwrap_or(0),
+        paste.len()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = std::fs::read(&out).expect("the paste file");
+    assert_eq!(read.len(), paste.len(), "every byte once");
+    assert!(read == paste, "every byte in the order of the paste");
+    assert!(client.running(), "the client stays attached");
+    client.hang_up();
+    assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+}
+
 /// Rejoin one followed client of the holder socket with the client ID of
 /// its restart event. The answer is the new connection and the size of the
 /// pane in its first whole snapshot.

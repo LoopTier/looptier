@@ -2824,8 +2824,8 @@ impl Drop for WatchOpen<'_> {
 /// The other messages become commands of the pane task. After a
 /// scrollback fetch, the next message waits until the answer left the
 /// queue. A message out of order, and the end of the connection, end the
-/// attach. The end of the connection also ends it while keys wait for
-/// room in the key channel.
+/// attach. Before the restart event, the end of the connection also ends
+/// it while keys wait for room in the key channel.
 ///
 /// `rejoin` takes back the slot of the client ID after a restart (see
 /// [`PaneCmd::Attach`]). The restart event is the last event of a queue
@@ -2874,7 +2874,7 @@ async fn attach_client(
             // After the restart event the reader takes the rest.
             _ = &mut writer_task => {
                 if queue.closed_for_restart() {
-                    drain_attach(&registration, &mut reader, control).await;
+                    drain_attach(&registration, &mut reader, control, &queue).await;
                 }
                 break;
             }
@@ -2886,7 +2886,7 @@ async fn attach_client(
                             queue.push_msg(&error(ERR_CONTROL_CLIENT));
                             continue;
                         }
-                        if offer_keys(&pane.keys, data, reader.as_ref()).await {
+                        if offer_keys(&pane.keys, data, reader.as_ref(), &queue).await {
                             continue;
                         }
                         // The client closed its connection while its keys
@@ -2928,7 +2928,7 @@ async fn attach_client(
                     tokio::select! {
                         _ = &mut writer_task => {
                             if queue.closed_for_restart() {
-                                drain_attach(&registration, &mut reader, control).await;
+                                drain_attach(&registration, &mut reader, control, &queue).await;
                             }
                             break;
                         }
@@ -2953,13 +2953,14 @@ async fn drain_attach(
     registration: &Registration,
     reader: &mut tokio::net::unix::OwnedReadHalf,
     control: bool,
+    queue: &ClientQueue,
 ) {
     let pane = &registration.pane;
     let client = registration.client;
     loop {
         let command = match socket::read_msg(reader).await {
             Ok(SessionMsg::Input { data, .. }) => {
-                if !control && !offer_keys(&pane.keys, data, reader.as_ref()).await {
+                if !control && !offer_keys(&pane.keys, data, reader.as_ref(), queue).await {
                     return;
                 }
                 continue;
@@ -2998,19 +2999,36 @@ async fn drain_attach(
 /// the shell. A pane that ended takes no keys, and its writer then ends
 /// the attach.
 ///
-/// The answer is false when the client closed its connection.
+/// After the restart event the relay closes its write half on purpose.
+/// The keys of this message then still belong to the pane, so the wait
+/// for room goes on. The quiesce bound still applies to the restart: a
+/// pane that does not drain fails it with `input_stalled`.
+///
+/// The answer is false when the client closed its connection before the
+/// restart event.
 async fn offer_keys(
     keys: &tokio::sync::mpsc::Sender<Vec<u8>>,
     data: Vec<u8>,
     connection: &UnixStream,
+    queue: &ClientQueue,
 ) -> bool {
-    tokio::select! {
+    let permit = tokio::select! {
         // The send comes first, so a channel with room never sets up the
         // watch of the connection.
         biased;
-        _ = keys.send(data) => true,
-        () = socket::peer_closed(connection) => false,
+        permit = keys.reserve() => permit,
+        () = socket::peer_closed(connection) => {
+            if !queue.closed_for_restart() {
+                return false;
+            }
+            keys.reserve().await
+        }
+    };
+    // A pane that ended gives an error. Its writer then ends the attach.
+    if let Ok(permit) = permit {
+        permit.send(data);
     }
+    true
 }
 
 /// Send the events of one client queue on its connection, in order.
@@ -7912,6 +7930,74 @@ mod tests {
         holder.resume_after_failure().await;
         let mut again = TestClient::attach(&holder, &selector, false, (80, 24)).await;
         again.until("snapshot").await;
+        holder.close_all().await;
+    }
+
+    /// Keys that wait for room in a full key channel survive the close of
+    /// the write half at the restart event.
+    ///
+    /// The program reads nothing for 2 s, then it writes its input to a
+    /// file. After the restart event a client sends about 300 000 bytes and
+    /// closes its write half, as the relay does. The key channel and the
+    /// pane input fill, so the attach waits for room when the close comes.
+    /// The quiesce passes when the program reads again. The file then holds
+    /// every byte once, in order.
+    ///
+    /// Falsification: let `offer_keys` give up at the close of the
+    /// connection after the event too. The keys behind the full channel
+    /// then go nowhere, and the length assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keys_behind_a_full_channel_survive_the_restart_event() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "full");
+        let selector = id_selector(&id);
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let out = dir.path().join("keys.out");
+        let mut a = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        a.until("snapshot").await;
+        a.send(&SessionMsg::Input {
+            pane: 1,
+            data: format!("stty raw -echo; sleep 2; exec cat > {}\r", out.display()).into_bytes(),
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut sent = Vec::new();
+        let mut held = Vec::new();
+        for chunk in 0..37 {
+            let mut data = Vec::new();
+            for line in 0..80 {
+                data.extend_from_slice(
+                    format!("{chunk:03}-{line:03} {}\n", "x".repeat(92)).as_bytes(),
+                );
+            }
+            sent.extend_from_slice(&data);
+            held.push(SessionMsg::Input { pane: 1, data });
+        }
+        assert!(
+            sent.len() > pane::INPUT_QUEUE_LIMIT + pane::KEY_DEPTH * 8_000,
+            "the keys overfill the pane input and the key channel"
+        );
+        let quiesce = quiesce_task(&holder);
+        let _ = a.follow_restart(&held).await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), quiesce)
+            .await
+            .expect("the quiesce must end")
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()), "the quiesce passes when the program reads");
+        holder.resume_after_failure().await;
+        let full = wait_until(Duration::from_secs(15), || {
+            std::fs::metadata(&out).is_ok_and(|meta| meta.len() >= sent.len() as u64)
+        })
+        .await;
+        let got = std::fs::read(&out).unwrap_or_default();
+        assert!(
+            full,
+            "every key reaches the program: {} of {} bytes",
+            got.len(),
+            sent.len()
+        );
+        assert_eq!(got.len(), sent.len(), "every byte once");
+        assert!(got == sent, "every byte in the order of the send");
         holder.close_all().await;
     }
 
