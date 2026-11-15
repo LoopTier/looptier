@@ -3186,6 +3186,203 @@ async fn a_large_paste_crosses_the_restart_through_the_relay() {
     assert!(client.wait_exit(BOUND).is_some(), "the client ends");
 }
 
+/// The number of attached clients of one session in `terminal list`.
+async fn attached_of(bench: &Bench, name: &str) -> u64 {
+    let listed = bench
+        .controller(&["terminal", "list", &bench.fixture.target_prefix(), "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let json: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list must be JSON");
+    json["sessions"]
+        .as_array()
+        .expect("the list holds sessions")
+        .iter()
+        .find(|session| session["name"] == name)
+        .and_then(|session| session["attached"].as_u64())
+        .unwrap_or_else(|| panic!("the list names {name} with its clients: {json}"))
+}
+
+/// The length of a file, or 0 when it does not exist.
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// A failed restart during a large paste keeps every key in order.
+///
+/// The program waits for a start file and sleeps 12 s. It then copies its
+/// input into a file. An interactive client under a pty pastes 2 000 000
+/// bytes. This is more than the pty, the pane input, its key channel, and
+/// the socket take, so the old attach waits for room. The restart fails at the quiesce with the stalled input. The
+/// old attach still holds its client ID, so each rejoin of the relay gets
+/// `restart_running`. `terminal list` then shows one attached client. The
+/// client types `MARKA` after the failure. The program reads again within
+/// the rejoin bound of 15 s. The old attach ends after the last body of
+/// the relay, and the rejoin takes the slot back. The client types `MARKB`
+/// after the rejoin. The file holds the paste, `MARKA`, and `MARKB`, each
+/// byte once and in order. The client stays attached and prints no error.
+/// The list shows one attached client.
+///
+/// Falsification: let `Holder::register` give a new ID to a rejoin whose
+/// ID an attached client holds. The relay then drops its old writer with
+/// the bodies that it holds. The list then shows two attached clients, and
+/// that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_during_a_large_paste_keeps_every_key() {
+    let bench = Bench::empty().await;
+    let out = bench.file("paste.out");
+    let go = bench.file("go");
+    let reader = bash_script(
+        bench.scripts.path(),
+        "paste",
+        &format!(
+            "stty raw -echo\nwhile [ ! -e {go} ]; do sleep 0.05; done\nsleep 12\nexec cat > {out}",
+            go = go.display(),
+            out = out.display()
+        ),
+    );
+    bench.new_session_with("paste", &reader).await;
+    let mut client = attach_client(&bench, "paste");
+    assert!(
+        wait_until(BOUND, || !client.raw_text().is_empty()),
+        "the client draws the screen"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut paste = Vec::with_capacity(2_000_000);
+    for number in 0..200_000u32 {
+        paste.extend_from_slice(format!("{number:09}\n").as_bytes());
+    }
+    let typed = client.type_in_background(paste.clone());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    std::fs::write(&go, b"").expect("the start file");
+    bench.install("build-b");
+    let refused = bench.target(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("read no input for 5 seconds"),
+        "{}",
+        refused.stderr
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        attached_of(&bench, "paste").await,
+        1,
+        "one attached client after the failed restart"
+    );
+    tokio::task::spawn_blocking(move || typed.recv_timeout(BOUND))
+        .await
+        .expect("the wait must not panic")
+        .expect("the paste goes in");
+    client.type_bytes(b"MARKA");
+    let mut expected = paste.clone();
+    expected.extend_from_slice(b"MARKA");
+    assert!(
+        wait_until(BOUND, || file_len(&out) >= expected.len() as u64),
+        "the paste and the key after the failure reach the program: {} of {} bytes",
+        file_len(&out),
+        expected.len()
+    );
+    client.type_bytes(b"MARKB");
+    expected.extend_from_slice(b"MARKB");
+    assert!(
+        wait_until(BOUND, || file_len(&out) >= expected.len() as u64),
+        "the key after the rejoin reaches the program: {} of {} bytes",
+        file_len(&out),
+        expected.len()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = std::fs::read(&out).expect("the paste file");
+    assert_eq!(read.len(), expected.len(), "every byte once");
+    assert!(read == expected, "every byte and each later key in order");
+    assert!(client.running(), "the client stays attached");
+    let raw = client.raw_text();
+    assert!(!raw.contains("error"), "the client prints no error: {raw}");
+    assert_eq!(
+        attached_of(&bench, "paste").await,
+        1,
+        "one attached client after the rejoin"
+    );
+    client.hang_up();
+    assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+}
+
+/// A failed restart ends a client whose old attach never ends.
+///
+/// The program sets the pty raw and reads nothing. An interactive client
+/// pastes 2 000 000 bytes. This is more than the pty, the pane input, its
+/// key channel, and the socket take, so the old attach waits for room. The restart fails at the quiesce with the
+/// stalled input. The old attach still holds its client ID, so each rejoin
+/// of the relay gets `restart_running`. At the rejoin bound of 15 s after
+/// the restart event, the client exits 1 with the `holder_lost` line. The
+/// holder keeps its process ID. The session runs on, and its shell lives.
+///
+/// Falsification: let `Holder::register` give a new ID to a rejoin whose
+/// ID an attached client holds. The rejoin then passes, the client stays
+/// attached, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_with_a_program_that_reads_nothing_ends_the_client() {
+    let bench = Bench::empty().await;
+    let id = bench
+        .new_session("stalled", "stty raw -echo\nexec sleep 120")
+        .await;
+    let holder = bench.holder_pid();
+    let shell = bench
+        .sessions()
+        .await
+        .into_iter()
+        .find(|session| session.0 == id)
+        .map(|session| i32::try_from(session.3).expect("a process ID"))
+        .expect("the session must be listed");
+    let mut client = attach_client(&bench, "stalled");
+    assert!(
+        wait_until(BOUND, || !client.raw_text().is_empty()),
+        "the client draws the screen"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _typed = client.type_in_background(vec![b'k'; 2_000_000]);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    bench.install("build-b");
+    let started = std::time::Instant::now();
+    let refused = bench.target(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("read no input for 5 seconds"),
+        "{}",
+        refused.stderr
+    );
+    let Some(status) = client.wait_exit(BOUND) else {
+        let raw = client.raw_text();
+        let attached = attached_of(&bench, "stalled").await;
+        panic!(
+            "the client ends at the rejoin bound: {:?}, attached {attached}, screen {raw:?}, log {}",
+            started.elapsed(),
+            holder_log(bench.scripts.path())
+        );
+    };
+    let waited = started.elapsed();
+    assert_eq!(status.code(), Some(1), "the client exits 1");
+    assert!(
+        client
+            .raw_text()
+            .contains("the session holder of the target point ended"),
+        "the client prints the holder_lost line: {}",
+        client.raw_text()
+    );
+    assert!(
+        waited >= Duration::from_secs(14) && waited <= Duration::from_secs(18),
+        "the client ends at the rejoin bound of 15 s: {waited:?}"
+    );
+    assert_eq!(bench.holder_pid(), holder, "the old holder serves");
+    let mut connection = connect(bench.dir()).await.expect("the holder must answer");
+    let list = connection.list().await.expect("the list must come");
+    assert!(
+        list.iter()
+            .any(|session| session.id == id && session.state == "running"),
+        "the session runs on: {list:?}"
+    );
+    assert!(alive(shell), "the shell lives");
+}
+
 /// Rejoin one followed client of the holder socket with the client ID of
 /// its restart event. The answer is the new connection and the size of the
 /// pane in its first whole snapshot.
