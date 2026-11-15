@@ -136,8 +136,8 @@ fn is_check_failure(error: &ClientError) -> bool {
     matches!(error, ClientError::IpcError(error) if CHECK_CODES.contains(&error.code.as_str()))
 }
 
-/// The upgrade step of `service install`: move the holder of this Point to
-/// the build of the Service, when the builds differ.
+/// The upgrade step of `service install`. A holder of another build moves
+/// to the build of the Service in place.
 ///
 /// The step sends `holder_restart` with `only_other_build`. Equal builds
 /// and no holder print nothing. A restart prints the line of `holder

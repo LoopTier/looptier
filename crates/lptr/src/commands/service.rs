@@ -23,9 +23,8 @@ use std::path::Path;
 /// that ends the session holder follows the session rule. On Linux, that
 /// is the move from the old unit form to the holder units. An install
 /// that makes the move also refuses a held holder lock without `--force`.
-/// A session count of the Service lifts that refusal. After the first
-/// answer of the Service, the install moves a holder of another build to
-/// the new build in place.
+/// A session count of the Service lifts that refusal. The Service then
+/// answers, and the install moves a holder of another build in place.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,

@@ -3079,8 +3079,8 @@ struct UpgradeBench {
 impl UpgradeBench {
     /// Start the Service. With `build`, the install path is a script that
     /// runs this build as the holder of that build text. Without it, the
-    /// holder runs the `lptr` binary of this build and reports its own
-    /// build, the build of the Service.
+    /// holder runs the `lptr` binary of this build. It then reports the
+    /// build of the Service.
     async fn start(build: Option<&str>) -> Self {
         let fixture = common::services::Fixture::start(1).await;
         let bench = Self {
@@ -3095,8 +3095,8 @@ impl UpgradeBench {
         bench
     }
 
-    /// Start the Service with the install path of build `build`, run a
-    /// first install with no holder, and start one session.
+    /// Start the Service with the install path of build `build`. Then run
+    /// a first install with no holder, and start one session.
     ///
     /// The first install comes before the session, as on a host. A first
     /// install over a held holder lock refuses without `--force`.
