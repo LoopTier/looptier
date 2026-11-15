@@ -766,6 +766,41 @@ async fn the_reaper_takes_only_adopted_pids() {
     drop(adopted);
 }
 
+/// The reaper drops an ID that names no child of this process.
+///
+/// Process 1 is never a child of the test, so `waitpid` gives `ECHILD`.
+/// After one pass that ID leaves the set, and its watch closes with no
+/// status. The ID of a child that still runs stays.
+///
+/// Falsification: let `Reaper::pass` keep an ID of no child. The set then
+/// keeps two IDs, and the count assertion goes RED.
+#[tokio::test]
+async fn the_reaper_drops_an_id_of_no_child() {
+    use lptr_cap_terminal::holder::adopt::Reaper;
+    let reaper = Reaper::new();
+    let mut gone = reaper.adopt(1);
+    let mut running = Command::new("/bin/sh")
+        .args(["-c", "sleep 5"])
+        .spawn()
+        .expect("the running child must start");
+    let live = reaper.adopt(running.id());
+    reaper.pass();
+    assert_eq!(reaper.waiting(), 1, "only the running child stays");
+    let closed = tokio::time::timeout(STEP, gone.changed())
+        .await
+        .expect("the watch must close at once");
+    assert!(closed.is_err(), "the watch of the ID closes");
+    assert!(gone.borrow().is_none(), "the closed watch holds no status");
+    assert!(
+        live.borrow().is_none(),
+        "the running child has no status yet"
+    );
+    running
+        .kill()
+        .expect("the running child must take the kill");
+    running.wait().expect("the test reaps its own child");
+}
+
 /// The restart flag of the holder refuses a second restart.
 ///
 /// The first `holder_restart` names a new binary whose state check takes

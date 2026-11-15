@@ -531,29 +531,48 @@ impl Drop for GroupGuard {
 async fn reap_adopted(pid: u32) -> ExecEnd {
     wait_leader_end(pid).await;
     match reap_now(pid) {
-        Some(status) => ExecEnd::from_status(status),
-        None => ExecEnd::Code(1),
+        Reaped::Ended(status) => ExecEnd::from_status(status),
+        Reaped::Running | Reaped::NoChild => ExecEnd::Code(1),
     }
+}
+
+/// The answer of one reap by a process ID (see [`reap_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reaped {
+    /// The child ended, and the reap took its status.
+    Ended(ExitStatus),
+    /// The child still runs, or the call failed for another cause. A
+    /// later reap can still take its status.
+    Running,
+    /// This process has no child with the ID (`ECHILD`). No reap of the
+    /// ID ever takes a status. An ID out of the range of `pid_t` gives
+    /// this answer too.
+    NoChild,
 }
 
 /// Reap one child of this process that ended, by its process ID.
 ///
-/// The call never blocks. The answer is the status of the child, or
-/// nothing when no ended child has this ID.
-pub(crate) fn reap_now(pid: u32) -> Option<ExitStatus> {
-    let id = libc::pid_t::try_from(pid).ok()?;
+/// The call never blocks.
+pub(crate) fn reap_now(pid: u32) -> Reaped {
+    let Ok(id) = libc::pid_t::try_from(pid) else {
+        return Reaped::NoChild;
+    };
     loop {
         let mut status: libc::c_int = 0;
         // SAFETY: `status` is a live local of the shape that `waitpid`
         // writes. The call touches no other memory of this process.
         let answer = unsafe { libc::waitpid(id, &mut status, libc::WNOHANG) };
         if answer == id {
-            return Some(ExitStatus::from_raw(status));
+            return Reaped::Ended(ExitStatus::from_raw(status));
         }
-        if answer == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
+        if answer == -1 {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Reaped::NoChild,
+                _ => {}
+            }
         }
-        return None;
+        return Reaped::Running;
     }
 }
 

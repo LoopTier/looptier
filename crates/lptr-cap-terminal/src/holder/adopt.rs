@@ -23,7 +23,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::holder::pane::AdoptedEnd;
-use crate::spawn::reap_now;
+use crate::spawn::{Reaped, reap_now};
 
 /// The process IDs that the reaper reaps, each with the watch of its end.
 #[derive(Debug, Default)]
@@ -59,15 +59,19 @@ impl Reaper {
 
     /// Reap each adopted process that ended, and report its status.
     ///
-    /// A process that no `waitpid` reports stays in the set.
+    /// A process that still runs stays in the set. An ID that names no
+    /// child of this process leaves the set: no reap ever reports it, and
+    /// after a wrap of the process IDs it could name a new child. Its watch
+    /// then closes with no status.
     pub fn pass(&self) {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         waiting.retain(|pid, end| match reap_now(*pid) {
-            Some(status) => {
+            Reaped::Ended(status) => {
                 end.send_replace(Some(status));
                 false
             }
-            None => true,
+            Reaped::Running => true,
+            Reaped::NoChild => false,
         });
     }
 

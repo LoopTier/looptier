@@ -218,10 +218,13 @@ enum StoppedShell {
 
 impl StoppedShell {
     /// Whether the shell still runs.
+    ///
+    /// A watch whose sender is gone gets no status: no reap reports that
+    /// shell. It thus counts as ended.
     fn runs(&self) -> bool {
         match self {
-            Self::Pane(watch) => watch.borrow().is_none(),
-            Self::Adopted(watch) => watch.borrow().is_none(),
+            Self::Pane(watch) => watch.borrow().is_none() && watch.has_changed().is_ok(),
+            Self::Adopted(watch) => watch.borrow().is_none() && watch.has_changed().is_ok(),
         }
     }
 }

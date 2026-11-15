@@ -1591,7 +1591,7 @@ pub(crate) mod tests {
         assert_eq!(kept(FD_STDERR), b"err\n".to_vec());
         assert_eq!(
             crate::spawn::reap_now(pid),
-            None,
+            crate::spawn::Reaped::NoChild,
             "the job reaped the shell"
         );
     }
