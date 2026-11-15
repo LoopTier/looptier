@@ -674,13 +674,15 @@ impl TerminalService {
     ///
     /// An attach rejoins the holder after its restart event, with no
     /// message to the Controller. The relay holds each later body of the
-    /// Controller, and the old writer closes the write half of the holder
-    /// connection after the bodies before the event. At the end of the old
-    /// connection the relay connects again and takes the slot of its client
-    /// back (see [`TerminalService::rejoin_holder`]). It drops that second
-    /// `attached` and then sends the held bodies. An attach that the holder
-    /// refused with `restart_running` runs again the same way, as it came.
-    /// The wait ends [`REJOIN_BOUND`] after the event with `holder_lost`.
+    /// Controller. The old writer sends the bodies before the event, and
+    /// it then closes the write half of the holder connection. At the end
+    /// of the old connection the relay connects again. It takes the slot of
+    /// its client back (see [`TerminalService::rejoin_holder`]). It drops
+    /// that second `attached` and then sends the held bodies. An attach
+    /// that the holder refused with `restart_running` runs again the same
+    /// way, as it came. The wait ends with `holder_lost` at
+    /// [`REJOIN_BOUND`](lptr_cap_terminal::holder::pane::REJOIN_BOUND)
+    /// after the event.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay(
         &self,
@@ -1736,8 +1738,10 @@ struct Rejoin {
     until: tokio::time::Instant,
 }
 
-/// The attach of a rejoin: the session by its ID, the last size of the
-/// client, the control flag, and the Controller of the first request.
+/// The attach of a rejoin.
+///
+/// It names the session by its ID and holds the last size of the client.
+/// It keeps the control flag and the Controller of the first request.
 fn rejoin_request(
     request: &SessionMsg,
     session: &str,

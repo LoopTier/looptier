@@ -1194,8 +1194,8 @@ async fn output_during_the_restart_is_kept() {
 /// exits 3.
 ///
 /// A `process list --watch --json` reader runs across the restart. Its
-/// rows hold no end value, so its `removed` lines mark the ends: one for
-/// each of the first two sessions and one for the child. The end line of
+/// rows hold no end value, so its `removed` lines mark the ends. One line
+/// comes for each of the first two sessions and one for the child. The end line of
 /// the child in the log of the Service names `code 3`, once. Each of the
 /// first two sessions gets one session end line.
 ///
@@ -2126,7 +2126,7 @@ async fn attach_sized(
 /// 30: the slot of A counts in the size rule again.
 ///
 /// Falsification: let the undo of a failed quiesce drop the slots
-/// (`PaneCmd::Resume`). The rejoin then joins as a new client, the pane
+/// (`PaneCmd::Resume`). The rejoin then joins as a new client. The pane
 /// keeps 80 by 24 after B leaves, and the size assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_of_a_failed_restart_takes_its_slot_back() {
@@ -2727,7 +2727,7 @@ fn numbers(count: u32) -> String {
 ///
 /// Falsification: let the end of a reader drop the kept copy also when it
 /// kept none (`serve_result`). The second reader then closes the copy of
-/// the first, the exec closes its connection, and the exit assertion goes
+/// the first. The exec closes its connection, and the exit assertion goes
 /// RED. A copy that takes a later connection (`SessionTable::keep_exec_fd`)
 /// goes RED the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2842,7 +2842,7 @@ async fn of_two_waiting_readers_the_first_keeps_its_connection() {
 /// once and in order, and exits 0.
 ///
 /// Falsification: let `SessionTable::child_mut` skip the orphans. The new
-/// image then keeps no copy of the stream of the orphan, the second exec
+/// image then keeps no copy of the stream of the orphan. The second exec
 /// closes it, and the exit assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_orphan_streams_across_two_restarts() {
@@ -3056,9 +3056,9 @@ async fn an_attached_client_rejoins_and_redraws() {
 /// session. The restart exits 1 with the stalled input. The interactive
 /// client stays attached, and a key then reaches the shell.
 ///
-/// Falsification: let the undo of a failed quiesce drop the waiting slots
-/// and let the relay end at the refused rejoin. The client then exits, and
-/// the key assertion goes RED.
+/// Falsification: let the relay pass the restart event to the Controller
+/// (`TerminalService::relay`). The client then ends with a protocol error,
+/// and the key assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
     let bench = Bench::empty().await;
@@ -3153,8 +3153,8 @@ async fn rejoin_sized(
 
 /// Two clients of different sizes keep the size rule across a restart.
 ///
-/// Client A of 100 by 30 attaches first, and client B of 80 by 24 second,
-/// so the pane is 80 by 24. Both follow the restart as the relay does, and
+/// Client A of 100 by 30 attaches first, and client B of 80 by 24 second.
+/// The pane is then 80 by 24. Both follow the restart as the relay does, and
 /// B rejoins 1 s after A. The restart exits 0. The snapshot of the rejoin
 /// of A is 80 by 24: the waiting slot of B keeps its later order. After
 /// both rejoins the pane is 80 by 24. When B detaches, the pane is 100 by

@@ -957,7 +957,7 @@ async fn terminal_list_watch_survives_a_restart() {
 ///
 /// An Agent session of the fake Codex agent runs. A JSON watch reads its
 /// snapshot. `holder restart` exits 0. For 10 s the watch prints no
-/// `removed` line and no row in another state than `running`, and it
+/// `removed` line and no row in another state than `running`. The watch
 /// still runs.
 ///
 /// Falsification: let the feed read the restart event as the end of the

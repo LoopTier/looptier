@@ -91,7 +91,7 @@ impl HeadscaleFixture {
         let url = format!("http://127.0.0.1:{port}");
         let cfg_path = dir.path().join("config.yaml");
         // The server asks a public release list for a newer version before
-        // each command, and it waits for the answer before it listens. The
+        // each command. It waits for the answer before it listens. The
         // key `disable_check_updates` turns that check off. No call of the
         // fixture then leaves the host, and a slow network cannot hold the
         // start.

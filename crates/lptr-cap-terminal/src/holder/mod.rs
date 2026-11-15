@@ -211,9 +211,10 @@ pub struct Holder {
     /// the end.
     attaches: tokio::sync::watch::Sender<usize>,
     /// Whether the holder sent the restart event of a restart in place.
-    /// It changes only under the lock of the table. A new attach and a
-    /// new watch then get the restart event or `restart_running` in place
-    /// of a pane, and a second reader of a result gets `restart_running`.
+    /// It changes only under the lock of the table. A new attach then
+    /// gets `restart_running` in place of a pane. A new watch gets the
+    /// restart event alone. A second reader of a result gets
+    /// `restart_running`.
     restart_notice: tokio::sync::watch::Sender<bool>,
 }
 
@@ -1235,9 +1236,10 @@ impl Holder {
     ///
     /// The restart event follows, under one lock of the table. Each watch
     /// feed gets it and closes. Each pane gets [`PaneCmd::Restarting`], so
-    /// each attached client gets it too. A later attach or watch gets the
-    /// event or `restart_running` in place of a pane, and a second reader
-    /// of a result gets `restart_running`. The holder then reads each
+    /// each attached client gets it too. A later attach gets
+    /// `restart_running` in place of a pane. A later watch gets the event
+    /// alone. A second reader of a result gets `restart_running`. The
+    /// holder then reads each
     /// attach connection and each watch connection to its end. The keys
     /// and the sizes of a client reach its pane, and each confirmation of
     /// a feed reaches the table.
@@ -1248,7 +1250,7 @@ impl Holder {
     /// [`restart::QUIESCE_BOUND`] covers every step. A pane whose keys do
     /// not drain gives `input_stalled`. A connection that does not end at
     /// the bound gives the panes [`restart::STALL_PROBE`] more for their
-    /// drain, so keys that wait still give `input_stalled`. Every other
+    /// drain. Keys that wait thus still give `input_stalled`. Every other
     /// step at the bound gives `restart_failed`. The caller
     /// opens the gate again after a failure (see
     /// [`Holder::resume_after_failure`]).
@@ -7741,8 +7743,8 @@ mod tests {
 
     /// The attached clients of a failed restart rejoin in their old order.
     ///
-    /// Client A attaches at 100 by 30, then client B at 80 by 24, so the
-    /// pane is 80 by 24. The quiesce gives each client the restart event
+    /// Client A attaches at 100 by 30, then client B at 80 by 24. The pane
+    /// is then 80 by 24. The quiesce gives each client the restart event
     /// with its client ID. A sends keys after the event and closes its
     /// write half, and so does B. The quiesce waits for both ends and
     /// passes. After the undo of the failed restart, A rejoins first with
@@ -7815,7 +7817,7 @@ mod tests {
     ///
     /// Client A attaches at 100 by 30, then client B at 80 by 24. After a
     /// failed restart only A rejoins. The pane stays 80 by 24 while the
-    /// slot of B waits. At the bound of 15 s the slot leaves, and A gets
+    /// slot of B waits. At the bound of 15 s the slot leaves. A then gets
     /// `resized` to 100 by 30, not before 14 s.
     ///
     /// Falsification: let the pane task skip the end of the wait
@@ -7917,8 +7919,8 @@ mod tests {
 
     /// A stopped shell whose watch closed with no status counts as ended.
     ///
-    /// The reaper drops the ID of a process that is no child, and the watch
-    /// of that shell closes with no status. The shell of each form runs
+    /// The reaper drops the ID of a process that is no child. The watch of
+    /// that shell then closes with no status. The shell of each form runs
     /// while its watch is open and empty. After the close it runs no more,
     /// and the list of the stopped shells for the state forgets it.
     ///

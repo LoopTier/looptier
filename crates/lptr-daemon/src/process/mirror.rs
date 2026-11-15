@@ -622,9 +622,9 @@ enum FeedEnd {
 /// holder. A confirmation that meets that closed connection reads on, so
 /// the read decides. Any other failed read or confirmation is a failure.
 /// The restart event ends the feed too. Each confirmation of the feed
-/// went out before it, so the task closes its write half: the holder
-/// reads the confirmations to that end. The answer says why the feed
-/// ended.
+/// went out before it. The task then closes its write half, and the
+/// holder reads the confirmations to that end. The answer says why the
+/// feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
