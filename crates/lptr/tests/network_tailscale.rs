@@ -1686,6 +1686,7 @@ impl HeadscaleFixture {
              listen_addr: 127.0.0.1:{port}\n\
              metrics_listen_addr: 127.0.0.1:0\n\
              grpc_listen_addr: 127.0.0.1:0\n\
+             disable_check_updates: true\n\
              noise:\n  private_key_path: {n}\n\
              private_key_path: {p}\n\
              database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\

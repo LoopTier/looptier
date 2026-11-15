@@ -20,8 +20,10 @@ const SETTLE: Duration = Duration::from_secs(5);
 
 /// The bound of one administrative call of a headscale fixture.
 ///
-/// A call of headscale ends in about one second. The bound holds a
-/// loaded host, and it ends a call that never answers.
+/// The configuration of the fixture turns the release check off, so a
+/// call sends no request off the host. A call then ends in a fraction of
+/// a second. The bound holds a loaded host, and it ends a call that
+/// never answers.
 const ADMIN_CALL_BOUND: Duration = Duration::from_secs(60);
 
 /// Run one administrative call of a headscale fixture inside a bound.
@@ -88,9 +90,15 @@ impl HeadscaleFixture {
         drop(listener);
         let url = format!("http://127.0.0.1:{port}");
         let cfg_path = dir.path().join("config.yaml");
+        // The server asks a public release list for a newer version before
+        // each command, and it waits for the answer before it listens. The
+        // key `disable_check_updates` turns that check off. No call of the
+        // fixture then leaves the host, and a slow network cannot hold the
+        // start.
         let config = format!(
             "server_url: {url}\nlisten_addr: 127.0.0.1:{port}\n\
              metrics_listen_addr: 127.0.0.1:0\ngrpc_listen_addr: 127.0.0.1:0\n\
+             disable_check_updates: true\n\
              noise:\n  private_key_path: {n}\nprivate_key_path: {p}\n\
              database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
              unix_socket: {s}\nprefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
