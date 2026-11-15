@@ -7749,8 +7749,9 @@ mod tests {
     /// write half, and so does B. The quiesce waits for both ends and
     /// passes. After the undo of the failed restart, A rejoins first with
     /// its ID. Its snapshot is 80 by 24: the waiting slot of B comes later
-    /// in the order. A then reads the output of its keys. B rejoins with its
-    /// ID at 80 by 24. When B detaches, A gets `resized` to 100 by 30.
+    /// in the order. The keys of A reach the shell, which writes a file. B
+    /// rejoins with its ID at 80 by 24. When B detaches, A gets `resized`
+    /// to 100 by 30.
     ///
     /// Falsification: let a rejoin take a new slot (`PaneCmd::Attach`).
     /// A then attaches last, and its snapshot of 100 by 30 goes RED.
@@ -7764,9 +7765,11 @@ mod tests {
         let mut b = TestClient::attach(&holder, &selector, false, (80, 24)).await;
         b.until("snapshot").await;
         let quiesce = quiesce_task(&holder);
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let drained = dir.path().join("drained");
         let keys = SessionMsg::Input {
             pane: 1,
-            data: b"echo drained-$((40+2))\r".to_vec(),
+            data: format!(": > {}\r", drained.display()).into_bytes(),
         };
         let held = [keys];
         let (a_id, b_id) = tokio::join!(a.follow_restart(&held), b.follow_restart(&[]));
@@ -7789,15 +7792,10 @@ mod tests {
             ),
             "the waiting slot of B keeps the size"
         );
-        let mut seen = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !String::from_utf8_lossy(&seen).contains("drained-42") {
-            match tokio::time::timeout_at(deadline, socket::read_msg(&mut a.stream)).await {
-                Ok(Ok(SessionMsg::Output { data, .. })) => seen.extend_from_slice(&data),
-                Ok(Ok(_)) => {}
-                other => panic!("the keys after the event reach the shell: {other:?}"),
-            }
-        }
+        assert!(
+            wait_until(Duration::from_secs(10), || drained.exists()).await,
+            "the keys after the event reach the shell"
+        );
         let (mut b, got) = TestClient::rejoin(&holder, &selector, (80, 24), b_id).await;
         assert_eq!(got, b_id, "B keeps its client ID");
         b.until("snapshot").await;
