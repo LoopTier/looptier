@@ -3127,7 +3127,8 @@ async fn a_client_rejoins_the_old_holder_after_a_failed_restart() {
 /// `keys_behind_a_full_channel_survive_the_restart_event` is the falsifier.
 /// Let `offer_keys` give up at the close of the connection after the event
 /// too. The bytes behind the full channel then go nowhere. The length
-/// assertion of this case then went RED in 8 of 8 runs on a Linux host.
+/// assertion of this case then goes RED in nearly every run, but not in
+/// every run. The unit test decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_paste_crosses_the_restart_through_the_relay() {
     let bench = Bench::empty().await;
