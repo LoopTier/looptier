@@ -694,6 +694,7 @@ impl Holder {
             session: id.clone(),
             pane: pane_id,
             scrollback_lines: self.scrollback_lines(),
+            gate: Arc::clone(&self.gate),
         };
         tokio::spawn(pane::run(pane, facts, inbox, move || {
             remove_session(&holder, &leaving);
@@ -1413,6 +1414,8 @@ impl Holder {
             return RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED);
         };
         fds.push(keeper.read_end.as_raw_fd());
+        #[cfg(feature = "test-util")]
+        exec_hold().await;
         let step = if stopped() {
             STEP_STOP_SIGNAL
         } else if restart::set_cloexec(&fds, false).is_err()
@@ -1576,6 +1579,7 @@ impl Holder {
                 session: id,
                 pane: pane_id,
                 scrollback_lines,
+                gate: Arc::clone(&self.gate),
             };
             let mut saved = session.pane;
             tokio::spawn(async move {
@@ -1826,6 +1830,34 @@ pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 /// has its handlers. A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const RESUME_SIGTERM_VAR: &str = "LPTR_TEST_HOLDER_RESUME_SIGTERM";
+
+/// The variable that names the hold file of the old image of a restart.
+///
+/// A test build reads it. After the start of the state keeper, the old
+/// image writes the file. It then waits until the file is gone, at most
+/// [`EXEC_HOLD_BOUND`], and goes on to the exec. A test thus acts between
+/// the export and the exec. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const EXEC_HOLD_VAR: &str = "LPTR_TEST_HOLDER_EXEC_HOLD";
+
+/// The longest wait of the hold of [`EXEC_HOLD_VAR`].
+#[cfg(feature = "test-util")]
+const EXEC_HOLD_BOUND: Duration = Duration::from_secs(10);
+
+/// Run the hold of [`EXEC_HOLD_VAR`] in the old image of a restart.
+#[cfg(feature = "test-util")]
+async fn exec_hold() {
+    let Some(path) = std::env::var_os(EXEC_HOLD_VAR).map(PathBuf::from) else {
+        return;
+    };
+    if std::fs::write(&path, b"held").is_err() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + EXEC_HOLD_BOUND;
+    while path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 /// Run the test hooks of a new image at the start of its load.
 #[cfg(feature = "test-util")]
@@ -2173,7 +2205,8 @@ pub unsafe fn resume(
         drop(inherited);
         tokio::spawn({
             let reaper = Arc::clone(&reaper);
-            async move { reaper.run().await }
+            let gate = Arc::clone(holder.gate());
+            async move { reaper.run(gate).await }
         });
         let after = holder_build();
         let millis = now_millis().saturating_sub(quiesced);

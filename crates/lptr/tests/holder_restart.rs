@@ -1919,6 +1919,219 @@ async fn a_failed_execve_returns_to_the_old_image() {
     assert_eq!(bench.holder_pid(), holder, "the same process restarted");
 }
 
+/// The state letter of one process in `/proc`, or nothing when no such
+/// process stands. A process that ended and waits for its reap shows `Z`.
+fn process_state(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().next().map(str::to_string)
+}
+
+/// A bench whose old holder holds each restart between the export and
+/// the exec. It has the sessions `ending` and `staying` and a watch of the
+/// processes.
+///
+/// The session `ending` runs `sleep`, so SIGTERM ends its shell. The
+/// session `staying` runs a shell.
+struct HoldBench {
+    bench: Bench,
+    hold: PathBuf,
+    ending: (String, u32),
+    staying: (String, u32),
+    watch: common::watch::WatchChild,
+}
+
+impl HoldBench {
+    async fn start() -> Self {
+        let bench = Bench::empty().await;
+        let hold = bench.file("hold");
+        let exe = build_script_with(
+            bench.scripts.path(),
+            "build-a",
+            &format!("LPTR_TEST_HOLDER_EXEC_HOLD={}", hold.display()),
+        );
+        bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+        bench.new_session("ending", "exec sleep 60").await;
+        bench.new_session("staying", "exec /bin/sh").await;
+        let sessions = bench.sessions().await;
+        let find = |name: &str| {
+            sessions
+                .iter()
+                .find(|(_, session, ..)| session == name)
+                .map(|(id, _, _, shell)| (id.clone(), *shell))
+                .expect("the session is listed")
+        };
+        let (ending, staying) = (find("ending"), find("staying"));
+        let mut watch = common::watch::WatchChild::spawn(
+            bench.dir(),
+            &["process", "list", "--watch", "--json"],
+            "C",
+        );
+        let (_, first_line) = watch.next(BOUND);
+        assert!(first_line.contains("\"snapshot\""), "{first_line}");
+        Self {
+            bench,
+            hold,
+            ending,
+            staying,
+            watch,
+        }
+    }
+
+    /// Run `holder restart`. In the hold, end the shell of `ending` with
+    /// SIGTERM and read its state, then let the restart go on. The answer
+    /// is the output of the restart and the state of the shell in the hold.
+    async fn restart_with_an_end_in_the_hold(&self) -> (Output, Option<String>) {
+        let shell = self.ending.1;
+        let act = async {
+            let deadline = std::time::Instant::now() + BOUND;
+            while !self.hold.exists() {
+                assert!(std::time::Instant::now() < deadline, "the old image holds");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // SAFETY: `kill` takes two numbers and touches no memory. The
+            // number is the shell of the session `ending`.
+            unsafe { libc::kill(i32::try_from(shell).unwrap_or(0), libc::SIGTERM) };
+            let mut state = process_state(shell);
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while state.as_deref() != Some("Z") && std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                state = process_state(shell);
+            }
+            // A reap in the hold would show only after a moment.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let state = process_state(shell);
+            std::fs::remove_file(&self.hold).expect("the hold file goes");
+            state
+        };
+        tokio::join!(self.bench.target(&["holder", "restart"]), act)
+    }
+
+    /// Check that the session `ending` ended and reached the watch and the
+    /// list, and that the session `staying` runs on.
+    ///
+    /// The shell ends while the feed of the Service is down. The new feed
+    /// starts with a list that lacks the session. The mirror thus writes no
+    /// session end line for it.
+    async fn check_the_end(&mut self) {
+        let (ending, shell) = self.ending.clone();
+        assert!(
+            wait_until(BOUND, || process_state(shell).is_none()),
+            "the holder reaps the ended shell: {:?}",
+            process_state(shell)
+        );
+        let mut removed = false;
+        let deadline = std::time::Instant::now() + BOUND;
+        while !removed {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Some((_, line)) = self.watch.try_next(left) else {
+                break;
+            };
+            let value: serde_json::Value = serde_json::from_str(&line).expect("a JSON line");
+            removed = value["kind"] == "removed" && value["row"]["id"] == ending.as_str();
+        }
+        assert!(removed, "the watch marks the end: {:?}", self.watch.seen);
+        let sessions = self.bench.sessions().await;
+        assert!(
+            sessions.iter().all(|(id, ..)| *id != ending),
+            "the ended session leaves the list: {sessions:?}"
+        );
+        assert!(
+            sessions
+                .iter()
+                .any(|(id, _, _, pid)| *id == self.staying.0 && *pid == self.staying.1),
+            "the other session runs on with its shell: {sessions:?}"
+        );
+        assert!(
+            alive(i32::try_from(self.staying.1).unwrap_or(0)),
+            "the other shell runs"
+        );
+    }
+}
+
+/// A shell that ends between the export and the exec crosses the restart.
+///
+/// The old holder holds the restart after its export. In the hold the
+/// shell of the session `ending` gets SIGTERM. The old holder leaves it
+/// unreaped: it shows as a zombie. The restart then exits 0 with build
+/// `build-b` and the same process. The new image reaps the shell. The
+/// session `ending` then ends: the watch prints its `removed` line, and the
+/// list drops it. The session `staying` runs on with its shell.
+///
+/// Falsification: let a quiesced pane reap its shell (drop the guard of
+/// `child.wait` in `run_task`). The shell is then gone in the hold, and
+/// that assertion goes RED. The new image also refuses the load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_that_ends_in_the_quiesce_crosses_the_restart() {
+    let mut held = HoldBench::start().await;
+    let holder = held.bench.holder_pid();
+    held.bench.install("build-b");
+    let (restarted, state) = held.restart_with_an_end_in_the_hold().await;
+    assert_eq!(
+        state.as_deref(),
+        Some("Z"),
+        "the shell waits unreaped in the hold"
+    );
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert_eq!(
+        held.bench.holder_pid(),
+        holder,
+        "the holder keeps its process"
+    );
+    let connection = connect(held.bench.dir())
+        .await
+        .expect("the holder must answer");
+    assert_eq!(connection.holder_build(), "build-b", "the new image serves");
+    drop(connection);
+    held.check_the_end().await;
+}
+
+/// A shell that ends between the export and a failed exec ends in the old
+/// image.
+///
+/// The install path turns into a directory after its state check, so the
+/// `execve` fails. In the hold the shell of the session `ending` gets
+/// SIGTERM, and it shows as a zombie. The restart exits 1 with
+/// `restart_failed`. The old image keeps its process and its build. Its
+/// undo reaps the shell, and the session `ending` ends with the reports of
+/// the first case. The session `staying` runs on.
+///
+/// Falsification: drop the guard of `child.wait` in `run_task`. The shell
+/// is then gone in the hold, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_that_ends_in_the_quiesce_of_a_failed_exec_ends_in_the_old_image() {
+    let mut held = HoldBench::start().await;
+    let holder = held.bench.holder_pid();
+    let exe = vanishing_script(held.bench.scripts.path());
+    held.bench
+        .fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(exe);
+    let (refused, state) = held.restart_with_an_end_in_the_hold().await;
+    assert_eq!(
+        state.as_deref(),
+        Some("Z"),
+        "the shell waits unreaped in the hold"
+    );
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("failed before the new binary started"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(held.bench.holder_pid(), holder, "the old holder runs");
+    let connection = connect(held.bench.dir())
+        .await
+        .expect("the holder must answer");
+    assert_eq!(connection.holder_build(), "build-a", "the old build serves");
+    drop(connection);
+    held.check_the_end().await;
+}
+
 /// No log line holds screen content, and the restart writes its line.
 ///
 /// The screen and the scrollback of the session hold `secret-text`. The

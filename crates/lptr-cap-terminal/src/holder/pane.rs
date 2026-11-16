@@ -36,6 +36,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
+use crate::holder::restart;
 use crate::holder::state::{HistoryState, PaneState, SlotState};
 use crate::session_msg::{
     self, ClientKind, Cursor, MAX_DATA_BYTES, PaneProgram, SessionMsg, ShellEnd, SizeTooLarge,
@@ -815,6 +816,9 @@ pub(crate) struct PaneFacts {
     pub pane: u32,
     /// The scrollback cap of the grid, in lines.
     pub scrollback_lines: usize,
+    /// The gate of the holder. A restart seals it from its quiesce to the
+    /// exec. The reap of a stopped shell passes it (see [`run`]).
+    pub gate: Arc<restart::Gate>,
 }
 
 /// One attached client of a pane.
@@ -957,7 +961,11 @@ async fn run_task(
                     Err(_) => task.input.clear(),
                 }
             }
-            status = child.wait() => {
+            // A quiesced pane leaves its shell unreaped. A shell that ends
+            // in a restart thus waits as a zombie. The holder state
+            // document then names no reaped shell. The new image reaps it, or
+            // this image after the undo.
+            status = child.wait(), if !quiesced => {
                 break match status {
                     Ok(status) => {
                         shell_end.send_replace(shell_end_of(status));
@@ -984,6 +992,7 @@ async fn run_task(
                             task.end_clients(PaneEnd::Closed);
                         }
                         let facts = task.facts.clone();
+                        let shell_pid = task.shell_pid;
                         drop(task);
                         drop(keys);
                         on_end();
@@ -992,7 +1001,20 @@ async fn run_task(
                         // up. A task of its own reaps it and tells the
                         // watch. A shell that ignores SIGHUP keeps the
                         // task, and nothing else.
+                        let gate = matches!(child, PaneShell::Spawned(_))
+                            .then(|| Arc::clone(&facts.gate));
                         tokio::spawn(async move {
+                            // A spawned shell first ends unreaped. Its reap
+                            // then passes the gate. A restart that runs thus
+                            // keeps the shell for the new image. The reaper of
+                            // the image reaps an adopted shell.
+                            let _pass = match gate {
+                                Some(gate) => {
+                                    crate::spawn::wait_leader_end(shell_pid).await;
+                                    Some(gate.child_end().await)
+                                }
+                                None => None,
+                            };
                             if let Ok(status) = child.wait().await {
                                 shell_end.send_replace(shell_end_of(status));
                             }
@@ -1822,6 +1844,7 @@ mod tests {
             session: "unread".to_string(),
             pane: 1,
             scrollback_lines: 100,
+            gate: restart::Gate::new(),
         };
         let task = tokio::spawn(run(pane, facts, inbox, || {}));
         let queue = ClientQueue::new();
@@ -2368,6 +2391,7 @@ mod tests {
                 session: "late".to_string(),
                 pane: 1,
                 scrollback_lines: 100,
+                gate: restart::Gate::new(),
             };
             let task = tokio::spawn(run(pane, facts, inbox, || {}));
             let mut kinds = Vec::new();
@@ -2425,6 +2449,7 @@ mod tests {
                 session: "ended".to_string(),
                 pane: 1,
                 scrollback_lines: 100,
+                gate: restart::Gate::new(),
             };
             let task = tokio::spawn(run(pane, facts, inbox, || {}));
             let mut shell = tokio::time::timeout(Duration::from_secs(5), answer)
@@ -2443,6 +2468,81 @@ mod tests {
                 .expect("the task must end")
                 .expect("the task must not panic");
         }
+    }
+
+    /// A stopped shell that ends while a restart seals the gate waits
+    /// unreaped until the gate opens.
+    ///
+    /// The shell ignores SIGHUP and exits 4 when a start file exists. The
+    /// gate is sealed, as from the quiesce of a restart to its exec. The
+    /// pane closes, and the shell runs on. The start file then ends the
+    /// shell. It waits as a zombie: the probe of `waitid` with `WNOWAIT`
+    /// still reports it. The watch of its end has no value. The gate then opens, as
+    /// the undo of a failed restart opens it. The watch then gets code 4.
+    ///
+    /// Falsification: let the reap of a stopped shell skip the gate. The
+    /// shell is then reaped at once, and the assertion on the zombie goes
+    /// RED.
+    #[tokio::test]
+    async fn a_stopped_shell_waits_for_the_gate_before_its_reap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let go = dir.path().join("go");
+        let shell = dir.path().join("deaf.sh");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\ntrap '' HUP\nwhile [ ! -e {} ]; do sleep 0.05; done\nexit 4\n",
+                go.display()
+            ),
+        )
+        .expect("the shell must write");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
+            .expect("the shell must run");
+        let pane = Pane::start(&shell, dir.path(), 80, 24).expect("the pane must start");
+        let pid = pane.shell_pid();
+        let gate = restart::Gate::new();
+        gate.close();
+        gate.seal();
+        let (handle, inbox) = channels();
+        let facts = PaneFacts {
+            session: "stopped".to_string(),
+            pane: 1,
+            scrollback_lines: 100,
+            gate: Arc::clone(&gate),
+        };
+        let task = tokio::spawn(run(pane, facts, inbox, || {}));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (done, answer) = oneshot::channel();
+        handle
+            .commands
+            .send(PaneCmd::Close { done, lost: false })
+            .await
+            .expect("the close must reach the pane");
+        let mut end = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the close must be answered")
+            .expect("the pane must answer the close");
+        std::fs::write(&go, b"").expect("the start file");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            crate::spawn::probe_child(pid).ok(),
+            Some(crate::spawn::ChildProbe::Reported),
+            "the shell ended and waits unreaped while the gate is sealed"
+        );
+        assert!(end.borrow().is_none(), "no end while the gate is sealed");
+        gate.open();
+        let ended = tokio::time::timeout(Duration::from_secs(5), end.wait_for(Option::is_some))
+            .await
+            .expect("the reap must follow the open gate")
+            .map(|end| *end)
+            .unwrap_or(None);
+        assert_eq!(ended, Some(ShellEnd::Code(4)));
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task must end")
+            .expect("the task must not panic");
     }
 
     /// A failed registration of the pty starts no shell.
@@ -2526,6 +2626,7 @@ mod tests {
             session: "moved".to_string(),
             pane: 1,
             scrollback_lines: 100,
+            gate: restart::Gate::new(),
         };
         let old = tokio::spawn(run(pane, facts.clone(), inbox, || {}));
         let queue = ClientQueue::new();
@@ -2695,6 +2796,7 @@ mod tests {
             session: "restored".to_string(),
             pane: 1,
             scrollback_lines: 100,
+            gate: restart::Gate::new(),
         };
         let task = PaneTask::restored(facts, io, 4242, &mut saved);
         assert!(saved.snapshot.is_empty(), "the saved snapshot is wiped");
@@ -2763,6 +2865,7 @@ mod tests {
             session: "late".to_string(),
             pane: 1,
             scrollback_lines: 100,
+            gate: restart::Gate::new(),
         };
         let task = tokio::spawn(run(pane, facts, inbox, || {}));
         let queue = ClientQueue::new();

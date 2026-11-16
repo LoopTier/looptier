@@ -706,6 +706,65 @@ async fn an_activated_holder_keeps_the_socket_file() {
     drop(probe);
 }
 
+/// The reaper leaves an adopted process unreaped while a restart seals the
+/// gate.
+///
+/// An adopted shell exits 4 at once, and the gate is sealed. The shell
+/// then waits as a zombie: `waitid` with `WNOWAIT` still reports it, and
+/// its end has no status. The gate then opens, as the undo of a failed
+/// restart opens it. The reaper then reaps the shell and reports code 4.
+///
+/// Falsification: let `Reaper::run` pass without the gate. The shell is
+/// then reaped at once, and the assertion on the zombie goes RED.
+#[tokio::test]
+async fn a_sealed_gate_holds_the_reap_of_an_adopted_process() {
+    use lptr_cap_terminal::holder::adopt::Reaper;
+    use lptr_cap_terminal::holder::restart::Gate;
+    let shell = Command::new("/bin/sh")
+        .args(["-c", "exit 4"])
+        .spawn()
+        .expect("the adopted child must start");
+    let pid = shell.id();
+    let gate = Gate::new();
+    gate.close();
+    gate.seal();
+    let reaper = std::sync::Arc::new(Reaper::new());
+    let mut end = reaper.adopt(pid);
+    let running = tokio::spawn({
+        let reaper = std::sync::Arc::clone(&reaper);
+        let gate = std::sync::Arc::clone(&gate);
+        async move { reaper.run(gate).await }
+    });
+    // The shell ends, and a reap would come at once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let id = libc::id_t::try_from(pid).expect("a process ID fits");
+    // SAFETY: `libc::siginfo_t` holds plain numbers, so a zeroed value is
+    // valid. `waitid` writes it and touches no other memory. `WNOWAIT`
+    // leaves the child unreaped.
+    let waiting = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+    };
+    assert!(waiting, "the shell waits unreaped while the gate is sealed");
+    assert!(end.borrow().is_none(), "no status while the gate is sealed");
+    gate.open();
+    let status = tokio::time::timeout(STEP, end.wait_for(Option::is_some))
+        .await
+        .expect("the reaper must report the end after the gate opens")
+        .map(|status| *status)
+        .ok()
+        .flatten()
+        .expect("a status");
+    assert_eq!(status.code(), Some(4));
+    running.abort();
+    drop(shell);
+}
+
 /// The reaper reaps only the process IDs that it adopted.
 ///
 /// Three shells exit at once. The first is a child of the runtime, and the
@@ -736,7 +795,11 @@ async fn the_reaper_takes_only_adopted_pids() {
     assert_eq!(reaper.waiting(), 1);
     let running = tokio::spawn({
         let reaper = std::sync::Arc::clone(&reaper);
-        async move { reaper.run().await }
+        async move {
+            reaper
+                .run(lptr_cap_terminal::holder::restart::Gate::new())
+                .await
+        }
     });
     let status = tokio::time::timeout(STEP, end.wait_for(Option::is_some))
         .await

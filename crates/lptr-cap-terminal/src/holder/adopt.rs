@@ -17,12 +17,13 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitStatus;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::holder::pane::AdoptedEnd;
+use crate::holder::restart::Gate;
 use crate::spawn::{Reaped, reap_now};
 
 /// The process IDs that the reaper reaps, each with the watch of its end.
@@ -80,10 +81,19 @@ impl Reaper {
     ///
     /// A system that gives no SIGCHLD stream gets a poll of 100 ms. A
     /// later [`Reaper::adopt`] while this call runs joins the set.
-    pub async fn run(&self) {
+    ///
+    /// Each pass goes through `gate` as the end of an exec child does. A
+    /// restart seals the gate from its quiesce to the exec. A process that
+    /// ends in that time thus waits unreaped, and the holder state document
+    /// names no reaped process. The new image reaps it, or this image after
+    /// the undo.
+    pub async fn run(&self, gate: Arc<Gate>) {
         let mut children = signal(SignalKind::child()).ok();
         loop {
-            self.pass();
+            {
+                let _pass = gate.child_end().await;
+                self.pass();
+            }
             match children.as_mut() {
                 Some(stream) => {
                     if stream.recv().await.is_none() {
