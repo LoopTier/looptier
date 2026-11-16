@@ -797,12 +797,6 @@ mod tests {
         }
     }
 
-    /// A closed number refuses the take, and a number that comes twice
-    /// refuses it too. Each open number is taken once: a second removal
-    /// gives an error.
-    ///
-    /// Falsification: let the take skip its test of an open number. The
-    /// closed number is then taken, and the first assertion goes RED.
     /// The set gives close-on-exec back to each descriptor that it holds.
     ///
     /// Falsification: let `Inherited::set_cloexec` skip the restore. The
@@ -859,6 +853,12 @@ mod tests {
         drop(file);
     }
 
+    /// A closed number refuses the take, and a number that comes twice
+    /// refuses it too. Each open number is taken once: a second removal
+    /// gives an error.
+    ///
+    /// Falsification: let the take skip its test of an open number. The
+    /// closed number is then taken, and the first assertion goes RED.
     #[test]
     fn the_take_refuses_a_closed_number_and_takes_each_number_once() {
         let file = std::fs::File::open("/dev/null").expect("the null device must open");

@@ -2009,10 +2009,6 @@ impl HoldBench {
 
     /// Check that the session `ending` ended and reached the watch and the
     /// list, and that the session `staying` runs on.
-    ///
-    /// The shell ends while the feed of the Service is down. The new feed
-    /// starts with a list that lacks the session. The mirror thus writes no
-    /// session end line for it.
     async fn check_the_end(&mut self) {
         let (ending, shell) = self.ending.clone();
         assert!(

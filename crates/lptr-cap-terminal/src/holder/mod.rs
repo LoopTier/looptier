@@ -498,8 +498,9 @@ impl Holder {
         self.restart_notice.subscribe()
     }
 
-    /// The gate of the one-shot requests and of the ends of exec
-    /// children.
+    /// The gate of the one-shot requests and of the reaps. The reaps are
+    /// the ends of exec children and the reaps of stopped shells. The passes
+    /// of the reaper of adopted processes are reaps too.
     pub(crate) fn gate(&self) -> &Arc<restart::Gate> {
         &self.gate
     }

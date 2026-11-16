@@ -73,8 +73,10 @@ struct GateState {
 /// place.
 ///
 /// Two kinds of work pass the gate. The first kind is a one-shot request
-/// of a client, from its request to its answer. The second kind is the
-/// end of an exec child: its reap, its end record, and its last message.
+/// of a client, from its request to its answer. The second kind is a reap.
+/// The end of an exec child is one, with its end record and its last
+/// message. The reap of a stopped shell is one. Each pass of the reaper of
+/// adopted processes is one too.
 /// The quiesce closes the gate and waits until the passed work ended.
 /// It then seals the gate and waits again. The table then changes no
 /// more, and the export reads a still state. A restart that fails opens
@@ -147,7 +149,9 @@ impl Gate {
         self.pass(|phase| phase == Phase::Open).await
     }
 
-    /// Pass the end of an exec child. Wait while the gate is sealed.
+    /// Pass a reap. It is the end of an exec child, the reap of a stopped
+    /// shell, or one pass of the reaper of adopted processes. Wait while the
+    /// gate is sealed.
     pub async fn child_end(self: &Arc<Self>) -> GatePass {
         self.pass(|phase| phase != Phase::Sealed).await
     }
