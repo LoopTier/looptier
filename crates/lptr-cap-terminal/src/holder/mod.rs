@@ -2955,6 +2955,11 @@ async fn attach_client(
             _ = &mut writer_task => {
                 if queue.closed_for_restart() {
                     drain_attach(&registration, &mut reader, control, &queue).await;
+                } else {
+                    // The writer ended before any restart: a write failed,
+                    // so the client is gone. Its slot leaves. A leave of a
+                    // slot that is gone already does nothing.
+                    let _ = pane.commands.send(PaneCmd::Leave { id: client, reason: None }).await;
                 }
                 break;
             }
@@ -3021,6 +3026,10 @@ async fn attach_client(
                         _ = &mut writer_task => {
                             if queue.closed_for_restart() {
                                 drain_attach(&registration, &mut reader, control, &queue).await;
+                            } else {
+                                // As above: the client is gone, and its slot
+                                // leaves.
+                                let _ = pane.commands.send(PaneCmd::Leave { id: client, reason: None }).await;
                             }
                             break;
                         }
@@ -5180,6 +5189,60 @@ mod tests {
                 ..
             }
         ));
+        holder.close_all().await;
+    }
+
+    /// A client whose writes fail gives its size back.
+    ///
+    /// The creator attaches at 80 by 24. Client B then attaches at 100 by
+    /// 30 and sets the size. B then shuts down only its read half and keeps
+    /// its write half open. The creator then makes output, so the writer of
+    /// B fails first, and the reader of B sees no end. The slot of B
+    /// leaves, and the creator gets `resized` to 80 by 24 within 5 s.
+    ///
+    /// Falsification: let the writer-first arm of the attach send no leave
+    /// (`attach_client`). The slot of B then pins the size, and the wait for
+    /// `resized` goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_writes_fail_gives_its_size_back() {
+        let holder = Holder::for_tests();
+        let mut creator = TestClient::create(&holder, "made", (80, 24)).await;
+        creator.until("snapshot").await;
+        let id = holder.list()[0].id.clone();
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (100, 30)).await;
+        second.until("snapshot").await;
+        assert!(matches!(
+            creator.until("resized").await,
+            SessionMsg::Resized {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        let kept = second.stream.into_std().expect("the stream must convert");
+        kept.shutdown(std::net::Shutdown::Read)
+            .expect("the read half must close");
+        creator
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"echo hi\r".to_vec(),
+            })
+            .await;
+        let back = tokio::time::timeout(Duration::from_secs(5), creator.until("resized"))
+            .await
+            .expect("the size returns within 5 s");
+        assert!(
+            matches!(
+                back,
+                SessionMsg::Resized {
+                    cols: 80,
+                    rows: 24,
+                    ..
+                }
+            ),
+            "{back:?}"
+        );
+        drop(kept);
         holder.close_all().await;
     }
 
