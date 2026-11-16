@@ -2774,10 +2774,13 @@ mod tests {
     /// The relay closes the Session for a message that its flow does not
     /// admit.
     ///
-    /// A real holder runs in this process with one session. Keys right
-    /// after a list request, and `exec_stop` during an attach, each give a
-    /// protocol violation. Keys and a detach during an attach give none,
-    /// and the attach ends with `detached`.
+    /// Keys right after a list request give a protocol violation. A
+    /// scripted holder takes that list and never answers it, so the flow
+    /// is still open when the relay reads the keys. The keys never reach
+    /// the holder. A real holder then runs in this process with one
+    /// session. `exec_stop` during an attach gives a violation. Keys and a
+    /// detach during an attach give none, and the attach ends with
+    /// `detached`.
     ///
     /// Falsification: let the relay check only that a message is a
     /// Controller message. The keys after the list then pass, and the
@@ -2841,21 +2844,40 @@ mod tests {
             data: b"true\r".to_vec(),
         });
 
-        // Keys right after a list.
+        // Keys right after a list. The answer of a real holder ends the
+        // flow, and the relay then reads the stream no more. A scripted
+        // holder that never answers keeps the list open for the keys.
+        let list_dir = tmp.path().join("list");
+        let (_list_holder, mut list_sides) = relay_holder(&list_dir);
+        let list_service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            list_dir,
+        ));
         let (handle, listing) = stream(1);
-        service.serve(handle, peer.clone(), "list".to_string());
+        list_service.serve(handle, peer.clone(), "list".to_string());
         let list = body(&SessionMsg::SessionList { controller: None });
         listing
             .events
             .send(StreamEvent::Data(list))
             .await
             .expect("the request must reach the relay");
+        let mut unanswered = next_side(&mut list_sides).await;
+        assert!(
+            matches!(unanswered.request, SessionMsg::SessionList { .. }),
+            "the list reaches the holder: {:?}",
+            unanswered.request
+        );
         listing
             .events
             .send(StreamEvent::Data(keys.clone()))
             .await
             .expect("the keys must reach the relay");
         assert_eq!(wait_violation(&listing).await, 1, "keys after a list");
+        assert_eq!(
+            unanswered.read_to_end().await,
+            Vec::<SessionMsg>::new(),
+            "the keys never reach the holder"
+        );
 
         // `exec_stop` during an attach.
         let (handle, mut attaching) = stream(3);
