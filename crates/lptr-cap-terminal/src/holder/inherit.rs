@@ -24,6 +24,7 @@ use std::path::Path;
 use crate::holder::state::StateDocument;
 use crate::holder::{HolderError, activation, restart, socket};
 use crate::session_msg::ERR_RESTART_FAILED;
+use crate::spawn;
 
 /// The descriptors of one holder state document, owned by the new image of
 /// a restart in place.
@@ -150,6 +151,67 @@ pub fn check_descriptors(
         }
         if let Some(fd) = child.exec_fd {
             check_connection(inherited.get(fd)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check each process of `document` and the state keeper `keeper_pid`
+/// before the load.
+///
+/// The keeper must be a process ID above 0 that the document does not
+/// name. The decode refused a process ID that two entries name. Each
+/// process ID must then be a child of this process: `waitid(2)` with
+/// `WNOWAIT` proves it and leaves the child unreaped (see
+/// [`spawn::probe_child`]).
+///
+/// Each stored group must be the group of its own leader. An exec child
+/// starts with `process_group(0)` (`Job::start`), so its leader leads a
+/// new group whose ID is the process ID of the leader. A stored group of
+/// another number is refused. `getpgid(2)` of the leader must then give the
+/// stored group. A leader that ended waits unreaped until its group is
+/// empty. On macOS `getpgid` finds no such process (`ESRCH`). The proof
+/// of the child then stands for the group: no other process can lead a
+/// group with the ID of a child that waits unreaped. A pane shell calls
+/// `setsid` and leads its own session. The document stores no group for
+/// it.
+///
+/// The first failed check refuses the load. Its text names the process ID
+/// alone.
+pub fn check_processes(document: &StateDocument, keeper_pid: i32) -> Result<(), HolderError> {
+    let keeper = u32::try_from(keeper_pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            refused(format_args!(
+                "the state keeper has the process ID {keeper_pid}"
+            ))
+        })?;
+    document.refuse_process(keeper).map_err(refused)?;
+    let mut probes = BTreeMap::new();
+    for pid in document.process_ids().into_iter().chain([keeper]) {
+        let probe = spawn::probe_child(pid).map_err(|_| {
+            refused(format_args!(
+                "the process {pid} is not a child of the holder"
+            ))
+        })?;
+        probes.insert(pid, probe);
+    }
+    for (pid, pgid) in document.groups() {
+        let foreign = || {
+            refused(format_args!(
+                "the group {pgid} is not the group of its leader {pid}"
+            ))
+        };
+        if libc::pid_t::try_from(pid).ok() != Some(pgid) {
+            return Err(foreign());
+        }
+        // SAFETY: `getpgid` takes a plain number and touches no memory.
+        let group = unsafe { libc::getpgid(pgid) };
+        let unknown = group == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let ended = probes.get(&pid) == Some(&spawn::ChildProbe::Reported);
+        if group != pgid && !(unknown && ended) {
+            return Err(foreign());
         }
     }
     Ok(())
@@ -311,6 +373,55 @@ mod tests {
     use crate::session_msg::{ChildSummary, ControllerInfo};
     use std::os::unix::net::{UnixListener, UnixStream};
 
+    /// A document of `dir` with the holder descriptors and no entry.
+    fn bare_document(dir: &Path, listener: RawFd, lock: RawFd, request: RawFd) -> StateDocument {
+        StateDocument {
+            writer_build: "build-a".to_string(),
+            data_dir: dir.to_path_buf(),
+            activated: false,
+            listener_fd: listener,
+            lock_fd: lock,
+            request_fd: request,
+            table: TableState::default(),
+            last_client: 0,
+            sessions: Vec::new(),
+            ephemeral: Vec::new(),
+            orphans: Vec::new(),
+            stopped_shells: Vec::new(),
+            quiesced_millis: 0,
+        }
+    }
+
+    /// A running exec child with the leader `pid` and the stored group
+    /// `pgid`. Its descriptor numbers are 0, for a check of its processes.
+    fn running_child(pid: u32, pgid: i32) -> ChildState {
+        ChildState {
+            summary: ChildSummary {
+                id: format!("{pid:08x}"),
+                session: "0a0a0a0a".to_string(),
+                handle: None,
+                controller: ControllerInfo {
+                    id: String::new(),
+                    short_id: String::new(),
+                    name: String::new(),
+                },
+                command: "true".to_string(),
+                cwd: "/".to_string(),
+                pid,
+                created: 0,
+                end: None,
+                ephemeral: false,
+            },
+            running: Some(RunningChild {
+                pgid,
+                stdout_fd: 0,
+                stderr_fd: 0,
+            }),
+            result: None,
+            exec_fd: None,
+        }
+    }
+
     /// The refusal text of a check, without the common prefix.
     fn reason(answer: Result<(), HolderError>) -> String {
         match answer {
@@ -441,45 +552,16 @@ mod tests {
         );
         let (exec_fd, stderr_fd) = (exec.as_raw_fd(), stderr.as_raw_fd());
         let child = |stdout_fd: RawFd| ChildState {
-            summary: ChildSummary {
-                id: "0000a0a0".to_string(),
-                session: "0a0a0a0a".to_string(),
-                handle: None,
-                controller: ControllerInfo {
-                    id: String::new(),
-                    short_id: String::new(),
-                    name: String::new(),
-                },
-                command: "true".to_string(),
-                cwd: "/".to_string(),
-                pid: 5151,
-                created: 0,
-                end: None,
-                ephemeral: false,
-            },
             running: Some(RunningChild {
                 pgid: 5151,
                 stdout_fd,
                 stderr_fd,
             }),
-            result: None,
             exec_fd: Some(exec_fd),
+            ..running_child(5151, 5151)
         };
-        let mut document = StateDocument {
-            writer_build: "build-a".to_string(),
-            data_dir: dir.to_path_buf(),
-            activated: false,
-            listener_fd: numbers[1],
-            lock_fd: numbers[0],
-            request_fd: request.as_raw_fd(),
-            table: TableState::default(),
-            last_client: 0,
-            sessions: Vec::new(),
-            ephemeral: Vec::new(),
-            orphans: vec![child(stdout.as_raw_fd())],
-            stopped_shells: Vec::new(),
-            quiesced_millis: 0,
-        };
+        let mut document = bare_document(dir, numbers[1], numbers[0], request.as_raw_fd());
+        document.orphans = vec![child(stdout.as_raw_fd())];
         let file_fd = file.as_raw_fd();
         let inherited =
             Inherited::from_owned([lock, listener, request, exec, stdout, stderr, file]);
@@ -493,6 +575,102 @@ mod tests {
                 .contains(&format!("the descriptor {file_fd} is no pipe")),
             "the output pipe of the child is checked"
         );
+    }
+
+    /// Each process of the document and the keeper must be a child, and
+    /// each stored group must be the group of its own leader.
+    ///
+    /// The leader of a running child leads its own group, as an exec child
+    /// does. A second child stays in the group of the test, as the keeper
+    /// does. A leader that ended waits unreaped. Such a document passes.
+    /// The check refuses a keeper of process ID 0, a keeper that the
+    /// document names, and a keeper that is no child. It refuses a stopped
+    /// shell that is no child. It refuses a stored group that is not the
+    /// process ID of its leader, and a leader that is not in its stored
+    /// group.
+    ///
+    /// Falsification: let `check_processes` skip the `getpgid` test. The
+    /// leader outside its stored group then passes, and that assertion goes
+    /// RED.
+    #[test]
+    fn the_process_check_proves_each_child_and_each_group() {
+        use std::os::unix::process::CommandExt;
+        let sleep = |own_group: bool| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            if own_group {
+                command.process_group(0);
+            }
+            command.spawn().expect("sleep must start")
+        };
+        let mut leader = sleep(true);
+        let mut keeper = sleep(false);
+        let mut ended = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .expect("true must start");
+        let (leader_pid, keeper_pid, ended_pid) = (leader.id(), keeper.id(), ended.id());
+        // The child ends. `WNOWAIT` leaves it unreaped, as a leader whose
+        // group still runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while spawn::probe_child(ended_pid).ok() != Some(spawn::ChildProbe::Reported) {
+            assert!(std::time::Instant::now() < deadline, "the child ends");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let group = |pid: u32| i32::try_from(pid).expect("a process ID fits");
+        let keeper_arg = group(keeper_pid);
+        let dir = Path::new("/");
+        let mut document = bare_document(dir, 3, 4, 5);
+        document.orphans = vec![
+            running_child(leader_pid, group(leader_pid)),
+            running_child(ended_pid, group(ended_pid)),
+        ];
+        assert_eq!(reason(check_processes(&document, keeper_arg)), "passed");
+
+        assert!(
+            reason(check_processes(&document, 0)).contains("the state keeper has the process ID 0")
+        );
+        assert!(
+            reason(check_processes(&document, group(leader_pid))).contains("twice"),
+            "the keeper is the leader of a child"
+        );
+        let parent = std::process::id();
+        assert!(
+            reason(check_processes(&document, group(parent)))
+                .contains(&format!("the process {parent} is not a child")),
+            "a keeper that is no child"
+        );
+        let mut foreign_shell = document.clone();
+        foreign_shell.stopped_shells = vec![parent];
+        assert!(
+            reason(check_processes(&foreign_shell, keeper_arg))
+                .contains(&format!("the process {parent} is not a child")),
+            "a stopped shell that is no child"
+        );
+        let mut other_group = document.clone();
+        other_group.orphans[0] = running_child(leader_pid, group(ended_pid));
+        assert!(
+            reason(check_processes(&other_group, keeper_arg))
+                .contains("is not the group of its leader"),
+            "a stored group that is not the leader"
+        );
+        // The keeper is in the group of the test, so the stored group with
+        // its own process ID is no group of it.
+        let mut no_own_group = bare_document(dir, 3, 4, 5);
+        no_own_group.orphans = vec![running_child(keeper_pid, group(keeper_pid))];
+        assert!(
+            reason(check_processes(&no_own_group, group(leader_pid))).contains(&format!(
+                "the group {keeper_pid} is not the group of its leader"
+            )),
+            "a leader outside its stored group"
+        );
+
+        for child in [&mut leader, &mut keeper] {
+            child.kill().expect("the child must end");
+        }
+        for child in [&mut leader, &mut keeper, &mut ended] {
+            child.wait().expect("the child must be reaped");
+        }
     }
 
     /// A closed number refuses the take, and a number that comes twice

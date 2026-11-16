@@ -1471,6 +1471,58 @@ fn leader_ended(pid: u32) -> bool {
     }
 }
 
+/// The state of one child of this process, as one `waitid(2)` probe reads
+/// it (see [`probe_child`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildProbe {
+    /// The child runs.
+    Runs,
+    /// The child ended or stopped, and its status waits for a reader.
+    Reported,
+}
+
+/// Prove that `pid` is a child of this process, and leave it unreaped.
+///
+/// The call runs `waitid(P_PID, pid, WEXITED | WSTOPPED | WNOHANG |
+/// WNOWAIT)`. A process that is no child of this process gives `ECHILD`,
+/// so the answer is an error. A child that ended keeps its status for its
+/// reaper, and a stopped child keeps its stop for a later reader.
+pub(crate) fn probe_child(pid: u32) -> io::Result<ChildProbe> {
+    let id = libc::id_t::try_from(pid)
+        .ok()
+        .filter(|id| libc::pid_t::try_from(*id).is_ok_and(|id| id > 0))
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
+    loop {
+        // SAFETY: `libc::siginfo_t` holds plain numbers. A zeroed value of
+        // that shape is valid, and the call writes the fields that it
+        // reports.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live local value of the shape that `waitid`
+        // writes. The call touches no other memory of this process.
+        // `WNOWAIT` leaves the child for a later reader.
+        let answer = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if answer == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok(if reported_pid(&info) == 0 {
+            ChildProbe::Runs
+        } else {
+            ChildProbe::Reported
+        });
+    }
+}
+
 /// Wait until the leader of one command ends.
 ///
 /// The call leaves the leader unreaped, so the operating system holds

@@ -2062,7 +2062,9 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// owned value (see [`inherit::Inherited`]). A number that is not open
 /// refuses the load. It then checks the kind of each descriptor (see
 /// [`inherit::check_descriptors`]), and it sets close-on-exec on each one
-/// again. A failed check or flag refuses the load too. Only then does it
+/// again. It proves each process of the document and the state keeper a
+/// child of this process (see [`inherit::check_processes`]). A failed check
+/// or flag refuses the load too. Only then does it
 /// build its runtime and its signal
 /// handlers, and it unblocks SIGTERM and SIGINT, which the old image
 /// blocked. It rebuilds every session from the owned descriptors, reaps
@@ -2105,6 +2107,7 @@ pub unsafe fn resume(
     // gives each open number no other owner.
     let mut inherited = unsafe { inherit::Inherited::take(&document.descriptors())? };
     inherit::check_descriptors(&document, &inherited, data_dir)?;
+    inherit::check_processes(&document, keeper_pid)?;
     // The flag stays on each descriptor through the import, so every
     // descriptor that stays open after it has close-on-exec.
     inherited.set_cloexec()?;

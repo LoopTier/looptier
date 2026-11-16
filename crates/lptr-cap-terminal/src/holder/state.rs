@@ -12,7 +12,8 @@
 //! magic, another format, and a body over [`MAX_BODY_BYTES`], before it
 //! takes memory of the body size. It refuses a writer build that is no
 //! build text, a descriptor number below 3, a descriptor number that two
-//! entries name, and an ID that two entries of one kind hold.
+//! entries name, a process ID that two entries name, and an ID that two
+//! entries of one kind hold.
 //!
 //! The document holds screen content, the scrollback, the keys that wait,
 //! and the kept output of the exec children. It never touches a file. The
@@ -125,10 +126,11 @@ pub enum StateError {
     Descriptor(i32),
 
     /// Two entries of one kind hold the same ID, or two entries name the
-    /// same descriptor.
+    /// same descriptor or the same process.
     #[error("the holder state names the {kind} {id} twice")]
     DuplicateId {
-        /// The kind of the ID: session, pane, child, or descriptor.
+        /// The kind of the ID: session, pane, child, descriptor, or
+        /// process.
         kind: &'static str,
         /// The ID.
         id: String,
@@ -626,6 +628,52 @@ impl StateDocument {
         Ok(())
     }
 
+    /// Every process ID that the document names. These are the shell of
+    /// each pane, each stopped shell, and the leader of each running exec
+    /// child.
+    pub fn process_ids(&self) -> Vec<u32> {
+        self.processes().pids
+    }
+
+    /// The leader and the stored process group of each running exec child.
+    pub fn groups(&self) -> Vec<(u32, i32)> {
+        self.processes().leaders
+    }
+
+    /// Refuse a document that names `pid`, the process ID of the state
+    /// keeper.
+    ///
+    /// The resume adopts the keeper beside the processes of the document.
+    /// A document that names it would give the reaper one process twice.
+    pub fn refuse_process(&self, pid: u32) -> Result<(), StateError> {
+        if self.process_ids().contains(&pid) {
+            return Err(StateError::DuplicateId {
+                kind: "process",
+                id: pid.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The process IDs and the groups of every entry, in document order.
+    fn processes(&self) -> Processes {
+        let mut processes = Processes::default();
+        processes.pids.extend(&self.stopped_shells);
+        for session in &self.sessions {
+            processes.pids.push(session.pane.shell_pid);
+            for child in &session.children {
+                child.processes(&mut processes);
+            }
+        }
+        for ephemeral in &self.ephemeral {
+            ephemeral.child.processes(&mut processes);
+        }
+        for child in &self.orphans {
+            child.processes(&mut processes);
+        }
+        processes
+    }
+
     /// Check the build text, every descriptor number, and every ID of the
     /// document.
     fn check(&self) -> Result<(), StateError> {
@@ -634,8 +682,6 @@ impl StateDocument {
             return Err(StateError::Build);
         }
         let mut fds = vec![self.listener_fd, self.lock_fd, self.request_fd];
-        let mut processes = Processes::default();
-        processes.pids.extend(&self.stopped_shells);
         let mut sessions = Ids::new("session");
         let mut panes = Ids::new("pane");
         let mut children = Ids::new("child");
@@ -643,31 +689,34 @@ impl StateDocument {
             sessions.add(&session.summary.id)?;
             panes.add(&session.pane.pane.to_string())?;
             fds.push(session.pane.master_fd);
-            processes.pids.push(session.pane.shell_pid);
             for child in &session.children {
                 children.add(&child.summary.id)?;
                 child.descriptors(&mut fds);
-                child.processes(&mut processes);
             }
         }
         for ephemeral in &self.ephemeral {
             sessions.add(&ephemeral.session)?;
             children.add(&ephemeral.child.summary.id)?;
             ephemeral.child.descriptors(&mut fds);
-            ephemeral.child.processes(&mut processes);
         }
         for child in &self.orphans {
             children.add(&child.summary.id)?;
             child.descriptors(&mut fds);
-            child.processes(&mut processes);
         }
         // A reap of process ID 0 would take any ended child of the group.
         // A signal to group 1 or lower reaches other owners.
+        let processes = self.processes();
         if processes.pids.contains(&0) {
             return Err(StateError::ProcessId(0));
         }
-        if let Some(pgid) = processes.groups.iter().find(|pgid| **pgid <= 1) {
+        if let Some((_, pgid)) = processes.leaders.iter().find(|(_, pgid)| *pgid <= 1) {
             return Err(StateError::ProcessGroup(*pgid));
+        }
+        // Each process has one reaper after the load, so no process ID may
+        // come twice.
+        let mut pids = Ids::new("process");
+        for pid in &processes.pids {
+            pids.add(&pid.to_string())?;
         }
         if let Some(fd) = fds.iter().find(|fd| **fd < MIN_DESCRIPTOR) {
             return Err(StateError::Descriptor(*fd));
@@ -696,7 +745,7 @@ impl ChildState {
     fn processes(&self, processes: &mut Processes) {
         if let Some(running) = &self.running {
             processes.pids.push(self.summary.pid);
-            processes.groups.push(running.pgid);
+            processes.leaders.push((self.summary.pid, running.pgid));
         }
     }
 }
@@ -704,8 +753,10 @@ impl ChildState {
 /// The process IDs and the process groups that a document names.
 #[derive(Default)]
 struct Processes {
+    /// Every process ID of an entry.
     pids: Vec<u32>,
-    groups: Vec<i32>,
+    /// The leader and the stored group of each running exec child.
+    leaders: Vec<(u32, i32)>,
 }
 
 /// A set of the IDs of one kind, which refuses a second copy.
@@ -829,7 +880,7 @@ mod tests {
         PaneState {
             pane,
             master_fd,
-            shell_pid: 4242,
+            shell_pid: 4240 + pane,
             cols: 80,
             rows: 24,
             snapshot: b"\x1b[1;1Hprompt$ \x1b[0;31mred".as_slice().into(),
@@ -878,6 +929,7 @@ mod tests {
         let result: Vec<u8> = (0..70_000_u32).map(|n| (n % 251) as u8).collect();
         let mut ephemeral = child("0000c0c0", "0e0e0e0e", None);
         ephemeral.ephemeral = true;
+        ephemeral.pid = 6161;
         StateDocument {
             writer_build: "0.1.0".to_string(),
             data_dir: PathBuf::from("/home/user/.local/share/lptr"),
@@ -1142,6 +1194,54 @@ mod tests {
                 "the holder state names no build text of a holder"
             );
         }
+        // One process has one reaper: no process ID comes twice. The
+        // entries are the pane shells, the stopped shells, and the leaders
+        // of the running children.
+        let shell = document().sessions[0].pane.shell_pid;
+        let leader = document().sessions[0].children[0].summary.pid;
+        let stopped = document().stopped_shells[0];
+        let mut shell_twice = document();
+        shell_twice.sessions[1].pane.shell_pid = shell;
+        let mut leader_is_shell = document();
+        leader_is_shell.sessions[0].pane.shell_pid = leader;
+        let mut stopped_is_leader = document();
+        stopped_is_leader.ephemeral[0].child.summary.pid = stopped;
+        for (twice, pid) in [
+            (shell_twice, shell),
+            (leader_is_shell, leader),
+            (stopped_is_leader, stopped),
+        ] {
+            let mut encoded = twice.encode().expect("the document must encode").to_vec();
+            let refused = StateDocument::load(&mut encoded).expect_err("a process ID twice");
+            assert!(
+                matches!(&refused, StateError::DuplicateId { kind: "process", id } if *id == pid.to_string()),
+                "{refused}"
+            );
+            assert_eq!(refused.code(), ERR_RESTART_FAILED);
+        }
+        // The pid of an ended child is no entry: its shell was reaped.
+        let mut ended = document();
+        ended.table.ended[0].pid = shell;
+        let mut encoded = ended.encode().expect("the document must encode").to_vec();
+        StateDocument::load(&mut encoded).expect("an end record names no process");
+        // At the resume, the keeper is an entry too.
+        let refused = document()
+            .refuse_process(leader)
+            .expect_err("the keeper is the leader of a child");
+        assert!(
+            matches!(
+                &refused,
+                StateError::DuplicateId {
+                    kind: "process",
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        document()
+            .refuse_process(9999)
+            .expect("a free process ID passes");
+
         let longest = "1".repeat(MAX_LABEL_BYTES);
         for good in [
             crate::holder::socket::BUILD,

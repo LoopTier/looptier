@@ -2625,6 +2625,46 @@ async fn the_resume_refuses_a_descriptor_of_another_kind() {
     }
 }
 
+/// The new image proves each process of the document a child of its own.
+///
+/// The descriptors are all of their right kind. In the first case the
+/// document names process 1 as a stopped shell. In the second case the
+/// document names no process, and the state keeper is the test process.
+/// Neither is a child of the new image. Each case ends with one error line
+/// that names the process and `restart_failed`, and with exit code 1. No
+/// holder serves the folder.
+///
+/// Falsification: let `check_processes` skip the proof of a child. The
+/// second case then loads and serves, and its exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_process_that_is_no_child() {
+    use std::os::fd::AsRawFd;
+    let (lock, listener, request) = (60, 61, 62);
+    let parent = std::process::id();
+    for (stopped, foreign) in [(Some(1), 1), (None, parent)] {
+        let data = TempDir::new().expect("the data folder must exist");
+        let right = HolderFds::new(data.path());
+        let fds = [
+            (right.lock.as_raw_fd(), lock),
+            (right.listener.as_raw_fd(), listener),
+            (right.request.as_raw_fd(), request),
+        ];
+        let mut document = bare_document(data.path(), listener, lock, request);
+        document.stopped_shells.extend(stopped);
+        let ended = resume_with(data.path(), &document, &fds, parent, &[]).await;
+        assert_eq!(ended.code, 1, "{foreign}: {}", ended.stderr);
+        assert!(
+            ended.stderr.contains(&format!(
+                "the process {foreign} is not a child of the holder (restart_failed)"
+            )),
+            "{foreign}: {}",
+            ended.stderr
+        );
+        assert_eq!(ended.stderr.lines().count(), 1, "{}", ended.stderr);
+        assert!(holder_pids(data.path()).is_empty(), "{foreign}: no holder");
+    }
+}
+
 /// The process lines of `ps` whose command line holds a marker.
 fn processes_with(marker: &str) -> Vec<String> {
     let output = std::process::Command::new("ps")
