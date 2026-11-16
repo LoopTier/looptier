@@ -643,8 +643,9 @@ impl StateDocument {
     /// Refuse a document that names `pid`, the process ID of the state
     /// keeper.
     ///
-    /// The resume adopts the keeper beside the processes of the document.
-    /// A document that names it would give the reaper one process twice.
+    /// The resume reaps the keeper itself, and the reaper never holds it.
+    /// A document that names it would make that reap take a process of the
+    /// document, such as a pane shell.
     pub fn refuse_process(&self, pid: u32) -> Result<(), StateError> {
         if self.process_ids().contains(&pid) {
             return Err(StateError::DuplicateId {

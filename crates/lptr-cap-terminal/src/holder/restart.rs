@@ -375,6 +375,11 @@ impl Keeper {
 /// byte before the wait, so the keeper ends within a short time.
 pub const KEEPER_REAP_BOUND: Duration = Duration::from_secs(2);
 
+// The wait for the keeper must stay shorter than the quiesce bound. The
+// restart of a holder thus keeps to its time. A longer bound fails the
+// build.
+const _: () = assert!(KEEPER_REAP_BOUND.as_millis() < QUIESCE_BOUND.as_millis());
+
 /// The pause between two steps of the wait for the state keeper.
 const KEEPER_REAP_STEP: Duration = Duration::from_millis(5);
 
@@ -384,8 +389,11 @@ const KEEPER_REAP_STEP: Duration = Duration::from_millis(5);
 /// [`KEEPER_REAP_BOUND`]. A keeper that still runs at the bound gets
 /// SIGKILL, and the call then reaps it. The gate of a restart does not hold
 /// this reap. The answer is true when the bound passed.
+///
+/// A process ID of 0 or below names no single child. The call then does
+/// nothing and answers false.
 pub fn reap_keeper(pid: libc::pid_t) -> bool {
-    let Ok(id) = u32::try_from(pid) else {
+    let Some(id) = u32::try_from(pid).ok().filter(|id| *id > 0) else {
         return false;
     };
     let deadline = std::time::Instant::now() + KEEPER_REAP_BOUND;
@@ -591,6 +599,32 @@ mod tests {
     ///
     /// Falsification: let `reap_keeper` return at once. The children then
     /// stay, and the assertions on the waits go RED.
+    /// The keeper reap does nothing for a process ID of 0.
+    ///
+    /// A child of the test ends and waits unreaped. The reap of process ID
+    /// 0 answers false, and the child still waits.
+    ///
+    /// Falsification: drop the test of the ID. `waitpid(0)` then reaps the
+    /// child of the test, and the last probe goes RED. The mutant ends in
+    /// that reap, so it sends no SIGKILL.
+    #[test]
+    fn the_keeper_reap_refuses_process_id_zero() {
+        let mut ended = std::process::Command::new("true")
+            .spawn()
+            .expect("true must start");
+        let reported = || {
+            crate::spawn::probe_child(ended.id()).ok() == Some(crate::spawn::ChildProbe::Reported)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reported() {
+            assert!(Instant::now() < deadline, "the child ends");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!reap_keeper(0), "process ID 0 gives false");
+        assert!(reported(), "the child still waits unreaped");
+        ended.wait().expect("the test reaps its child");
+    }
+
     #[test]
     fn the_keeper_reap_takes_an_ended_and_a_stuck_keeper() {
         let mut quick = std::process::Command::new("true")

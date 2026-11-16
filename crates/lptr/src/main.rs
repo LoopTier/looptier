@@ -3280,10 +3280,11 @@ fn cmd_holder_group(
             resume_fd: Some(resume_fd),
             keeper_pid,
         }) => {
-            // SAFETY: the holder runs on the main thread. No thread of this
-            // program exists yet. The Go runtime of the embedded overlay has
-            // its threads already, and they own only descriptors with
-            // close-on-exec. The take of the resume refuses such a number.
+            // SAFETY: the holder runs on the main thread. This program has
+            // started no thread of its own. The Go runtime of the embedded
+            // overlay has its threads already, and they own only descriptors
+            // with close-on-exec. The take of the resume refuses such a
+            // number.
             // The old image passed `resume_fd` and every descriptor of its
             // state without the flag. No value of this process owns them.
             let resumed = unsafe {
@@ -3338,10 +3339,12 @@ fn cmd_holder_group(
 /// device. An error line therefore reaches a person only on a manual
 /// start.
 fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    // SAFETY: the holder runs on the main thread of this process, and no
-    // other thread exists yet. The catalog, the parser, and the log sink
-    // start no thread. The run starts its runtime after its change of the
-    // environment.
+    // SAFETY: the holder runs on the main thread of this process. This
+    // program has started no thread of its own: the catalog, the parser,
+    // and the log sink start none. The Go runtime of the embedded overlay
+    // has its threads already. They read the environment from the copy that
+    // Go took at its start, not through the C library. The run starts its
+    // runtime after its change of the environment.
     if let Err(error) = unsafe { lptr_cap_terminal::holder::run(data_dir) } {
         eprintln!("{}: {error}", cat.error_prefix());
         process::exit(EXIT_CODE_ERROR);
