@@ -556,17 +556,26 @@ mod tests {
     }
 
     /// The check of a document reaches the holder descriptors and every
-    /// descriptor of a child.
+    /// descriptor of each entry.
     ///
     /// The document holds the lock, the listener, and the request
-    /// connection. It also holds one orphan child with two pipes and a kept
-    /// connection. That document passes. With a
-    /// file in place of the output pipe of the child, the check refuses it.
+    /// connection. It also holds one session with a pty master and one
+    /// ephemeral child with two pipes. Its orphan child has two pipes and a
+    /// kept connection. That document passes. Each case then swaps one
+    /// descriptor for one of another kind, and the check refuses it:
     ///
-    /// Falsification: let `check_descriptors` skip the children. The file
-    /// then passes, and the last assertion goes RED.
+    /// - A pipe as the master of the session.
+    /// - A file as an output pipe of the ephemeral child.
+    /// - A file as the kept connection of the orphan.
+    /// - A file as an output pipe of the orphan.
+    ///
+    /// Falsification: let `check_descriptors` skip one of three parts: the
+    /// terminal check, the ephemeral walk, or the connection check. The
+    /// matching case then passes, and its assertion goes RED.
     #[test]
     fn the_descriptor_check_covers_each_entry_of_the_document() {
+        use crate::holder::state::{EphemeralState, PaneState, SessionState};
+        use crate::session_msg::SessionSummary;
         let data = tempfile::tempdir().expect("the data folder must exist");
         let dir = data.path();
         let lock = OwnedFd::from(lock_file(dir));
@@ -575,18 +584,78 @@ mod tests {
         );
         let (request, _service) = connected_streams();
         let (exec, _client) = connected_streams();
+        let master = pty_master();
         let (stdout, _out) = std::io::pipe().expect("a pipe");
         let (stderr, _err) = std::io::pipe().expect("a pipe");
+        let (short_out, _short_out) = std::io::pipe().expect("a pipe");
+        let (short_err, _short_err) = std::io::pipe().expect("a pipe");
+        let (not_a_pty, _writer) = std::io::pipe().expect("a pipe");
         let file = OwnedFd::from(tempfile::tempfile().expect("a file"));
-        let numbers = [&lock, &listener].map(AsRawFd::as_raw_fd).to_vec();
-        let (request, exec, stdout, stderr) = (
+        let owned: Vec<OwnedFd> = vec![
+            lock,
+            listener,
             OwnedFd::from(request),
             OwnedFd::from(exec),
+            master,
             OwnedFd::from(stdout),
             OwnedFd::from(stderr),
-        );
-        let (exec_fd, stderr_fd) = (exec.as_raw_fd(), stderr.as_raw_fd());
-        let child = |stdout_fd: RawFd| ChildState {
+            OwnedFd::from(short_out),
+            OwnedFd::from(short_err),
+            OwnedFd::from(not_a_pty),
+            file,
+        ];
+        let n: Vec<RawFd> = owned.iter().map(AsRawFd::as_raw_fd).collect();
+        let (lock_fd, listener_fd, request_fd, exec_fd, master_fd) = (n[0], n[1], n[2], n[3], n[4]);
+        let (stdout_fd, stderr_fd, short_out_fd, short_err_fd) = (n[5], n[6], n[7], n[8]);
+        let (pipe_fd, file_fd) = (n[9], n[10]);
+        let session = |master_fd: RawFd| SessionState {
+            summary: SessionSummary {
+                id: "0a0a0a0a".to_string(),
+                name: "work".to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/".to_string(),
+                created: 0,
+                creator: ControllerInfo {
+                    id: String::new(),
+                    short_id: String::new(),
+                    name: String::new(),
+                },
+                shell_pid: 4241,
+                attached: 0,
+                state: "running".to_string(),
+                kind: "terminal".to_string(),
+                agent: None,
+                command: None,
+            },
+            clients: Vec::new(),
+            pane: PaneState {
+                pane: 1,
+                master_fd,
+                shell_pid: 4241,
+                cols: 80,
+                rows: 24,
+                snapshot: Default::default(),
+                history: Vec::new(),
+                scrolled: 0,
+                pending: Default::default(),
+                input: Default::default(),
+                slots: Vec::new(),
+                next_order: 0,
+            },
+            children: Vec::new(),
+        };
+        let ephemeral = |stdout_fd: RawFd| EphemeralState {
+            session: "0e0e0e0e".to_string(),
+            child: ChildState {
+                running: Some(RunningChild {
+                    pgid: 6161,
+                    stdout_fd,
+                    stderr_fd: short_err_fd,
+                }),
+                ..running_child(6161, 6161)
+            },
+        };
+        let orphan = |stdout_fd: RawFd, exec_fd: RawFd| ChildState {
             running: Some(RunningChild {
                 pgid: 5151,
                 stdout_fd,
@@ -595,20 +664,39 @@ mod tests {
             exec_fd: Some(exec_fd),
             ..running_child(5151, 5151)
         };
-        let mut document = bare_document(dir, numbers[1], numbers[0], request.as_raw_fd());
-        document.orphans = vec![child(stdout.as_raw_fd())];
-        let file_fd = file.as_raw_fd();
-        let inherited =
-            Inherited::from_owned([lock, listener, request, exec, stdout, stderr, file]);
+        let document = |master: RawFd, short: RawFd, out: RawFd, kept: RawFd| {
+            let mut document = bare_document(dir, listener_fd, lock_fd, request_fd);
+            document.sessions = vec![session(master)];
+            document.ephemeral = vec![ephemeral(short)];
+            document.orphans = vec![orphan(out, kept)];
+            document
+        };
+        let inherited = Inherited::from_owned(owned);
+        let check = |document: &StateDocument| reason(check_descriptors(document, &inherited, dir));
         assert_eq!(
-            reason(check_descriptors(&document, &inherited, dir)),
+            check(&document(master_fd, short_out_fd, stdout_fd, exec_fd)),
             "passed"
         );
-        document.orphans = vec![child(file_fd)];
         assert!(
-            reason(check_descriptors(&document, &inherited, dir))
+            check(&document(pipe_fd, short_out_fd, stdout_fd, exec_fd))
+                .contains(&format!("the descriptor {pipe_fd} is no terminal")),
+            "the master of a session is checked"
+        );
+        assert!(
+            check(&document(master_fd, file_fd, stdout_fd, exec_fd))
                 .contains(&format!("the descriptor {file_fd} is no pipe")),
-            "the output pipe of the child is checked"
+            "the output pipe of an ephemeral child is checked"
+        );
+        assert!(
+            check(&document(master_fd, short_out_fd, stdout_fd, file_fd)).contains(&format!(
+                "the descriptor {file_fd} is no connected Unix stream socket"
+            )),
+            "the kept connection of an orphan is checked"
+        );
+        assert!(
+            check(&document(master_fd, short_out_fd, file_fd, exec_fd))
+                .contains(&format!("the descriptor {file_fd} is no pipe")),
+            "the output pipe of an orphan is checked"
         );
     }
 
