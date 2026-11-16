@@ -2896,6 +2896,63 @@ async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
     );
 }
 
+/// The new image refuses a state pipe that it opened itself.
+///
+/// The command names descriptor 3 as `--resume-fd`. The Go runtime of the
+/// embedded overlay opened that descriptor before `main`, with
+/// close-on-exec. The new image refuses the load with one error line:
+/// descriptor 3 has close-on-exec, with `restart_failed`. It exits 1. The
+/// descriptor list after the refusal shows descriptor 3 still open with
+/// the flag, and no kept number. No holder serves the folder.
+///
+/// Falsification: let the resume own the pipe with no take. It then reads
+/// the file of the Go runtime as a document, and the error line names
+/// another cause. That assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
+    let data = TempDir::new().expect("the data folder must exist");
+    let list = data.path().join("fds.txt");
+    let child = std::process::Command::new(lptr())
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["holder", "run", "--resume-fd", "3", "--keeper-pid", "1"])
+        .env("LPTR_TEST_HOLDER_FD_LIST", &list)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the lptr binary must start");
+    let ended =
+        common::services::wait_for_output_within(Guard::new(child), Duration::from_secs(10)).await;
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(
+        ended.stderr.contains(
+            "the descriptor 3 has close-on-exec, so the old image did not keep it (restart_failed)"
+        ),
+        "{}",
+        ended.stderr
+    );
+    assert_eq!(ended.stderr.lines().count(), 1, "{}", ended.stderr);
+    let text = std::fs::read_to_string(&list).expect("the refusal lists the descriptors");
+    let line = |word: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(word))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(line("kept "), "", "no number is kept: {text}");
+    assert_eq!(line("resume "), "3", "{text}");
+    assert!(
+        line("links ")
+            .split_whitespace()
+            .any(|item| item.starts_with("3=") && item.ends_with(":c")),
+        "descriptor 3 stays open with close-on-exec after the refusal: {text}"
+    );
+    assert!(
+        holder_pids(data.path()).is_empty(),
+        "no holder serves the folder"
+    );
+}
+
 /// The holder descriptors of a hand-made resume for one data folder. They
 /// are the lock, the listener, and the request connection, each of its
 /// right kind.

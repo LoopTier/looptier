@@ -57,7 +57,7 @@ pub mod table;
 
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -1863,10 +1863,28 @@ async fn exec_hold() {
 /// Run the test hooks of a new image at the start of its load.
 #[cfg(feature = "test-util")]
 fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
+    let mut kept = document.descriptors();
+    kept.push(resume_fd);
+    list_descriptors(&kept, resume_fd);
+    if std::env::var_os(RESUME_SIGTERM_VAR).is_some() {
+        // SAFETY: `kill` and `getpid` take plain numbers and touch no
+        // memory of this process.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        }
+    }
+}
+
+/// Write the descriptor list of [`FD_LIST_VAR`], with the kept numbers
+/// `kept` and the state pipe `resume_fd`.
+///
+/// The resume writes it at the start of its load. A refused take of the
+/// state pipe writes it too, with no kept number.
+#[cfg(feature = "test-util")]
+fn list_descriptors(kept: &[RawFd], resume_fd: RawFd) {
     if let Some(path) = std::env::var_os(FD_LIST_VAR) {
         let words = |fds: &[i32]| fds.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
-        let mut kept = document.descriptors();
-        kept.push(resume_fd);
+        let mut kept = kept.to_vec();
         kept.sort_unstable();
         let open = open_descriptors();
         // The third line names the target of each open descriptor, for the
@@ -1892,13 +1910,6 @@ fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
             links.join(" ")
         );
         let _ = std::fs::write(path, text);
-    }
-    if std::env::var_os(RESUME_SIGTERM_VAR).is_some() {
-        // SAFETY: `kill` and `getpid` take plain numbers and touch no
-        // memory of this process.
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGTERM);
-        }
     }
 }
 
@@ -2089,11 +2100,12 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 
 /// Run the new image of a restart in place.
 ///
-/// The call reads the holder state document from `resume_fd`, the read
-/// end of the pipe of the state keeper. It refuses a document that names
-/// `resume_fd`. It then takes every descriptor of the document as an
-/// owned value (see [`inherit::Inherited`]). A number that is not open
-/// refuses the load. It then checks the kind of each descriptor (see
+/// The call takes `resume_fd`, the read end of the pipe of the state
+/// keeper, as [`inherit::Inherited::take`] takes each document number. A
+/// closed number or a number with close-on-exec refuses the load. It then
+/// reads the holder state document from the pipe. It refuses a document
+/// that names `resume_fd`. It then takes every descriptor of the document
+/// as an owned value (see [`inherit::Inherited`]), with the same refusals. It then checks the kind of each descriptor (see
 /// [`inherit::check_descriptors`]), and it sets close-on-exec on each one
 /// again. It proves each process of the document and the state keeper a
 /// child of this process (see [`inherit::check_processes`]). A failed check
@@ -2113,19 +2125,31 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// The call runs on the main thread before this program starts a thread
 /// of its own. The Go runtime of the embedded overlay may run threads
 /// already. Each descriptor of such a thread, and each descriptor that
-/// this process opened before the call, has close-on-exec set. `resume_fd`
-/// is open. No value of this process owns it or an open document number
-/// without close-on-exec. The exec of a restart gives exactly that. The
-/// take refuses each document number with the flag (see
+/// this process opened before the call, has close-on-exec set. No value of
+/// this process owns `resume_fd` or an open document number without
+/// close-on-exec. The exec of a restart gives exactly that. The take refuses
+/// `resume_fd` and each document number with the flag (see
 /// [`inherit::Inherited::take`]).
 pub unsafe fn resume(
     data_dir: &Path,
     resume_fd: RawFd,
     keeper_pid: i32,
 ) -> Result<(), HolderError> {
-    // SAFETY: the old image passed this descriptor, and nothing else in
-    // this process owns it (the contract of this call).
-    let mut pipe = unsafe { std::fs::File::from_raw_fd(resume_fd) };
+    // The state pipe goes through the take as each descriptor of the
+    // document does. A number with close-on-exec belongs to this image,
+    // such as descriptor 3 of the Go runtime, and keeps its owner.
+    // SAFETY: the take owns `resume_fd` only when it is open without
+    // close-on-exec. The contract of this call gives such a number no other
+    // owner.
+    let taken = unsafe { inherit::Inherited::take(&[resume_fd]) };
+    let mut pipe = match taken {
+        Ok(mut taken) => std::fs::File::from(taken.remove(resume_fd)?),
+        Err(refused) => {
+            #[cfg(feature = "test-util")]
+            list_descriptors(&[], resume_fd);
+            return Err(refused);
+        }
+    };
     let document = StateDocument::read(&mut pipe)
         .and_then(|document| {
             document.refuse_descriptor(resume_fd)?;
@@ -3296,6 +3320,7 @@ impl HolderError {
 mod tests {
     use super::*;
     use crate::session_msg::{ERR_CONTROL_CLIENT, Joined, id_selector};
+    use std::os::fd::FromRawFd;
     use std::time::Duration;
     use tokio::net::UnixListener;
 
