@@ -2785,6 +2785,64 @@ async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     );
 }
 
+/// The new image refuses a descriptor that it opened itself.
+///
+/// The Go runtime of the embedded overlay opens descriptor 3 before
+/// `main`, with close-on-exec. The document names descriptor 3 as its
+/// listener. The lock and the request connection are of their right kind.
+/// The descriptor list of the load shows descriptor 3 open with the flag.
+/// The new image refuses the load with one error line: descriptor 3 has
+/// close-on-exec, with `restart_failed`. It exits 1, and no holder serves
+/// the folder.
+///
+/// Falsification: let the take skip its test of the flag. The take then
+/// owns descriptor 3, and the kind check refuses it as no holder socket.
+/// The assertion on the error line goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
+    use std::os::fd::AsRawFd;
+    let data = TempDir::new().expect("the data folder must exist");
+    let right = HolderFds::new(data.path());
+    let list = data.path().join("fds.txt");
+    let fds = [
+        (right.lock.as_raw_fd(), 61),
+        (right.request.as_raw_fd(), 62),
+    ];
+    let document = bare_document(data.path(), 3, 61, 62);
+    let ended = resume_with(
+        data.path(),
+        &document,
+        &fds,
+        std::process::id(),
+        &[("LPTR_TEST_HOLDER_FD_LIST", &list)],
+    )
+    .await;
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let text = std::fs::read_to_string(&list).expect("the new image lists its descriptors");
+    let links = text
+        .lines()
+        .find_map(|line| line.strip_prefix("links "))
+        .unwrap_or_default();
+    assert!(
+        links
+            .split_whitespace()
+            .any(|item| item.starts_with("3=") && item.ends_with(":c")),
+        "descriptor 3 is open with close-on-exec at the load: {text}"
+    );
+    assert!(
+        ended.stderr.contains(
+            "the descriptor 3 has close-on-exec, so the old image did not keep it (restart_failed)"
+        ),
+        "{}",
+        ended.stderr
+    );
+    assert_eq!(ended.stderr.lines().count(), 1, "{}", ended.stderr);
+    assert!(
+        holder_pids(data.path()).is_empty(),
+        "no holder serves the folder"
+    );
+}
+
 /// The holder descriptors of a hand-made resume for one data folder. They
 /// are the lock, the listener, and the request connection, each of its
 /// right kind.

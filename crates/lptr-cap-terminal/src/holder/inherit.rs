@@ -40,9 +40,13 @@ pub struct Inherited {
 impl Inherited {
     /// Take each descriptor number of `numbers` as an owned value.
     ///
-    /// A number that is not open refuses the take. A number that comes
-    /// twice refuses it too. The descriptors that the call took before the
-    /// refusal close.
+    /// The call reads the flags of each number with `fcntl(F_GETFD)` before
+    /// it owns the number. A number that is not open refuses the take. So
+    /// does a number with close-on-exec set. The old image cleared the flag
+    /// on each descriptor that it kept. This image opens each of its own
+    /// descriptors with the flag. The call never owns a refused number, so
+    /// the refusal leaves it open. A number that comes twice refuses the
+    /// take too. The descriptors that the call took before a refusal close.
     ///
     /// # Safety
     ///
@@ -57,11 +61,20 @@ impl Inherited {
             }
             // SAFETY: `fcntl` takes plain numbers and touches no memory of
             // this process. A closed number gives an error.
-            if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags == -1 {
                 return Err(refused(format_args!("the descriptor {fd} is not open")));
             }
-            // SAFETY: the number is open, and the contract of this call
-            // gives it no other owner. The set holds it once.
+            // A descriptor of this image, such as one of the Go runtime,
+            // has the flag. It stays with its owner.
+            if flags & libc::FD_CLOEXEC != 0 {
+                return Err(refused(format_args!(
+                    "the descriptor {fd} has close-on-exec, so the old image did not keep it"
+                )));
+            }
+            // SAFETY: the number is open without close-on-exec, so it came
+            // through the exec. The contract of this call gives it no other
+            // owner. The set holds it once.
             fds.insert(fd, unsafe { OwnedFd::from_raw_fd(fd) });
         }
         Ok(Self { fds })
@@ -716,6 +729,44 @@ mod tests {
         assert_eq!(restart::cloexec(number).ok(), Some(true));
     }
 
+    /// A descriptor with close-on-exec refuses the take, and it stays open.
+    ///
+    /// The test opens a descriptor with the flag, as the Go runtime and
+    /// the standard library open theirs. The take refuses it with
+    /// `restart_failed`. The descriptor is still open after the refusal, and
+    /// its owner closes it once.
+    ///
+    /// Falsification: let the take skip its test of the flag. It then owns
+    /// the number, and the drop of the set at the refusal of the second
+    /// number closes it. The assertion that it is open goes RED.
+    #[test]
+    fn the_take_refuses_a_descriptor_with_close_on_exec_and_leaves_it_open() {
+        let file = std::fs::File::open("/dev/null").expect("the null device must open");
+        let own = file.as_raw_fd();
+        assert_eq!(restart::cloexec(own).ok(), Some(true), "the flag is set");
+        let closed = {
+            let gone = std::fs::File::open("/dev/null").expect("the null device must open");
+            gone.as_raw_fd()
+        };
+        assert_ne!(own, closed);
+        // SAFETY: the first number has close-on-exec, and the second is
+        // closed. The take must refuse both before it owns either.
+        let refused =
+            unsafe { Inherited::take(&[own, closed]) }.expect_err("a number with the flag");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the holder state does not load: the descriptor {own} has close-on-exec, so the old image did not keep it (restart_failed)"
+            )
+        );
+        assert_eq!(
+            restart::cloexec(own).ok(),
+            Some(true),
+            "the descriptor is still open after the refusal"
+        );
+        drop(file);
+    }
+
     #[test]
     fn the_take_refuses_a_closed_number_and_takes_each_number_once() {
         let file = std::fs::File::open("/dev/null").expect("the null device must open");
@@ -738,6 +789,8 @@ mod tests {
             .try_clone_to_owned()
             .expect("the copy must open");
         let number = copy.as_raw_fd();
+        // An inherited descriptor has no close-on-exec.
+        restart::set_cloexec(&[number], false).expect("the flag clears");
         // The set takes the number. The copy is no longer the owner.
         std::mem::forget(copy);
         // SAFETY: the copy above was given up, so the set is the only
@@ -754,6 +807,7 @@ mod tests {
             .try_clone_to_owned()
             .expect("the copy must open");
         let number = copy.as_raw_fd();
+        restart::set_cloexec(&[number], false).expect("the flag clears");
         std::mem::forget(copy);
         // SAFETY: as above.
         let mut taken = unsafe { Inherited::take(&[number]) }.expect("an open number");
