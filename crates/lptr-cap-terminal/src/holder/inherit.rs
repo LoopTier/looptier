@@ -137,8 +137,8 @@ impl Inherited {
 ///   file, so the lock of the old image passes.
 /// - The listener is a listening Unix stream socket, bound to the holder
 ///   socket path of `data_dir`.
-/// - The request connection and each kept exec connection are connected
-///   Unix stream sockets.
+/// - The request connection and each kept exec connection are Unix stream
+///   sockets that do not listen.
 /// - Each pane master is a terminal.
 /// - Each output pipe of a running child is a pipe.
 ///
@@ -309,15 +309,18 @@ fn check_listener(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError
     Ok(())
 }
 
-/// Check that `fd` is a connected Unix stream socket.
+/// Check that `fd` is the end of a Unix stream connection: a Unix stream
+/// socket that does not listen.
 ///
-/// `getpeername(2)` fails on a socket that is not connected, a listening
-/// socket included.
+/// The call reads `SO_TYPE`, `SO_ACCEPTCONN`, and the family of the own
+/// address with `getsockname(2)`. It reads no peer. A kept connection whose
+/// peer closed thus passes on every system. Linux answers `getpeername` for
+/// it, but macOS can answer `ENOTCONN`.
 fn check_connection(fd: BorrowedFd<'_>) -> Result<(), HolderError> {
     let number = fd.as_raw_fd();
     let not_a_connection = || {
         refused(format_args!(
-            "the descriptor {number} is no connected Unix stream socket"
+            "the descriptor {number} is no Unix stream connection"
         ))
     };
     let kind = activation::socket_option(number, libc::SO_TYPE, "SO_TYPE")
@@ -329,19 +332,19 @@ fn check_connection(fd: BorrowedFd<'_>) -> Result<(), HolderError> {
     }
     // SAFETY: `libc::sockaddr_storage` holds plain numbers, so a zeroed
     // value is valid.
-    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut own: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
         .map_err(|_| not_a_connection())?;
-    // SAFETY: `peer` and `len` live for the call, and `len` holds the size
-    // of `peer`. The call writes at most `len` bytes to `peer`.
+    // SAFETY: `own` and `len` live for the call, and `len` holds the size
+    // of `own`. The call writes at most `len` bytes to `own`.
     let answer = unsafe {
-        libc::getpeername(
+        libc::getsockname(
             number,
-            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            (&mut own as *mut libc::sockaddr_storage).cast(),
             &mut len,
         )
     };
-    if answer != 0 || i32::from(peer.ss_family) != libc::AF_UNIX {
+    if answer != 0 || i32::from(own.ss_family) != libc::AF_UNIX {
         return Err(not_a_connection());
     }
     Ok(())
@@ -491,9 +494,9 @@ mod tests {
     /// on another file and on a socket. It is refused on the lock file
     /// while another open file holds the lock. The listener passes on the holder socket
     /// path, and it is refused on another path and on a connection. A
-    /// connection passes on a connected Unix socket. It is refused on a
-    /// listener, on an unconnected socket, on a TCP connection, and on a
-    /// file. A pane master passes on a pty and is refused on a pipe. A pipe
+    /// connection passes on a Unix stream socket, also after its peer
+    /// closed. It is refused on a listener, on a Unix datagram socket, on a
+    /// TCP connection, and on a file. A pane master passes on a pty and is refused on a pipe. A pipe
     /// passes, and a file is refused.
     ///
     /// Falsification: let `check_lock` skip its `flock`. The held lock then
@@ -533,18 +536,17 @@ mod tests {
         assert!(reason(check_listener(file, dir)).contains("is not the holder socket"));
 
         assert_eq!(reason(check_connection(left.as_fd())), "passed");
-        assert!(reason(check_connection(listener.as_fd())).contains("no connected Unix"));
-        // SAFETY: `socket` takes plain numbers and gives a new descriptor.
-        let lone = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(lone >= 0, "a socket must open");
-        // SAFETY: the descriptor is new, and nothing else owns it.
-        let lone = unsafe { OwnedFd::from_raw_fd(lone) };
-        assert!(reason(check_connection(lone.as_fd())).contains("no connected Unix"));
+        // The peer of a kept connection can close before the load.
+        drop(right);
+        assert_eq!(reason(check_connection(left.as_fd())), "passed");
+        assert!(reason(check_connection(listener.as_fd())).contains("no Unix stream connection"));
+        let datagram = std::os::unix::net::UnixDatagram::unbound().expect("a datagram socket");
+        assert!(reason(check_connection(datagram.as_fd())).contains("no Unix stream connection"));
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
         let tcp_client = std::net::TcpStream::connect(tcp.local_addr().expect("an address"))
             .expect("a loopback connection");
-        assert!(reason(check_connection(tcp_client.as_fd())).contains("no connected Unix"));
-        assert!(reason(check_connection(file)).contains("no connected Unix"));
+        assert!(reason(check_connection(tcp_client.as_fd())).contains("no Unix stream connection"));
+        assert!(reason(check_connection(file)).contains("no Unix stream connection"));
 
         let master = pty_master();
         assert_eq!(reason(check_terminal(master.as_fd())), "passed");
@@ -552,7 +554,6 @@ mod tests {
         assert!(reason(check_terminal(reader.as_fd())).contains("is no terminal"));
         assert_eq!(reason(check_pipe(reader.as_fd())), "passed");
         assert!(reason(check_pipe(file)).contains("is no pipe"));
-        drop(right);
     }
 
     /// The check of a document reaches the holder descriptors and every
@@ -689,7 +690,7 @@ mod tests {
         );
         assert!(
             check(&document(master_fd, short_out_fd, stdout_fd, file_fd)).contains(&format!(
-                "the descriptor {file_fd} is no connected Unix stream socket"
+                "the descriptor {file_fd} is no Unix stream connection"
             )),
             "the kept connection of an orphan is checked"
         );

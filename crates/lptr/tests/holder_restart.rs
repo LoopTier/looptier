@@ -2998,7 +2998,7 @@ async fn the_resume_refuses_a_descriptor_of_another_kind() {
             }
             _ => {
                 fds[2].0 = elsewhere.as_raw_fd();
-                "the descriptor 62 is no connected Unix stream socket"
+                "the descriptor 62 is no Unix stream connection"
             }
         };
         let document = bare_document(data.path(), listener, lock, request);
