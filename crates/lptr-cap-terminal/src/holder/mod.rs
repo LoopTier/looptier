@@ -2987,6 +2987,13 @@ async fn attach_client(
                     _ => PaneCmd::Leave { id: client, reason: None },
                 };
                 let silent_leave = matches!(command, PaneCmd::Leave { reason: None, .. });
+                // After the restart event the relay closes its write half
+                // on purpose. The writer task can still run, so the end of
+                // the connection can come first here. A silent end then
+                // sends no leave, and the slot waits for its rejoin.
+                if silent_leave && queue.closed_for_restart() {
+                    break;
+                }
                 if pane.commands.send(command).await.is_err() {
                     // The pane task is gone. Its last events are in the
                     // queue, and the writer sends them.
@@ -3120,6 +3127,10 @@ async fn write_queue(queue: Arc<ClientQueue>, mut writer: OwnedWriteHalf) {
         if lptr_ipc::write_frame(&mut writer, &body).await.is_err() || writer.flush().await.is_err()
         {
             return;
+        }
+        #[cfg(test)]
+        if queue.closed_for_restart() {
+            tests::writer_lag().await;
         }
     }
 }
@@ -7835,6 +7846,19 @@ mod tests {
         drop(pass);
     }
 
+    /// The pause of the writer of an attach after each frame, in
+    /// milliseconds. It applies once the pane closed the queue for a
+    /// restart. A test sets it.
+    static WRITER_LAG_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Wait for the pause of [`WRITER_LAG_MILLIS`].
+    pub(super) async fn writer_lag() {
+        let lag = WRITER_LAG_MILLIS.load(Ordering::Relaxed);
+        if lag > 0 {
+            tokio::time::sleep(Duration::from_millis(lag)).await;
+        }
+    }
+
     /// Run the quiesce of a restart in a task of its own.
     fn quiesce_task(holder: &Arc<Holder>) -> tokio::task::JoinHandle<Result<(), &'static str>> {
         let holder = Arc::clone(holder);
@@ -7857,6 +7881,31 @@ mod tests {
     /// A then attaches last, and its snapshot of 100 by 30 goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn clients_rejoin_after_a_failed_restart_in_their_order() {
+        rejoin_in_order_after_a_failed_restart().await;
+    }
+
+    /// The waiting slot stays when the end of the connection comes before
+    /// the end of the writer.
+    ///
+    /// The writer of each attach pauses 500 ms after each frame once the
+    /// pane closed its queue for the restart. The client thus reads the
+    /// restart event and closes its write half while the writer still runs.
+    /// The reader of the attach then sees the end of the connection first.
+    /// The case of [`clients_rejoin_after_a_failed_restart_in_their_order`]
+    /// then runs. The waiting slot of B keeps its order and its size.
+    ///
+    /// Falsification: let the attach send its silent leave after the
+    /// restart event (`attach_client`). The slot of B then leaves. The
+    /// snapshot of A is then 100 by 30, and that assertion goes RED in
+    /// each run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_waiting_slot_stays_when_the_reader_sees_the_end_first() {
+        WRITER_LAG_MILLIS.store(500, Ordering::Relaxed);
+        rejoin_in_order_after_a_failed_restart().await;
+    }
+
+    /// The case of [`clients_rejoin_after_a_failed_restart_in_their_order`].
+    async fn rejoin_in_order_after_a_failed_restart() {
         let holder = Holder::for_tests();
         let id = start(&holder, "rejoin");
         let selector = id_selector(&id);
