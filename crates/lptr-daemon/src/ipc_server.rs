@@ -8046,6 +8046,149 @@ mod tests {
         assert_lost_at_the_bound(joined, handle, feeder, "Agent show").await;
     }
 
+    /// Send the encoded Agent messages of a Target to a flow, and answer
+    /// the sum of their body lengths.
+    async fn agent_target_says(
+        end: &TargetEnd,
+        messages: &[lptr_cap_agent::agent_msg::AgentMsg],
+    ) -> usize {
+        let mut bytes = 0;
+        for message in messages {
+            let body = lptr_cap_agent::agent_msg::encode(message).expect("the message must encode");
+            bytes += body.len();
+            end.events
+                .send(StreamEvent::Data(body))
+                .await
+                .expect("the flow must take the message");
+        }
+        bytes
+    }
+
+    /// Check that two parts of a join hold more than a small reply and
+    /// fit in one IPC reply.
+    fn assert_two_parts_under_the_bound(bytes: usize) {
+        let bound = usize::try_from(lptr_ipc::MAX_MESSAGE_SIZE).expect("a length");
+        assert!(
+            bytes > 8192 && bytes < bound,
+            "the parts hold {bytes} bytes, under the bound of {bound}"
+        );
+    }
+
+    /// The final of an answer, decoded.
+    fn final_result<T: serde::de::DeserializeOwned>(reply: ServerMsg) -> T {
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("the join must give its final: {reply:?}");
+        };
+        decode_body(&body).expect("the result must decode")
+    }
+
+    /// The Agent list join of two parts under the bound gives the whole
+    /// list.
+    ///
+    /// The Target sends an `agent_sessions` head with 60 saved sessions,
+    /// then one `agent_sessions_more` part with 60 more. The two bodies
+    /// hold more than 8 KiB, under the bound of one reply. The final holds
+    /// all 120 saved sessions in their order.
+    ///
+    /// Falsification: let `collect_agent_sessions` refuse a join past a
+    /// small bound. The final is then the lost Session, and the result
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_list_join_of_two_parts_under_the_bound_gives_the_whole_list() {
+        use lptr_cap_agent::agent_msg::AgentMsg;
+        let head = AgentMsg::AgentSessions {
+            holder: "running".to_string(),
+            list: Vec::new(),
+            saved: (0..60).map(saved_row).collect(),
+            warnings: Vec::new(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionsMore {
+            list: Vec::new(),
+            saved: (60..120).map(saved_row).collect(),
+            more: false,
+        };
+        let (mut handle, end) = target_stream();
+        assert_two_parts_under_the_bound(agent_target_says(&end, &[head, part]).await);
+        let reply = tokio::time::timeout(JOIN_BOUND, collect_agent_sessions(&mut handle))
+            .await
+            .expect("the join must end");
+        let listed: AgentSessionListResult = final_result(reply);
+        let ids: Vec<String> = listed.saved.into_iter().map(|row| row.native_id).collect();
+        let expected: Vec<String> = (0..120).map(|index| saved_row(index).native_id).collect();
+        assert_eq!(ids, expected, "the final holds every saved session");
+        assert_eq!(listed.holder, "running");
+        assert_eq!(violations(&end, 0).await, 0, "no violation");
+    }
+
+    /// The Agent show join of two parts under the bound gives every
+    /// client.
+    ///
+    /// The Target sends an `agent_session_info` head with 100 clients,
+    /// then one `agent_session_info_more` part with 100 more. The two
+    /// bodies hold more than 8 KiB, under the bound of one reply. The
+    /// final holds the session and all 200 clients in their order.
+    ///
+    /// Falsification: let `collect_agent_session_info` refuse a join past
+    /// a small bound. The final is then the lost Session, and the result
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_show_join_of_two_parts_under_the_bound_gives_every_client() {
+        use lptr_cap_agent::agent_msg::AgentMsg;
+        let client = |client| lptr_ipc::TerminalClientEntry {
+            client,
+            short_id: "cccccccc".to_string(),
+            name: "desk".to_string(),
+            attached: 1,
+            kind: "control".to_string(),
+        };
+        let head = AgentMsg::AgentSessionInfo {
+            record: lptr_ipc::AgentSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "task-1".to_string(),
+                agent: "codex-work".to_string(),
+                agent_name: "Codex (work)".to_string(),
+                agent_type: "codex".to_string(),
+                directory: "/home/user/src".to_string(),
+                branch: None,
+                created: 1,
+                creator_short_id: "cccccccc".to_string(),
+                creator_name: "desk".to_string(),
+                state: "running".to_string(),
+                session: None,
+                pid: None,
+                started: None,
+                attached: 200,
+                native_id: None,
+            },
+            clients: (0..100).map(client).collect(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionInfoMore {
+            clients: (100..200).map(client).collect(),
+            more: false,
+        };
+        let (mut handle, end) = target_stream();
+        assert_two_parts_under_the_bound(agent_target_says(&end, &[head, part]).await);
+        let reply = tokio::time::timeout(JOIN_BOUND, collect_agent_session_info(&mut handle))
+            .await
+            .expect("the join must end");
+        let shown: AgentSessionShowResult = final_result(reply);
+        let clients: Vec<u32> = shown.clients.iter().map(|entry| entry.client).collect();
+        assert_eq!(
+            clients,
+            (0..200).collect::<Vec<u32>>(),
+            "the final holds every client"
+        );
+        assert_eq!(shown.session.name, "task-1");
+        assert_eq!(violations(&end, 0).await, 0, "no violation");
+    }
+
     /// A dry-run answer in two parts joins into one final.
     ///
     /// The head names one session, and one `more` part names the second.
