@@ -1800,6 +1800,131 @@ mod tests {
         );
     }
 
+    /// The restart command drops the output that the pane queued for a
+    /// client that reads nothing.
+    ///
+    /// A shell runs in a pane task. One client attaches, and nobody reads
+    /// its queue. The shell prints 50 lines and a mark. The export then
+    /// shows the mark in the grid, and the queue holds more events than
+    /// after the attach. The pane then takes the restart command. The
+    /// client reads `attached`, its snapshot, and `holder_restarting`, in
+    /// that order. No output comes before the event.
+    ///
+    /// Falsification: let `send_output` add its events with `push`. The
+    /// output then stays in the queue, and the kinds assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_restart_command_drops_the_output_of_a_client_that_reads_nothing() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let pane =
+            Pane::start(Path::new("/bin/sh"), dir.path(), 80, 24).expect("the pane must start");
+        let (handle, inbox) = channels();
+        let facts = PaneFacts {
+            session: "unread".to_string(),
+            pane: 1,
+            scrollback_lines: 100,
+        };
+        let task = tokio::spawn(run(pane, facts, inbox, || {}));
+        let queue = ClientQueue::new();
+        let (ack, acked) = oneshot::channel();
+        handle
+            .commands
+            .send(PaneCmd::Attach {
+                id: 1,
+                control: false,
+                rejoin: false,
+                size: Some((80, 24)),
+                queue: Arc::clone(&queue),
+                attached: Box::new(SessionMsg::Attached {
+                    session: "unread".to_string(),
+                    name: "unread".to_string(),
+                    pane: 1,
+                    client: 1,
+                }),
+                ack,
+            })
+            .await
+            .expect("the attach must go");
+        tokio::time::timeout(Duration::from_secs(5), acked)
+            .await
+            .expect("the pane must take the client")
+            .expect("the pane must answer the attach");
+        let after_attach = queue.len();
+        handle
+            .keys
+            .send(
+                b"i=0; while [ $i -lt 50 ]; do echo line$i; i=$((i+1)); done; \
+                  echo unread-$((40+2))\r"
+                    .to_vec(),
+            )
+            .await
+            .expect("the keys must go");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let saved = export_of(&handle).await;
+            if String::from_utf8_lossy(saved.snapshot.as_slice()).contains("unread-42") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the grid must show the mark before the pause bound"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            queue.len() > after_attach,
+            "the output waits in the queue: {} events after {after_attach}",
+            queue.len()
+        );
+        handle
+            .commands
+            .send(PaneCmd::Restarting)
+            .await
+            .expect("the restart must go");
+        // The reads start after the pane took the command. A read before
+        // it would take output that still waits.
+        assert!(
+            wait_for(Duration::from_secs(5), || queue.closed_for_restart()).await,
+            "the queue must close for the restart"
+        );
+        let mut kinds = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(body) = queue.next().await {
+                let message = session_msg::decode(&body).expect("an event must decode");
+                kinds.push(message.kind());
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the queue must close: {kinds:?}");
+        let mut expected = vec!["attached", "snapshot"];
+        expected.extend(std::iter::repeat_n(
+            "snapshot_more",
+            kinds
+                .iter()
+                .filter(|kind| **kind == "snapshot_more")
+                .count(),
+        ));
+        expected.push("holder_restarting");
+        assert_eq!(
+            kinds, expected,
+            "the attach and the snapshot stay, and no output comes before the event"
+        );
+        let (done, answer) = oneshot::channel();
+        handle
+            .commands
+            .send(PaneCmd::Close { done, lost: false })
+            .await
+            .expect("the close must go");
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the close must be answered")
+            .expect("the pane must answer the close");
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task must end")
+            .expect("the task must not panic");
+    }
+
     /// Output cuts keep UTF-8 characters whole.
     ///
     /// A cut at the bound moves back to the start of a character. A cut
