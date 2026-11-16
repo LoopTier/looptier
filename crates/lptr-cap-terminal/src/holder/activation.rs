@@ -161,7 +161,10 @@ impl ActivationVars {
 /// The call changes the environment of the process. No other thread of
 /// the process may read or write the environment during the call. A
 /// caller runs it at the start of the process, before the runtime and
-/// before any other thread starts.
+/// before it starts a thread of its own. The Go runtime of the embedded
+/// overlay may run threads already. The caller first waits for its package
+/// init, which writes the environment, with one exported Go call. After
+/// that init, no Go code of the holder writes it.
 pub unsafe fn take(data_dir: &Path) -> Result<Option<OwnedFd>, HolderError> {
     let vars = ActivationVars {
         pid: std::env::var_os(LISTEN_PID_VAR),

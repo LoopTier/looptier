@@ -2295,7 +2295,10 @@ pub unsafe fn resume(
 /// The call changes the environment of the process before it starts the
 /// runtime. No other thread of the process may read or write the
 /// environment during the call. The holder command calls it on the main
-/// thread, before any other thread starts.
+/// thread, before this program starts a thread of its own. The Go runtime
+/// of the embedded overlay may run threads already. The caller first waits
+/// for its package init, which writes the environment, with one exported
+/// Go call. After that init, no Go code of the holder writes it.
 pub unsafe fn run(data_dir: &Path) -> Result<(), HolderError> {
     // SAFETY: the caller guarantees that no other thread reads or writes
     // the environment. The runtime and its threads start after this.

@@ -5002,6 +5002,28 @@ mod tests {
         assert!(log_upload_disabled(), "no embedded node may upload its log");
     }
 
+    /// The probe returns only after the package init of the Go runtime
+    /// wrote the environment.
+    ///
+    /// The init sets `TS_NO_LOGS_NO_SUPPORT` through `os.Setenv`, which also
+    /// writes the environment of the C library. An exported Go call waits
+    /// for the end of that init. So the variable is set when the probe
+    /// returns. The first step of `main` in `lptr` relies on this order
+    /// before the holder changes the environment.
+    ///
+    /// Falsification: remove the `init` function from the overlay file
+    /// `go/looptier_logs.go`. The variable then stays unset, and the
+    /// assertion goes RED.
+    #[test]
+    fn the_log_probe_returns_after_the_go_init_wrote_the_environment() {
+        assert!(log_upload_disabled(), "the probe answers");
+        assert_eq!(
+            std::env::var("TS_NO_LOGS_NO_SUPPORT").ok().as_deref(),
+            Some("true"),
+            "the init of the Go runtime wrote the environment before the probe returned"
+        );
+    }
+
     /// A control name inside a DERP target is no cause of a failed
     /// join.
     ///

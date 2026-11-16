@@ -1481,6 +1481,13 @@ fn localize_logs_help(action: clap::Command, cat: &Catalog) -> clap::Command {
 }
 
 fn main() {
+    // The Go runtime of the embedded overlay starts on a thread of its own
+    // when the process loads. Its package init writes the environment
+    // through `os.Setenv`. An exported Go call waits until that init is done
+    // (`runtime/cgocall.go`). This first call thus ends the init before this
+    // program reads or changes the environment, as the holder does.
+    #[cfg(feature = "net-tailscale")]
+    let _ = lptr_transport::tailscale::log_upload_disabled();
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
@@ -3342,9 +3349,11 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     // SAFETY: the holder runs on the main thread of this process. This
     // program has started no thread of its own: the catalog, the parser,
     // and the log sink start none. The Go runtime of the embedded overlay
-    // has its threads already. They read the environment from the copy that
-    // Go took at its start, not through the C library. The run starts its
-    // runtime after its change of the environment.
+    // has its threads already. The first step of `main` waited for its
+    // package init, which writes the environment. After that init no Go
+    // code of the holder process runs, so no Go thread writes the
+    // environment. Go reads it from the copy that it took at its start. The
+    // run starts its runtime after its change of the environment.
     if let Err(error) = unsafe { lptr_cap_terminal::holder::run(data_dir) } {
         eprintln!("{}: {error}", cat.error_prefix());
         process::exit(EXIT_CODE_ERROR);
