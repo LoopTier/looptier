@@ -2052,7 +2052,9 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// end of the pipe of the state keeper. It refuses a document that names
 /// `resume_fd`. It then takes every descriptor of the document as an
 /// owned value (see [`inherit::Inherited`]). A number that is not open
-/// refuses the load. Only then does it build its runtime and its signal
+/// refuses the load. It then checks the kind of each descriptor (see
+/// [`inherit::check_descriptors`]). A failed check refuses the load too.
+/// Only then does it build its runtime and its signal
 /// handlers, and it unblocks SIGTERM and SIGINT, which the old image
 /// blocked. It rebuilds every session from the owned descriptors, reaps
 /// the adopted processes, and answers `holder_restarted` on the request
@@ -2093,6 +2095,7 @@ pub unsafe fn resume(
     // entries name, and the number of the pipe. The contract of this call
     // gives each open number no other owner.
     let mut inherited = unsafe { inherit::Inherited::take(&document.descriptors())? };
+    inherit::check_descriptors(&document, &inherited, data_dir)?;
     let lock = socket::HolderLock::from_fd(inherited.remove(document.lock_fd)?);
     let listener = inherited.remove(document.listener_fd)?;
     let request = inherited.remove(document.request_fd)?;

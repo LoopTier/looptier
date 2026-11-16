@@ -2530,6 +2530,101 @@ async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     );
 }
 
+/// The holder descriptors of a hand-made resume: the lock, the listener,
+/// and the request connection, each of its right kind for `data`.
+struct HolderFds {
+    lock: std::fs::File,
+    listener: std::os::unix::net::UnixListener,
+    request: std::os::unix::net::UnixStream,
+    /// The Service end of the request connection.
+    _service: std::os::unix::net::UnixStream,
+}
+
+impl HolderFds {
+    /// Open the lock file and bind the holder socket of `data`.
+    fn new(data: &Path) -> Self {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lptr_cap_terminal::holder::socket::lock_path(data))
+            .expect("the lock file must open");
+        let listener = std::os::unix::net::UnixListener::bind(
+            lptr_cap_terminal::holder::socket::socket_path(data),
+        )
+        .expect("the holder socket must bind");
+        let (request, service) =
+            std::os::unix::net::UnixStream::pair().expect("a socket pair must open");
+        Self {
+            lock,
+            listener,
+            request,
+            _service: service,
+        }
+    }
+}
+
+/// The new image checks the kind of each descriptor before the load.
+///
+/// Each case gives one wrong descriptor and two right ones. The lock is
+/// another file, or the lock file while the test holds its lock. The
+/// listener listens on another path. The request connection is a
+/// listener. Each case ends with one error line that names the wrong
+/// descriptor and `restart_failed`, and with exit code 1. No holder
+/// serves the folder.
+///
+/// Falsification: let the resume skip `check_descriptors`. The first case
+/// then gets past the check, and its assertion on the error line goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_descriptor_of_another_kind() {
+    use std::os::fd::AsRawFd;
+    let (lock, listener, request) = (60, 61, 62);
+    let cases = ["another file", "a held lock", "another path", "a listener"];
+    for case in cases {
+        let data = TempDir::new().expect("the data folder must exist");
+        let right = HolderFds::new(data.path());
+        let other = tempfile::NamedTempFile::new_in(data.path()).expect("a file");
+        let elsewhere = std::os::unix::net::UnixListener::bind(data.path().join("other.sock"))
+            .expect("another socket must bind");
+        let holder_lock =
+            std::fs::File::open(lptr_cap_terminal::holder::socket::lock_path(data.path()))
+                .expect("a second open of the lock file");
+        let mut fds = [
+            (right.lock.as_raw_fd(), lock),
+            (right.listener.as_raw_fd(), listener),
+            (right.request.as_raw_fd(), request),
+        ];
+        let expected = match case {
+            "another file" => {
+                fds[0].0 = other.as_file().as_raw_fd();
+                "the descriptor 60 is not the holder lock of the data directory"
+            }
+            "a held lock" => {
+                holder_lock.try_lock().expect("the test takes the lock");
+                "the descriptor 60 does not hold the holder lock"
+            }
+            "another path" => {
+                fds[1].0 = elsewhere.as_raw_fd();
+                "the descriptor 61 is not the holder socket of the data directory"
+            }
+            _ => {
+                fds[2].0 = elsewhere.as_raw_fd();
+                "the descriptor 62 is no connected Unix stream socket"
+            }
+        };
+        let document = bare_document(data.path(), listener, lock, request);
+        let ended = resume_with(data.path(), &document, &fds, std::process::id(), &[]).await;
+        assert_eq!(ended.code, 1, "{case}: {}", ended.stderr);
+        assert!(
+            ended.stderr.contains(expected) && ended.stderr.contains("(restart_failed)"),
+            "{case}: {}",
+            ended.stderr
+        );
+        assert_eq!(ended.stderr.lines().count(), 1, "{case}: {}", ended.stderr);
+        assert!(holder_pids(data.path()).is_empty(), "{case}: no holder");
+    }
+}
+
 /// The process lines of `ps` whose command line holds a marker.
 fn processes_with(marker: &str) -> Vec<String> {
     let output = std::process::Command::new("ps")

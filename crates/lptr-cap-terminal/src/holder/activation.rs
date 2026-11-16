@@ -236,7 +236,11 @@ pub fn check_descriptor(fd: RawFd, expected: &Path) -> Result<(), HolderError> {
 }
 
 /// Read one integer socket option of `fd`.
-fn socket_option(fd: RawFd, option: libc::c_int, name: &str) -> Result<libc::c_int, HolderError> {
+pub(crate) fn socket_option(
+    fd: RawFd,
+    option: libc::c_int,
+    name: &str,
+) -> Result<libc::c_int, HolderError> {
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` and `len` live for the call, and `len` holds the
@@ -266,7 +270,7 @@ fn socket_option(fd: RawFd, option: libc::c_int, name: &str) -> Result<libc::c_i
 ///
 /// A socket of another family fails the read. An unnamed socket and an
 /// abstract socket give nothing.
-fn bound_path(fd: RawFd) -> Result<Option<PathBuf>, HolderError> {
+pub(crate) fn bound_path(fd: RawFd) -> Result<Option<PathBuf>, HolderError> {
     // SAFETY: the copy is a new descriptor that this function owns, and the
     // listener below closes it at its drop. `fd` itself stays open.
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
