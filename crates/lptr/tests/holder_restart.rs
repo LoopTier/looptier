@@ -2785,6 +2785,63 @@ async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     );
 }
 
+/// The process IDs of the children of `pid`, read from `/proc`.
+///
+/// A child that ended and waits for its reap is in the list too.
+fn proc_children(pid: i32) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|child| {
+            std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, rest) = stat.rsplit_once(')')?;
+                    rest.split_whitespace().nth(1)?.parse::<i32>().ok()
+                })
+                == Some(pid)
+        })
+        .collect()
+}
+
+/// Two restarts in a short time leave no state keeper behind.
+///
+/// The holder has one session. Two restarts run one right after the
+/// other, to build `build-b` and back to `build-a`. Each exits 0, and the
+/// holder keeps its process. After both, the children of the holder in
+/// `/proc` are its shells alone. No earlier state keeper waits there.
+///
+/// Falsification: let the resume skip the reap of the keeper. Each keeper
+/// then waits as a zombie child of the holder, and the last assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_restarts_leave_no_state_keeper() {
+    let bench = Bench::start(&["alpha"]).await;
+    let holder = bench.holder_pid();
+    for build in ["build-b", "build-a"] {
+        bench.install(build);
+        let restarted = bench.target(&["holder", "restart"]).await;
+        assert_eq!(restarted.code, 0, "{build}: {}", restarted.stderr);
+    }
+    assert_eq!(bench.holder_pid(), holder, "the holder keeps its process");
+    let shells: Vec<i32> = bench
+        .sessions()
+        .await
+        .iter()
+        .map(|(.., shell)| i32::try_from(*shell).unwrap_or(0))
+        .collect();
+    let others: Vec<i32> = proc_children(holder)
+        .into_iter()
+        .filter(|child| !shells.contains(child))
+        .collect();
+    assert!(
+        others.is_empty(),
+        "the holder has no child but its shells: {others:?} beside {shells:?}"
+    );
+}
+
 /// The new image refuses a descriptor that it opened itself.
 ///
 /// The Go runtime of the embedded overlay opens descriptor 3 before

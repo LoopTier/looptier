@@ -2096,7 +2096,8 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// [`inherit::check_descriptors`]), and it sets close-on-exec on each one
 /// again. It proves each process of the document and the state keeper a
 /// child of this process (see [`inherit::check_processes`]). A failed check
-/// or flag refuses the load too. Only then does it build its runtime and
+/// or flag refuses the load too. It then reaps the state keeper within
+/// [`restart::KEEPER_REAP_BOUND`]. Only then does it build its runtime and
 /// its signal handlers. It unblocks SIGTERM and SIGINT, which the old image
 /// blocked. It rebuilds every session from the owned descriptors, reaps
 /// the adopted processes, and answers `holder_restarted` on the request
@@ -2147,6 +2148,9 @@ pub unsafe fn resume(
     // The flag stays on each descriptor through the import, so every
     // descriptor that stays open after it has close-on-exec.
     inherited.set_cloexec()?;
+    // The keeper of this restart wrote its last byte. The image reaps it
+    // now, with no gate, so no later restart can leave it behind.
+    restart::reap_keeper(keeper_pid);
     let lock = socket::HolderLock::from_fd(inherited.remove(document.lock_fd)?);
     let listener = inherited.remove(document.listener_fd)?;
     let request = inherited.remove(document.request_fd)?;
@@ -2199,9 +2203,6 @@ pub unsafe fn resume(
         let sessions = u32::try_from(document.sessions.len()).unwrap_or(u32::MAX);
         let holder = Holder::for_this_user(data_dir);
         let reaper = Arc::new(adopt::Reaper::new());
-        if let Ok(keeper) = u32::try_from(keeper_pid) {
-            let _ = reaper.adopt(keeper);
-        }
         for pid in &document.stopped_shells {
             let _ = reaper.adopt(*pid);
         }

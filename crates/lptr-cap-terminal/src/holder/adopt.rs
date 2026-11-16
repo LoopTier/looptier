@@ -1,9 +1,11 @@
 //! The reaper of the adopted processes after a restart in place.
 //!
-//! After the exec of a restart, the shells of the panes, the shells of
-//! stopped sessions that run on, and the state keeper are children of
-//! the new image. The runtime has no handle for them: it reaps only the
-//! children that it started. The reaper takes their process IDs. At each
+//! After the exec of a restart, the shells of the panes and the shells of
+//! stopped sessions that run on are children of the new image. The
+//! runtime has no handle for them: it reaps only the children that it
+//! started. The reaper takes their process IDs. The state keeper is a
+//! child too. The resume reaps it before its answer, so it is not in the
+//! set. At each
 //! SIGCHLD, and once at its start, it calls `waitpid(2)` with `WNOHANG`
 //! for each ID. It never calls `waitpid` with -1, so each child of the
 //! runtime keeps its own status.

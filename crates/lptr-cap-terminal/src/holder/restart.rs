@@ -361,15 +361,54 @@ impl Keeper {
 
     /// End the keeper after a restart that failed, and reap it.
     pub fn end(self) {
-        // SAFETY: `kill` and `waitpid` take plain numbers. The keeper is a
-        // child of this process, and no other code reaps it.
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-            let mut status = 0;
-            while libc::waitpid(self.pid, &mut status, 0) == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-            {}
+        kill_and_reap(self.pid);
+    }
+}
+
+/// The bound of the wait of the new image for the end of its state keeper.
+///
+/// The keeper exits right after its last write. The new image read every
+/// byte before the wait, so the keeper ends within a short time.
+pub const KEEPER_REAP_BOUND: Duration = Duration::from_secs(2);
+
+/// The pause between two steps of the wait for the state keeper.
+const KEEPER_REAP_STEP: Duration = Duration::from_millis(5);
+
+/// Reap the state keeper `pid` in the new image of a restart.
+///
+/// The call reaps with `waitpid(WNOHANG)` steps within
+/// [`KEEPER_REAP_BOUND`]. A keeper that still runs at the bound gets
+/// SIGKILL, and the call then reaps it. The gate of a restart does not hold
+/// this reap. The answer is true when the bound passed.
+pub fn reap_keeper(pid: libc::pid_t) -> bool {
+    let Ok(id) = u32::try_from(pid) else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + KEEPER_REAP_BOUND;
+    loop {
+        match crate::spawn::reap_now(id) {
+            crate::spawn::Reaped::Ended(_) | crate::spawn::Reaped::NoChild => return false,
+            crate::spawn::Reaped::Running => {}
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(KEEPER_REAP_STEP);
+    }
+    kill_and_reap(pid);
+    true
+}
+
+/// Send SIGKILL to the child `pid` and reap it.
+fn kill_and_reap(pid: libc::pid_t) {
+    // SAFETY: `kill` and `waitpid` take plain numbers. The process is a
+    // child of this process, and no other code reaps it.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        while libc::waitpid(pid, &mut status, 0) == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
     }
 }
 
@@ -538,6 +577,38 @@ mod tests {
     use std::time::Instant;
 
     use crate::holder::state::formats_line;
+
+    /// The keeper reap takes a keeper that ended, and it ends a keeper
+    /// that runs past the bound.
+    ///
+    /// A child that exits 0 at once is reaped within the bound, and no
+    /// SIGKILL goes. A child that sleeps gets SIGKILL at the bound and is
+    /// reaped. After each call, the wait of the handle finds no child.
+    ///
+    /// Falsification: let `reap_keeper` return at once. The children then
+    /// stay, and the assertions on the waits go RED.
+    #[test]
+    fn the_keeper_reap_takes_an_ended_and_a_stuck_keeper() {
+        let mut quick = std::process::Command::new("true")
+            .spawn()
+            .expect("true must start");
+        let pid = libc::pid_t::try_from(quick.id()).expect("a process ID fits");
+        assert!(!reap_keeper(pid), "an ended keeper needs no SIGKILL");
+        // The wait of the handle finds no child: `ECHILD`.
+        assert!(quick.try_wait().is_err(), "the ended keeper is reaped");
+        let mut stuck = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep must start");
+        let pid = libc::pid_t::try_from(stuck.id()).expect("a process ID fits");
+        let started = Instant::now();
+        assert!(reap_keeper(pid), "a stuck keeper gets SIGKILL");
+        assert!(
+            started.elapsed() >= KEEPER_REAP_BOUND,
+            "the wait runs to the bound"
+        );
+        assert!(stuck.try_wait().is_err(), "the stuck keeper is reaped");
+    }
 
     /// The restore sets close-on-exec on each descriptor, also after a
     /// failure on another one, and it gives the error.
