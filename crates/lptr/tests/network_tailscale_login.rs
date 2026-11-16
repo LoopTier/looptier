@@ -1361,6 +1361,7 @@ fn exit_codes_of_login_and_logout() {
 
 /// The local addresses of the UDP sockets of one process, as the hex
 /// text of `/proc/net/udp` and `/proc/net/udp6`.
+#[cfg(target_os = "linux")]
 fn udp_binds(pid: u32) -> Vec<String> {
     let inodes: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("the descriptors of the server must read")
@@ -1391,6 +1392,7 @@ fn udp_binds(pid: u32) -> Vec<String> {
 
 /// Whether one local address of `/proc/net/udp` or `udp6` is a loopback
 /// address.
+#[cfg(target_os = "linux")]
 fn is_loopback(local: &str) -> bool {
     let address = local.split(':').next().unwrap_or_default();
     match address.len() {
@@ -1413,6 +1415,7 @@ fn is_loopback(local: &str) -> bool {
 /// Falsification: let the fixture send the error output of the server to
 /// the null device. The panic then holds no error line, and the cause
 /// assertion goes RED.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_fixture_stays_on_the_loopback_and_names_a_failed_start() {
     let hs = HeadscaleFixture::start();
