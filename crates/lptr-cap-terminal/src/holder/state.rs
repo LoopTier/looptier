@@ -10,9 +10,9 @@
 //! The header holds the magic [`MAGIC`], the format, and the body length.
 //! Both numbers are big-endian `u32` values. The decode refuses another
 //! magic, another format, and a body over [`MAX_BODY_BYTES`], before it
-//! takes memory of the body size. It refuses a descriptor number below 3,
-//! a descriptor number that two entries name, and an ID that two entries
-//! of one kind hold.
+//! takes memory of the body size. It refuses a writer build that is no
+//! build text, a descriptor number below 3, a descriptor number that two
+//! entries name, and an ID that two entries of one kind hold.
 //!
 //! The document holds screen content, the scrollback, the keys that wait,
 //! and the kept output of the exec children. It never touches a file. The
@@ -33,7 +33,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ERR_RESTART_FAILED, ERR_STATE_VERSION,
-    SessionSummary,
+    MAX_LABEL_BYTES, SessionSummary,
 };
 
 /// The magic of a holder state document.
@@ -61,6 +61,23 @@ pub const MAX_BODY_BYTES: usize = 1 << 30;
 ///
 /// Descriptors 0 to 2 are the standard streams of the holder.
 pub const MIN_DESCRIPTOR: i32 = 3;
+
+/// Report whether `text` has the form of a build text of a holder.
+///
+/// A release build names its package version (`socket::BUILD`). A test
+/// build can name another text through its test variable, such as
+/// `build-a`. Both forms are 1 to [`MAX_LABEL_BYTES`] bytes of ASCII
+/// letters, digits, `.`, `+`, and `-`. The bound is the bound of a build
+/// text of the session protocol. A text of this form holds no space, no
+/// path, and no control byte, so it cannot carry a command or an output
+/// into a log line.
+pub fn is_build_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_LABEL_BYTES
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'))
+}
 
 /// The line of `holder formats`: the state formats and the holder range
 /// of this binary.
@@ -124,6 +141,11 @@ pub enum StateError {
     /// A running child has a process group ID of 1 or less.
     #[error("the holder state names the process group {0}")]
     ProcessGroup(i32),
+
+    /// The build text of the writer does not have the form of
+    /// [`is_build_text`]. The message holds no byte of the text.
+    #[error("the holder state names no build text of a holder")]
+    Build,
 
     /// The document does not encode.
     #[error("the holder state does not encode")]
@@ -604,8 +626,13 @@ impl StateDocument {
         Ok(())
     }
 
-    /// Check every descriptor number and every ID of the document.
+    /// Check the build text, every descriptor number, and every ID of the
+    /// document.
     fn check(&self) -> Result<(), StateError> {
+        // The text reaches the answer of the restart and the log lines.
+        if !is_build_text(&self.writer_build) {
+            return Err(StateError::Build);
+        }
         let mut fds = vec![self.listener_fd, self.lock_fd, self.request_fd];
         let mut processes = Processes::default();
         processes.pids.extend(&self.stopped_shells);
@@ -1087,6 +1114,47 @@ mod tests {
             matches!(&refused, StateError::DuplicateId { kind: "child", .. }),
             "{refused}"
         );
+
+        // A build text has the form of the package version or of a test
+        // build. Any other text is refused, and the refusal shows no byte
+        // of it.
+        let long = "1".repeat(MAX_LABEL_BYTES + 1);
+        for bad in [
+            "",
+            "0.1.0 /home/user/.ssh/id",
+            "make test",
+            "0.1.0\nsecret-text",
+            "build\u{1b}[2J",
+            "build_a",
+            long.as_str(),
+        ] {
+            let mut other_build = document();
+            other_build.writer_build = bad.to_string();
+            let mut encoded = other_build
+                .encode()
+                .expect("the document must encode")
+                .to_vec();
+            let refused = StateDocument::load(&mut encoded).expect_err("no build text");
+            assert!(matches!(refused, StateError::Build), "{bad:?}: {refused}");
+            assert_eq!(refused.code(), ERR_RESTART_FAILED);
+            assert_eq!(
+                refused.to_string(),
+                "the holder state names no build text of a holder"
+            );
+        }
+        let longest = "1".repeat(MAX_LABEL_BYTES);
+        for good in [
+            crate::holder::socket::BUILD,
+            "build-a",
+            "1.2.3-rc.1+git.abc",
+            longest.as_str(),
+        ] {
+            let mut build = document();
+            build.writer_build = good.to_string();
+            let mut encoded = build.encode().expect("the document must encode").to_vec();
+            let loaded = StateDocument::load(&mut encoded).expect("a build text passes");
+            assert_eq!(loaded.writer_build, good);
+        }
     }
 
     /// Falsification: let `StateDocument::load` skip the wipe. The buffer
