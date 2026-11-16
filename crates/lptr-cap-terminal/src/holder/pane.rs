@@ -2487,8 +2487,8 @@ mod tests {
     /// The shell ignores SIGHUP and exits 4 when a start file exists. The
     /// gate is sealed, as from the quiesce of a restart to its exec. The
     /// pane closes, and the shell runs on. The start file then ends the
-    /// shell. It waits as a zombie: the probe of `waitid` with `WNOWAIT`
-    /// reports it within a bound, and again a moment later. The watch of its end has no value. The gate then opens, as
+    /// shell, and it waits as a zombie. The probe of `waitid` with
+    /// `WNOWAIT` reports it within a bound, and again a moment later. The watch of its end has no value. The gate then opens, as
     /// the undo of a failed restart opens it. The watch then gets code 4.
     ///
     /// Falsification: let the reap of a stopped shell skip the gate. The

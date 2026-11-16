@@ -744,9 +744,9 @@ fn reported_pid(info: &libc::siginfo_t) -> libc::pid_t {
 /// gate.
 ///
 /// An adopted shell exits 4 at once, and the gate is sealed. The shell
-/// then waits as a zombie: `waitid` with `WNOWAIT` reports it, within a
-/// bound, and its end has no status. The gate then opens, as the undo of a failed
-/// restart opens it. The reaper then reaps the shell and reports code 4.
+/// then waits as a zombie. `waitid` with `WNOWAIT` reports it within a
+/// bound, and its end has no status. The gate then opens, as the undo of a
+/// failed restart opens it. The reaper then reaps the shell and reports code 4.
 ///
 /// Falsification: let `Reaper::run` pass without the gate. The shell is
 /// then reaped at once, and the assertion on the zombie goes RED.
