@@ -2353,27 +2353,25 @@ async fn hidden_arguments_out_of_range_are_usage_errors() {
     assert!(holder_pids(bench.dir()).is_empty(), "no holder started");
 }
 
-/// The resume refuses a document that names its own `--resume-fd`.
-///
-/// The test writes a holder state document into a pipe. Its listener
-/// number equals the number of the read end in the child, 20. The new
-/// image refuses the document with one error line that names the
-/// descriptor twice, and it exits 1.
-///
-/// Falsification: let the resume skip its refusal of `--resume-fd`. The
-/// error line then names another cause, and that assertion goes RED.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_resume_refuses_a_document_that_names_its_pipe() {
+/// The number of the read end of the state pipe in a hand-made resume.
+const RESUME_FD: i32 = 20;
+
+/// An empty holder state document of the data folder `data` with the
+/// holder descriptors `listener`, `lock`, and `request`.
+fn bare_document(
+    data: &Path,
+    listener: i32,
+    lock: i32,
+    request: i32,
+) -> lptr_cap_terminal::holder::state::StateDocument {
     use lptr_cap_terminal::holder::state::{StateDocument, TableState};
-    use std::os::unix::process::CommandExt;
-    let data = TempDir::new().expect("the data folder must exist");
-    let document = StateDocument {
+    StateDocument {
         writer_build: "build-a".to_string(),
-        data_dir: data.path().to_path_buf(),
+        data_dir: data.to_path_buf(),
         activated: false,
-        listener_fd: 20,
-        lock_fd: 21,
-        request_fd: 22,
+        listener_fd: listener,
+        lock_fd: lock,
+        request_fd: request,
         table: TableState::default(),
         last_client: 0,
         sessions: Vec::new(),
@@ -2381,12 +2379,35 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
         orphans: Vec::new(),
         stopped_shells: Vec::new(),
         quiesced_millis: 0,
-    };
+    }
+}
+
+/// Run the new image of a restart on a hand-made holder state document.
+///
+/// The test writes `document` into a pipe. The child gets the read end as
+/// descriptor [`RESUME_FD`]. Each pair `(source, target)` of `fds` gives the
+/// child the descriptor `source` of the test as `target`. Each `(name,
+/// value)` of `env` is a variable of the child. The child runs `holder run
+/// --resume-fd 20 --keeper-pid <keeper>` for `data`.
+async fn resume_with(
+    data: &Path,
+    document: &lptr_cap_terminal::holder::state::StateDocument,
+    fds: &[(i32, i32)],
+    keeper: u32,
+    env: &[(&str, &Path)],
+) -> Output {
+    use std::os::unix::process::CommandExt;
+    // A source number above every target could meet a target that an
+    // earlier copy took.
+    for (source, target) in fds {
+        assert!(source < target, "the source {source} lies below {target}");
+    }
     let bytes = document.encode().expect("the document must encode");
     let mut ends = [0; 2];
-    // SAFETY: `ends` is a live array of two numbers, which `pipe` writes.
+    // SAFETY: `ends` is a live array of two numbers, which `pipe2` writes.
+    // Both ends get close-on-exec, so the child keeps only its copy.
     assert_eq!(
-        unsafe { libc::pipe(ends.as_mut_ptr()) },
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
         0,
         "the pipe must open"
     );
@@ -2400,17 +2421,26 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
     let mut command = std::process::Command::new(lptr());
     command
         .arg("--data-dir")
-        .arg(data.path())
-        .args(["holder", "run", "--resume-fd", "20", "--keeper-pid"])
-        .arg(std::process::id().to_string())
+        .arg(data)
+        .args(["holder", "run", "--resume-fd", &RESUME_FD.to_string()])
+        .arg("--keeper-pid")
+        .arg(keeper.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let copies: Vec<(i32, i32)> = std::iter::once((read_end, RESUME_FD))
+        .chain(fds.iter().copied())
+        .collect();
     // SAFETY: the hook runs in the child before the exec. `dup2` is
-    // async-signal-safe, and it clears close-on-exec on the copy.
+    // async-signal-safe, and it clears close-on-exec on each copy.
     unsafe {
         command.pre_exec(move || {
-            if libc::dup2(read_end, 20) == -1 {
-                return Err(std::io::Error::last_os_error());
+            for (source, target) in &copies {
+                if libc::dup2(*source, *target) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -2418,12 +2448,85 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
     let child = Guard::new(command.spawn().expect("the lptr binary must start"));
     // SAFETY: the parent copy of the read end is no longer needed.
     unsafe { libc::close(read_end) };
-    let ended = common::services::wait_for_output_within(child, Duration::from_secs(10)).await;
+    common::services::wait_for_output_within(child, Duration::from_secs(10)).await
+}
+
+/// The resume refuses a document that names its own `--resume-fd`.
+///
+/// The test writes a holder state document into a pipe. Its listener
+/// number equals the number of the read end in the child, 20. The new
+/// image refuses the document with one error line that names the
+/// descriptor twice, and it exits 1.
+///
+/// Falsification: let the resume skip its refusal of `--resume-fd`. The
+/// error line then names another cause, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_document_that_names_its_pipe() {
+    let data = TempDir::new().expect("the data folder must exist");
+    let document = bare_document(data.path(), RESUME_FD, 21, 22);
+    let ended = resume_with(data.path(), &document, &[], std::process::id(), &[]).await;
     assert_eq!(ended.code, 1, "{}", ended.stderr);
     assert!(
         ended.stderr.contains("names the descriptor 20 twice"),
         "{}",
         ended.stderr
+    );
+}
+
+/// The new image takes each descriptor of the document before it builds
+/// its runtime.
+///
+/// The document names the descriptors 4, 5, and 6, which are closed at
+/// the start of the resume. The runtime would take such low numbers
+/// first. Descriptor 3 can be taken before `main`: the Go runtime of the
+/// embedded overlay keeps a cgroup file open there. The descriptor list of
+/// the load shows the three closed. The new image refuses the load with
+/// one error line: descriptor 4 is not open, with `restart_failed`. It
+/// exits 1, and no holder serves the folder.
+///
+/// Falsification: let the resume build its runtime before the take. The
+/// runtime then holds descriptor 4, the take finds it open, and the
+/// assertion on the error line goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
+    let data = TempDir::new().expect("the data folder must exist");
+    let list = data.path().join("fds.txt");
+    let document = bare_document(data.path(), 4, 5, 6);
+    let ended = resume_with(
+        data.path(),
+        &document,
+        &[],
+        std::process::id(),
+        &[("LPTR_TEST_HOLDER_FD_LIST", &list)],
+    )
+    .await;
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let text = std::fs::read_to_string(&list).expect("the new image lists its descriptors");
+    let open: Vec<i32> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("open "))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|number| number.parse().expect("a descriptor number"))
+        .collect();
+    assert!(open.contains(&RESUME_FD), "the list holds the pipe: {text}");
+    for fd in [4, 5, 6] {
+        assert!(
+            !open.contains(&fd),
+            "descriptor {fd} is closed at the load: {text}"
+        );
+    }
+    assert!(
+        ended
+            .stderr
+            .contains("the descriptor 4 is not open (restart_failed)"),
+        "{}",
+        ended.stderr
+    );
+    assert_eq!(ended.stderr.lines().count(), 1, "{}", ended.stderr);
+    assert!(
+        holder_pids(data.path()).is_empty(),
+        "no holder serves the folder"
     );
 }
 

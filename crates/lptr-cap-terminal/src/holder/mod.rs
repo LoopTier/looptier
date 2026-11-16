@@ -45,6 +45,7 @@
 
 pub mod activation;
 pub mod adopt;
+pub mod inherit;
 pub mod job;
 pub mod pane;
 pub mod procinfo;
@@ -1497,17 +1498,14 @@ impl Holder {
     /// descriptors of the holder itself (`listener_fd`, `lock_fd`,
     /// `request_fd`) stay with the caller.
     ///
-    /// # Safety
-    ///
-    /// Each descriptor number of a pane or a child in `document` names an
-    /// open descriptor of this process. No other value owns it. The call
-    /// takes ownership of each one. The exec of a restart in place gives
-    /// exactly that. The old image cleared close-on-exec on them, and it
-    /// owns them no more. The decode of the document refused a number below 3
-    /// and a number that two entries name.
-    pub unsafe fn import_state(
+    /// Each descriptor of a pane or a child comes out of `descriptors`, the
+    /// owned set of the document (see [`inherit::Inherited`]). A number that
+    /// the set does not hold fails the import. The call never takes a raw
+    /// number as an owner.
+    pub fn import_state(
         self: &Arc<Self>,
         document: StateDocument,
+        descriptors: &mut inherit::Inherited,
         mut shell_end: impl FnMut(u32) -> AdoptedEnd,
     ) -> Result<(), HolderError> {
         let StateDocument {
@@ -1529,9 +1527,7 @@ impl Holder {
         self.last_client.fetch_max(last_client, Ordering::Relaxed);
         let scrollback_lines = self.scrollback_lines();
         for mut session in sessions {
-            // SAFETY: the caller owns the descriptor, and nothing else
-            // holds it (see the contract of this call).
-            let master = unsafe { OwnedFd::from_raw_fd(session.pane.master_fd) };
+            let master = descriptors.remove(session.pane.master_fd)?;
             let saved = &session.pane;
             let pane = Pane::adopt(
                 master,
@@ -1548,9 +1544,7 @@ impl Holder {
             let mut jobs = Vec::new();
             for saved in &mut session.children {
                 let child = ChildEntry::import(saved, &self.gate);
-                // SAFETY: as above, for the two pipes and the connection of
-                // the child.
-                let adopted = unsafe { Self::adopt_child(saved)? };
+                let adopted = Self::adopt_child(saved, descriptors)?;
                 jobs.push((adopted, child.summary.clone(), child.task_parts()));
                 children.insert(child.summary.id.clone(), child);
             }
@@ -1585,9 +1579,7 @@ impl Holder {
         }
         for mut saved in ephemeral {
             let child = ChildEntry::import(&mut saved.child, &self.gate);
-            // SAFETY: as above, for the two pipes and the connection of the
-            // child.
-            let adopted = unsafe { Self::adopt_child(&saved.child)? };
+            let adopted = Self::adopt_child(&saved.child, descriptors)?;
             let (summary, parts) = (child.summary.clone(), child.task_parts());
             self.table().add_ephemeral(saved.session.clone(), child);
             self.start_adopted(&summary, adopted, parts);
@@ -1598,9 +1590,7 @@ impl Holder {
             // asked the child to stop. The new ask starts the group rule
             // again, so a child that ignores SIGTERM still ends.
             child.stop.ask();
-            // SAFETY: as above, for the two pipes and the connection of the
-            // child.
-            let adopted = unsafe { Self::adopt_child(&saved)? };
+            let adopted = Self::adopt_child(&saved, descriptors)?;
             let (summary, parts) = (child.summary.clone(), child.task_parts());
             self.table().add_orphan(child);
             self.start_adopted(&summary, adopted, parts);
@@ -1654,18 +1644,15 @@ impl Holder {
     ///
     /// The job takes the two pipes of a running child and reaps the shell
     /// itself. A child whose end is known gives no job. The kept
-    /// connection becomes a stream of the runtime.
-    ///
-    /// # Safety
-    ///
-    /// As [`Holder::import_state`]: each descriptor number of `saved` names
-    /// an open descriptor of this process that no other value owns.
-    unsafe fn adopt_child(saved: &ChildState) -> Result<AdoptedChild, HolderError> {
+    /// connection becomes a stream of the runtime. Each descriptor comes out
+    /// of `descriptors`, as for [`Holder::import_state`].
+    fn adopt_child(
+        saved: &ChildState,
+        descriptors: &mut inherit::Inherited,
+    ) -> Result<AdoptedChild, HolderError> {
         let connection = match saved.exec_fd {
             Some(fd) => {
-                // SAFETY: the caller owns the descriptor, and nothing else
-                // holds it.
-                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let fd = descriptors.remove(fd)?;
                 let stream = std::os::unix::net::UnixStream::from(fd);
                 let stream = stream
                     .set_nonblocking(true)
@@ -1686,14 +1673,8 @@ impl Holder {
                 connection,
             });
         };
-        // SAFETY: the caller owns both descriptors, and nothing else holds
-        // them.
-        let (stdout, stderr) = unsafe {
-            (
-                OwnedFd::from_raw_fd(running.stdout_fd),
-                OwnedFd::from_raw_fd(running.stderr_fd),
-            )
-        };
+        let stdout = descriptors.remove(running.stdout_fd)?;
+        let stderr = descriptors.remove(running.stderr_fd)?;
         let job = Job::adopt(saved.summary.pid, running.pgid, stdout, stderr).map_err(|error| {
             HolderError::Restore {
                 reason: format!("the exec child {}: {error}", saved.summary.id),
@@ -2069,12 +2050,13 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 ///
 /// The call reads the holder state document from `resume_fd`, the read
 /// end of the pipe of the state keeper. It refuses a document that names
-/// `resume_fd`. It then builds its runtime and its signal handlers, and it
-/// unblocks SIGTERM and SIGINT, which the old image blocked. It takes the
-/// lock, the listener, and the request connection of the document. It
-/// rebuilds every session, reaps the adopted processes, and answers
-/// `holder_restarted` on the request connection. It then serves as
-/// [`run`] does.
+/// `resume_fd`. It then takes every descriptor of the document as an
+/// owned value (see [`inherit::Inherited`]). A number that is not open
+/// refuses the load. Only then does it build its runtime and its signal
+/// handlers, and it unblocks SIGTERM and SIGINT, which the old image
+/// blocked. It rebuilds every session from the owned descriptors, reaps
+/// the adopted processes, and answers `holder_restarted` on the request
+/// connection. It then serves as [`run`] does.
 ///
 /// A failure of the load ends the call with [`HolderError::Restore`]. Its
 /// text names the code of the refusal. The caller then ends the process
@@ -2082,10 +2064,10 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 ///
 /// # Safety
 ///
-/// The call runs on the main thread before any other thread starts. Each
-/// descriptor that `resume_fd` and the document name is open, and no
-/// value of this process owns it. The exec of a restart gives exactly
-/// that.
+/// The call runs on the main thread before any other thread starts. The
+/// process opened no descriptor of its own before the call. `resume_fd` is
+/// open. No value of this process owns it or an open descriptor that the
+/// document names. The exec of a restart gives exactly that.
 pub unsafe fn resume(
     data_dir: &Path,
     resume_fd: RawFd,
@@ -2104,6 +2086,16 @@ pub unsafe fn resume(
         })?;
     #[cfg(feature = "test-util")]
     resume_hooks(&document, resume_fd);
+    // Each descriptor of the document becomes an owned value before the
+    // runtime opens a descriptor of its own. A closed number thus refuses
+    // the load, and it never reaches a descriptor of the runtime.
+    // SAFETY: the decode refused a number below 3, a number that two
+    // entries name, and the number of the pipe. The contract of this call
+    // gives each open number no other owner.
+    let mut inherited = unsafe { inherit::Inherited::take(&document.descriptors())? };
+    let lock = socket::HolderLock::from_fd(inherited.remove(document.lock_fd)?);
+    let listener = inherited.remove(document.listener_fd)?;
+    let request = inherited.remove(document.request_fd)?;
     drop(pipe);
     #[cfg(feature = "test-util")]
     if std::env::var_os(RESUME_FAIL_VAR).is_some() {
@@ -2138,16 +2130,6 @@ pub unsafe fn resume(
                 _ = interrupt.recv() => {}
             }
         };
-        // SAFETY: the decode refused a number below 3 and a number that
-        // two entries name. Each one is open and has no other owner.
-        let (lock, listener, request) = unsafe {
-            (
-                OwnedFd::from_raw_fd(document.lock_fd),
-                OwnedFd::from_raw_fd(document.listener_fd),
-                OwnedFd::from_raw_fd(document.request_fd),
-            )
-        };
-        let lock = socket::HolderLock::from_fd(lock);
         let listener = socket::inherited_listener(listener, &lock)?;
         let request = std::os::unix::net::UnixStream::from(request);
         let mut request = request
@@ -2170,9 +2152,9 @@ pub unsafe fn resume(
             let _ = reaper.adopt(*pid);
         }
         let kept = document.descriptors();
-        // SAFETY: as above, for the descriptors of the panes and the
-        // children.
-        unsafe { holder.import_state(document, |pid| reaper.adopt(pid))? };
+        holder.import_state(document, &mut inherited, |pid| reaper.adopt(pid))?;
+        // A descriptor that no part of the import took closes here.
+        drop(inherited);
         // Each kept descriptor gets close-on-exec again, so no child of this
         // image inherits one. A number that the import closed gives an
         // error, and the next number goes on.
@@ -7312,29 +7294,31 @@ mod tests {
         let mut loaded = StateDocument::load(&mut buffer).expect("the document must load");
         assert_eq!(loaded, document);
 
-        // The copies stand for the descriptors that the exec keeps.
+        // The copies stand for the descriptors that the exec keeps. The
+        // set owns them. The document names no running child.
+        let mut copies = Vec::new();
         for session in &mut loaded.sessions {
             // SAFETY: the number names a live master end of the old
             // holder. `F_DUPFD_CLOEXEC` reads no memory of this process.
             let copy = unsafe { libc::fcntl(session.pane.master_fd, libc::F_DUPFD_CLOEXEC, 3) };
             assert!(copy >= 3, "the copy of the master end");
+            // SAFETY: the copy is a new descriptor that nothing else owns.
+            copies.push(unsafe { OwnedFd::from_raw_fd(copy) });
             session.pane.master_fd = copy;
         }
+        let mut inherited = inherit::Inherited::from_owned(copies);
         let pids: Vec<u32> = loaded.sessions.iter().map(|s| s.pane.shell_pid).collect();
         old.close_all().await;
 
         let new = Holder::for_tests();
         let mut reapers = Vec::new();
-        // SAFETY: each master number is a copy that nothing else owns. The
-        // document names no running child.
-        unsafe {
-            new.import_state(loaded, |_| {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                reapers.push(sender);
-                receiver
-            })
-        }
+        new.import_state(loaded, &mut inherited, |_| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            reapers.push(sender);
+            receiver
+        })
         .expect("the new holder must take the document");
+        assert!(inherited.is_empty(), "the import took each master end");
         assert_eq!(reapers.len(), 2, "one reaper report per shell");
         assert_eq!(new.list(), listed, "the same sessions");
         assert_eq!(new.table().end_record_count(), 1, "the end record waits");
