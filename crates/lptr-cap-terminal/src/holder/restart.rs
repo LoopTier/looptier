@@ -590,15 +590,6 @@ mod tests {
 
     use crate::holder::state::formats_line;
 
-    /// The keeper reap takes a keeper that ended, and it ends a keeper
-    /// that runs past the bound.
-    ///
-    /// A child that exits 0 at once is reaped within the bound, and no
-    /// SIGKILL goes. A child that sleeps gets SIGKILL at the bound and is
-    /// reaped. After each call, the wait of the handle finds no child.
-    ///
-    /// Falsification: let `reap_keeper` return at once. The children then
-    /// stay, and the assertions on the waits go RED.
     /// The keeper reap does nothing for a process ID of 0.
     ///
     /// A child of the test ends and waits unreaped. The reap of process ID
@@ -625,6 +616,15 @@ mod tests {
         ended.wait().expect("the test reaps its child");
     }
 
+    /// The keeper reap takes a keeper that ended, and it ends a keeper
+    /// that runs past the bound.
+    ///
+    /// A child that exits 0 at once is reaped within the bound, and no
+    /// SIGKILL goes. A child that sleeps gets SIGKILL at the bound and is
+    /// reaped. After each call, the wait of the handle finds no child.
+    ///
+    /// Falsification: let `reap_keeper` return at once. The children then
+    /// stay, and the assertions on the waits go RED.
     #[test]
     fn the_keeper_reap_takes_an_ended_and_a_stuck_keeper() {
         let mut quick = std::process::Command::new("true")
