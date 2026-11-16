@@ -2488,7 +2488,7 @@ mod tests {
     /// gate is sealed, as from the quiesce of a restart to its exec. The
     /// pane closes, and the shell runs on. The start file then ends the
     /// shell. It waits as a zombie: the probe of `waitid` with `WNOWAIT`
-    /// still reports it. The watch of its end has no value. The gate then opens, as
+    /// reports it within a bound, and again a moment later. The watch of its end has no value. The gate then opens, as
     /// the undo of a failed restart opens it. The watch then gets code 4.
     ///
     /// Falsification: let the reap of a stopped shell skip the gate. The
@@ -2535,11 +2535,22 @@ mod tests {
             .expect("the close must be answered")
             .expect("the pane must answer the close");
         std::fs::write(&go, b"").expect("the start file");
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(
-            crate::spawn::probe_child(pid).ok(),
-            Some(crate::spawn::ChildProbe::Reported),
-            "the shell ended and waits unreaped while the gate is sealed"
+        let ended =
+            || crate::spawn::probe_child(pid).ok() == Some(crate::spawn::ChildProbe::Reported);
+        // The wait has a bound, so a slow host gives no false failure.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !ended() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the shell ends and waits unreaped while the gate is sealed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A reap would come right after the end.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            ended(),
+            "the shell still waits unreaped while the gate is sealed"
         );
         assert!(end.borrow().is_none(), "no end while the gate is sealed");
         gate.open();

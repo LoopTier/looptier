@@ -706,12 +706,46 @@ async fn an_activated_holder_keeps_the_socket_file() {
     drop(probe);
 }
 
+/// Report whether the child `pid` ended and waits unreaped.
+///
+/// `waitid` with `WNOWAIT` reports such a child and leaves it unreaped. A
+/// child that runs gives no process ID in the answer.
+fn ended_unreaped(id: libc::id_t) -> bool {
+    // SAFETY: `libc::siginfo_t` holds plain numbers, so a zeroed value is
+    // valid. `waitid` writes it and touches no other memory.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a live local of the shape that `waitid` writes.
+    let answer = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    answer == 0 && reported_pid(&info) != 0
+}
+
+/// The process ID of one `waitid` answer.
+#[cfg(target_os = "linux")]
+fn reported_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: the value holds the child fields after a `waitid` call with
+    // `WEXITED`. The read takes one plain number of it.
+    unsafe { info.si_pid() }
+}
+
+/// The process ID of one `waitid` answer.
+#[cfg(not(target_os = "linux"))]
+fn reported_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    info.si_pid
+}
+
 /// The reaper leaves an adopted process unreaped while a restart seals the
 /// gate.
 ///
 /// An adopted shell exits 4 at once, and the gate is sealed. The shell
-/// then waits as a zombie: `waitid` with `WNOWAIT` still reports it, and
-/// its end has no status. The gate then opens, as the undo of a failed
+/// then waits as a zombie: `waitid` with `WNOWAIT` reports it, within a
+/// bound, and its end has no status. The gate then opens, as the undo of a failed
 /// restart opens it. The reaper then reaps the shell and reports code 4.
 ///
 /// Falsification: let `Reaper::run` pass without the gate. The shell is
@@ -735,22 +769,22 @@ async fn a_sealed_gate_holds_the_reap_of_an_adopted_process() {
         let gate = std::sync::Arc::clone(&gate);
         async move { reaper.run(gate).await }
     });
-    // The shell ends, and a reap would come at once.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let id = libc::id_t::try_from(pid).expect("a process ID fits");
-    // SAFETY: `libc::siginfo_t` holds plain numbers, so a zeroed value is
-    // valid. `waitid` writes it and touches no other memory. `WNOWAIT`
-    // leaves the child unreaped.
-    let waiting = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            id,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) == 0
-    };
-    assert!(waiting, "the shell waits unreaped while the gate is sealed");
+    // The wait for the end has a bound, so a slow host gives no false
+    // failure.
+    let deadline = Instant::now() + STEP;
+    while !ended_unreaped(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the shell ends and waits unreaped while the gate is sealed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A reap would come right after the end.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        ended_unreaped(pid),
+        "the shell still waits unreaped while the gate is sealed"
+    );
     assert!(end.borrow().is_none(), "no status while the gate is sealed");
     gate.open();
     let status = tokio::time::timeout(STEP, end.wait_for(Option::is_some))
