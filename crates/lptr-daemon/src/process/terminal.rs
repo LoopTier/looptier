@@ -5428,6 +5428,122 @@ mod tests {
         }
     }
 
+    /// The relay gives the charge of a refused attach body back to its
+    /// window.
+    ///
+    /// The first attach of a Controller meets a restart, and the scripted
+    /// holder refuses it with `restart_running`. The holder then ends that
+    /// connection. The relay sends the same attach again on a new
+    /// connection, and the holder answers `attached`. The Controller reads
+    /// it and from then on gives no credit back. The holder sends bodies
+    /// whose charges leave exactly one frame charge in a full window, then
+    /// one more body. That last body reaches the Controller only when the
+    /// window lost no charge to the refusal.
+    ///
+    /// Falsification: let the relay keep the charge of the refused body.
+    /// The window then holds less than one frame charge, and the wait for
+    /// the last body goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_relay_gives_back_the_charge_of_a_refused_attach() {
+        use lptr_proto::MIN_DATA_CHARGE;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let (handle, mut controller) = stream(1);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[7u8; 91]),
+            "refused".to_string(),
+        );
+        controller
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::SessionAttach {
+                session: "load".to_string(),
+                cols: Some(80),
+                rows: Some(24),
+                control: false,
+                controller: None,
+                rejoin: None,
+            })))
+            .await
+            .expect("the request must reach the relay");
+        let mut first = next_side(&mut sides).await;
+        first
+            .send(&SessionMsg::Error {
+                code: ERR_RESTART_RUNNING.to_string(),
+                id: None,
+            })
+            .await;
+        drop(first);
+        let mut second = next_side(&mut sides).await;
+        assert!(
+            matches!(
+                &second.request,
+                SessionMsg::SessionAttach { rejoin: None, .. }
+            ),
+            "the relay sends the same attach again: {:?}",
+            second.request
+        );
+        let spare = INITIAL_STREAM_CREDIT - data_charge(MAX_BODY_BYTES);
+        let small = usize::try_from(MIN_DATA_CHARGE).expect("a length");
+        let rest = usize::try_from(spare % MIN_DATA_CHARGE).expect("a length");
+        let count = usize::try_from(spare / MIN_DATA_CHARGE).expect("a count");
+        let mut bodies: Vec<SessionMsg> = Vec::new();
+        if rest == 0 {
+            bodies.extend((0..count).map(|_| output_of_len(small)));
+        } else {
+            bodies.extend((1..count).map(|_| output_of_len(small)));
+            bodies.push(output_of_len(small + rest));
+        }
+        let charged: u32 = bodies
+            .iter()
+            .map(|message| data_charge(encode(message).expect("encodes").len()))
+            .sum();
+        assert_eq!(charged, spare, "the bodies fill the window to one frame");
+        let last = output_of_len(small);
+        bodies.push(last.clone());
+        let attached = SessionMsg::Attached {
+            session: SCRIPTED_SESSION.to_string(),
+            name: "load".to_string(),
+            pane: 1,
+            client: 7,
+        };
+        // The relay reads the `attached` of the new connection outside the
+        // window. The Controller thus gives no credit back for it.
+        let mut expected = vec![attached.clone()];
+        expected.extend(bodies.iter().cloned());
+        let writer = tokio::spawn(async move {
+            second.send(&attached).await;
+            for message in &bodies {
+                second.send(message).await;
+            }
+            second
+        });
+        let mut taken = Vec::with_capacity(expected.len());
+        while taken.len() < expected.len() {
+            let body = tokio::time::timeout(Duration::from_secs(10), controller.data.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the Controller read {} of {} bodies",
+                        taken.len(),
+                        expected.len()
+                    )
+                })
+                .expect("the stream must stay open");
+            taken.push(session_msg::decode(&body).expect("each body must decode"));
+        }
+        assert_eq!(
+            taken, expected,
+            "the Controller reads no refusal, then the attach and every body"
+        );
+        let _second = writer.await.expect("the writer must not panic");
+    }
+
     /// A control client rejoins with its control flag and no size.
     ///
     /// A control Controller attaches through the relay to a scripted
