@@ -1367,6 +1367,22 @@ fn decode_params<T: DeserializeOwned>(params: &[u8]) -> Result<T, ServerMsg> {
         .map_err(|_| ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params")))
 }
 
+/// Decode the params of a request that hold a key or a secret.
+///
+/// Params with an indefinite-length string are refused before the
+/// decode ([`lptr_ipc::refuse_indefinite_strings`]). The decoder would
+/// join the chunks of that string in a plain buffer. The reply is the
+/// reply of malformed params.
+fn decode_keyed_params<T: DeserializeOwned>(params: &[u8]) -> Result<T, ServerMsg> {
+    if lptr_ipc::refuse_indefinite_strings(params).is_err() {
+        return Err(ServerMsg::err(IpcError::simple(
+            "invalid_params",
+            "error-invalid-params",
+        )));
+    }
+    decode_params(params)
+}
+
 /// Encode a result value as CBOR bytes.
 fn encode_result<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     encode_body(value).map_err(|e| e.to_string())
@@ -1814,10 +1830,16 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 /// map thus keeps no entry of it. A command that waits for that lock
 /// reads the profile again and finds nothing.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
-    let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
+    let mut ap: lptr_ipc::NetworkAddParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // The decoded secret moves into one owner that wipes it at its drop,
+    // on every path. The join thread shares that owner; no copy exists.
+    let secret = ap
+        .secret
+        .take()
+        .map(|s| Arc::new(zeroize::Zeroizing::new(s)));
 
     let profile_type = match ap.network_type.as_str() {
         "tailscale" => crate::network::NetworkType::Tailscale,
@@ -1836,14 +1858,9 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // A Tailscale profile always stores its control server and its
     // hostname. The Service fills the defaults of the values that the
     // client left out.
-    let mut ap = ap;
     if profile_type == crate::network::NetworkType::Tailscale {
         ap.params = Some(tailscale_add_params(ap.params.take()));
     }
-    // A Tailscale add without a key starts the node for a login through
-    // the browser.
-    let keyless = profile_type == crate::network::NetworkType::Tailscale
-        && ap.secret.as_deref().is_none_or(str::is_empty);
     let started = tokio::time::Instant::now();
 
     // Generate a collision-free profile ID from the type prefix and
@@ -1886,7 +1903,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // of `network set` before any write.
     if profile_type == crate::network::NetworkType::Easytier
         && let Err((field, detail)) = crate::check_stack_values(
-            ap.secret.as_deref(),
+            secret.as_deref().map(|s| s.as_str()),
             ap.params.as_ref().and_then(|p| p.address.as_deref()),
         )
     {
@@ -1901,10 +1918,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let reply = add_profile_locked(
         daemon,
         ap,
+        secret,
         profile_type,
         profile_id.clone(),
         peers,
-        keyless,
         started,
     )
     .await;
@@ -1918,16 +1935,21 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 /// Add one checked profile under its lifecycle lock, and join it.
 ///
 /// The caller holds the lock of `profile_id`. Every failure after the
-/// registry add rolls the profile back.
+/// registry add rolls the profile back. The `secret` is the one wiped
+/// owner of the join secret; `ap` no longer holds it.
 async fn add_profile_locked(
     daemon: &Arc<Daemon>,
     ap: lptr_ipc::NetworkAddParams,
+    secret: Option<Arc<zeroize::Zeroizing<String>>>,
     profile_type: crate::network::NetworkType,
     profile_id: String,
     peers: Vec<String>,
-    keyless: bool,
     started: tokio::time::Instant,
 ) -> ServerMsg {
+    // A Tailscale add without a key starts the node for a login through
+    // the browser.
+    let keyless = profile_type == crate::network::NetworkType::Tailscale
+        && secret.as_ref().is_none_or(|s| s.is_empty());
     let stored_params = ap.params.clone().map(|mut p| {
         if ap.network_type == "easytier" {
             p.peer = None;
@@ -1983,7 +2005,7 @@ async fn add_profile_locked(
         // Store the secret in the profile directory (EasyTier). The
         // Tailscale auth key stays in memory only.
         if ap.network_type == "easytier"
-            && let Some(ref secret) = ap.secret
+            && let Some(secret) = secret.as_deref()
         {
             let secret_path = net_dir.join("secret");
             // Create the file with mode 0600 from the start.
@@ -2060,10 +2082,10 @@ async fn add_profile_locked(
                 source: std::io::Error::other(e),
             })
         }
-        None => join_added_profile(&ap, &profile_id, peers, state_dir).await,
+        None => join_added_profile(&ap, secret.as_ref(), &profile_id, peers, state_dir).await,
     };
     #[cfg(not(all(test, any(feature = "net-tailscale", feature = "net-easytier"))))]
-    let join_result = join_added_profile(&ap, &profile_id, peers, state_dir).await;
+    let join_result = join_added_profile(&ap, secret.as_ref(), &profile_id, peers, state_dir).await;
 
     match join_result {
         Ok(stack) => {
@@ -2092,7 +2114,7 @@ async fn add_profile_locked(
             // A join with an auth key ended: the node drops the key, as
             // after a login with a key. The new control client logs in
             // again with the node key, so the reply waits for the join.
-            if ap.network_type == "tailscale" && ap.secret.is_some() {
+            if ap.network_type == "tailscale" && secret.is_some() {
                 // A failed end closed the node. The add then fails, as
                 // any add after a failed join does.
                 if let Err(closed) = end_key_login(daemon, &stack, &profile_id, None).await {
@@ -2131,7 +2153,7 @@ async fn add_profile_locked(
             // Propagate the real error message with secret hygiene.
             // The scrub removes the join secret value, so an error that
             // echoes the config cannot leak it.
-            let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
+            let detail = join_failure_detail(e.to_string(), secret.as_deref().map(|s| s.as_str()));
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);
             ServerMsg::err(IpcError::with_args(
@@ -2147,9 +2169,11 @@ async fn add_profile_locked(
 ///
 /// The answer is the stack of the joined node, or the cause of the
 /// failure. A join past the deadline closes the node of an abandoned
-/// Tailscale join.
+/// Tailscale join. The join thread takes a share of the wiped owner of
+/// `secret`, not a copy of the text.
 async fn join_added_profile(
     ap: &lptr_ipc::NetworkAddParams,
+    secret: Option<&Arc<zeroize::Zeroizing<String>>>,
     profile_id: &str,
     peers: Vec<String>,
     state_dir: std::path::PathBuf,
@@ -2167,7 +2191,7 @@ async fn join_added_profile(
             .unwrap_or("");
         Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
             control_url,
-            ap.secret.as_deref().unwrap_or(""),
+            secret.map_or("", |s| s.as_str()),
         ))
     });
 
@@ -2176,7 +2200,7 @@ async fn join_added_profile(
     // stop the IPC accept loop.
     let join_type = ap.network_type.clone();
     let join_params = ap.params.clone();
-    let join_secret = ap.secret.clone();
+    let join_secret = secret.cloned();
     let join_id = profile_id.to_string();
     #[cfg(feature = "net-tailscale")]
     let join_log = node_log.clone();
@@ -2197,7 +2221,7 @@ async fn join_added_profile(
                         .as_ref()
                         .and_then(|p| p.hostname.as_deref())
                         .unwrap_or(&default_hostname);
-                    let auth_key = join_secret.as_deref().unwrap_or("");
+                    let auth_key = join_secret.as_ref().map_or("", |s| s.as_str());
                     let log = join_log.unwrap_or_else(|| {
                         Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
                             control_url,
@@ -2230,7 +2254,7 @@ async fn join_added_profile(
                         .as_ref()
                         .and_then(|p| p.network_id.as_deref())
                         .unwrap_or("");
-                    let secret = join_secret.as_deref().unwrap_or("");
+                    let secret = join_secret.as_ref().map_or("", |s| s.as_str());
                     let address = join_params.as_ref().and_then(|p| p.address.as_deref());
                     lptr_transport::easytier::EasytierNode::join(
                         &join_id, network_id, secret, &peers, address,
@@ -3698,7 +3722,7 @@ pub(crate) async fn serve_network_login<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let lp: NetworkLoginParams = match decode_params(params) {
+    let lp: NetworkLoginParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
     };
@@ -4258,15 +4282,18 @@ fn peer_dial_rows(
 /// reaches its node live, and no restart runs. An EasyTier profile
 /// takes no hostname.
 async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
-    let sp: lptr_ipc::NetworkSetParams = match decode_params(params) {
+    let mut sp: lptr_ipc::NetworkSetParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // The secret moves into its wiped owner at once. `sp` then holds no
+    // secret, so no early return below drops a plain copy.
+    let secret = sp.secret.take().map(zeroize::Zeroizing::new);
     let profile = match lifecycle_profile(daemon, &sp.network) {
         Ok(found) => found,
         Err(msg) => return msg,
     };
-    let stack_field = sp.secret.is_some() || sp.peers.is_some() || sp.address.is_some();
+    let stack_field = secret.is_some() || sp.peers.is_some() || sp.address.is_some();
     if stack_field && profile.network_type != crate::network::NetworkType::Easytier {
         return invalid_params(format!(
             "{} takes the name and the hostname fields only",
@@ -4278,7 +4305,7 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     }
     let changes = crate::ProfileChanges {
         name: sp.name.clone(),
-        secret: sp.secret,
+        secret,
         peers: sp.peers,
         address: sp.address,
         hostname: sp.hostname,

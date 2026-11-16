@@ -2144,6 +2144,8 @@ const AGENT_SESSION_KEYS: &[&str] = &[
     "msg-agent-session-detached",
     "msg-agent-session-ended-code",
     "msg-agent-session-ended-signal",
+    "msg-agent-session-ended-early",
+    "msg-agent-session-ended-early-resume",
     "msg-agent-session-closed",
     "msg-agent-session-list-empty",
     "msg-agent-session-list-empty-here",

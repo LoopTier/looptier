@@ -257,7 +257,8 @@ async fn handle_one_request(
 /// The decoded params get a `Zeroizing` owner at the decode. A partial
 /// frame, a decode error, a version error, and the drop of the future
 /// thus wipe both copies. After a good decode the frame is wiped and
-/// released at once.
+/// released at once. A frame with an indefinite-length string is refused
+/// before the decode ([`lptr_ipc::refuse_indefinite_strings`]).
 async fn serve_request(
     daemon: &Arc<Daemon>,
     frame: &mut Vec<u8>,
@@ -277,6 +278,10 @@ async fn serve_request(
             )));
         }
     }
+    // The decoder joins the chunks of an indefinite-length string in a
+    // plain buffer. The frame is refused before the decode, as a
+    // malformed frame is: the connection closes without a reply.
+    lptr_ipc::refuse_indefinite_strings(frame.0)?;
     let request: ClientMsg = lptr_ipc::decode_body(frame.0)?;
     // The request lives on in its decoded form. The frame is wiped and
     // released now, so a long flow keeps no copy of it. The guard stays

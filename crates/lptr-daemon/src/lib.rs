@@ -8468,7 +8468,10 @@ pub struct ProfileChanges {
     /// The new display name.
     pub name: Option<String>,
     /// The new network secret.
-    pub secret: Option<String>,
+    ///
+    /// The owner wipes the secret at its drop. A change that fails before
+    /// the write of the secret file thus frees no plain copy.
+    pub secret: Option<zeroize::Zeroizing<String>>,
     /// The new peer list. It replaces the whole list.
     pub peers: Option<Vec<String>>,
     /// The new virtual address: `auto` or a CIDR.
@@ -8493,8 +8496,11 @@ impl ProfileChanges {
     /// [`check_stack_values`]. A hostname is one word of visible
     /// characters.
     fn check_values(&self) -> Result<(), SetError> {
-        check_stack_values(self.secret.as_deref(), self.address.as_deref())
-            .map_err(|(field, detail)| SetError::InvalidValue { field, detail })?;
+        check_stack_values(
+            self.secret.as_deref().map(String::as_str),
+            self.address.as_deref(),
+        )
+        .map_err(|(field, detail)| SetError::InvalidValue { field, detail })?;
         if let Some(hostname) = &self.hostname
             && (hostname.is_empty()
                 || hostname
@@ -10630,7 +10636,7 @@ mod tests {
         daemon.start_profile(&id).await.expect("the start");
 
         let secret = ProfileChanges {
-            secret: Some("bad\0secret".to_string()),
+            secret: Some(zeroize::Zeroizing::new("bad\0secret".to_string())),
             ..ProfileChanges::default()
         };
         match daemon.set_profile(&id, secret).await {
