@@ -50,9 +50,12 @@ impl Inherited {
     ///
     /// # Safety
     ///
-    /// Each open number of `numbers` names a descriptor that no value of
-    /// this process owns. The exec of a restart in place gives exactly
-    /// that, before the new image opens a descriptor of its own.
+    /// Each open number of `numbers` without close-on-exec names a
+    /// descriptor that no value of this process owns. The exec of a restart
+    /// in place gives exactly that. Other threads may run, such as those of
+    /// the Go runtime of the embedded overlay. Each descriptor that they or
+    /// this image opened has close-on-exec, so the call refuses it and owns
+    /// it not.
     pub unsafe fn take(numbers: &[RawFd]) -> Result<Self, HolderError> {
         let mut fds = BTreeMap::new();
         for &fd in numbers {

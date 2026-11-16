@@ -3280,10 +3280,12 @@ fn cmd_holder_group(
             resume_fd: Some(resume_fd),
             keeper_pid,
         }) => {
-            // SAFETY: the holder runs on the main thread, and no other
-            // thread exists yet. The old image passed `resume_fd` and every
-            // descriptor of its state, and no value of this process owns
-            // them.
+            // SAFETY: the holder runs on the main thread. No thread of this
+            // program exists yet. The Go runtime of the embedded overlay has
+            // its threads already, and they own only descriptors with
+            // close-on-exec. The take of the resume refuses such a number.
+            // The old image passed `resume_fd` and every descriptor of its
+            // state without the flag. No value of this process owns them.
             let resumed = unsafe {
                 lptr_cap_terminal::holder::resume(data_dir, resume_fd, keeper_pid.unwrap_or(0))
             };

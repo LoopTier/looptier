@@ -2108,10 +2108,14 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 ///
 /// # Safety
 ///
-/// The call runs on the main thread before any other thread starts. The
-/// process opened no descriptor of its own before the call. `resume_fd` is
-/// open. No value of this process owns it or an open descriptor that the
-/// document names. The exec of a restart gives exactly that.
+/// The call runs on the main thread before this program starts a thread
+/// of its own. The Go runtime of the embedded overlay may run threads
+/// already. Each descriptor of such a thread, and each descriptor that
+/// this process opened before the call, has close-on-exec set. `resume_fd`
+/// is open. No value of this process owns it or an open document number
+/// without close-on-exec. The exec of a restart gives exactly that. The
+/// take refuses each document number with the flag (see
+/// [`inherit::Inherited::take`]).
 pub unsafe fn resume(
     data_dir: &Path,
     resume_fd: RawFd,
@@ -2134,8 +2138,9 @@ pub unsafe fn resume(
     // runtime opens a descriptor of its own. A closed number thus refuses
     // the load, and it never reaches a descriptor of the runtime.
     // SAFETY: the decode refused a number below 3, a number that two
-    // entries name, and the number of the pipe. The contract of this call
-    // gives each open number no other owner.
+    // entries name, and the number of the pipe. The take refuses a number
+    // with close-on-exec. The contract of this call gives each other open
+    // number no other owner.
     let mut inherited = unsafe { inherit::Inherited::take(&document.descriptors())? };
     inherit::check_descriptors(&document, &inherited, data_dir)?;
     inherit::check_processes(&document, keeper_pid)?;
