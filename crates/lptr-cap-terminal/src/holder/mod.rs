@@ -2990,8 +2990,13 @@ async fn attach_client(
                 // After the restart event the relay closes its write half
                 // on purpose. The writer task can still run, so the end of
                 // the connection can come first here. A silent end then
-                // sends no leave, and the slot waits for its rejoin.
+                // sends no leave, and the slot waits for its rejoin. The
+                // writer task ends here too, so it holds no write half of
+                // the connection. A relay closes its write half only after
+                // it read the restart event, the last item of the queue. So
+                // the writer has nothing more to send to such a relay.
                 if silent_leave && queue.closed_for_restart() {
+                    writer_task.abort();
                     break;
                 }
                 if pane.commands.send(command).await.is_err() {
@@ -7918,6 +7923,56 @@ mod tests {
     async fn the_waiting_slot_stays_when_the_reader_sees_the_end_first() {
         WRITER_LAG_MILLIS.store(500, Ordering::Relaxed);
         rejoin_in_order_after_a_failed_restart().await;
+    }
+
+    /// A frame out of order after the restart event ends the writer of the
+    /// attach too.
+    ///
+    /// The writer of the attach pauses 5 s after each frame once the pane
+    /// closed its queue for the restart. The client reads the restart
+    /// event, and then it sends a frame out of order. The attach ends, and
+    /// the writer task with it. So the holder closes its side of the
+    /// connection at once: the client reads the end within 1 s. The slot of
+    /// the client still waits for its rejoin after the undo.
+    ///
+    /// Falsification: let the attach keep its writer task at that end
+    /// (`attach_client`). The writer still holds the write half for 5 s,
+    /// and the wait for the end goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_frame_out_of_order_after_the_restart_event_ends_the_writer() {
+        WRITER_LAG_MILLIS.store(5_000, Ordering::Relaxed);
+        let holder = Holder::for_tests();
+        let id = start(&holder, "odd");
+        let selector = id_selector(&id);
+        let mut a = TestClient::attach(&holder, &selector, false, (100, 30)).await;
+        a.until("snapshot").await;
+        let quiesce = quiesce_task(&holder);
+        let a_id = match a.until("holder_restarting").await {
+            SessionMsg::HolderRestarting {
+                client: Some(client),
+            } => client,
+            other => panic!("the restart event must name the client: {other:?}"),
+        };
+        a.send(&SessionMsg::Hello {
+            min: 1,
+            max: 4,
+            build: "odd".to_string(),
+        })
+        .await;
+        let ended = tokio::time::timeout(Duration::from_secs(1), socket::read_msg(&mut a.stream))
+            .await
+            .expect("the holder closes its side within 1 s");
+        assert!(ended.is_err(), "the end of the connection: {ended:?}");
+        let answer = tokio::time::timeout(Duration::from_secs(8), quiesce)
+            .await
+            .expect("the quiesce must end")
+            .expect("the quiesce must not panic");
+        assert_eq!(answer, Ok(()), "the quiesce waits for the end");
+        holder.resume_after_failure().await;
+        let (mut again, got) = TestClient::rejoin(&holder, &selector, (100, 30), a_id).await;
+        assert_eq!(got, a_id, "the slot waits for its rejoin");
+        again.until("snapshot").await;
+        holder.close_all().await;
     }
 
     /// The case of [`clients_rejoin_after_a_failed_restart_in_their_order`].
