@@ -1424,8 +1424,16 @@ impl Holder {
             let _ = args.exec();
             STEP_EXEC
         };
-        let _ = restart::block_stop_signals(false);
-        let _ = restart::set_cloexec(&fds, true);
+        // The undo runs both parts, also after a failure of one. A failed
+        // part leaves a flag or the signal mask wrong, so the answer then
+        // names the step of the descriptors.
+        let unblocked = restart::block_stop_signals(false);
+        let restored = restart::restore_cloexec(&fds);
+        let step = if unblocked.is_err() || restored.is_err() {
+            STEP_DESCRIPTORS
+        } else {
+            step
+        };
         keeper.end();
         self.resume_after_failure().await;
         RestartFailure::new(step, ERR_RESTART_FAILED)
@@ -2053,8 +2061,9 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// `resume_fd`. It then takes every descriptor of the document as an
 /// owned value (see [`inherit::Inherited`]). A number that is not open
 /// refuses the load. It then checks the kind of each descriptor (see
-/// [`inherit::check_descriptors`]). A failed check refuses the load too.
-/// Only then does it build its runtime and its signal
+/// [`inherit::check_descriptors`]), and it sets close-on-exec on each one
+/// again. A failed check or flag refuses the load too. Only then does it
+/// build its runtime and its signal
 /// handlers, and it unblocks SIGTERM and SIGINT, which the old image
 /// blocked. It rebuilds every session from the owned descriptors, reaps
 /// the adopted processes, and answers `holder_restarted` on the request
@@ -2096,6 +2105,9 @@ pub unsafe fn resume(
     // gives each open number no other owner.
     let mut inherited = unsafe { inherit::Inherited::take(&document.descriptors())? };
     inherit::check_descriptors(&document, &inherited, data_dir)?;
+    // The flag stays on each descriptor through the import, so every
+    // descriptor that stays open after it has close-on-exec.
+    inherited.set_cloexec()?;
     let lock = socket::HolderLock::from_fd(inherited.remove(document.lock_fd)?);
     let listener = inherited.remove(document.listener_fd)?;
     let request = inherited.remove(document.request_fd)?;
@@ -2154,16 +2166,9 @@ pub unsafe fn resume(
         for pid in &document.stopped_shells {
             let _ = reaper.adopt(*pid);
         }
-        let kept = document.descriptors();
         holder.import_state(document, &mut inherited, |pid| reaper.adopt(pid))?;
         // A descriptor that no part of the import took closes here.
         drop(inherited);
-        // Each kept descriptor gets close-on-exec again, so no child of this
-        // image inherits one. A number that the import closed gives an
-        // error, and the next number goes on.
-        for fd in kept {
-            let _ = restart::set_cloexec(&[fd], true);
-        }
         tokio::spawn({
             let reaper = Arc::clone(&reaper);
             async move { reaper.run().await }

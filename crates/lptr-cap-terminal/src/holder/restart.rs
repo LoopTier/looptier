@@ -217,6 +217,24 @@ pub fn set_cloexec(fds: &[RawFd], on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Set close-on-exec on each descriptor, as the undo of a restart and the
+/// load of the new image need it.
+///
+/// The call tries every descriptor, also after a failure, and it gives the
+/// first error. A failure on one descriptor thus leaves no other one
+/// without the flag.
+pub fn restore_cloexec(fds: &[RawFd]) -> io::Result<()> {
+    let mut answer = Ok(());
+    for fd in fds {
+        if let Err(error) = set_cloexec(&[*fd], true)
+            && answer.is_ok()
+        {
+            answer = Err(error);
+        }
+    }
+    answer
+}
+
 /// Report whether close-on-exec is set on one descriptor.
 pub fn cloexec(fd: RawFd) -> io::Result<bool> {
     // SAFETY: `fcntl` takes plain numbers and touches no memory.
@@ -520,6 +538,33 @@ mod tests {
     use std::time::Instant;
 
     use crate::holder::state::formats_line;
+
+    /// The restore sets close-on-exec on each descriptor, also after a
+    /// failure on another one, and it gives the error.
+    ///
+    /// The list holds a closed number first and an open descriptor without
+    /// the flag second. The restore fails, and the open descriptor has the
+    /// flag.
+    ///
+    /// Falsification: let `restore_cloexec` stop at the first failure. The
+    /// open descriptor then keeps no flag, and that assertion goes RED.
+    #[test]
+    fn the_restore_sets_each_flag_and_gives_the_error() {
+        let file = std::fs::File::open("/dev/null").expect("the null device must open");
+        let closed = std::fs::File::open("/dev/null")
+            .expect("the null device must open")
+            .as_raw_fd();
+        set_cloexec(&[file.as_raw_fd()], false).expect("the flag clears");
+        assert_eq!(cloexec(file.as_raw_fd()).ok(), Some(false));
+        let restored = restore_cloexec(&[closed, file.as_raw_fd()]);
+        assert!(restored.is_err(), "the closed number gives the error");
+        assert_eq!(
+            cloexec(file.as_raw_fd()).ok(),
+            Some(true),
+            "the open descriptor has the flag again"
+        );
+        restore_cloexec(&[file.as_raw_fd()]).expect("an open descriptor restores");
+    }
 
     /// Write an executable script into `dir`.
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {

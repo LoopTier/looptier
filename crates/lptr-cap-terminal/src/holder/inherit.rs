@@ -22,7 +22,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
 use crate::holder::state::StateDocument;
-use crate::holder::{HolderError, activation, socket};
+use crate::holder::{HolderError, activation, restart, socket};
 use crate::session_msg::ERR_RESTART_FAILED;
 
 /// The descriptors of one holder state document, owned by the new image of
@@ -89,6 +89,18 @@ impl Inherited {
     /// of one number thus gives an error too.
     pub fn remove(&mut self, fd: RawFd) -> Result<OwnedFd, HolderError> {
         self.fds.remove(&fd).ok_or_else(|| missing(fd))
+    }
+
+    /// Set close-on-exec on each descriptor of the set.
+    ///
+    /// The exec of the restart cleared the flag on each one. With the flag,
+    /// no child of this image inherits one. An error refuses the load. The
+    /// call tries every descriptor first (see
+    /// [`restart::restore_cloexec`]).
+    pub fn set_cloexec(&self) -> Result<(), HolderError> {
+        let numbers: Vec<RawFd> = self.fds.keys().copied().collect();
+        restart::restore_cloexec(&numbers)
+            .map_err(|error| refused(format_args!("close-on-exec does not set: {error}")))
     }
 
     /// The number of descriptors that the set still holds.
@@ -489,6 +501,24 @@ mod tests {
     ///
     /// Falsification: let the take skip its test of an open number. The
     /// closed number is then taken, and the first assertion goes RED.
+    /// The set gives close-on-exec back to each descriptor that it holds.
+    ///
+    /// Falsification: let `Inherited::set_cloexec` skip the restore. The
+    /// copy then keeps no flag, and the assertion goes RED.
+    #[test]
+    fn the_set_gives_close_on_exec_back_to_each_descriptor() {
+        let file = std::fs::File::open("/dev/null").expect("the null device must open");
+        let copy = file
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("the copy must open");
+        let number = copy.as_raw_fd();
+        restart::set_cloexec(&[number], false).expect("the flag clears");
+        let taken = Inherited::from_owned([copy]);
+        taken.set_cloexec().expect("the flag sets");
+        assert_eq!(restart::cloexec(number).ok(), Some(true));
+    }
+
     #[test]
     fn the_take_refuses_a_closed_number_and_takes_each_number_once() {
         let file = std::fs::File::open("/dev/null").expect("the null device must open");
