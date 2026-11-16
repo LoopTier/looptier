@@ -280,6 +280,7 @@ msg-terminal-list-empty = hedef noktada çalışan uçbirim oturumu yok
 msg-terminal-holder-needs-restart = hedef noktadaki oturum tutucu farklı bir sürüm çalıştırıyor. Uçbirim oturumlarını kullanmak için tutucuyu yeniden başlatın.
 error-session-not-found = hedef noktada bu ada veya kimliğe sahip bir uçbirim oturumu çalışmıyor. Kimlik için '$' ve kimliği '$3fa9c01b' örneğindeki gibi kabuk tırnakları arasına yazın.
 error-result-not-found = hedef noktada bu sonuç tanıtıcısı için bekleyen sonuç yok. Bir sonuç yalnızca bir kez okunur ve uçbirim oturumuyla birlikte sona erer.
+error-result-restarted = hedef noktadaki oturum tutucunun yeniden başlatılması gerçekleştiği için bu sonuç okuması sona erdi. Sonucu okumak için komutu yeniden çalıştırın.
 error-name-in-use = hedef noktada bu ada sahip bir uçbirim oturumu zaten çalışıyor
 error-shell-invalid = kabuk hedef noktada mevcut değil veya çalıştırılamıyor
 error-pty-unavailable = hedef nokta bir uçbirim aygıtı açamadı
@@ -287,6 +288,7 @@ error-resource-exhausted = hedef noktada oturum için boş süreç veya dosya ta
 error-size-too-large = uçbirim boyutu sınırların dışında: sütun ve satır sayısı 1 ile 10000 arasında olmalı ve hücreler en fazla 16 MiB olmalıdır
 error-holder-version = hedef noktadaki oturum tutucu farklı bir sürüm çalıştırıyor. Uçbirim oturumlarını kullanmak için tutucuyu yeniden başlatın.
 error-holder-lost = hedef noktadaki oturum tutucu sona erdi ve uçbirim oturumları kayboldu
+error-holder-lock = noktanın oturum tutucusu, durdurmadan 5 saniye sonra kilidini hâlâ tutuyor. Süreçleri çalışmaya devam edebilir; durdurmayı daha sonra yeniden çalıştırın.
 error-holder-unavailable = hedef noktadaki oturum tutucu başlamadı. Hedef noktadaki hizmetin günlüğü nedeni belirtir.
 error-control-client = kontrol istemcisi tuş göndermez
 error-not-a-terminal = bu komutun girişinde ve çıkışında bir uçbirim gerekir. Uçbirim olmadan uçbirim oturumu başlatmak için `terminal new -d` kullanın.
@@ -432,6 +434,62 @@ msg-terminal-holder-absent = bu noktada çalışan oturum tutucu yok
 msg-terminal-list-empty-here = bu noktada çalışan uçbirim oturumu yok
 msg-terminal-holder-needs-restart-here = bu noktadaki oturum tutucu farklı bir sürüm çalıştırıyor. Uçbirim oturumlarını kullanmak için tutucuyu yeniden başlatın.
 msg-terminal-list-watch-help = Durumu ve ardından siz komutu durdurana kadar her değişikliği yazdırın. İzleme yalnızca bu noktayı izler: LPTR_POINT ve varsayılan nokta uygulanmaz.
+
+# -- The session holder --
+msg-holder-help = Bir noktanın oturum tutucusunu yeniden başlatın veya durdurun.
+msg-holder-restart-help = Bir noktanın oturum tutucusunu yerinde kurulu ikili dosyaya taşıyın. Her oturum kabuğunu, ekranını ve geri kaydırma geçmişini korur.
+msg-holder-restart-force-help = Bir denetim başarısız olduğunda eski tutucuyu durdurun ve oturumlarını sonlandırın. Sonraki istek yeni bir tutucu başlatır.
+msg-holder-restart-dry-run-help = Yalnızca yeniden başlatma denetimlerini çalıştırın ve hiçbir şeyi değiştirmeyin.
+msg-holder-stop-help = Bir noktanın oturum tutucusunu durdurun ve tüm uçbirim oturumları ile ajan oturumlarını sonlandırın.
+msg-holder-stop-force-help = Tutucuyla birlikte açık oturumları sonlandırın.
+msg-holder-stop-dry-run-help = Durdurmanın sonlandıracağı oturumları listeleyin ve hiçbir şeyi durdurmayın.
+msg-holder-restarted =
+    { $count ->
+        [one] oturum tutucu { $count } oturumla { $before } sürümünden { $after } sürümüne { $millis } ms içinde yerinde taşındı
+       *[other] oturum tutucu { $count } oturumla { $before } sürümünden { $after } sürümüne { $millis } ms içinde yerinde taşındı
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] denetim başarısız oldu; bu nedenle eski oturum tutucu durdu ve { $count } oturum sona erdi; yeni bir tutucu noktaya hizmet veriyor
+       *[other] denetim başarısız oldu; bu nedenle eski oturum tutucu durdu ve { $count } oturum sona erdi; yeni bir tutucu noktaya hizmet veriyor
+    }
+msg-holder-none = noktada çalışan oturum tutucu yok
+msg-holder-stopped =
+    { $count ->
+        [one] oturum tutucu durdu ve { $count } oturum sona erdi
+       *[other] oturum tutucu durdu ve { $count } oturum sona erdi
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] durdurma hiçbir oturumu sonlandırmaz
+        [one] durdurma { $count } oturumu sonlandırır:
+       *[other] durdurma { $count } oturumu sonlandırır:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = bir uçbirim oturumu
+msg-holder-session-agent = bir ajan oturumu
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] denetim başarılı: oturum tutucu { $before } sürümünden { $after } sürümüne taşındığında { $count } oturum kalırdı
+       *[other] denetim başarılı: oturum tutucu { $before } sürümünden { $after } sürümüne taşındığında { $count } oturum kalırdı
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] denetim başarısız; holder restart --force hiçbir oturumu sonlandırmaz
+        [one] denetim başarısız; holder restart --force { $count } oturumu sonlandırır:
+       *[other] denetim başarısız; holder restart --force { $count } oturumu sonlandırır:
+    }
+msg-holder-old-runs = eski oturum tutucu tüm oturumlarla birlikte çalışmaya devam ediyor. Oturumları sonlandırıp yeni bir tutucu başlatmak için şunu çalıştırın: lptr holder restart --force
+warn-install-holder-socket-kept = uyarı: oturum tutucunun yuva birimi, tutucu çalıştığı için eski metnini koruyor; oturumlar devam ediyor. Yeni metin, tutucu sona erdikten sonraki bir kurulumda uygulanır. Tutucuyu ve oturumlarını şimdi sonlandırmak için şunu çalıştırın: lptr service install --force
+warn-install-holder-check = uyarı: oturum tutucu, denetimi başarısız olduğu için önceki derlemeyi koruyor; oturumlar devam ediyor. Oturumları sonlandırıp yeni derlemeyi başlatmak için şunu çalıştırın: lptr holder restart --force
+error-restart-unsupported = noktanın oturum tutucusu yerinde yeniden başlatılamayan bir sürüm çalıştırıyor
+error-state-version = yeni ikili dosya, çalışan oturum tutucunun kayıtlı durumunu okuyamıyor
+error-restart-failed = oturum tutucunun yeniden başlatılması, yeni ikili dosya başlamadan önce başarısız oldu. Noktadaki oturum tutucunun günlüğü adımı belirtir.
+error-restart-running = oturum tutucunun başka bir yeniden başlatması çalışıyor. Sona erdiğinde yeniden deneyin.
+error-restart-input-stalled = bir oturumdaki program 5 saniye boyunca hiçbir girdi okumadı; bu nedenle oturum tutucu yeniden başlamadı
+error-sessions-open = oturum tutucuda açık oturumlar var ve durdurma bunları sonlandırır. Bunları --dry-run ile listeleyin veya --force ile sonlandırın.
+error-service-holder-lock = bu noktanın oturum tutucusu, hizmet durduktan 5 saniye sonra hâlâ çalışıyor. Tutucuyu sonlandırın ve ardından komutu yeniden çalıştırın.
+error-service-socket-path = tutucu yuvasının { $path } yolu 107 bayttan uzun. Daha kısa bir veri dizini kullanın.
 
 # -- The agent commands --
 msg-agent-help = Bir noktanın kodlama ajanlarını kaydedin ve durumlarını okuyun.
@@ -620,12 +678,11 @@ error-service-bootout-past-bound = launchd, launchctl bootout işleminden { $sec
 error-service-start-silent = hizmet, başlatıldıktan sonra { $secs } saniye içinde yanıt vermedi; hizmet yöneticisi { $state } durumunu bildiriyor; şunu okuyun: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] bu noktada bir açık uçbirim oturumu var ve bu komut onu sonlandırır; komutu --force ile yeniden çalıştırın
-       *[other] bu noktada { $count } açık uçbirim oturumu var ve bu komut onları sonlandırır; komutu --force ile yeniden çalıştırın
+        [one] bu noktada bir açık oturum var ve bu komut onu sonlandırır; komutu --force ile yeniden çalıştırın
+       *[other] bu noktada { $count } açık oturum var ve bu komut onları sonlandırır; komutu --force ile yeniden çalıştırın
     }
-error-service-sessions-unknown = hizmet, { $secs } saniye içinde uçbirim oturumu sayısı vermedi; bu komut açık oturumları sonlandırabilir; komutu --force ile yeniden çalıştırın
-service-force-help = Bu noktanın açık uçbirim oturumlarını sonlandırın (Linux).
-service-force-help-reinstall = Yeniden kurulum sırasında bu noktanın açık uçbirim oturumlarını sonlandırın (Linux).
+service-force-help = Bu noktanın açık oturumlarını sonlandırın (Linux).
+service-force-help-reinstall = Kurulum oturum tutucuyu sonlandırdığında bu noktanın açık oturumlarını sonlandırın (Linux).
 service-help-example = Örnek: { $command }.
 service-run-about = Hizmeti ön planda başlatın.
 service-run-log-level-help = Bu çalıştırmanın günlük düzeyi: info, debug veya trace. RUST_LOG bunu geçersiz kılar; service.toml dosyasındaki log_level anahtarı varsayılan değerdir.
@@ -636,6 +693,7 @@ service-logs-follow-help = Yeni satırları okumaya devam edin.
 service-logs-since-help = Bir süreden (10m, 2h, 1d) veya zaman damgasından (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS) sonraki satırları gösterin.
 service-logs-since-invalid = "{ $value }" bir süre (<N>m, <N>h, <N>d) veya zaman damgası (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS) değil
 service-logs-json-help = Her satıra bir JSON nesnesi yazdırın.
+error-service-sessions-unknown = oturum sayısı bilinmiyor: hizmet { $secs } saniye içinde sayı vermedi veya hizmet olmadan bir oturum tutucu çalışıyor; bu komut açık oturumları sonlandırabilir; komutu --force ile yeniden çalıştırın
 error-service-no-home = HOME ayarlı değil; birim klasörü bilinmiyor
 error-service-io-run-tool = { $tool } çalıştırılamıyor: { $error }
 error-service-io-binary-path = çalışan ikili dosyanın yolu okunamıyor: { $error }

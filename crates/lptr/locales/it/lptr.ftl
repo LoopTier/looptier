@@ -287,6 +287,7 @@ msg-terminal-list-empty = nessuna sessione terminale è in esecuzione sul punto 
 msg-terminal-holder-needs-restart = il processo che mantiene le sessioni terminali sul punto di destinazione usa una versione diversa. Riavviare il processo per usare le sue sessioni terminali.
 error-session-not-found = nessuna sessione terminale con quel nome o ID è in esecuzione sul punto di destinazione. Per un ID, scrivere '$' e l'ID insieme tra apici singoli, come '$3fa9c01b'.
 error-result-not-found = nessun risultato associato a quell'identificatore è in attesa sul punto di destinazione. Un risultato può essere letto una sola volta e viene rimosso al termine della sua sessione terminale.
+error-result-restarted = questa lettura del risultato è terminata perché il processo che mantiene le sessioni sul punto di destinazione è stato riavviato. Eseguire di nuovo il comando per leggere il risultato.
 error-name-in-use = una sessione terminale con quel nome è già in esecuzione sul punto di destinazione
 error-shell-invalid = l'interprete dei comandi non esiste sul punto di destinazione o non può essere eseguito
 error-pty-unavailable = il punto di destinazione non è riuscito ad aprire un dispositivo terminale
@@ -294,6 +295,7 @@ error-resource-exhausted = il punto di destinazione non ha processi o descrittor
 error-size-too-large = le dimensioni del terminale superano i limiti: da 1 a 10000 colonne, da 1 a 10000 righe e al massimo 16 MiB per le celle
 error-holder-version = il processo che mantiene le sessioni terminali sul punto di destinazione usa una versione diversa. Riavviare il processo per usare le sue sessioni terminali.
 error-holder-lost = il processo che mantiene le sessioni terminali sul punto di destinazione è terminato e le sue sessioni terminali non sono più disponibili
+error-holder-lock = il processo che mantiene le sessioni sul punto conserva ancora il proprio blocco 5 secondi dopo l'arresto. I suoi processi possono essere ancora in esecuzione; arrestarlo di nuovo più tardi.
 error-holder-unavailable = il processo che mantiene le sessioni sul punto di destinazione non è stato avviato. Il log del servizio sul punto di destinazione indica la causa.
 error-control-client = un client di controllo non invia tasti
 error-not-a-terminal = questo comando richiede un terminale in input e in output. Usare `terminal new -d` per avviare una sessione senza terminale.
@@ -439,6 +441,62 @@ msg-terminal-holder-absent = nessun processo che mantiene le sessioni terminali 
 msg-terminal-list-empty-here = nessuna sessione terminale è in esecuzione su questo punto
 msg-terminal-holder-needs-restart-here = il processo che mantiene le sessioni terminali di questo punto usa un'altra versione. Riavviare il processo per usare le sue sessioni terminali.
 msg-terminal-list-watch-help = Visualizzare lo stato, quindi ogni modifica, fino all'arresto del comando. Il monitoraggio segue solo questo punto: LPTR_POINT e il punto predefinito non si applicano.
+
+# -- The session holder --
+msg-holder-help = Riavviare o arrestare il processo che mantiene le sessioni di un punto.
+msg-holder-restart-help = Passare il processo che mantiene le sessioni di un punto al binario installato senza arrestarlo. Ogni sessione mantiene l'interprete, lo schermo e la cronologia di scorrimento.
+msg-holder-restart-force-help = Quando un controllo non riesce, arrestare il vecchio processo e terminare le sue sessioni. La richiesta successiva avvia quindi un nuovo processo.
+msg-holder-restart-dry-run-help = Eseguire solo i controlli del riavvio e non modificare nulla.
+msg-holder-stop-help = Arrestare il processo che mantiene le sessioni di un punto e terminare tutte le sue sessioni terminali e dell'agente.
+msg-holder-stop-force-help = Terminare le sessioni aperte insieme al processo che le mantiene.
+msg-holder-stop-dry-run-help = Elencare le sessioni terminate dall'arresto e non arrestare nulla.
+msg-holder-restarted =
+    { $count ->
+        [one] il processo che mantiene le sessioni è passato da { $before } a { $after } senza arrestarsi, con { $count } sessione, in { $millis } ms
+       *[other] il processo che mantiene le sessioni è passato da { $before } a { $after } senza arrestarsi, con { $count } sessioni, in { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] il controllo non è riuscito, quindi il vecchio processo è stato arrestato e { $count } sessione è terminata; un nuovo processo serve il punto
+       *[other] il controllo non è riuscito, quindi il vecchio processo è stato arrestato e { $count } sessioni sono terminate; un nuovo processo serve il punto
+    }
+msg-holder-none = nessun processo che mantiene le sessioni è in esecuzione sul punto
+msg-holder-stopped =
+    { $count ->
+        [one] il processo che mantiene le sessioni è stato arrestato e { $count } sessione è terminata
+       *[other] il processo che mantiene le sessioni è stato arrestato e { $count } sessioni sono terminate
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] l'arresto non termina alcuna sessione
+        [one] l'arresto termina { $count } sessione:
+       *[other] l'arresto termina { $count } sessioni:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = una sessione terminale
+msg-holder-session-agent = una sessione dell'agente
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] il controllo è riuscito: { $count } sessione rimarrebbe quando il processo che mantiene le sessioni passa da { $before } a { $after }
+       *[other] il controllo è riuscito: { $count } sessioni rimarrebbero quando il processo che mantiene le sessioni passa da { $before } a { $after }
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] il controllo non è riuscito; holder restart --force non terminerebbe alcuna sessione
+        [one] il controllo non è riuscito; holder restart --force terminerebbe { $count } sessione:
+       *[other] il controllo non è riuscito; holder restart --force terminerebbe { $count } sessioni:
+    }
+msg-holder-old-runs = il vecchio processo è ancora in esecuzione con tutte le sessioni. Terminare le sessioni e avviare un nuovo processo con: lptr holder restart --force
+warn-install-holder-socket-kept = avviso: l'unità socket del processo che mantiene le sessioni conserva il testo precedente perché il processo è in esecuzione; le sessioni rimangono. Il nuovo testo si applica a un'installazione successiva alla fine del processo. Per terminare ora il processo e le sue sessioni, eseguire: lptr service install --force
+warn-install-holder-check = avviso: il processo che mantiene le sessioni conserva la build precedente perché il controllo non è riuscito; le sessioni rimangono. Per terminarle e avviare la nuova build, eseguire: lptr holder restart --force
+error-restart-unsupported = il processo che mantiene le sessioni sul punto usa una versione che non può riavviarsi senza arrestarsi
+error-state-version = il nuovo binario non può leggere lo stato salvato del processo che mantiene le sessioni in esecuzione
+error-restart-failed = il riavvio del processo che mantiene le sessioni non è riuscito prima dell'avvio del nuovo binario. Il log del processo sul punto indica il passaggio.
+error-restart-running = è in corso un altro riavvio del processo che mantiene le sessioni. Riprovare al termine.
+error-restart-input-stalled = un programma in una sessione non ha letto input per 5 secondi, quindi il processo che mantiene le sessioni non è stato riavviato
+error-sessions-open = alcune sessioni sono aperte nel processo che le mantiene e l'arresto le termina. Elencarle con --dry-run o terminarle con --force.
+error-service-holder-lock = il processo che mantiene le sessioni di questo punto è ancora in esecuzione 5 secondi dopo l'arresto del servizio. Terminare il processo, quindi eseguire di nuovo il comando.
+error-service-socket-path = il percorso del socket del processo che mantiene le sessioni, { $path }, supera 107 byte. Usare una directory dei dati più breve.
 
 # -- The agent commands --
 msg-agent-help = Registrare gli agenti di programmazione di un punto e leggerne lo stato.
@@ -627,12 +685,11 @@ error-service-bootout-past-bound = launchd mantiene ancora l'agente { $secs } se
 error-service-start-silent = il servizio non ha risposto entro { $secs } secondi dall'avvio; il gestore dei servizi segnala { $state }; consultare: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] una sessione terminale è aperta su questo punto e questo comando la termina; eseguirlo di nuovo con --force
-       *[other] { $count } sessioni terminali sono aperte su questo punto e questo comando le termina; eseguirlo di nuovo con --force
+        [one] una sessione è aperta su questo punto e questo comando la termina; eseguirlo di nuovo con --force
+       *[other] { $count } sessioni sono aperte su questo punto e questo comando le termina; eseguirlo di nuovo con --force
     }
-error-service-sessions-unknown = il servizio non ha fornito il numero di sessioni terminali entro { $secs } secondi; questo comando può terminare le sessioni aperte; eseguirlo di nuovo con --force
-service-force-help = Terminare le sessioni terminali aperte di questo punto (Linux).
-service-force-help-reinstall = Terminare le sessioni terminali aperte di questo punto durante una reinstallazione (Linux).
+service-force-help = Terminare le sessioni aperte di questo punto (Linux).
+service-force-help-reinstall = Terminare le sessioni aperte di questo punto quando l'installazione termina il processo che mantiene le sessioni (Linux).
 service-help-example = Esempio: { $command }.
 service-run-about = Avviare il servizio in primo piano.
 service-run-log-level-help = Il livello di log di questa esecuzione: info, debug o trace. RUST_LOG lo sostituisce; la chiave log_level di service.toml è il valore predefinito.
@@ -643,6 +700,7 @@ service-logs-follow-help = Continuare a leggere le nuove righe.
 service-logs-since-help = Mostrare le righe successive a una durata (10m, 2h, 1d) o a un timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = "{ $value }" non è una durata (<N>m, <N>h, <N>d) o un timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = Mostrare un oggetto JSON per riga.
+error-service-sessions-unknown = il numero di sessioni non è noto: il servizio non ha fornito alcun numero entro { $secs } secondi oppure un processo che mantiene le sessioni è in esecuzione senza il servizio; questo comando può terminare sessioni aperte; eseguirlo di nuovo con --force
 error-service-no-home = HOME non è impostata; la cartella dell'unità è sconosciuta
 error-service-io-run-tool = impossibile eseguire { $tool }: { $error }
 error-service-io-binary-path = impossibile leggere il percorso del binario in esecuzione: { $error }

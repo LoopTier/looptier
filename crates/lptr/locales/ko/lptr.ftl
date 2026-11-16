@@ -288,6 +288,7 @@ msg-terminal-list-empty = 대상 포인트에서 실행 중인 터미널 세션�
 msg-terminal-holder-needs-restart = 대상 포인트의 세션 유지 프로세스가 다른 버전으로 실행 중입니다. 해당 터미널 세션을 사용하려면 이 프로세스를 다시 시작하세요.
 error-session-not-found = 대상 포인트에서 해당 이름 또는 ID의 터미널 세션이 실행 중이지 않습니다. ID를 지정하려면 '$3fa9c01b'처럼 '$'와 ID를 셸에서 따옴표로 묶어 입력하세요.
 error-result-not-found = 해당 핸들의 결과가 대상 포인트에서 대기 중이지 않습니다. 결과는 한 번만 읽을 수 있으며 해당 터미널 세션이 종료되면 함께 사라집니다.
+error-result-restarted = 대상 포인트의 세션 유지 프로세스가 다시 시작되어 결과 읽기가 끝났습니다. 결과를 읽으려면 명령을 다시 실행하세요.
 error-name-in-use = 대상 포인트에서 해당 이름의 터미널 세션이 이미 실행 중입니다
 error-shell-invalid = 대상 포인트에 해당 셸이 없거나 셸을 실행할 수 없습니다
 error-pty-unavailable = 대상 포인트가 터미널 장치를 열 수 없었습니다
@@ -295,6 +296,7 @@ error-resource-exhausted = 대상 포인트가 세션에 사용할 프로세스 
 error-size-too-large = 터미널 크기가 제한을 벗어났습니다. 열과 행은 1~10000개이고 전체 셀 크기는 최대 16 MiB여야 합니다
 error-holder-version = 대상 포인트의 세션 유지 프로세스가 다른 버전으로 실행 중입니다. 해당 터미널 세션을 사용하려면 이 프로세스를 다시 시작하세요.
 error-holder-lost = 대상 포인트의 세션 유지 프로세스가 종료되어 해당 터미널 세션이 사라졌습니다
+error-holder-lock = 포인트의 세션 유지 프로세스가 중지된 지 5초가 지나도 잠금을 유지합니다. 하위 프로세스는 계속 실행될 수 있습니다. 나중에 중지를 다시 실행하세요.
 error-holder-unavailable = 대상 포인트의 세션 유지 프로세스가 시작되지 않았습니다. 대상 포인트의 서비스 로그에 원인이 나와 있습니다.
 error-control-client = 제어 클라이언트는 키를 보내지 않습니다
 error-not-a-terminal = 이 명령의 입력과 출력에는 터미널이 필요합니다. 터미널 없이 세션을 시작하려면 `terminal new -d`를 사용하세요.
@@ -440,6 +442,62 @@ msg-terminal-holder-absent = 이 포인트에서 실행 중인 세션 유지 프
 msg-terminal-list-empty-here = 이 포인트에서 실행 중인 터미널 세션이 없습니다
 msg-terminal-holder-needs-restart-here = 이 포인트의 세션 유지 프로세스가 다른 버전으로 실행 중입니다. 해당 터미널 세션을 사용하려면 이 프로세스를 다시 시작하세요.
 msg-terminal-list-watch-help = 상태를 표시한 후 명령을 중지할 때까지 각 변경 사항을 표시합니다. 감시는 이 포인트만 따라가므로 LPTR_POINT와 기본 포인트는 적용되지 않습니다.
+
+# -- The session holder --
+msg-holder-help = 포인트의 세션 유지 프로세스를 다시 시작하거나 중지합니다.
+msg-holder-restart-help = 포인트의 세션 유지 프로세스를 중단 없이 설치된 바이너리로 옮깁니다. 각 세션은 셸, 화면, 스크롤백을 유지합니다.
+msg-holder-restart-force-help = 검사에 실패하면 이전 세션 유지 프로세스를 중지하고 해당 세션을 종료합니다. 다음 요청이 새 세션 유지 프로세스를 시작합니다.
+msg-holder-restart-dry-run-help = 다시 시작 검사만 실행하고 아무것도 변경하지 않습니다.
+msg-holder-stop-help = 포인트의 세션 유지 프로세스를 중지하고 모든 터미널 세션과 에이전트 세션을 종료합니다.
+msg-holder-stop-force-help = 세션 유지 프로세스와 함께 열려 있는 세션을 종료합니다.
+msg-holder-stop-dry-run-help = 중지하면 종료될 세션을 나열하고 아무것도 중지하지 않습니다.
+msg-holder-restarted =
+    { $count ->
+        [one] 세션 유지 프로세스가 { $count }개 세션을 유지하면서 { $millis }ms 안에 { $before }에서 { $after }로 중단 없이 이동했습니다
+       *[other] 세션 유지 프로세스가 { $count }개 세션을 유지하면서 { $millis }ms 안에 { $before }에서 { $after }로 중단 없이 이동했습니다
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] 검사에 실패하여 이전 세션 유지 프로세스가 중지되고 세션 { $count }개가 종료되었습니다. 새 세션 유지 프로세스가 포인트를 담당합니다
+       *[other] 검사에 실패하여 이전 세션 유지 프로세스가 중지되고 세션 { $count }개가 종료되었습니다. 새 세션 유지 프로세스가 포인트를 담당합니다
+    }
+msg-holder-none = 포인트에서 실행 중인 세션 유지 프로세스가 없습니다
+msg-holder-stopped =
+    { $count ->
+        [one] 세션 유지 프로세스가 중지되고 세션 { $count }개가 종료되었습니다
+       *[other] 세션 유지 프로세스가 중지되고 세션 { $count }개가 종료되었습니다
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] 중지해도 종료되는 세션이 없습니다
+        [one] 중지하면 세션 { $count }개가 종료됩니다:
+       *[other] 중지하면 세션 { $count }개가 종료됩니다:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = 터미널 세션
+msg-holder-session-agent = 에이전트 세션
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] 검사를 통과했습니다. 세션 유지 프로세스가 { $before }에서 { $after }로 이동해도 세션 { $count }개가 유지됩니다
+       *[other] 검사를 통과했습니다. 세션 유지 프로세스가 { $before }에서 { $after }로 이동해도 세션 { $count }개가 유지됩니다
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] 검사에 실패했습니다. holder restart --force를 실행해도 종료되는 세션이 없습니다
+        [one] 검사에 실패했습니다. holder restart --force를 실행하면 세션 { $count }개가 종료됩니다:
+       *[other] 검사에 실패했습니다. holder restart --force를 실행하면 세션 { $count }개가 종료됩니다:
+    }
+msg-holder-old-runs = 이전 세션 유지 프로세스가 모든 세션과 함께 계속 실행 중입니다. 세션을 종료하고 새 세션 유지 프로세스를 시작하려면 다음을 실행하세요: lptr holder restart --force
+warn-install-holder-socket-kept = 경고: 세션 유지 프로세스가 실행 중이므로 소켓 유닛이 이전 텍스트를 유지하고 세션도 유지됩니다. 새 텍스트는 세션 유지 프로세스가 종료된 후 설치할 때 적용됩니다. 지금 프로세스와 세션을 종료하려면 다음을 실행하세요: lptr service install --force
+warn-install-holder-check = 경고: 검사에 실패하여 세션 유지 프로세스가 이전 빌드를 유지하고 세션도 유지됩니다. 세션을 종료하고 새 빌드를 시작하려면 다음을 실행하세요: lptr holder restart --force
+error-restart-unsupported = 포인트의 세션 유지 프로세스가 중단 없이 다시 시작할 수 없는 버전으로 실행 중입니다
+error-state-version = 새 바이너리가 실행 중인 세션 유지 프로세스의 저장된 상태를 읽을 수 없습니다
+error-restart-failed = 새 바이너리가 시작되기 전에 세션 유지 프로세스를 다시 시작하지 못했습니다. 포인트의 세션 유지 프로세스 로그에 실패한 단계가 나와 있습니다.
+error-restart-running = 세션 유지 프로세스를 다시 시작하는 다른 작업이 실행 중입니다. 작업이 끝나면 다시 시도하세요.
+error-restart-input-stalled = 세션의 프로그램이 5초 동안 입력을 읽지 않아 세션 유지 프로세스가 다시 시작되지 않았습니다
+error-sessions-open = 세션 유지 프로세스에 열려 있는 세션이 있으며 중지하면 종료됩니다. --dry-run으로 나열하거나 --force로 종료하세요.
+error-service-holder-lock = 이 포인트의 세션 유지 프로세스가 서비스 중지 후 5초가 지나도 실행 중입니다. 프로세스를 종료한 후 명령을 다시 실행하세요.
+error-service-socket-path = 세션 유지 프로세스 소켓 경로 { $path }이(가) 107바이트보다 깁니다. 더 짧은 데이터 디렉터리를 사용하세요.
 
 # -- The agent commands --
 msg-agent-help = 포인트의 코딩 에이전트를 등록하고 상태를 확인합니다.
@@ -626,11 +684,11 @@ error-service-bootout-past-bound = launchctl bootout 후 { $secs }초가 지나�
 error-service-start-silent = 시작 후 { $secs }초 안에 서비스가 응답하지 않았습니다. 서비스 관리자가 보고한 상태는 { $state }입니다. 확인: lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] 이 포인트에 터미널 세션 { $count }개가 열려 있으며 이 명령이 해당 세션을 종료합니다. --force를 사용해 다시 실행하세요
+        [one] 이 포인트에 세션 하나가 열려 있으며 이 명령이 해당 세션을 종료합니다. --force를 사용해 다시 실행하세요
+       *[other] 이 포인트에 세션 { $count }개가 열려 있으며 이 명령이 해당 세션을 종료합니다. --force를 사용해 다시 실행하세요
     }
-error-service-sessions-unknown = 서비스가 { $secs }초 안에 터미널 세션 수를 제공하지 않았습니다. 이 명령은 열려 있는 세션을 종료할 수 있습니다. --force를 사용해 다시 실행하세요
-service-force-help = 이 포인트에서 열려 있는 터미널 세션을 종료합니다(Linux).
-service-force-help-reinstall = 다시 설치할 때 이 포인트에서 열려 있는 터미널 세션을 종료합니다(Linux).
+service-force-help = 이 포인트에서 열려 있는 세션을 종료합니다(Linux).
+service-force-help-reinstall = 설치로 세션 유지 프로세스가 종료되는 경우 이 포인트에서 열려 있는 세션을 종료합니다(Linux).
 service-help-example = 예: { $command }.
 service-run-about = 포그라운드에서 서비스를 시작합니다.
 service-run-log-level-help = 이 실행의 로그 수준: info, debug 또는 trace. RUST_LOG가 이 값을 덮어씁니다. service.toml의 log_level 키가 기본값입니다.
@@ -641,6 +699,7 @@ service-logs-follow-help = 새 줄을 계속 읽습니다.
 service-logs-since-help = 기간(10m, 2h, 1d) 또는 타임스탬프(YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS) 이후의 줄을 표시합니다.
 service-logs-since-invalid = "{ $value }"은(는) 기간(<N>m, <N>h, <N>d)이나 타임스탬프(YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)가 아닙니다
 service-logs-json-help = 한 줄에 JSON 객체 하나를 표시합니다.
+error-service-sessions-unknown = 세션 수를 알 수 없습니다. 서비스가 { $secs }초 안에 수를 제공하지 않았거나 서비스 없이 세션 유지 프로세스가 실행 중입니다. 이 명령은 열려 있는 세션을 종료할 수 있습니다. --force를 사용해 다시 실행하세요
 error-service-no-home = HOME이 설정되지 않아 유닛 폴더를 알 수 없습니다
 error-service-io-run-tool = { $tool }을(를) 실행할 수 없습니다: { $error }
 error-service-io-binary-path = 실행 중인 바이너리의 경로를 읽을 수 없습니다: { $error }

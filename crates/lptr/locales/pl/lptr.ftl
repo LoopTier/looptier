@@ -287,6 +287,7 @@ msg-terminal-list-empty = na punkcie docelowym nie działa żadna sesja terminal
 msg-terminal-holder-needs-restart = proces utrzymujący sesje na punkcie docelowym działa w innej wersji. Uruchom ten proces ponownie, aby używać jego sesji terminalowych.
 error-session-not-found = na punkcie docelowym nie działa sesja terminalowa o tej nazwie lub tym ID. W przypadku ID ujmij znak '$' i ID w cudzysłów powłoki, na przykład '$3fa9c01b'.
 error-result-not-found = na punkcie docelowym nie oczekuje żaden wynik dla tego uchwytu. Wynik można odczytać tylko raz i znika on wraz z sesją terminalową.
+error-result-restarted = odczyt wyniku zakończył się z powodu ponownego uruchomienia procesu utrzymującego sesje na punkcie docelowym. Aby odczytać wynik, uruchom polecenie ponownie.
 error-name-in-use = na punkcie docelowym działa już sesja terminalowa o tej nazwie
 error-shell-invalid = powłoka nie istnieje na punkcie docelowym lub nie można jej uruchomić
 error-pty-unavailable = punkt docelowy nie mógł otworzyć urządzenia terminalowego
@@ -294,6 +295,7 @@ error-resource-exhausted = punkt docelowy nie może przydzielić procesu lub des
 error-size-too-large = rozmiar terminala wykracza poza limity: od 1 do 10000 kolumn i wierszy, a komórki mogą zajmować najwyżej 16 MiB
 error-holder-version = proces utrzymujący sesje na punkcie docelowym działa w innej wersji. Uruchom ten proces ponownie, aby używać jego sesji terminalowych.
 error-holder-lost = proces utrzymujący sesje na punkcie docelowym zakończył się, a jego sesje terminalowe przestały istnieć
+error-holder-lock = proces utrzymujący sesje na punkcie nadal utrzymuje blokadę 5 sekund po zatrzymaniu. Jego procesy mogą nadal działać; ponów zatrzymanie później.
 error-holder-unavailable = proces utrzymujący sesje na punkcie docelowym nie uruchomił się. Przyczynę podano w dzienniku usługi na punkcie docelowym.
 error-control-client = klient sterujący nie wysyła klawiszy
 error-not-a-terminal = wejście i wyjście tego polecenia muszą być terminalem. Aby uruchomić sesję bez terminala, użyj `terminal new -d`.
@@ -439,6 +441,62 @@ msg-terminal-holder-absent = na tym punkcie nie działa proces utrzymujący sesj
 msg-terminal-list-empty-here = na tym punkcie nie działa żadna sesja terminalowa
 msg-terminal-holder-needs-restart-here = proces utrzymujący sesje na tym punkcie działa w innej wersji. Uruchom ten proces ponownie, aby używać jego sesji terminalowych.
 msg-terminal-list-watch-help = pokazuje stan, a potem każdą zmianę aż do zatrzymania polecenia. Obserwacja dotyczy tylko tego punktu: LPTR_POINT i punkt domyślny nie mają zastosowania.
+
+# -- The session holder --
+msg-holder-help = Uruchom ponownie lub zatrzymaj proces utrzymujący sesje punktu.
+msg-holder-restart-help = Przenieś bez zatrzymania proces utrzymujący sesje punktu do zainstalowanego pliku wykonywalnego. Każda sesja zachowa powłokę, ekran i bufor przewijania.
+msg-holder-restart-force-help = Gdy kontrola nie powiedzie się, zatrzymaj stary proces utrzymujący sesje i zakończ jego sesje. Następne żądanie uruchomi nowy proces.
+msg-holder-restart-dry-run-help = Wykonaj tylko kontrole ponownego uruchomienia i niczego nie zmieniaj.
+msg-holder-stop-help = Zatrzymaj proces utrzymujący sesje punktu oraz zakończ każdą jego sesję terminalową i sesję agenta.
+msg-holder-stop-force-help = Zakończ otwarte sesje wraz z procesem utrzymującym sesje.
+msg-holder-stop-dry-run-help = Wyświetl sesje, które zakończy zatrzymanie, i niczego nie zatrzymuj.
+msg-holder-restarted =
+    { $count ->
+        [one] proces utrzymujący sesje przeszedł bez zatrzymania z wersji { $before } na { $after } z { $count } sesją w ciągu { $millis } ms
+       *[other] proces utrzymujący sesje przeszedł bez zatrzymania z wersji { $before } na { $after }; zachowane sesje: { $count }; czas: { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] kontrola nie powiodła się, więc stary proces utrzymujący sesje zatrzymał się i zakończyła się { $count } sesja; nowy proces obsługuje punkt
+       *[other] kontrola nie powiodła się, więc stary proces utrzymujący sesje zatrzymał się; zakończone sesje: { $count }; nowy proces obsługuje punkt
+    }
+msg-holder-none = na punkcie nie działa proces utrzymujący sesje
+msg-holder-stopped =
+    { $count ->
+        [one] proces utrzymujący sesje zatrzymał się i zakończyła się { $count } sesja
+       *[other] proces utrzymujący sesje zatrzymał się; zakończone sesje: { $count }
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] zatrzymanie nie zakończy żadnej sesji
+        [one] zatrzymanie zakończy { $count } sesję:
+       *[other] zatrzymanie zakończy sesje ({ $count }):
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = sesja terminalowa
+msg-holder-session-agent = sesja agenta
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] kontrola powiodła się: { $count } sesja pozostanie po przejściu procesu utrzymującego sesje z wersji { $before } na { $after }
+       *[other] kontrola powiodła się: po przejściu procesu utrzymującego sesje z wersji { $before } na { $after } pozostaną sesje ({ $count })
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] kontrola nie powiodła się; holder restart --force nie zakończy żadnej sesji
+        [one] kontrola nie powiodła się; holder restart --force zakończy { $count } sesję:
+       *[other] kontrola nie powiodła się; holder restart --force zakończy sesje ({ $count }):
+    }
+msg-holder-old-runs = stary proces utrzymujący sesje nadal działa ze wszystkimi sesjami. Aby zakończyć sesje i uruchomić nowy proces, wykonaj: lptr holder restart --force
+warn-install-holder-socket-kept = ostrzeżenie: jednostka gniazda procesu utrzymującego sesje zachowuje stary tekst, ponieważ proces działa; sesje pozostają. Nowy tekst zostanie zastosowany podczas instalacji po zakończeniu procesu. Aby teraz zakończyć proces i jego sesje, wykonaj: lptr service install --force
+warn-install-holder-check = ostrzeżenie: proces utrzymujący sesje zachowuje wcześniejszą kompilację, ponieważ kontrola nie powiodła się; sesje pozostają. Aby je zakończyć i uruchomić nową kompilację, wykonaj: lptr holder restart --force
+error-restart-unsupported = proces utrzymujący sesje punktu działa w wersji, której nie można ponownie uruchomić bez zatrzymania
+error-state-version = nowy plik wykonywalny nie może odczytać zapisanego stanu działającego procesu utrzymującego sesje
+error-restart-failed = ponowne uruchomienie procesu utrzymującego sesje nie powiodło się przed uruchomieniem nowego pliku wykonywalnego. Dziennik tego procesu na punkcie wskazuje etap.
+error-restart-running = trwa inne ponowne uruchomienie procesu utrzymującego sesje. Spróbuj ponownie po jego zakończeniu.
+error-restart-input-stalled = program w sesji nie odczytał żadnych danych wejściowych przez 5 sekund, więc proces utrzymujący sesje nie uruchomił się ponownie
+error-sessions-open = w procesie utrzymującym sesje są otwarte sesje, a zatrzymanie je zakończy. Wyświetl je za pomocą --dry-run lub zakończ za pomocą --force.
+error-service-holder-lock = proces utrzymujący sesje tego punktu nadal działa 5 sekund po zatrzymaniu usługi. Zakończ ten proces, a potem ponownie uruchom polecenie.
+error-service-socket-path = ścieżka gniazda procesu utrzymującego sesje { $path } jest dłuższa niż 107 bajtów. Użyj krótszego katalogu danych.
 
 # -- The agent commands --
 msg-agent-help = Rejestruj agentów programistycznych na punkcie i odczytuj ich stan.
@@ -631,14 +689,11 @@ error-service-bootout-past-bound = launchd nadal utrzymuje agenta { $secs } seku
 error-service-start-silent = usługa nie odpowiedziała w ciągu { $secs } sekund od uruchomienia; menedżer usług zgłasza stan { $state }; odczytaj: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] na tym punkcie jest otwarta jedna sesja terminalowa, a to polecenie ją zakończy; uruchom je ponownie z --force
-        [few] na tym punkcie są otwarte { $count } sesje terminalowe, a to polecenie je zakończy; uruchom je ponownie z --force
-        [many] na tym punkcie jest otwartych { $count } sesji terminalowych, a to polecenie je zakończy; uruchom je ponownie z --force
-       *[other] na tym punkcie jest otwartych { $count } sesji terminalowych, a to polecenie je zakończy; uruchom je ponownie z --force
+        [one] na tym punkcie jest otwarta jedna sesja, a to polecenie ją zakończy; uruchom je ponownie z --force
+       *[other] na tym punkcie są otwarte sesje ({ $count }), a to polecenie je zakończy; uruchom je ponownie z --force
     }
-error-service-sessions-unknown = usługa nie podała liczby sesji terminalowych w ciągu { $secs } sekund; to polecenie może zakończyć otwarte sesje; uruchom je ponownie z --force
-service-force-help = zakończ otwarte sesje terminalowe tego punktu (Linux).
-service-force-help-reinstall = zakończ otwarte sesje terminalowe tego punktu podczas ponownej instalacji (Linux).
+service-force-help = zakończ otwarte sesje tego punktu (Linux).
+service-force-help-reinstall = zakończ otwarte sesje tego punktu, gdy instalacja kończy proces utrzymujący sesje (Linux).
 service-help-example = przykład: { $command }.
 service-run-about = uruchom usługę na pierwszym planie.
 service-run-log-level-help = poziom dziennika tego uruchomienia: info, debug lub trace. RUST_LOG go zastępuje; klucz log_level w service.toml jest wartością domyślną.
@@ -649,6 +704,7 @@ service-logs-follow-help = odczytuj nowe wiersze na bieżąco.
 service-logs-since-help = pokaż wiersze po czasie trwania (10m, 2h, 1d) lub znaczniku czasu (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = „{ $value }” nie jest czasem trwania (<N>m, <N>h, <N>d) ani znacznikiem czasu (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = wypisz jeden obiekt JSON w każdym wierszu.
+error-service-sessions-unknown = liczba sesji nie jest znana: usługa nie podała jej w ciągu { $secs } sekund albo proces utrzymujący sesje działa bez usługi; to polecenie może zakończyć otwarte sesje; uruchom je ponownie z --force
 error-service-no-home = HOME nie jest ustawiona; folder jednostki jest nieznany
 error-service-io-run-tool = nie można uruchomić { $tool }: { $error }
 error-service-io-binary-path = nie można odczytać ścieżki uruchomionego pliku binarnego: { $error }

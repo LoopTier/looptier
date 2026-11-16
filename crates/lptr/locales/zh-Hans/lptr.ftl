@@ -280,6 +280,7 @@ msg-terminal-list-empty = 目标节点上没有正在运行的终端会话
 msg-terminal-holder-needs-restart = 目标节点的会话持有进程运行的是其他版本。请重新启动该进程，以使用其终端会话。
 error-session-not-found = 目标节点上没有正在运行且具有该名称或 ID 的终端会话。对于 ID，请将 '$' 和 ID 写在命令解释器引号中，例如 '$3fa9c01b'。
 error-result-not-found = 目标节点上没有等待该句柄的结果。每个结果只能读取一次，并随其终端会话一起结束。
+error-result-restarted = 此结果读取已结束，因为目标节点的会话持有进程已重新启动。若要读取结果，请再次运行命令。
 error-name-in-use = 目标节点上已有同名的终端会话正在运行
 error-shell-invalid = 目标节点上不存在该命令解释器，或无法运行该命令解释器
 error-pty-unavailable = 目标节点无法打开终端设备
@@ -287,6 +288,7 @@ error-resource-exhausted = 目标节点没有可供会话使用的空闲进程�
 error-size-too-large = 终端尺寸超出限制：行数和列数必须在 1 到 10000 之间，并且单元格最多占用 16 MiB
 error-holder-version = 目标节点的会话持有进程运行的是其他版本。请重新启动该进程，以使用其终端会话。
 error-holder-lost = 目标节点的会话持有进程已结束，其终端会话均已丢失
+error-holder-lock = 节点的会话持有进程在停止 5 秒后仍持有其锁。其进程可能仍在运行；请稍后再次运行停止操作。
 error-holder-unavailable = 目标节点的会话持有进程未启动。目标节点上的服务日志会说明原因。
 error-control-client = 控制模式客户端不发送按键
 error-not-a-terminal = 此命令的输入和输出都需要终端。要在没有终端的情况下启动终端会话，请使用 `terminal new -d`。
@@ -432,6 +434,62 @@ msg-terminal-holder-absent = 此节点上没有正在运行的会话持有进程
 msg-terminal-list-empty-here = 此节点上没有正在运行的终端会话
 msg-terminal-holder-needs-restart-here = 此节点的会话持有进程运行的是其他版本。请重新启动该进程，以使用其终端会话。
 msg-terminal-list-watch-help = 输出状态，然后逐项输出变更，直到您停止命令。监听仅跟踪此节点：LPTR_POINT 和默认设备不适用。
+
+# -- The session holder --
+msg-holder-help = 重新启动或停止节点的会话持有进程。
+msg-holder-restart-help = 将节点的会话持有进程就地迁移到已安装的二进制文件。每个会话均保留其命令解释器、屏幕和回滚缓冲。
+msg-holder-restart-force-help = 检查失败时，停止旧会话持有进程并结束其会话。下一个请求将启动新的会话持有进程。
+msg-holder-restart-dry-run-help = 仅运行重新启动检查，不做任何更改。
+msg-holder-stop-help = 停止节点的会话持有进程，并结束其所有终端会话和智能体会话。
+msg-holder-stop-force-help = 结束打开的会话和会话持有进程。
+msg-holder-stop-dry-run-help = 列出停止操作将结束的会话，但不停止任何内容。
+msg-holder-restarted =
+    { $count ->
+        [one] 会话持有进程已从 { $before } 就地迁移到 { $after }，保留 { $count } 个会话，耗时 { $millis } 毫秒
+       *[other] 会话持有进程已从 { $before } 就地迁移到 { $after }，保留 { $count } 个会话，耗时 { $millis } 毫秒
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] 检查失败，因此旧会话持有进程已停止，且 { $count } 个会话已结束；新会话持有进程正在为节点服务
+       *[other] 检查失败，因此旧会话持有进程已停止，且 { $count } 个会话已结束；新会话持有进程正在为节点服务
+    }
+msg-holder-none = 节点上没有正在运行的会话持有进程
+msg-holder-stopped =
+    { $count ->
+        [one] 会话持有进程已停止，且 { $count } 个会话已结束
+       *[other] 会话持有进程已停止，且 { $count } 个会话已结束
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] 停止操作不会结束任何会话
+        [one] 停止操作将结束 { $count } 个会话：
+       *[other] 停止操作将结束 { $count } 个会话：
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = 终端会话
+msg-holder-session-agent = 智能体会话
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] 检查通过：会话持有进程从 { $before } 迁移到 { $after } 时，将保留 { $count } 个会话
+       *[other] 检查通过：会话持有进程从 { $before } 迁移到 { $after } 时，将保留 { $count } 个会话
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] 检查失败；holder restart --force 不会结束任何会话
+        [one] 检查失败；holder restart --force 将结束 { $count } 个会话：
+       *[other] 检查失败；holder restart --force 将结束 { $count } 个会话：
+    }
+msg-holder-old-runs = 旧会话持有进程仍与所有会话一起运行。若要结束会话并启动新的会话持有进程，请运行：lptr holder restart --force
+warn-install-holder-socket-kept = 警告：会话持有进程正在运行，因此其套接字单元保留旧文本；会话将继续。新文本将在会话持有进程结束后的安装中生效。若要立即结束会话持有进程及其会话，请运行：lptr service install --force
+warn-install-holder-check = 警告：会话持有进程的检查失败，因此该进程保留先前的构建；会话将继续。若要结束这些会话并启动新构建，请运行：lptr holder restart --force
+error-restart-unsupported = 节点的会话持有进程运行的版本无法就地重新启动
+error-state-version = 新二进制文件无法读取正在运行的会话持有进程的已保存状态
+error-restart-failed = 会话持有进程在新二进制文件启动前重新启动失败。节点上的会话持有进程日志说明了失败步骤。
+error-restart-running = 会话持有进程正在执行另一个重新启动操作。请在该操作结束后重试。
+error-restart-input-stalled = 会话中的程序在 5 秒内未读取任何输入，因此会话持有进程未重新启动
+error-sessions-open = 会话持有进程中有打开的会话，停止操作将结束这些会话。请使用 --dry-run 列出会话，或使用 --force 结束会话。
+error-service-holder-lock = 服务停止 5 秒后，此节点的会话持有进程仍在运行。请结束会话持有进程，然后再次运行命令。
+error-service-socket-path = 会话持有进程套接字路径 { $path } 超过 107 字节。请使用较短的数据目录。
 
 # -- The agent commands --
 msg-agent-help = 注册节点上的编码智能体，并读取其状态。
@@ -620,11 +678,11 @@ error-service-bootout-past-bound = 执行 launchctl bootout { $secs } 秒后，l
 error-service-start-silent = 服务启动后 { $secs } 秒内没有响应；服务管理器报告的状态为 { $state }；请查看：lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] 此节点上有 { $count } 个打开的终端会话，此命令会结束这些会话；请添加 --force 后再次运行
+        [one] 此节点上有一个打开的会话，此命令会结束该会话；请添加 --force 后再次运行
+       *[other] 此节点上有 { $count } 个打开的会话，此命令会结束这些会话；请添加 --force 后再次运行
     }
-error-service-sessions-unknown = 服务在 { $secs } 秒内没有提供终端会话数量；此命令可能会结束打开的会话；请添加 --force 后再次运行
-service-force-help = 结束此节点上打开的终端会话 (Linux)。
-service-force-help-reinstall = 重新安装时，结束此节点上打开的终端会话 (Linux)。
+service-force-help = 结束此节点上打开的会话 (Linux)。
+service-force-help-reinstall = 安装操作结束会话持有进程时，结束此节点上打开的会话 (Linux)。
 service-help-example = 示例：{ $command }。
 service-run-about = 在前台启动服务。
 service-run-log-level-help = 本次运行的日志级别：info、debug 或 trace。RUST_LOG 会覆盖该级别；service.toml 中的 log_level 键为默认值。
@@ -635,6 +693,7 @@ service-logs-follow-help = 继续读取新行。
 service-logs-since-help = 显示一个时长（10m、2h、1d）或时间戳（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）之后的行。
 service-logs-since-invalid = “{ $value }”不是时长（<N>m、<N>h、<N>d）或时间戳（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）
 service-logs-json-help = 每行输出一个 JSON 对象。
+error-service-sessions-unknown = 会话数量未知：服务在 { $secs } 秒内未提供数量，或会话持有进程在没有服务的情况下运行；此命令可能会结束打开的会话；请添加 --force 后再次运行
 error-service-no-home = HOME 未设置；单元文件夹未知
 error-service-io-run-tool = 无法运行 { $tool }：{ $error }
 error-service-io-binary-path = 无法读取正在运行的二进制文件的路径：{ $error }

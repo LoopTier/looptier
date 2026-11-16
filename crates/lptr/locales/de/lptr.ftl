@@ -287,6 +287,7 @@ msg-terminal-list-empty = auf dem Zielpunkt läuft keine Terminalsitzung
 msg-terminal-holder-needs-restart = der Prozess für Terminalsitzungen auf dem Zielpunkt läuft in einer anderen Version. Starte den Prozess neu, um seine Terminalsitzungen zu verwenden.
 error-session-not-found = auf dem Zielpunkt läuft keine Terminalsitzung mit diesem Namen oder dieser ID. Schreibe für eine ID '$' und die ID zusammen in einfache Anführungszeichen, zum Beispiel '$3fa9c01b'.
 error-result-not-found = auf dem Zielpunkt wartet kein Ergebnis für diesen Handle. Ein Ergebnis kann nur einmal gelesen werden und endet zusammen mit seiner Terminalsitzung.
+error-result-restarted = dieser Lesevorgang für das Ergebnis endete, weil der Prozess für Sitzungen des Zielpunkts neu gestartet wurde. Lies das Ergebnis, indem du den Befehl erneut ausführst.
 error-name-in-use = auf dem Zielpunkt läuft bereits eine Terminalsitzung mit diesem Namen
 error-shell-invalid = die Shell ist auf dem Zielpunkt nicht vorhanden oder kann nicht ausgeführt werden
 error-pty-unavailable = der Zielpunkt konnte kein Terminalgerät öffnen
@@ -294,6 +295,7 @@ error-resource-exhausted = dem Zielpunkt steht kein freier Prozess oder Dateides
 error-size-too-large = die Terminalgröße liegt außerhalb der Grenzwerte: 1 bis 10000 Spalten und 1 bis 10000 Zeilen sowie höchstens 16 MiB für die Zellen
 error-holder-version = der Prozess für Terminalsitzungen auf dem Zielpunkt läuft in einer anderen Version. Starte den Prozess neu, um seine Terminalsitzungen zu verwenden.
 error-holder-lost = der Prozess für Terminalsitzungen auf dem Zielpunkt wurde beendet und seine Terminalsitzungen sind nicht mehr vorhanden
+error-holder-lock = der Prozess für Sitzungen des Punkts hält seine Sperre noch 5 Sekunden nach dem Stopp. Seine Prozesse können noch laufen; führe den Stopp später erneut aus.
 error-holder-unavailable = der Prozess für Sitzungen auf dem Zielpunkt wurde nicht gestartet. Das Protokoll des Dienstes auf dem Zielpunkt nennt die Ursache.
 error-control-client = ein Client im Steuerungsmodus sendet keine Tastenanschläge
 error-not-a-terminal = dieser Befehl benötigt ein Terminal für seine Eingabe und Ausgabe. Verwende `terminal new -d`, um eine Sitzung ohne Terminal zu starten.
@@ -439,6 +441,62 @@ msg-terminal-holder-absent = auf diesem Punkt läuft kein Prozess für Terminals
 msg-terminal-list-empty-here = auf diesem Punkt läuft keine Terminalsitzung
 msg-terminal-holder-needs-restart-here = der Prozess für Terminalsitzungen auf diesem Punkt läuft in einer anderen Version. Starte den Prozess neu, um seine Terminalsitzungen zu verwenden.
 msg-terminal-list-watch-help = Gib den Zustand und dann jede Änderung aus, bis du den Befehl beendest. Die Überwachung folgt nur diesem Punkt: LPTR_POINT und der Standardpunkt gelten nicht.
+
+# -- The session holder --
+msg-holder-help = Starte oder stoppe den Prozess für Sitzungen eines Punkts neu.
+msg-holder-restart-help = Wechsle den Prozess für Sitzungen eines Punkts im laufenden Betrieb zur installierten Binärdatei. Jede Sitzung behält ihre Shell, ihren Bildschirm und ihren Scrollback-Puffer.
+msg-holder-restart-force-help = Wenn eine Prüfung fehlschlägt, stoppe den alten Prozess für Sitzungen und beende seine Sitzungen. Die nächste Anfrage startet dann einen neuen Prozess.
+msg-holder-restart-dry-run-help = Führe nur die Prüfungen des Neustarts aus und ändere nichts.
+msg-holder-stop-help = Stoppe den Prozess für Sitzungen eines Punkts und beende alle seine Terminalsitzungen und Agentensitzungen.
+msg-holder-stop-force-help = Beende die offenen Sitzungen zusammen mit dem Prozess für Sitzungen.
+msg-holder-stop-dry-run-help = Liste die Sitzungen auf, die der Stopp beendet, und stoppe nichts.
+msg-holder-restarted =
+    { $count ->
+        [one] der Prozess für Sitzungen wechselte im laufenden Betrieb von { $before } zu { $after } und behielt { $count } Sitzung in { $millis } ms
+       *[other] der Prozess für Sitzungen wechselte im laufenden Betrieb von { $before } zu { $after } und behielt { $count } Sitzungen in { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] die Prüfung schlug fehl, daher wurde der alte Prozess für Sitzungen gestoppt und { $count } Sitzung beendet; ein neuer Prozess versorgt den Punkt
+       *[other] die Prüfung schlug fehl, daher wurde der alte Prozess für Sitzungen gestoppt und { $count } Sitzungen beendet; ein neuer Prozess versorgt den Punkt
+    }
+msg-holder-none = auf dem Punkt läuft kein Prozess für Sitzungen
+msg-holder-stopped =
+    { $count ->
+        [one] der Prozess für Sitzungen wurde gestoppt und { $count } Sitzung beendet
+       *[other] der Prozess für Sitzungen wurde gestoppt und { $count } Sitzungen beendet
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] der Stopp beendet keine Sitzung
+        [one] der Stopp beendet { $count } Sitzung:
+       *[other] der Stopp beendet { $count } Sitzungen:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = eine Terminalsitzung
+msg-holder-session-agent = eine Agentensitzung
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] die Prüfung war erfolgreich: { $count } Sitzung würde bestehen bleiben, wenn der Prozess für Sitzungen von { $before } zu { $after } wechselt
+       *[other] die Prüfung war erfolgreich: { $count } Sitzungen würden bestehen bleiben, wenn der Prozess für Sitzungen von { $before } zu { $after } wechselt
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] die Prüfung schlug fehl; holder restart --force würde keine Sitzung beenden
+        [one] die Prüfung schlug fehl; holder restart --force würde { $count } Sitzung beenden:
+       *[other] die Prüfung schlug fehl; holder restart --force würde { $count } Sitzungen beenden:
+    }
+msg-holder-old-runs = der alte Prozess für Sitzungen läuft noch mit allen Sitzungen. Beende die Sitzungen und starte einen neuen Prozess mit: lptr holder restart --force
+warn-install-holder-socket-kept = Warnung: Die Socket-Unit des Prozesses für Sitzungen behält ihren alten Text, weil der Prozess läuft; die Sitzungen bleiben bestehen. Der neue Text gilt bei einer Installation, nachdem der Prozess endet. Beende den Prozess und seine Sitzungen jetzt mit: lptr service install --force
+warn-install-holder-check = Warnung: Der Prozess für Sitzungen behält den früheren Build, weil seine Prüfung fehlschlug; die Sitzungen bleiben bestehen. Beende sie und starte den neuen Build mit: lptr holder restart --force
+error-restart-unsupported = der Prozess für Sitzungen des Punkts läuft in einer Version, die keinen Neustart im laufenden Betrieb unterstützt
+error-state-version = die neue Binärdatei kann den gespeicherten Zustand des laufenden Prozesses für Sitzungen nicht lesen
+error-restart-failed = der Neustart des Prozesses für Sitzungen schlug fehl, bevor die neue Binärdatei startete. Das Protokoll des Prozesses für Sitzungen auf dem Punkt nennt den Schritt.
+error-restart-running = ein weiterer Neustart des Prozesses für Sitzungen läuft. Versuche es erneut, wenn er beendet ist.
+error-restart-input-stalled = ein Programm in einer Sitzung las 5 Sekunden lang keine Eingabe, daher wurde der Prozess für Sitzungen nicht neu gestartet
+error-sessions-open = im Prozess für Sitzungen sind Sitzungen geöffnet, die der Stopp beendet. Liste sie mit --dry-run auf oder beende sie mit --force.
+error-service-holder-lock = der Prozess für Sitzungen dieses Punkts läuft noch 5 Sekunden nach dem Stopp des Dienstes. Beende den Prozess und führe den Befehl dann erneut aus.
+error-service-socket-path = der Socket-Pfad des Prozesses für Sitzungen { $path } ist länger als 107 Byte. Verwende ein kürzeres Datenverzeichnis.
 
 # -- The agent commands --
 msg-agent-help = Registriere die Programmieragenten eines Punkts und lies ihren Zustand.
@@ -627,12 +685,11 @@ error-service-bootout-past-bound = launchd hält den Agenten { $secs } Sekunden 
 error-service-start-silent = der Dienst hat innerhalb von { $secs } Sekunden nach dem Start nicht geantwortet; die Dienstverwaltung meldet { $state }; lies die Ausgabe dieses Befehls: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] auf diesem Punkt ist eine Terminalsitzung geöffnet und dieser Befehl beendet sie; führe ihn erneut mit --force aus
-       *[other] auf diesem Punkt sind { $count } Terminalsitzungen geöffnet und dieser Befehl beendet sie; führe ihn erneut mit --force aus
+        [one] auf diesem Punkt ist eine Sitzung geöffnet und dieser Befehl beendet sie; führe ihn erneut mit --force aus
+       *[other] auf diesem Punkt sind { $count } Sitzungen geöffnet und dieser Befehl beendet sie; führe ihn erneut mit --force aus
     }
-error-service-sessions-unknown = der Dienst hat innerhalb von { $secs } Sekunden die Anzahl der Terminalsitzungen nicht gemeldet; dieser Befehl kann offene Sitzungen beenden; führe ihn erneut mit --force aus
-service-force-help = Beende die offenen Terminalsitzungen dieses Punkts (Linux).
-service-force-help-reinstall = Beende die offenen Terminalsitzungen dieses Punkts bei einer erneuten Installation (Linux).
+service-force-help = Beende die offenen Sitzungen dieses Punkts (Linux).
+service-force-help-reinstall = Beende die offenen Sitzungen dieses Punkts, wenn die Installation den Prozess für Sitzungen beendet (Linux).
 service-help-example = Beispiel: { $command }.
 service-run-about = Starte den Dienst im Vordergrund.
 service-run-log-level-help = Die Protokollierungsstufe dieses Laufs: info, debug oder trace. RUST_LOG überschreibt sie; der Schlüssel log_level in service.toml ist der Standardwert.
@@ -643,6 +700,7 @@ service-logs-follow-help = Lies neue Zeilen weiter.
 service-logs-since-help = Zeige Zeilen nach einer Dauer (10m, 2h, 1d) oder einem Zeitstempel (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS) an.
 service-logs-since-invalid = "{ $value }" ist keine Dauer (<N>m, <N>h, <N>d) und kein Zeitstempel (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = Gib pro Zeile ein JSON-Objekt aus.
+error-service-sessions-unknown = die Anzahl der Sitzungen ist unbekannt: Der Dienst meldete innerhalb von { $secs } Sekunden keine Anzahl, oder ein Prozess für Sitzungen läuft ohne den Dienst; dieser Befehl kann offene Sitzungen beenden; führe ihn erneut mit --force aus
 error-service-no-home = HOME ist nicht gesetzt; der Ordner für die Unit-Datei ist unbekannt
 error-service-io-run-tool = { $tool } kann nicht ausgeführt werden: { $error }
 error-service-io-binary-path = der Pfad der laufenden Binärdatei kann nicht gelesen werden: { $error }

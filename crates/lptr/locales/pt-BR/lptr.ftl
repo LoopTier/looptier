@@ -287,6 +287,7 @@ msg-terminal-list-empty = nenhuma sessão de terminal está em execução no pon
 msg-terminal-holder-needs-restart = o processo que mantém as sessões no ponto de destino está em execução com outra versão. Reinicie esse processo para usar as sessões de terminal.
 error-session-not-found = nenhuma sessão de terminal com esse nome ou ID está em execução no ponto de destino. Para usar um ID, coloque '$' e o ID entre aspas do interpretador de comandos, como em '$3fa9c01b'.
 error-result-not-found = nenhum resultado desse identificador aguarda no ponto de destino. Um resultado só pode ser lido uma vez e deixa de existir com sua sessão de terminal.
+error-result-restarted = esta leitura do resultado terminou porque o processo que mantém as sessões do ponto de destino foi reiniciado. Para ler o resultado, execute o comando novamente.
 error-name-in-use = uma sessão de terminal com esse nome já está em execução no ponto de destino
 error-shell-invalid = o interpretador de comandos não existe no ponto de destino ou não pode ser executado
 error-pty-unavailable = o ponto de destino não conseguiu abrir um dispositivo de terminal
@@ -294,6 +295,7 @@ error-resource-exhausted = o ponto de destino não pode reservar um processo ou 
 error-size-too-large = o tamanho do terminal está fora dos limites: de 1 a 10000 colunas e linhas, e as células podem ocupar no máximo 16 MiB
 error-holder-version = o processo que mantém as sessões no ponto de destino está em execução com outra versão. Reinicie esse processo para usar as sessões de terminal.
 error-holder-lost = o processo que mantém as sessões no ponto de destino terminou, e suas sessões de terminal deixaram de existir
+error-holder-lock = o processo que mantém as sessões do ponto ainda mantém seu bloqueio 5 segundos após a parada. Seus processos podem continuar em execução; execute a parada novamente mais tarde.
 error-holder-unavailable = o processo que mantém as sessões no ponto de destino não iniciou. O log do serviço no ponto de destino informa a causa.
 error-control-client = um cliente de controle não envia teclas
 error-not-a-terminal = este comando requer um terminal na entrada e na saída. Use `terminal new -d` para iniciar uma sessão sem terminal.
@@ -439,6 +441,62 @@ msg-terminal-holder-absent = nenhum processo que mantém as sessões está em ex
 msg-terminal-list-empty-here = nenhuma sessão de terminal está em execução neste ponto
 msg-terminal-holder-needs-restart-here = o processo que mantém as sessões deste ponto está em execução com outra versão. Reinicie esse processo para usar as sessões de terminal.
 msg-terminal-list-watch-help = exibe o estado e depois cada alteração até você parar o comando. O monitoramento acompanha apenas este ponto: LPTR_POINT e o ponto padrão não se aplicam.
+
+# -- The session holder --
+msg-holder-help = reinicie ou pare o processo que mantém as sessões de um ponto.
+msg-holder-restart-help = migre sem interrupção o processo que mantém as sessões de um ponto para o binário instalado. Cada sessão mantém seu shell, sua tela e seu histórico de rolagem.
+msg-holder-restart-force-help = quando uma verificação falhar, pare o processo antigo e encerre suas sessões. A próxima solicitação iniciará um novo processo.
+msg-holder-restart-dry-run-help = execute apenas as verificações da reinicialização e não altere nada.
+msg-holder-stop-help = pare o processo que mantém as sessões de um ponto e encerre cada sessão de terminal e sessão de agente dele.
+msg-holder-stop-force-help = encerre as sessões abertas com o processo que as mantém.
+msg-holder-stop-dry-run-help = liste as sessões que a parada encerrará e não pare nada.
+msg-holder-restarted =
+    { $count ->
+        [one] o processo que mantém as sessões migrou sem interrupção de { $before } para { $after } com { $count } sessão em { $millis } ms
+       *[other] o processo que mantém as sessões migrou sem interrupção de { $before } para { $after } com { $count } sessões em { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] a verificação falhou, então o processo antigo parou e { $count } sessão terminou; um novo processo atende o ponto
+       *[other] a verificação falhou, então o processo antigo parou e { $count } sessões terminaram; um novo processo atende o ponto
+    }
+msg-holder-none = nenhum processo que mantém as sessões está em execução no ponto
+msg-holder-stopped =
+    { $count ->
+        [one] o processo que mantém as sessões parou, e { $count } sessão terminou
+       *[other] o processo que mantém as sessões parou, e { $count } sessões terminaram
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] a parada não encerra nenhuma sessão
+        [one] a parada encerra { $count } sessão:
+       *[other] a parada encerra { $count } sessões:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = uma sessão de terminal
+msg-holder-session-agent = uma sessão de agente
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] a verificação passou: { $count } sessão permanecerá quando o processo que mantém as sessões migrar de { $before } para { $after }
+       *[other] a verificação passou: { $count } sessões permanecerão quando o processo que mantém as sessões migrar de { $before } para { $after }
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] a verificação falhou; holder restart --force não encerraria nenhuma sessão
+        [one] a verificação falhou; holder restart --force encerraria { $count } sessão:
+       *[other] a verificação falhou; holder restart --force encerraria { $count } sessões:
+    }
+msg-holder-old-runs = o processo antigo que mantém as sessões ainda está em execução com cada sessão. Para encerrar as sessões e iniciar um novo processo, execute: lptr holder restart --force
+warn-install-holder-socket-kept = aviso: a unidade de soquete do processo que mantém as sessões conserva seu texto antigo porque o processo está em execução; as sessões permanecem. O novo texto será aplicado em uma instalação após o processo terminar. Para encerrar o processo e suas sessões agora, execute: lptr service install --force
+warn-install-holder-check = aviso: o processo que mantém as sessões conserva a compilação anterior porque sua verificação falhou; as sessões permanecem. Para encerrá-las e iniciar a nova compilação, execute: lptr holder restart --force
+error-restart-unsupported = o processo que mantém as sessões do ponto executa uma versão que não pode reiniciar sem interrupção
+error-state-version = o novo binário não pode ler o estado salvo do processo que mantém as sessões em execução
+error-restart-failed = a reinicialização do processo que mantém as sessões falhou antes que o novo binário iniciasse. O log desse processo no ponto informa a etapa.
+error-restart-running = outra reinicialização do processo que mantém as sessões está em execução. Tente novamente quando ela terminar.
+error-restart-input-stalled = um programa em uma sessão não leu nenhuma entrada por 5 segundos, portanto o processo que mantém as sessões não reiniciou
+error-sessions-open = há sessões abertas no processo que mantém as sessões, e a parada vai encerrá-las. Liste-as com --dry-run ou encerre-as com --force.
+error-service-holder-lock = o processo que mantém as sessões deste ponto continua em execução 5 segundos após a parada do serviço. Encerre o processo e execute o comando novamente.
+error-service-socket-path = o caminho do soquete do processo que mantém as sessões, { $path }, tem mais de 107 bytes. Use um diretório de dados mais curto.
 
 # -- The agent commands --
 msg-agent-help = registre os agentes de programação de um ponto e consulte o estado deles.
@@ -629,13 +687,11 @@ error-service-bootout-past-bound = launchd ainda mantém o agente { $secs } segu
 error-service-start-silent = o serviço não respondeu em { $secs } segundos após o início; o gerenciador de serviços informa { $state }; consulte: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] uma sessão de terminal está aberta neste ponto e este comando vai encerrá-la; execute-o novamente com --force
-        [many] { $count } sessões de terminal estão abertas neste ponto e este comando vai encerrá-las; execute-o novamente com --force
-       *[other] { $count } sessões de terminal estão abertas neste ponto e este comando vai encerrá-las; execute-o novamente com --force
+        [one] uma sessão está aberta neste ponto e este comando vai encerrá-la; execute-o novamente com --force
+       *[other] { $count } sessões estão abertas neste ponto e este comando vai encerrá-las; execute-o novamente com --force
     }
-error-service-sessions-unknown = o serviço não informou a quantidade de sessões de terminal em { $secs } segundos; este comando pode encerrar sessões abertas; execute-o novamente com --force
-service-force-help = encerre as sessões de terminal abertas deste ponto (Linux).
-service-force-help-reinstall = encerre as sessões de terminal abertas deste ponto em uma reinstalação (Linux).
+service-force-help = encerre as sessões abertas deste ponto (Linux).
+service-force-help-reinstall = encerre as sessões abertas deste ponto quando a instalação terminar o processo que mantém as sessões (Linux).
 service-help-example = exemplo: { $command }.
 service-run-about = inicie o serviço em primeiro plano.
 service-run-log-level-help = o nível de log desta execução: info, debug ou trace. RUST_LOG o substitui; a chave log_level de service.toml é o padrão.
@@ -646,6 +702,7 @@ service-logs-follow-help = continue lendo as novas linhas.
 service-logs-since-help = mostre as linhas após uma duração (10m, 2h, 1d) ou um carimbo de data e hora (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = "{ $value }" não é uma duração (<N>m, <N>h, <N>d) nem um carimbo de data e hora (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = exiba um objeto JSON por linha.
+error-service-sessions-unknown = a quantidade de sessões é desconhecida: o serviço não informou a quantidade em { $secs } segundos, ou um processo que mantém as sessões está em execução sem o serviço; este comando pode encerrar sessões abertas; execute-o novamente com --force
 error-service-no-home = HOME não está definida; a pasta da unidade é desconhecida
 error-service-io-run-tool = não foi possível executar { $tool }: { $error }
 error-service-io-binary-path = não foi possível ler o caminho do binário em execução: { $error }
