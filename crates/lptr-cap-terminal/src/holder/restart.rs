@@ -149,9 +149,9 @@ impl Gate {
         self.pass(|phase| phase == Phase::Open).await
     }
 
-    /// Pass a reap. It is the end of an exec child, the reap of a stopped
-    /// shell, or one pass of the reaper of adopted processes. Wait while the
-    /// gate is sealed.
+    /// Pass a reap: the end of an exec child, or the reap of a stopped
+    /// shell. One pass of the reaper of adopted processes is a reap too.
+    /// Wait while the gate is sealed.
     pub async fn child_end(self: &Arc<Self>) -> GatePass {
         self.pass(|phase| phase != Phase::Sealed).await
     }
