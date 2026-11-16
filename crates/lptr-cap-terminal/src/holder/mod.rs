@@ -2903,8 +2903,10 @@ impl Drop for WatchOpen<'_> {
 ///
 /// `rejoin` takes back the slot of the client ID after a restart (see
 /// [`PaneCmd::Attach`]). The restart event is the last event of a queue
-/// that the pane closed for a restart. The attach then reads the
-/// connection to its end (see [`drain_attach`]), and the slot stays.
+/// that the pane closed for a restart. When the writer task ends first, the
+/// attach then reads the connection to its end (see [`drain_attach`]). When
+/// the reader sees a silent end first, the attach ends there, with no
+/// drain. In both orders the slot stays.
 async fn attach_client(
     registration: Registration,
     stream: UnixStream,
