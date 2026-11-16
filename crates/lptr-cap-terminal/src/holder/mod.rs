@@ -7659,7 +7659,8 @@ mod tests {
     const STUBBORN: &str = "trap '' TERM; while :; do echo tick; sleep 0.1; done";
 
     /// Start one synchronous child of [`STUBBORN`] on a new connection, and
-    /// read `exec_started`. No selector starts an ephemeral child.
+    /// read `exec_started` and its first tick. No selector starts an
+    /// ephemeral child.
     async fn start_streamed(holder: &Arc<Holder>, session: Option<&str>) -> UnixStream {
         let mut stream = TestClient::connect(holder).await;
         let request = SessionMsg::ExecStart {
@@ -7680,6 +7681,21 @@ mod tests {
             matches!(started, SessionMsg::ExecStarted { .. }),
             "{started:?}"
         );
+        // The start comes before the shell runs its trap. The first tick
+        // comes after it, so a stop from now on meets a child that ignores
+        // SIGTERM.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let message = tokio::time::timeout_at(deadline, socket::read_msg(&mut stream))
+                .await
+                .expect("the first tick must come")
+                .expect("the connection must stay open");
+            if let SessionMsg::ExecOutput { data, .. } = message
+                && data.windows(4).any(|word| word == b"tick")
+            {
+                break;
+            }
+        }
         stream
     }
 
