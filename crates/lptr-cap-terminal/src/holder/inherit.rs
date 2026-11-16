@@ -70,7 +70,6 @@ impl Inherited {
     /// Hold descriptors that this process opened, for a test.
     #[cfg(test)]
     pub(crate) fn from_owned(fds: impl IntoIterator<Item = OwnedFd>) -> Self {
-        use std::os::fd::AsRawFd;
         Self {
             fds: fds.into_iter().map(|fd| (fd.as_raw_fd(), fd)).collect(),
         }
@@ -173,9 +172,8 @@ pub fn check_descriptors(
 /// until its group is empty. On macOS `getpgid` finds no such process
 /// (`ESRCH`). The proof of the child then stands for the group. No other
 /// process can lead a group with the ID of a child that waits unreaped. A
-/// pane shell calls
-/// `setsid` and leads its own session. The document stores no group for
-/// it.
+/// pane shell calls `setsid` and leads its own session. The document stores
+/// no group for it.
 ///
 /// The first failed check refuses the load. Its text names the process ID
 /// alone.
@@ -375,6 +373,24 @@ mod tests {
     use crate::session_msg::{ChildSummary, ControllerInfo};
     use std::os::unix::net::{UnixListener, UnixStream};
 
+    /// Two connected Unix stream sockets, each with close-on-exec.
+    fn connected_streams() -> (UnixStream, UnixStream) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a live array of two numbers, which `socketpair`
+        // writes.
+        let answer =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(answer, 0, "the sockets must open");
+        restart::set_cloexec(&fds, true).expect("the flags must set");
+        // SAFETY: both numbers are new descriptors that nothing else owns.
+        unsafe {
+            (
+                UnixStream::from_raw_fd(fds[0]),
+                UnixStream::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
     /// A document of `dir` with the holder descriptors and no entry.
     fn bare_document(dir: &Path, listener: RawFd, lock: RawFd, request: RawFd) -> StateDocument {
         StateDocument {
@@ -478,7 +494,7 @@ mod tests {
         // The passed check holds the lock now. The close gives it back.
         drop(lock);
         assert!(reason(check_lock(file, dir)).contains("is not the holder lock"));
-        let (left, right) = UnixStream::pair().expect("a socket pair");
+        let (left, right) = connected_streams();
         assert!(reason(check_lock(left.as_fd(), dir)).contains("is not the holder lock"));
         let held = lock_file(dir);
         let second = lock_file(dir);
@@ -541,8 +557,8 @@ mod tests {
         let listener = OwnedFd::from(
             UnixListener::bind(socket::socket_path(dir)).expect("the holder socket must bind"),
         );
-        let (request, _service) = UnixStream::pair().expect("a socket pair");
-        let (exec, _client) = UnixStream::pair().expect("a socket pair");
+        let (request, _service) = connected_streams();
+        let (exec, _client) = connected_streams();
         let (stdout, _out) = std::io::pipe().expect("a pipe");
         let (stderr, _err) = std::io::pipe().expect("a pipe");
         let file = OwnedFd::from(tempfile::tempfile().expect("a file"));

@@ -2427,7 +2427,7 @@ fn bare_document(
 /// Run the new image of a restart on a hand-made holder state document.
 ///
 /// The test writes `document` into a pipe. The child gets the read end as
-/// descriptor [`RESUME_FD`]. Each pair `(source, target)` of `fds` gives the
+/// descriptor [`RESUME_FD`]. Each entry `(source, target)` of `fds` gives the
 /// child the descriptor `source` of the test as `target`. Each `(name,
 /// value)` of `env` is a variable of the child. The child runs `holder run
 /// --resume-fd 20 --keeper-pid <keeper>` for `data`.
@@ -2596,8 +2596,26 @@ impl HolderFds {
             lptr_cap_terminal::holder::socket::socket_path(data),
         )
         .expect("the holder socket must bind");
-        let (request, service) =
-            std::os::unix::net::UnixStream::pair().expect("a socket pair must open");
+        let mut ends = [0; 2];
+        // SAFETY: `ends` is a live array of two numbers, which `socketpair`
+        // writes. Both get close-on-exec.
+        let answer = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                ends.as_mut_ptr(),
+            )
+        };
+        assert_eq!(answer, 0, "the connected sockets must open");
+        // SAFETY: both numbers are new descriptors that nothing else owns.
+        let (request, service) = unsafe {
+            use std::os::fd::FromRawFd;
+            (
+                std::os::unix::net::UnixStream::from_raw_fd(ends[0]),
+                std::os::unix::net::UnixStream::from_raw_fd(ends[1]),
+            )
+        };
         Self {
             lock,
             listener,
