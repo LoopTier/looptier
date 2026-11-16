@@ -203,11 +203,12 @@ pub fn check_processes(document: &StateDocument, keeper_pid: i32) -> Result<(), 
                 "the group {pgid} is not the group of its leader {pid}"
             ))
         };
-        if libc::pid_t::try_from(pid).ok() != Some(pgid) {
+        let leader = libc::pid_t::try_from(pid).map_err(|_| foreign())?;
+        if leader != pgid {
             return Err(foreign());
         }
         // SAFETY: `getpgid` takes a plain number and touches no memory.
-        let group = unsafe { libc::getpgid(pgid) };
+        let group = unsafe { libc::getpgid(leader) };
         let unknown = group == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         let ended = probes.get(&pid) == Some(&spawn::ChildProbe::Reported);
         if group != pgid && !(unknown && ended) {
