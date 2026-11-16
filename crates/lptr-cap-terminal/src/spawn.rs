@@ -1486,7 +1486,7 @@ pub(crate) enum ChildProbe {
 /// The call runs `waitid(P_PID, pid, WEXITED | WSTOPPED | WNOHANG |
 /// WNOWAIT)`. A process that is no child of this process gives `ECHILD`,
 /// so the answer is an error. A child that ended keeps its status for its
-/// reaper, and a stopped child keeps its stop for a later reader.
+/// reaper. A stopped child keeps its stop for a later reader.
 pub(crate) fn probe_child(pid: u32) -> io::Result<ChildProbe> {
     let id = libc::id_t::try_from(pid)
         .ok()

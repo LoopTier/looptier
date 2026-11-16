@@ -1425,8 +1425,8 @@ impl Holder {
             STEP_EXEC
         };
         // The undo runs both parts, also after a failure of one. A failed
-        // part leaves a flag or the signal mask wrong, so the answer then
-        // names the step of the descriptors.
+        // part leaves a flag or the signal mask wrong. The answer then names
+        // the step of the descriptors.
         let unblocked = restart::block_stop_signals(false);
         let restored = restart::restore_cloexec(&fds);
         let step = if unblocked.is_err() || restored.is_err() {
@@ -2064,9 +2064,8 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
 /// [`inherit::check_descriptors`]), and it sets close-on-exec on each one
 /// again. It proves each process of the document and the state keeper a
 /// child of this process (see [`inherit::check_processes`]). A failed check
-/// or flag refuses the load too. Only then does it
-/// build its runtime and its signal
-/// handlers, and it unblocks SIGTERM and SIGINT, which the old image
+/// or flag refuses the load too. Only then does it build its runtime and
+/// its signal handlers. It unblocks SIGTERM and SIGINT, which the old image
 /// blocked. It rebuilds every session from the owned descriptors, reaps
 /// the adopted processes, and answers `holder_restarted` on the request
 /// connection. It then serves as [`run`] does.

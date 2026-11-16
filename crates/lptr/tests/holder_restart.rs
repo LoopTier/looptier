@@ -2572,8 +2572,9 @@ async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     );
 }
 
-/// The holder descriptors of a hand-made resume: the lock, the listener,
-/// and the request connection, each of its right kind for `data`.
+/// The holder descriptors of a hand-made resume for one data folder. They
+/// are the lock, the listener, and the request connection, each of its
+/// right kind.
 struct HolderFds {
     lock: std::fs::File,
     listener: std::os::unix::net::UnixListener,

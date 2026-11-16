@@ -70,7 +70,7 @@ pub const MIN_DESCRIPTOR: i32 = 3;
 /// `build-a`. Both forms are 1 to [`MAX_LABEL_BYTES`] bytes of ASCII
 /// letters, digits, `.`, `+`, and `-`. The bound is the bound of a build
 /// text of the session protocol. A text of this form holds no space, no
-/// path, and no control byte, so it cannot carry a command or an output
+/// path, and no control byte. It thus cannot carry a command or an output
 /// into a log line.
 pub fn is_build_text(text: &str) -> bool {
     !text.is_empty()

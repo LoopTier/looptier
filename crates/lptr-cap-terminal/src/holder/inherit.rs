@@ -161,18 +161,19 @@ pub fn check_descriptors(
 ///
 /// The keeper must be a process ID above 0 that the document does not
 /// name. The decode refused a process ID that two entries name. Each
-/// process ID must then be a child of this process: `waitid(2)` with
-/// `WNOWAIT` proves it and leaves the child unreaped (see
+/// process ID must then be a child of this process. `waitid(2)` with
+/// `WNOWAIT` proves it, and the child stays unreaped (see
 /// [`spawn::probe_child`]).
 ///
 /// Each stored group must be the group of its own leader. An exec child
-/// starts with `process_group(0)` (`Job::start`), so its leader leads a
-/// new group whose ID is the process ID of the leader. A stored group of
-/// another number is refused. `getpgid(2)` of the leader must then give the
-/// stored group. A leader that ended waits unreaped until its group is
-/// empty. On macOS `getpgid` finds no such process (`ESRCH`). The proof
-/// of the child then stands for the group: no other process can lead a
-/// group with the ID of a child that waits unreaped. A pane shell calls
+/// starts with `process_group(0)` (`Job::start`). Its leader thus leads a
+/// new group, and the ID of that group is the process ID of the leader. A
+/// stored group of another number is refused. `getpgid(2)` of the leader
+/// must then give the stored group. A leader that ended waits unreaped
+/// until its group is empty. On macOS `getpgid` finds no such process
+/// (`ESRCH`). The proof of the child then stands for the group. No other
+/// process can lead a group with the ID of a child that waits unreaped. A
+/// pane shell calls
 /// `setsid` and leads its own session. The document stores no group for
 /// it.
 ///
@@ -239,8 +240,8 @@ fn check_lock(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError> {
         .map_err(|_| not_the_lock())?;
     // SAFETY: `libc::stat` holds plain numbers, so a zeroed value is valid.
     let mut file: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a valid string with a closing zero byte, and `file`
-    // is a live local of the shape that `stat` writes. The call opens no
+    // SAFETY: `path` is a valid string with a closing zero byte. `file` is
+    // a live local of the shape that `stat` writes. The call opens no
     // descriptor.
     if unsafe { libc::stat(path.as_ptr(), &mut file) } != 0 {
         return Err(not_the_lock());
@@ -455,8 +456,8 @@ mod tests {
     /// kind.
     ///
     /// The lock passes on the lock file of the data folder. It is refused
-    /// on another file, on a socket, and on the lock file while another
-    /// open file holds the lock. The listener passes on the holder socket
+    /// on another file and on a socket. It is refused on the lock file
+    /// while another open file holds the lock. The listener passes on the holder socket
     /// path, and it is refused on another path and on a connection. A
     /// connection passes on a connected Unix socket. It is refused on a
     /// listener, on an unconnected socket, on a TCP connection, and on a
@@ -525,8 +526,9 @@ mod tests {
     /// The check of a document reaches the holder descriptors and every
     /// descriptor of a child.
     ///
-    /// A document with the lock, the listener, the request connection, and
-    /// one orphan child with two pipes and a kept connection passes. With a
+    /// The document holds the lock, the listener, and the request
+    /// connection. It also holds one orphan child with two pipes and a kept
+    /// connection. That document passes. With a
     /// file in place of the output pipe of the child, the check refuses it.
     ///
     /// Falsification: let `check_descriptors` skip the children. The file
@@ -578,17 +580,17 @@ mod tests {
         );
     }
 
-    /// Each process of the document and the keeper must be a child, and
-    /// each stored group must be the group of its own leader.
+    /// Each process of the document and the keeper must be a child. Each
+    /// stored group must be the group of its own leader.
     ///
     /// The leader of a running child leads its own group, as an exec child
     /// does. A second child stays in the group of the test, as the keeper
     /// does. A leader that ended waits unreaped. Such a document passes.
-    /// The check refuses a keeper of process ID 0, a keeper that the
-    /// document names, and a keeper that is no child. It refuses a stopped
-    /// shell that is no child. It refuses a stored group that is not the
-    /// process ID of its leader, and a leader that is not in its stored
-    /// group.
+    /// The check refuses a keeper of process ID 0. It refuses a keeper
+    /// that the document names, and a keeper that is no child. It refuses
+    /// a stopped shell that is no child. It refuses a stored group that is
+    /// not the process ID of its leader. It refuses a leader that is not in
+    /// its stored group.
     ///
     /// Falsification: let `check_processes` skip the `getpgid` test. The
     /// leader outside its stored group then passes, and that assertion goes
@@ -655,8 +657,8 @@ mod tests {
                 .contains("is not the group of its leader"),
             "a stored group that is not the leader"
         );
-        // The keeper is in the group of the test, so the stored group with
-        // its own process ID is no group of it.
+        // The keeper is in the group of the test. A stored group with its
+        // own process ID is thus not its group.
         let mut no_own_group = bare_document(dir, 3, 4, 5);
         no_own_group.orphans = vec![running_child(keeper_pid, group(keeper_pid))];
         assert!(
