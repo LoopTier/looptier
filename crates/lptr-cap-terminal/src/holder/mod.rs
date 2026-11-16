@@ -5181,6 +5181,43 @@ mod tests {
         holder.close_all().await;
     }
 
+    /// A client whose connection ends with no detach gives its size back.
+    ///
+    /// The creator attaches at 80 by 24. Client B then attaches at 100 by
+    /// 30 and sets the size. B then drops its connection before any
+    /// restart. Its slot leaves, and the creator gets `resized` to 80 by 24.
+    ///
+    /// Falsification: let each silent end of an attach keep its slot
+    /// (`attach_client`). The slot of B then pins the size, and the wait
+    /// for `resized` goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_connection_gives_its_size_back() {
+        let holder = Holder::for_tests();
+        let mut creator = TestClient::create(&holder, "made", (80, 24)).await;
+        creator.until("snapshot").await;
+        let id = holder.list()[0].id.clone();
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (100, 30)).await;
+        second.until("snapshot").await;
+        assert!(matches!(
+            creator.until("resized").await,
+            SessionMsg::Resized {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        drop(second);
+        assert!(matches!(
+            creator.until("resized").await,
+            SessionMsg::Resized {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        holder.close_all().await;
+    }
+
     /// A program that sends queries and reads no keys never stops the
     /// commands of the pane.
     ///
