@@ -595,10 +595,15 @@ async fn restart_in_place_keeps_pids_screens_and_scrollback() {
 /// the test process thus holds the lines of the Service alone. A restart
 /// to build `build-b` gives one `info` line with both builds, the count
 /// 1, and the time. A restart whose state check then fails gives one
-/// `warn` line with `state_version`. Neither line names the session.
+/// `warn` line with `state_version`. Neither line names the session. A
+/// forced restart then starts a new holder of the build of the Service.
+/// After it, an install restart finds equal builds. Neither of the two
+/// adds a line.
 ///
 /// Falsification: let the Service skip its line of a failed restart. The
-/// count of the `warn` lines then goes RED.
+/// count of the `warn` lines then goes RED. Let it write the `info` line
+/// for every answer of a running holder. The forced restart then adds a
+/// line, and the count after it goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_service_logs_each_restart_and_each_failed_restart() {
     let sink = common::log_sink::LogSink::install();
@@ -638,6 +643,47 @@ async fn the_service_logs_each_restart_and_each_failed_restart() {
     for line in info.iter().chain(&warned) {
         assert!(!line.contains("alpha"), "no session name: {line}");
     }
+
+    // A forced restart ends the session and starts a new holder. Its
+    // answer holds no time and no code, so the Service writes no line.
+    let lines = |sink: &common::log_sink::LogSink| {
+        (
+            sink.lines_with("session holder restarted").len(),
+            sink.lines_with("session holder restart failed").len(),
+        )
+    };
+    let forced = bench.target(&["holder", "restart", "--force"]).await;
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    assert!(
+        String::from_utf8_lossy(&forced.stdout).contains("the old session holder stopped"),
+        "{}",
+        String::from_utf8_lossy(&forced.stdout)
+    );
+    assert_eq!(lines(&sink), (1, 1), "a forced restart writes no line");
+
+    // The new holder runs the build of this Service. The upgrade step of
+    // an install then finds equal builds and writes no line.
+    let params = lptr_ipc::encode_body(&lptr_ipc::HolderRestartParams {
+        only_other_build: true,
+        ..Default::default()
+    })
+    .expect("the params encode");
+    let body = lptr::client::call_with_params(bench.dir(), lptr_ipc::CMD_HOLDER_RESTART, &params)
+        .await
+        .expect("the restart must answer")
+        .expect("the answer holds a body");
+    let result: lptr_ipc::HolderRestartResult =
+        lptr_ipc::decode_body(&body).expect("the answer decodes");
+    let own = lptr_cap_terminal::holder::socket::BUILD;
+    assert!(
+        result.running && !result.restarted && result.before.as_deref() == Some(own),
+        "equal builds restart nothing: {result:?}"
+    );
+    assert_eq!(
+        lines(&sink),
+        (1, 1),
+        "a restart of equal builds writes no line"
+    );
 }
 
 /// A failed check leaves the old holder; the line names `--force`.
