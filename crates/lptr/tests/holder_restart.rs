@@ -686,6 +686,48 @@ async fn the_service_logs_each_restart_and_each_failed_restart() {
     );
 }
 
+/// A failed restart writes one line of the Service, and no line holds a
+/// path.
+///
+/// The holder runs and holds its lock. Its socket file then takes the mode
+/// 000, so the connect of the Service fails with a permission error. That
+/// error holds the path of the data directory. The restart exits 1. The
+/// log of the Service gains exactly one line about the holder: the `warn`
+/// line with `holder_unavailable`. No new line holds the path of the data
+/// directory.
+///
+/// Falsification: let the restart of the Service log the connect error
+/// again. The count of the new holder lines then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_writes_one_service_line_with_no_path() {
+    let sink = common::log_sink::LogSink::install();
+    let bench = Bench::start(&["alpha"]).await;
+    let socket = lptr_cap_terminal::holder::socket::socket_path(bench.dir());
+    let before = sink.lines_with("").len();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))
+        .expect("the socket mode must change");
+    let refused = bench.target(&["holder", "restart"]).await;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("the socket mode must come back");
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    let added: Vec<String> = sink.lines_with("").into_iter().skip(before).collect();
+    let holder: Vec<&String> = added
+        .iter()
+        .filter(|line| line.contains("session holder"))
+        .collect();
+    assert_eq!(holder.len(), 1, "one holder line of the Service: {added:?}");
+    assert!(
+        holder[0].contains("WARN")
+            && holder[0].ends_with("session holder restart failed: holder_unavailable"),
+        "{}",
+        holder[0]
+    );
+    let path = bench.dir().display().to_string();
+    for line in &added {
+        assert!(!line.contains(&path), "no line holds the path: {line}");
+    }
+}
+
 /// A failed check leaves the old holder; the line names `--force`.
 ///
 /// The install path prints `state 2-2 holder 1-4` for `holder formats`.

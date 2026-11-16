@@ -1506,10 +1506,9 @@ impl TerminalService {
                 return Ok(lptr_ipc::HolderRestartResult::default());
             }
             Err(HolderError::Version { .. }) => return Err(ERR_HOLDER_VERSION.to_string()),
-            Err(error) => {
-                lptr_log::emit!(lptr_log::catalog::HOLDER_UNAVAILABLE, error = error);
-                return Err(ERR_HOLDER_UNAVAILABLE.to_string());
-            }
+            // The error can hold the path of the data directory. The caller
+            // writes the one line of the failed restart, with the code alone.
+            Err(_) => return Err(ERR_HOLDER_UNAVAILABLE.to_string()),
         };
         let before = connection.holder_build().to_string();
         let own_build = lptr_cap_terminal::holder::socket::BUILD;
