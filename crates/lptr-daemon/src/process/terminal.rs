@@ -2775,8 +2775,8 @@ mod tests {
     /// admit.
     ///
     /// Keys right after a list request give a protocol violation. A
-    /// scripted holder takes that list and never answers it, so the flow
-    /// is still open when the relay reads the keys. The keys never reach
+    /// scripted holder takes that list and never answers it. The flow is
+    /// thus still open when the relay reads the keys. The keys never reach
     /// the holder. A real holder then runs in this process with one
     /// session. `exec_stop` during an attach gives a violation. Keys and a
     /// detach during an attach give none, and the attach ends with
@@ -5392,7 +5392,7 @@ mod tests {
     }
 
     /// A detach that the old holder took before the restart event ends the
-    /// attach at the end of the old connection.
+    /// attach. The end comes with the end of the old connection.
     ///
     /// A Controller attaches through the relay to a scripted holder and
     /// sends `detach`. The old holder reads it and then sends the restart
