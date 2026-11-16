@@ -5369,6 +5369,65 @@ mod tests {
         let _second = writer.await.expect("the writer must not panic");
     }
 
+    /// A detach that the old holder took before the restart event ends the
+    /// attach at the end of the old connection.
+    ///
+    /// A Controller attaches through the relay to a scripted holder and
+    /// sends `detach`. The old holder reads it and then sends the restart
+    /// event, as when the two cross. The relay closes its write half, and
+    /// the holder ends the old connection. The relay then never connects
+    /// again. The Controller reads `detached`, and the relay closes the
+    /// stream.
+    ///
+    /// Falsification: let the relay mark every detach as held for the new
+    /// connection. The relay then connects again, and the assertion that
+    /// no rejoin comes goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_detach_that_the_old_holder_took_ends_the_attach() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_holder, mut sides) = relay_holder(&data_dir);
+        let (_service, mut controller, mut first) =
+            attach_scripted(&data_dir, &mut sides, false).await;
+        controller
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Detach {})))
+            .await
+            .expect("the detach must reach the relay");
+        assert_eq!(
+            first.next().await,
+            Some(SessionMsg::Detach {}),
+            "the old holder takes the detach"
+        );
+        first
+            .send(&SessionMsg::HolderRestarting { client: Some(7) })
+            .await;
+        assert_eq!(
+            first.read_to_end().await,
+            Vec::<SessionMsg>::new(),
+            "the relay closes its write half after the event"
+        );
+        drop(first);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), sides.recv())
+                .await
+                .is_err(),
+            "the relay never connects again"
+        );
+        assert_eq!(
+            next_body(&mut controller, Duration::from_secs(10)).await,
+            Some(SessionMsg::Detached {
+                reason: lptr_cap_terminal::holder::REASON_DETACH.to_string(),
+            }),
+            "the Controller reads the end of its attach"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.closes.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the relay must close the stream");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// A control client rejoins with its control flag and no size.
     ///
     /// A control Controller attaches through the relay to a scripted
