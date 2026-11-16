@@ -3145,7 +3145,7 @@ async fn write_queue(queue: Arc<ClientQueue>, mut writer: OwnedWriteHalf) {
             return;
         }
         #[cfg(test)]
-        if queue.closed_for_restart() {
+        if queue.closed_for_restart() && queue.len() == 0 {
             tests::writer_lag().await;
         }
     }
@@ -7969,9 +7969,9 @@ mod tests {
         drop(pass);
     }
 
-    /// The pause of the writer of an attach after each frame, in
-    /// milliseconds. It applies once the pane closed the queue for a
-    /// restart. A test sets it.
+    /// The pause of the writer of an attach after the restart event, in
+    /// milliseconds. It applies after the last frame of a queue that the
+    /// pane closed for a restart: the event itself. A test sets it.
     static WRITER_LAG_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Wait for the pause of [`WRITER_LAG_MILLIS`].
