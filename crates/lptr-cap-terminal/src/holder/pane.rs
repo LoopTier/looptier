@@ -127,6 +127,13 @@ pub enum PaneShell {
 }
 
 impl PaneShell {
+    /// Report whether the reaper of a restart took this shell: an adopted
+    /// shell whose watch holds its end. A spawned shell gives false. The
+    /// pane reaps it itself.
+    pub fn reaped(&self) -> bool {
+        matches!(self, Self::Adopted(end) if end.borrow().is_some())
+    }
+
     /// Wait until the shell ends.
     ///
     /// The call is cancel safe. An adopted shell whose reaper is gone
@@ -1038,6 +1045,10 @@ async fn run_task(
                         task.restarting = false;
                         task.start_rejoin_wait();
                     }
+                    // The reaper took an adopted shell. Such a pane gives no
+                    // export, as a pane that ended gives none. The holder
+                    // state document thus names no reaped shell.
+                    Some(PaneCmd::Export { done }) if child.reaped() => drop(done),
                     Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
                     None => {
@@ -2543,6 +2554,58 @@ mod tests {
             .await
             .expect("the task must end")
             .expect("the task must not panic");
+    }
+
+    /// An adopted pane whose shell the reaper took gives no export.
+    ///
+    /// The order is forced: the test runtime has one thread, so the pane
+    /// task has not run yet. The reaper reported the end of the shell. The
+    /// quiesce and the export then wait in the channel. In each of 30
+    /// rounds the export gets no answer. The holder state document thus
+    /// names no reaped shell.
+    ///
+    /// Falsification: let an adopted pane answer the export after the end
+    /// of its shell. Some rounds then get an answer, and the assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn an_adopted_pane_whose_shell_was_reaped_gives_no_export() {
+        use std::os::unix::process::ExitStatusExt;
+        let rounds = 30;
+        let mut exported = 0;
+        for _ in 0..rounds {
+            let opened = pty::open_pty(80, 24).expect("the pty must open");
+            let (end_tx, end_rx) = watch::channel(None);
+            let pane =
+                Pane::adopt(opened.master, 80, 24, 4242, end_rx).expect("the pane must adopt");
+            let (handle, inbox) = channels();
+            let facts = PaneFacts {
+                session: "reaped".to_string(),
+                pane: 1,
+                scrollback_lines: 100,
+                gate: restart::Gate::new(),
+            };
+            let task = tokio::spawn(run(pane, facts, inbox, || {}));
+            end_tx.send_replace(Some(ExitStatus::from_raw(7 << 8)));
+            let (quiesced, _answer) = oneshot::channel();
+            handle
+                .commands
+                .send(PaneCmd::Quiesce { done: quiesced })
+                .await
+                .expect("the quiesce must go");
+            let (done, answer) = oneshot::channel();
+            handle
+                .commands
+                .send(PaneCmd::Export { done })
+                .await
+                .expect("the export must go");
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), answer).await {
+                exported += 1;
+            }
+            drop(handle);
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+            drop(opened.slave);
+        }
+        assert_eq!(exported, 0, "exported {exported} of {rounds}");
     }
 
     /// A failed registration of the pty starts no shell.
