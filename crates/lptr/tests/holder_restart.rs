@@ -825,9 +825,9 @@ impl OldHolderBench {
 /// the `restart_unsupported` line and the line that names `--force`. The
 /// holder runs on with the same process ID and its session.
 ///
-/// Falsification: let the Service skip its test of the holder version
-/// (`run_holder_restart`). It then sends the restart to the old holder,
-/// and the error line names another cause. That assertion goes RED.
+/// Falsification: let the Service skip its refusal of an old holder
+/// without `--force` (`run_holder_restart`). The restart then ends the
+/// old holder as a forced one does, and the exit code goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_holder_gives_restart_unsupported() {
     let bench = OldHolderBench::start().await;

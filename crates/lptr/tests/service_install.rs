@@ -3337,8 +3337,8 @@ async fn install_with_another_failure_prints_the_error_line_alone() {
 /// reached it. The holder keeps its process ID, and the session stays.
 ///
 /// Falsification: let the Service skip its test of equal builds
-/// (`run_holder_restart`). The holder then runs its state check, and the
-/// record assertion goes RED.
+/// (`run_holder_restart`). The holder then restarts in place, and the
+/// install prints the restart line. That assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_build_install_sends_no_holder_restart() {
     let bench = UpgradeBench::start(None).await;
