@@ -293,9 +293,8 @@ fn check_listener(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError
     };
     let kind = activation::socket_option(number, libc::SO_TYPE, "SO_TYPE")
         .map_err(|_| not_the_listener())?;
-    let listening = activation::socket_option(number, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")
-        .map_err(|_| not_the_listener())?;
-    if kind != libc::SOCK_STREAM || listening == 0 {
+    let listening = activation::listening(number).map_err(|_| not_the_listener())?;
+    if kind != libc::SOCK_STREAM || !listening {
         return Err(not_the_listener());
     }
     let bound = activation::bound_path(number)
@@ -312,7 +311,7 @@ fn check_listener(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError
 /// Check that `fd` is the end of a Unix stream connection: a Unix stream
 /// socket that does not listen.
 ///
-/// The call reads `SO_TYPE`, `SO_ACCEPTCONN`, and the family of the own
+/// The call reads `SO_TYPE`, the listening state, and the family of the own
 /// address with `getsockname(2)`. It reads no peer. A kept connection whose
 /// peer closed thus passes on every system. Linux answers `getpeername` for
 /// it, but macOS can answer `ENOTCONN`.
@@ -325,9 +324,8 @@ fn check_connection(fd: BorrowedFd<'_>) -> Result<(), HolderError> {
     };
     let kind = activation::socket_option(number, libc::SO_TYPE, "SO_TYPE")
         .map_err(|_| not_a_connection())?;
-    let listening = activation::socket_option(number, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")
-        .map_err(|_| not_a_connection())?;
-    if kind != libc::SOCK_STREAM || listening != 0 {
+    let listening = activation::listening(number).map_err(|_| not_a_connection())?;
+    if kind != libc::SOCK_STREAM || listening {
         return Err(not_a_connection());
     }
     // SAFETY: `libc::sockaddr_storage` holds plain numbers, so a zeroed
@@ -492,11 +490,13 @@ mod tests {
     ///
     /// The lock passes on the lock file of the data folder. It is refused
     /// on another file and on a socket. It is refused on the lock file
-    /// while another open file holds the lock. The listener passes on the holder socket
-    /// path, and it is refused on another path and on a connection. A
-    /// connection passes on a Unix stream socket, also after its peer
-    /// closed. It is refused on a listener, on a Unix datagram socket, on a
-    /// TCP connection, and on a file. A pane master passes on a pty and is refused on a pipe. A pipe
+    /// while another open file holds the lock. The listener passes on the
+    /// holder socket path, and it is refused on another path and on a
+    /// connection. It is refused on a stream socket that is bound on the
+    /// holder socket path and does not listen. A connection passes on a
+    /// Unix stream socket, also after its peer closed. It is refused on a
+    /// listener, on a Unix datagram socket, on a TCP connection, and on a
+    /// file. A pane master passes on a pty and is refused on a pipe. A pipe
     /// passes, and a file is refused.
     ///
     /// Falsification: let `check_lock` skip its `flock`. The held lock then
@@ -534,6 +534,18 @@ mod tests {
         );
         assert!(reason(check_listener(left.as_fd(), dir)).contains("is not the holder socket"));
         assert!(reason(check_listener(file, dir)).contains("is not the holder socket"));
+        // The holder path of `dir` is taken, so the bound socket that does
+        // not listen uses a second data folder.
+        let quiet = tempfile::tempdir().expect("the second data folder must exist");
+        let bound = tokio::net::UnixSocket::new_stream().expect("the socket must open");
+        bound
+            .bind(socket::socket_path(quiet.path()))
+            .expect("the holder socket path must bind");
+        assert!(
+            reason(check_listener(bound.as_fd(), quiet.path()))
+                .contains("is not the holder socket"),
+            "a bound socket that does not listen"
+        );
 
         assert_eq!(reason(check_connection(left.as_fd())), "passed");
         // The peer of a kept connection can close before the load.
