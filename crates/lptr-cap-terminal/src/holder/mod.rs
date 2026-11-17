@@ -5200,9 +5200,14 @@ mod tests {
     /// B fails first, and the reader of B sees no end. The slot of B
     /// leaves, and the creator gets `resized` to 80 by 24 within 5 s.
     ///
+    /// The case runs on Linux alone. Linux fails a write to a peer that shut
+    /// down its read half. macOS takes such a write and gives no error, so
+    /// the writer of B never fails there.
+    ///
     /// Falsification: let the writer-first arm of the attach send no leave
     /// (`attach_client`). The slot of B then pins the size, and the wait for
     /// `resized` goes RED.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_whose_writes_fail_gives_its_size_back() {
         let holder = Holder::for_tests();
