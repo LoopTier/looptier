@@ -490,11 +490,13 @@ mod tests {
     ///
     /// The lock passes on the lock file of the data folder. It is refused
     /// on another file and on a socket. It is refused on the lock file
-    /// while another open file holds the lock. The listener passes on the holder socket
-    /// path, and it is refused on another path and on a connection. A
-    /// connection passes on a Unix stream socket, also after its peer
-    /// closed. It is refused on a listener, on a Unix datagram socket, on a
-    /// TCP connection, and on a file. A pane master passes on a pty and is refused on a pipe. A pipe
+    /// while another open file holds the lock. The listener passes on the
+    /// holder socket path, and it is refused on another path and on a
+    /// connection. It is refused on a stream socket that is bound on the
+    /// holder socket path and does not listen. A connection passes on a
+    /// Unix stream socket, also after its peer closed. It is refused on a
+    /// listener, on a Unix datagram socket, on a TCP connection, and on a
+    /// file. A pane master passes on a pty and is refused on a pipe. A pipe
     /// passes, and a file is refused.
     ///
     /// Falsification: let `check_lock` skip its `flock`. The held lock then
@@ -532,6 +534,18 @@ mod tests {
         );
         assert!(reason(check_listener(left.as_fd(), dir)).contains("is not the holder socket"));
         assert!(reason(check_listener(file, dir)).contains("is not the holder socket"));
+        // The holder path of `dir` is taken, so the bound socket that does
+        // not listen uses a second data folder.
+        let quiet = tempfile::tempdir().expect("the second data folder must exist");
+        let bound = tokio::net::UnixSocket::new_stream().expect("the socket must open");
+        bound
+            .bind(socket::socket_path(quiet.path()))
+            .expect("the holder socket path must bind");
+        assert!(
+            reason(check_listener(bound.as_fd(), quiet.path()))
+                .contains("is not the holder socket"),
+            "a bound socket that does not listen"
+        );
 
         assert_eq!(reason(check_connection(left.as_fd())), "passed");
         // The peer of a kept connection can close before the load.
