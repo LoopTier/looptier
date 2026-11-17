@@ -293,9 +293,8 @@ fn check_listener(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError
     };
     let kind = activation::socket_option(number, libc::SO_TYPE, "SO_TYPE")
         .map_err(|_| not_the_listener())?;
-    let listening = activation::socket_option(number, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")
-        .map_err(|_| not_the_listener())?;
-    if kind != libc::SOCK_STREAM || listening == 0 {
+    let listening = activation::listening(number).map_err(|_| not_the_listener())?;
+    if kind != libc::SOCK_STREAM || !listening {
         return Err(not_the_listener());
     }
     let bound = activation::bound_path(number)
@@ -312,7 +311,7 @@ fn check_listener(fd: BorrowedFd<'_>, data_dir: &Path) -> Result<(), HolderError
 /// Check that `fd` is the end of a Unix stream connection: a Unix stream
 /// socket that does not listen.
 ///
-/// The call reads `SO_TYPE`, `SO_ACCEPTCONN`, and the family of the own
+/// The call reads `SO_TYPE`, the listening state, and the family of the own
 /// address with `getsockname(2)`. It reads no peer. A kept connection whose
 /// peer closed thus passes on every system. Linux answers `getpeername` for
 /// it, but macOS can answer `ENOTCONN`.
@@ -325,9 +324,8 @@ fn check_connection(fd: BorrowedFd<'_>) -> Result<(), HolderError> {
     };
     let kind = activation::socket_option(number, libc::SO_TYPE, "SO_TYPE")
         .map_err(|_| not_a_connection())?;
-    let listening = activation::socket_option(number, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")
-        .map_err(|_| not_a_connection())?;
-    if kind != libc::SOCK_STREAM || listening != 0 {
+    let listening = activation::listening(number).map_err(|_| not_a_connection())?;
+    if kind != libc::SOCK_STREAM || listening {
         return Err(not_a_connection());
     }
     // SAFETY: `libc::sockaddr_storage` holds plain numbers, so a zeroed

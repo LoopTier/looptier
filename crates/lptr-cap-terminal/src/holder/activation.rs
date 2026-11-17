@@ -209,8 +209,8 @@ fn expected_path(data_dir: &Path) -> Result<PathBuf, HolderError> {
 
 /// Check that `fd` is a listening `AF_UNIX` stream socket on `expected`.
 ///
-/// The check reads `SO_TYPE` and `SO_ACCEPTCONN`, then the address of the
-/// socket. It takes no ownership of the descriptor.
+/// The check reads `SO_TYPE` and the listening state, then the address of
+/// the socket. It takes no ownership of the descriptor.
 pub fn check_descriptor(fd: RawFd, expected: &Path) -> Result<(), HolderError> {
     let kind = socket_option(fd, libc::SO_TYPE, "SO_TYPE")?;
     if kind != libc::SOCK_STREAM {
@@ -218,8 +218,7 @@ pub fn check_descriptor(fd: RawFd, expected: &Path) -> Result<(), HolderError> {
             reason: format!("descriptor {fd} is no stream socket (SO_TYPE {kind})"),
         });
     }
-    let listening = socket_option(fd, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")?;
-    if listening == 0 {
+    if !listening(fd)? {
         return Err(HolderError::Activation {
             reason: format!("descriptor {fd} is no listening socket"),
         });
@@ -267,6 +266,87 @@ pub(crate) fn socket_option(
         });
     }
     Ok(value)
+}
+
+/// Report whether the socket of `fd` listens.
+///
+/// Each listening check of the holder calls this helper. The call reads
+/// `SO_ACCEPTCONN` with `getsockopt(2)`. A descriptor that is no socket
+/// gives an error.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn listening(fd: RawFd) -> Result<bool, HolderError> {
+    Ok(socket_option(fd, libc::SO_ACCEPTCONN, "SO_ACCEPTCONN")? != 0)
+}
+
+/// The start of `struct socket_fdinfo` of `<sys/proc_info.h>`, up to the
+/// option bits of the socket. The rest of the value is opaque.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct SocketFdInfo {
+    /// `pfi`, a `struct proc_fileinfo` of 24 bytes.
+    file: [u64; 3],
+    /// `psi.soi_stat`.
+    status: libc::vinfo_stat,
+    /// `psi.soi_so` and `psi.soi_pcb`.
+    handles: [u64; 2],
+    /// `psi.soi_type`, `psi.soi_protocol`, and `psi.soi_family`.
+    kind: [libc::c_int; 3],
+    /// `psi.soi_options`: the option bits of the socket.
+    options: libc::c_short,
+    /// The rest of the value.
+    rest: [u8; 602],
+}
+
+// `sizeof(struct socket_fdinfo)` is 792, and `psi.soi_options` is at 188.
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<SocketFdInfo>() == 792);
+    assert!(std::mem::offset_of!(SocketFdInfo, options) == 188);
+};
+
+/// Report whether the socket of `fd` listens.
+///
+/// Each listening check of the holder calls this helper. macOS has no
+/// read of `SO_ACCEPTCONN`: `getsockopt(2)` answers `ENOPROTOOPT` for it.
+/// `listen(2)` sets that bit in the options of the socket.
+/// `proc_pidfdinfo` with the flavor `PROC_PIDFDSOCKETINFO` gives those
+/// options for a descriptor of this process. The read changes no state of
+/// the socket, and it takes no connection. A descriptor that is no socket
+/// gives an error, and so does a short answer.
+#[cfg(target_os = "macos")]
+pub(crate) fn listening(fd: RawFd) -> Result<bool, HolderError> {
+    /// `PROC_PIDFDSOCKETINFO` of `<sys/proc_info.h>`.
+    const SOCKET_INFO: libc::c_int = 3;
+    /// The size of the value. The check above fixes it at 792.
+    const SIZE: libc::c_int = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
+    // The text of a failed read is the text of `socket_option`.
+    let refused = |error: io::Error| HolderError::Activation {
+        reason: format!("descriptor {fd} gives no SO_ACCEPTCONN: {error}"),
+    };
+    let mut info = std::mem::MaybeUninit::<SocketFdInfo>::zeroed();
+    // SAFETY: `info` is a live local of `SIZE` bytes, the size that the
+    // call gets. The call writes at most that many bytes into it and reads
+    // no other memory of this process. `getpid` touches no memory.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            libc::getpid(),
+            fd,
+            SOCKET_INFO,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            SIZE,
+        )
+    };
+    if written <= 0 {
+        return Err(refused(io::Error::last_os_error()));
+    }
+    if written != SIZE {
+        // A short answer holds no whole value.
+        return Err(refused(io::Error::from(io::ErrorKind::UnexpectedEof)));
+    }
+    // SAFETY: the value started zeroed, and every field is a plain number
+    // or an array of numbers. Every bit pattern is thus valid.
+    let info = unsafe { info.assume_init() };
+    Ok(libc::c_int::from(info.options) & libc::SO_ACCEPTCONN != 0)
 }
 
 /// The path that the socket of `fd` is bound to.
@@ -343,6 +423,73 @@ mod tests {
             );
         }
         assert_eq!(user_unit_dir_from(Some(OsString::from("cfg")), None), None);
+    }
+
+    /// The listening read tells a listener from each other descriptor.
+    ///
+    /// A listening Unix stream socket gives `true`. A bound socket that does
+    /// not listen gives `false`, and so do both ends of a connection. A pipe
+    /// and a file give the error text of the option read. The read takes no
+    /// connection: a connection that waits in the queue stays there.
+    ///
+    /// Falsification: let `listening` answer `true` for each socket. The
+    /// bound socket then passes, and that assertion goes RED.
+    #[test]
+    fn the_listening_read_tells_a_listener_from_each_other_descriptor() {
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let data = tempfile::tempdir().expect("the data folder must exist");
+        let dir = data.path();
+        let listener = UnixListener::bind(dir.join("listen.sock")).expect("the socket must bind");
+        let client = UnixStream::connect(dir.join("listen.sock")).expect("the client must connect");
+        assert_eq!(
+            listening(listener.as_raw_fd()).ok(),
+            Some(true),
+            "a listener with a waiting connection"
+        );
+        listener
+            .set_nonblocking(true)
+            .expect("the listener must not block");
+        let (served, _) = listener
+            .accept()
+            .expect("the waiting connection stays in the queue");
+
+        let bound = tokio::net::UnixSocket::new_stream().expect("the socket must open");
+        bound
+            .bind(dir.join("bound.sock"))
+            .expect("the socket must bind");
+        assert_eq!(
+            listening(bound.as_raw_fd()).ok(),
+            Some(false),
+            "a bound socket that does not listen"
+        );
+
+        assert_eq!(
+            listening(client.as_raw_fd()).ok(),
+            Some(false),
+            "the client end of a connection"
+        );
+        assert_eq!(
+            listening(served.as_raw_fd()).ok(),
+            Some(false),
+            "the served end of a connection"
+        );
+
+        let (reader, _writer) = std::io::pipe().expect("a pipe");
+        let file = tempfile::tempfile_in(dir).expect("a file");
+        for (name, fd) in [("a pipe", reader.as_fd()), ("a file", file.as_fd())] {
+            match listening(fd.as_raw_fd()) {
+                Err(HolderError::Activation { reason }) => assert!(
+                    reason.contains(&format!(
+                        "descriptor {} gives no SO_ACCEPTCONN",
+                        fd.as_raw_fd()
+                    )),
+                    "{name}: {reason}"
+                ),
+                other => panic!("{name} must fail the read: {other:?}"),
+            }
+        }
     }
 
     /// The two conditions decide the intake.
