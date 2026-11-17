@@ -728,6 +728,167 @@ async fn a_failed_restart_writes_one_service_line_with_no_path() {
     }
 }
 
+/// A Service process with a home of its own, and a holder of the range
+/// `1..=3` with one session.
+///
+/// The Service reads `XDG_CONFIG_HOME` under its home, so its unit folder
+/// holds no socket unit. Its install path is the `lptr` binary of this
+/// build, with no test range. A holder that it starts thus has the range
+/// `1..=4`.
+struct OldHolderBench {
+    /// The old holder process.
+    _holder: common::fake_agent::HomeHolder,
+    /// The guard that ends every holder of the data directory.
+    _guard: common::holders::HolderGuard,
+    /// The Service process.
+    _service: common::ServiceProcess,
+    /// The process ID of the old holder.
+    pid: i32,
+    /// The config folder of the commands.
+    config: TempDir,
+    /// The home of the holder and of the Service.
+    _home: TempDir,
+    /// The data directory.
+    data: TempDir,
+}
+
+impl OldHolderBench {
+    /// Start the old holder, one session, and the Service.
+    async fn start() -> Self {
+        let data = TempDir::new().expect("the data folder must exist");
+        let home = TempDir::new().expect("the home must exist");
+        let config = TempDir::new().expect("the config folder must exist");
+        let holder = common::fake_agent::HomeHolder::start(data.path(), home.path(), Some("1-3"));
+        let guard = common::holders::HolderGuard {
+            data_dir: data.path().to_path_buf(),
+        };
+        let holders = holder_pids(data.path());
+        assert_eq!(holders.len(), 1, "one old holder: {holders:?}");
+        let mut connection = connect(data.path()).await.expect("the holder answers");
+        assert_eq!(connection.version(), 3, "the holder serves version 3");
+        connection
+            .send(&SessionMsg::SessionNew {
+                name: Some("old".to_string()),
+                cwd: None,
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+                kind: None,
+                agent: None,
+                program: None,
+            })
+            .await
+            .expect("the start goes out");
+        match tokio::time::timeout(BOUND, connection.recv()).await {
+            Ok(Ok(SessionMsg::SessionStarted { .. })) => {}
+            other => panic!("the session starts: {other:?}"),
+        }
+        drop(connection);
+        let service = common::ServiceProcess::builder(data.path())
+            .env("HOME", &home.path().display().to_string())
+            .env(
+                "XDG_CONFIG_HOME",
+                &home.path().join("config").display().to_string(),
+            )
+            .without_local_discovery()
+            .start();
+        Self {
+            _holder: holder,
+            _guard: guard,
+            _service: service,
+            pid: holders[0],
+            config,
+            _home: home,
+            data,
+        }
+    }
+
+    /// Run one command of the own Point of the data directory.
+    async fn run(&self, arguments: &[&str]) -> Output {
+        let mut command = Fixture::command(self.data.path(), "C");
+        command
+            .env("LPTR_CONFIG_DIR", self.config.path())
+            .env_remove("LPTR_POINT")
+            .args(arguments);
+        wait_for_output(Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+        .await
+    }
+}
+
+/// A holder of the range `1..=3` refuses a restart in place.
+///
+/// The holder has one session. `holder restart` exits 1. Its stderr holds
+/// the `restart_unsupported` line and the line that names `--force`. The
+/// holder runs on with the same process ID and its session.
+///
+/// Falsification: let the Service skip its refusal of an old holder
+/// without `--force` (`run_holder_restart`). The restart then ends the
+/// old holder as a forced one does, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holder_gives_restart_unsupported() {
+    let bench = OldHolderBench::start().await;
+    let refused = bench.run(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    let english = lptr::i18n::Catalog::english();
+    assert!(
+        refused
+            .stderr
+            .contains(&english.get("error-restart-unsupported")),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains(&english.get("msg-holder-old-runs")),
+        "the line names --force: {}",
+        refused.stderr
+    );
+    assert_eq!(
+        holder_pids(bench.data.path()),
+        vec![bench.pid],
+        "the old holder runs on"
+    );
+    assert!(alive(bench.pid), "the old holder process runs");
+    let mut connection = connect(bench.data.path())
+        .await
+        .expect("the old holder answers");
+    assert_eq!(connection.version(), 3);
+    let list = connection.list().await.expect("the list comes");
+    assert_eq!(list.len(), 1, "the session stays: {list:?}");
+}
+
+/// A forced restart ends a holder of the range `1..=3` and starts a new one.
+///
+/// The old holder has one session. `holder restart --force` exits 0 with
+/// the forced line and the count 1. The old holder process ends by
+/// SIGTERM. A new holder of the range `1..=4` then serves the folder.
+///
+/// Falsification: let the Service skip the SIGTERM of an old holder
+/// (`run_holder_restart`). The old holder then keeps its lock, the
+/// restart ends with `holder_lock`, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_ends_an_old_holder_and_starts_a_new_one() {
+    let bench = OldHolderBench::start().await;
+    let forced = bench.run(&["holder", "restart", "--force"]).await;
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    let line = lptr::i18n::Catalog::english().getn1("msg-holder-restart-forced", "count", 1);
+    assert_eq!(forced.lines(), [line], "the forced line with the count 1");
+    assert!(
+        wait_until(BOUND, || !alive(bench.pid)),
+        "the old holder process ends"
+    );
+    let holders = holder_pids(bench.data.path());
+    assert_eq!(holders.len(), 1, "one new holder: {holders:?}");
+    assert_ne!(holders[0], bench.pid, "the holder is a new process");
+    let connection = connect(bench.data.path())
+        .await
+        .expect("the new holder answers");
+    assert_eq!(connection.version(), 4, "the new holder serves version 4");
+}
+
 /// A failed check leaves the old holder; the line names `--force`.
 ///
 /// The install path prints `state 2-2 holder 1-4` for `holder formats`.

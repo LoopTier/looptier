@@ -3273,6 +3273,67 @@ mod tests {
         );
     }
 
+    /// An old Target closes the Session at a request that its codec does
+    /// not know. A Target of an earlier build meets `holder_restart` so.
+    ///
+    /// A Target of build A has no `holder_restart` in its codec. This
+    /// build has it, so the case sends a request whose type this build
+    /// does not know. The body has the form of a new holder request. The
+    /// Service reports one protocol violation and answers nothing. The
+    /// Session protocol version of the preamble stays 5: the new requests
+    /// change no wire version.
+    ///
+    /// Falsification: let `serve` close a stream with an unknown first
+    /// message without the violation. The violation assertion then goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_target_closes_the_session_on_holder_restart() {
+        assert_eq!(lptr_proto::PROTOCOL_VERSION, 5, "the wire version stays 5");
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            tmp.path().join("data"),
+        ));
+        let text = |word: &str| ciborium::Value::Text(word.to_string());
+        let mut request = Vec::new();
+        ciborium::into_writer(
+            &ciborium::Value::Map(vec![
+                (text("type"), text("holder_upgrade")),
+                (text("exe"), text("/usr/local/bin/lptr")),
+                (text("force"), ciborium::Value::Bool(false)),
+                (text("dry_run"), ciborium::Value::Bool(false)),
+            ]),
+            &mut request,
+        )
+        .expect("the body must encode");
+        assert!(
+            session_msg::decode(&request).is_err(),
+            "the codec does not know the request"
+        );
+        let (handle, mut controller) = stream(1);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[8u8; 91]),
+            "controller".to_string(),
+        );
+        controller
+            .events
+            .send(StreamEvent::Data(request))
+            .await
+            .expect("the request must reach the Service");
+        let messages = drain_to_end(&mut controller).await;
+        assert!(messages.is_empty(), "no answer: {messages:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while controller.violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            controller.violations.load(Ordering::SeqCst),
+            1,
+            "the unknown request closes the Session as a protocol violation"
+        );
+    }
+
     /// A log sink in memory for the debug lines of one test.
     #[derive(Clone, Default)]
     struct LogSink(Arc<Mutex<Vec<u8>>>);

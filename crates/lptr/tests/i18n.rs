@@ -826,6 +826,98 @@ fn clipboard_keys_in_every_locale() {
     );
 }
 
+/// The keys of the session holder commands, their result lines, their
+/// refusal lines, and the install warnings.
+const HOLDER_KEYS: &[&str] = &[
+    "msg-holder-help",
+    "msg-holder-restart-help",
+    "msg-holder-restart-force-help",
+    "msg-holder-restart-dry-run-help",
+    "msg-holder-stop-help",
+    "msg-holder-stop-force-help",
+    "msg-holder-stop-dry-run-help",
+    "msg-holder-restarted",
+    "msg-holder-restart-forced",
+    "msg-holder-none",
+    "msg-holder-stopped",
+    "msg-holder-stop-dry-run",
+    "msg-holder-session",
+    "msg-holder-session-terminal",
+    "msg-holder-session-agent",
+    "msg-holder-restart-dry-run",
+    "msg-holder-restart-dry-run-failed",
+    "msg-holder-old-runs",
+    "warn-install-holder-socket-kept",
+    "warn-install-holder-check",
+    "error-restart-unsupported",
+    "error-state-version",
+    "error-restart-failed",
+    "error-restart-running",
+    "error-restart-input-stalled",
+    "error-sessions-open",
+    "error-service-holder-lock",
+    "error-service-socket-path",
+];
+
+/// Every key of the session holder exists in English and in each other
+/// launch locale. An unsupported locale shows the English text of each
+/// key of one line.
+///
+/// The keys are the help of `holder restart` and `holder stop`, their
+/// result lines, and their refusal lines. They are also the error lines
+/// of the restart codes and the install warnings. No key waits for its
+/// translation: the pending list holds none of them.
+///
+/// Falsification: remove `error-restart-unsupported` from one other
+/// locale. The locale loop goes RED.
+#[test]
+fn holder_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in HOLDER_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+        assert!(
+            !lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+            "{key} waits for its translation"
+        );
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in HOLDER_KEYS {
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let en_content =
+        std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl")).expect("English");
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a valid language tag")]);
+    let unsupported = lptr::i18n::Catalog::load(&[lptr::i18n::resolve_locale("fi_FI.UTF-8")]);
+    // A plural value spans lines, so the value reader takes the keys of
+    // one line. The plural keys are in the locale loop above.
+    let mut rendered = 0;
+    for key in HOLDER_KEYS {
+        let Some(en_value) = catalog_value(&en_content, key) else {
+            continue;
+        };
+        let names = placeholders(&en_value);
+        assert_eq!(
+            render(&unsupported, key, &names),
+            render(&english, key, &names),
+            "fi_FI must give the English value of {key}"
+        );
+        rendered += 1;
+    }
+    assert!(rendered >= 20, "the one-line keys are checked: {rendered}");
+}
+
 /// The catalog keys of the default Point, of the network choice, and of
 /// the active path column.
 const DEFAULT_POINT_KEYS: &[&str] = &[
