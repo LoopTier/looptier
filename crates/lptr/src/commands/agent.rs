@@ -731,6 +731,21 @@ pub(crate) fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
     cmd: &str,
     params: &P,
 ) -> Result<R, i32> {
+    fetch_then(cat, data_dir, target, cmd, params, |_| {})
+}
+
+/// Send one request and decode its result, as [`fetch`] does.
+///
+/// After the error line of a failure, `after_error` reads the error. A
+/// command then prints a line of its own for some codes.
+pub(crate) fn fetch_then<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+    cat: &Catalog,
+    data_dir: &Path,
+    target: &Target,
+    cmd: &str,
+    params: &P,
+    after_error: impl Fn(&ClientError),
+) -> Result<R, i32> {
     let failed = |error: ClientError| {
         eprintln!(
             "{}: {}",
@@ -740,6 +755,7 @@ pub(crate) fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
         if let Target::Point(point) = target {
             point.print_error_note(cat, &error);
         }
+        after_error(&error);
         lptr_ipc::EXIT_CODE_ERROR
     };
     let body = lptr_ipc::encode_body(params)

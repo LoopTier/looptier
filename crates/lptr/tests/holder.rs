@@ -633,26 +633,358 @@ fn starter_process() {
     });
 }
 
-/// The holder command stays out of the help output.
+/// The holder group shows in the help output with its catalog summary.
 ///
-/// Falsification: drop `hide = true` from the `Holder` command. The help
-/// output then lists it, and the assertion goes RED.
+/// The group carries `restart` and `stop`. The bare form, which runs the
+/// holder, has no line of its own.
+///
+/// Falsification: add `hide = true` to the `Holder` command. The help
+/// output then lists no holder line, and the assertion goes RED.
 #[test]
-fn holder_is_hidden_from_help() {
+fn holder_group_is_in_help() {
     let output = Command::new(LPTR)
         .arg("--help")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
         .output()
         .expect("the help must print");
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
+    let summary = lptr::i18n::Catalog::english().get("msg-holder-help");
     assert!(
-        help.contains("service"),
-        "the help lists the commands: {help}"
+        help.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("holder") && line.contains(&summary)
+        }),
+        "the help lists the holder group: {help}"
+    );
+}
+
+/// `holder formats` prints the line of the state check and exits 0. It
+/// starts no holder.
+///
+/// Falsification: let the `formats` action print the state range `2-2`.
+/// The line then differs, and that assertion goes RED.
+#[test]
+fn formats_prints_the_state_and_holder_ranges() {
+    let dir = TempDir::new().expect("a data directory");
+    let output = Command::new(LPTR)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["holder", "formats"])
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env_remove(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the command must run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "state 1-1 holder 1-4\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!socket_path(dir.path()).exists(), "no holder started");
+    assert!(!lock_path(dir.path()).exists(), "no holder took the lock");
+}
+
+/// The variable that turns [`activation_child_entry`] into one case of a
+/// Service under the socket unit. Its value names the case.
+const ACTIVATION_CASE: &str = "LPTR_TEST_ACTIVATION_CASE";
+
+/// The bound of one child case.
+const CHILD_BOUND: Duration = Duration::from_secs(180);
+
+/// Run one case of [`activation_child_entry`] in a child process of this
+/// test binary.
+///
+/// The child gets `LPTR_HOLDER_ACTIVATION=socket`, as `lptr.service`
+/// sets it. The Services of the child thus read the socket unit form at
+/// their start. A fake `systemctl` comes first on its `PATH`. The fake
+/// writes a marker file at each call. The answer is the marker path,
+/// after a child that passed its case.
+fn run_activation_case(case: &str) -> (TempDir, PathBuf) {
+    let tools = TempDir::new().expect("a folder for the fake tool");
+    let marker = tools.path().join("systemctl-called");
+    let fake = tools.path().join("systemctl");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("the fake tool must be written");
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .expect("the fake tool must run");
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    let mut child = Command::new(exe)
+        .args(["--exact", "activation_child_entry", "--nocapture"])
+        .env(ACTIVATION_CASE, case)
+        .env(
+            lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_VAR,
+            lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_SOCKET,
+        )
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the child case must start");
+    let guard_pid = child.id();
+    let deadline = Instant::now() + CHILD_BOUND;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child must be waitable") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child case {case} (pid {guard_pid}) passed {CHILD_BOUND:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut stdout);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+    }
+    assert!(
+        status.success(),
+        "the child case {case} must pass: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        !help
-            .lines()
-            .any(|line| line.trim_start().starts_with("holder")),
-        "the help must not list the holder: {help}"
+        stdout.contains(&format!("activation case {case} done")),
+        "the child must run the case {case}: {stdout}"
+    );
+    (tools, marker)
+}
+
+/// A Service under the socket unit makes no systemd call, and it starts
+/// no holder. The holder of the socket unit takes the session.
+///
+/// In the child, the test starts a holder on the socket path of the
+/// Target in place of systemd. `terminal new -d` then starts the session
+/// in that holder, and `terminal list` lists it. The Target started no
+/// process `lptr holder`. The fake `systemctl` wrote no marker.
+///
+/// Falsification: let `connect_holder` call `connect_or_start` under the
+/// variable. The case `unavailable` below then starts a holder, and it
+/// goes RED. This case pins the systemctl part.
+#[test]
+fn activation_service_calls_no_systemctl() {
+    let (_tools, marker) = run_activation_case("calls");
+    assert!(
+        !marker.exists(),
+        "the Service must make no systemctl call: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+}
+
+/// A Service under the socket unit that finds no socket file answers
+/// `holder_unavailable`. Its warn line names `lptr-holder.socket`, and it
+/// starts no holder.
+///
+/// In the child, the holder of the test serves one session and then
+/// stops. The socket file is gone. `terminal new -d` exits 1 with the
+/// line of `holder_unavailable`. No process `lptr holder` runs after it.
+///
+/// Falsification: let `connect_holder` call `connect_or_start` under the
+/// variable. The Service then starts a holder, the command exits 0, and
+/// the case goes RED.
+#[test]
+fn activation_service_without_socket_gives_holder_unavailable() {
+    let (_tools, marker) = run_activation_case("unavailable");
+    assert!(!marker.exists(), "the Service must make no systemctl call");
+}
+
+/// The mirror starts no holder under the socket unit.
+///
+/// In the child, a listening socket at `holder.sock` of the Target counts
+/// its accepts. A socket unit with no holder has such a socket. No process holds
+/// the holder lock. `terminal list` prints the line of the empty list
+/// and exits 0. `process list` on the Target lists no terminal row. The
+/// socket counts zero accepts.
+///
+/// Falsification: drop the lock test of `client::connect`. The mirror
+/// and the list then connect, and the accept count goes RED.
+#[test]
+fn the_mirror_starts_no_holder_under_the_socket_unit() {
+    let (_tools, marker) = run_activation_case("mirror");
+    assert!(!marker.exists(), "the Service must make no systemctl call");
+}
+
+/// The child body of the cases of a Service under the socket unit.
+///
+/// Without [`ACTIVATION_CASE`] the test does nothing. With it, the process
+/// runs that case with the variables of [`run_activation_case`].
+#[test]
+fn activation_child_entry() {
+    let Some(case) = std::env::var(ACTIVATION_CASE).ok() else {
+        return;
+    };
+    runtime().block_on(async {
+        match case.as_str() {
+            "calls" => activation_case_calls().await,
+            "unavailable" => activation_case_unavailable().await,
+            "mirror" => activation_case_mirror().await,
+            other => panic!("no case {other}"),
+        }
+    });
+    println!("activation case {case} done");
+}
+
+/// Start `lptr holder` on the socket path of `data_dir`, in place of
+/// systemd, and wait for its socket and its lock.
+fn start_unit_holder(data_dir: &Path) -> ChildGuard {
+    let child = Command::new(LPTR)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("holder")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the holder must start");
+    assert!(
+        wait_until(WAIT_BOUND, || socket_path(data_dir).exists()
+            && !lock_is_free(data_dir)),
+        "the holder must bind its socket and hold its lock"
+    );
+    ChildGuard(child)
+}
+
+/// The case `calls` of [`activation_service_calls_no_systemctl`].
+async fn activation_case_calls() {
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let holder = start_unit_holder(&data_dir);
+    let holder_pid = i32::try_from(holder.0.id()).expect("a process ID fits");
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "unit", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let listed = fixture
+        .controller_run(0, &["terminal", "list", &prefix])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(
+        listed.stdout_text().contains("unit"),
+        "the session runs in the holder of the test: {}",
+        listed.stdout_text()
+    );
+    assert_eq!(
+        holder_pids(&data_dir),
+        [holder_pid],
+        "the Service started no process lptr holder"
+    );
+}
+
+/// The case `unavailable` of
+/// [`activation_service_without_socket_gives_holder_unavailable`].
+async fn activation_case_unavailable() {
+    let log = common::log_sink::LogSink::install();
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let prefix = fixture.target_prefix();
+    let holder = start_unit_holder(&data_dir);
+    let holder_pid = i32::try_from(holder.0.id()).expect("a process ID fits");
+    let started = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d", "--shell", "/bin/sh"])
+        .await;
+    assert_eq!(
+        started.code, 0,
+        "the first start must pass: {}",
+        started.stderr
+    );
+
+    send_signal(holder_pid, libc::SIGTERM);
+    assert!(
+        wait_until(WAIT_BOUND, || !alive(holder_pid) && lock_is_free(&data_dir)),
+        "the holder of the test must end"
+    );
+    drop(holder);
+    let _ = std::fs::remove_file(socket_path(&data_dir));
+    assert!(!socket_path(&data_dir).exists(), "no socket file stays");
+
+    let refused = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d", "--shell", "/bin/sh"])
+        .await;
+    assert_eq!(refused.code, 1, "no socket: {}", refused.stderr);
+    let line = lptr::i18n::Catalog::english().get("error-holder-unavailable");
+    assert!(
+        refused.stderr.contains(&line),
+        "the line of holder_unavailable: {}",
+        refused.stderr
+    );
+    let warn = log.lines_with("session holder unavailable");
+    assert!(
+        warn.iter()
+            .any(|line| line.contains("WARN") && line.contains("lptr-holder.socket")),
+        "the warn line names the socket unit: {warn:?}"
+    );
+    assert!(
+        holder_pids(&data_dir).is_empty(),
+        "the Service started no holder"
+    );
+}
+
+/// The case `mirror` of [`the_mirror_starts_no_holder_under_the_socket_unit`].
+async fn activation_case_mirror() {
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let prefix = fixture.target_prefix();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket of the unit must bind");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener turns non-blocking");
+    assert!(
+        !lptr_cap_terminal::holder::socket::lock_held(&data_dir).expect("the lock test must run"),
+        "no process holds the holder lock"
+    );
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let listed = fixture
+        .controller_run(0, &["terminal", "list", &prefix])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let cat = lptr::i18n::Catalog::english();
+    assert_eq!(
+        listed.stdout_text().trim_end(),
+        cat.get("msg-terminal-list-empty"),
+        "the line of the empty list"
+    );
+    let processes = fixture
+        .target_run(&["process", "list", "--type", "terminal"])
+        .await;
+    assert_eq!(processes.code, 0, "{}", processes.stderr);
+    assert_eq!(
+        processes.stdout_text().trim_end(),
+        cat.msg_no_processes(),
+        "no terminal row"
+    );
+    while listener.accept().is_ok() {
+        accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no connect reached the socket of the unit"
+    );
+    assert!(
+        holder_pids(&data_dir).is_empty(),
+        "the Service started no holder"
     );
 }

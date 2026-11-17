@@ -279,6 +279,7 @@ msg-terminal-list-empty = 目標節點上沒有正在執行的終端機工作階
 msg-terminal-holder-needs-restart = 目標節點的工作階段持有處理程序執行的是其他版本。請重新啟動該處理程序，以使用其終端機工作階段。
 error-session-not-found = 目標節點上沒有正在執行且具有該名稱或 ID 的終端機工作階段。若使用 ID，請將 '$' 和 ID 寫在命令殼層引號中，例如 '$3fa9c01b'。
 error-result-not-found = 目標節點上沒有等待該句柄的結果。每個結果只能讀取一次，並隨其終端機工作階段一起結束。
+error-result-restarted = 此結果讀取已結束，因為目標節點的工作階段持有處理程序已重新啟動。若要讀取結果，請再次執行命令。
 error-name-in-use = 目標節點上已有同名的終端機工作階段正在執行
 error-shell-invalid = 目標節點上不存在該命令殼層，或無法執行該命令殼層
 error-pty-unavailable = 目標節點無法開啟終端機裝置
@@ -286,6 +287,7 @@ error-resource-exhausted = 目標節點沒有可供工作階段使用的可用�
 error-size-too-large = 終端機大小超出限制：欄數和列數必須介於 1 到 10000 之間，且儲存格最多占用 16 MiB
 error-holder-version = 目標節點的工作階段持有處理程序執行的是其他版本。請重新啟動該處理程序，以使用其終端機工作階段。
 error-holder-lost = 目標節點的工作階段持有處理程序已結束，其終端機工作階段均已遺失
+error-holder-lock = 節點的工作階段持有處理程序在停止 5 秒後仍持有其鎖。其處理程序可能仍在執行；請稍後再次執行停止作業。
 error-holder-unavailable = 目標節點的工作階段持有處理程序未啟動。目標節點上的服務日誌會說明原因。
 error-control-client = 控制模式用戶端不傳送按鍵
 error-not-a-terminal = 此命令的輸入與輸出都需要終端機。若要在沒有終端機的情況下啟動終端機工作階段，請使用 `terminal new -d`。
@@ -431,6 +433,62 @@ msg-terminal-holder-absent = 此節點上沒有正在執行的工作階段持有
 msg-terminal-list-empty-here = 此節點上沒有正在執行的終端機工作階段
 msg-terminal-holder-needs-restart-here = 此節點的工作階段持有處理程序執行的是其他版本。請重新啟動該處理程序，以使用其終端機工作階段。
 msg-terminal-list-watch-help = 輸出狀態，然後逐項輸出變更，直到您停止命令。監看僅追蹤此節點：LPTR_POINT 和預設裝置不適用。
+
+# -- The session holder --
+msg-holder-help = 重新啟動或停止節點的工作階段持有處理程序。
+msg-holder-restart-help = 將節點的工作階段持有處理程序就地移轉至已安裝的二進位檔案。每個工作階段會保留其命令殼層、畫面和回捲緩衝區。
+msg-holder-restart-force-help = 檢查失敗時，停止舊工作階段持有處理程序並結束其工作階段。下一個要求將啟動新的工作階段持有處理程序。
+msg-holder-restart-dry-run-help = 僅執行重新啟動檢查，不做任何變更。
+msg-holder-stop-help = 停止節點的工作階段持有處理程序，並結束其所有終端機工作階段和智慧體工作階段。
+msg-holder-stop-force-help = 結束開啟的工作階段及持有處理程序。
+msg-holder-stop-dry-run-help = 列出停止作業將結束的工作階段，但不停止任何內容。
+msg-holder-restarted =
+    { $count ->
+        [one] 工作階段持有處理程序已從 { $before } 就地移轉至 { $after }，保留 { $count } 個工作階段，耗時 { $millis } 毫秒
+       *[other] 工作階段持有處理程序已從 { $before } 就地移轉至 { $after }，保留 { $count } 個工作階段，耗時 { $millis } 毫秒
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] 檢查失敗，因此舊工作階段持有處理程序已停止，且 { $count } 個工作階段已結束；新的工作階段持有處理程序正在為節點服務
+       *[other] 檢查失敗，因此舊工作階段持有處理程序已停止，且 { $count } 個工作階段已結束；新的工作階段持有處理程序正在為節點服務
+    }
+msg-holder-none = 節點上沒有正在執行的工作階段持有處理程序
+msg-holder-stopped =
+    { $count ->
+        [one] 工作階段持有處理程序已停止，且 { $count } 個工作階段已結束
+       *[other] 工作階段持有處理程序已停止，且 { $count } 個工作階段已結束
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] 停止作業不會結束任何工作階段
+        [one] 停止作業將結束 { $count } 個工作階段：
+       *[other] 停止作業將結束 { $count } 個工作階段：
+    }
+msg-holder-session = { $name } (${ $id })，{ $kind }
+msg-holder-session-terminal = 終端機工作階段
+msg-holder-session-agent = 智慧體工作階段
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] 檢查通過：工作階段持有處理程序從 { $before } 移轉至 { $after } 時，將保留 { $count } 個工作階段
+       *[other] 檢查通過：工作階段持有處理程序從 { $before } 移轉至 { $after } 時，將保留 { $count } 個工作階段
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] 檢查失敗；holder restart --force 不會結束任何工作階段
+        [one] 檢查失敗；holder restart --force 將結束 { $count } 個工作階段：
+       *[other] 檢查失敗；holder restart --force 將結束 { $count } 個工作階段：
+    }
+msg-holder-old-runs = 舊工作階段持有處理程序仍與所有工作階段一起執行。若要結束工作階段並啟動新的持有處理程序，請執行：lptr holder restart --force
+warn-install-holder-socket-kept = 警告：工作階段持有處理程序正在執行，因此其 socket 單元保留舊文字；工作階段會繼續。新文字會在工作階段持有處理程序結束後的安裝中生效。若要立即結束持有處理程序及其工作階段，請執行：lptr service install --force
+warn-install-holder-check = 警告：工作階段持有處理程序的檢查失敗，因此該處理程序保留先前的組建；工作階段會繼續。若要結束這些工作階段並啟動新組建，請執行：lptr holder restart --force
+error-restart-unsupported = 節點的工作階段持有處理程序所執行的版本無法就地重新啟動
+error-state-version = 新的二進位檔案無法讀取正在執行的工作階段持有處理程序之已儲存狀態
+error-restart-failed = 工作階段持有處理程序在新二進位檔案啟動前重新啟動失敗。節點上的持有處理程序日誌會說明失敗步驟。
+error-restart-running = 工作階段持有處理程序正在執行另一個重新啟動作業。請在該作業結束後再試一次。
+error-restart-input-stalled = 工作階段中的程式在 5 秒內未讀取任何輸入，因此工作階段持有處理程序未重新啟動
+error-sessions-open = 工作階段持有處理程序中有開啟的工作階段，停止作業將結束這些工作階段。請使用 --dry-run 列出工作階段，或使用 --force 結束工作階段。
+error-service-holder-lock = 服務停止 5 秒後，此節點的工作階段持有處理程序仍在執行。請結束持有處理程序，然後再次執行命令。
+error-service-socket-path = 持有處理程序的 socket 路徑 { $path } 超過 107 位元組。請使用較短的資料目錄。
 
 # -- The agent commands --
 msg-agent-help = 註冊節點上的程式設計智慧體，並讀取其狀態。
@@ -621,11 +679,11 @@ error-service-bootout-past-bound = launchctl bootout 後 { $secs } 秒，launchd
 error-service-start-silent = 服務啟動後 { $secs } 秒內沒有回應；服務管理器回報的狀態為 { $state }；請查看：lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] 此節點上有 { $count } 個開啟的終端機工作階段，此命令會結束這些工作階段；請加入 --force 後再次執行
+        [one] 此節點上有一個開啟的工作階段，此命令會結束該工作階段；請加入 --force 後再次執行
+       *[other] 此節點上有 { $count } 個開啟的工作階段，此命令會結束這些工作階段；請加入 --force 後再次執行
     }
-error-service-sessions-unknown = 服務在 { $secs } 秒內沒有提供終端機工作階段數量；此命令可能會結束開啟的工作階段；請加入 --force 後再次執行
-service-force-help = 結束此節點上開啟的終端機工作階段 (Linux)。
-service-force-help-reinstall = 重新安裝時，結束此節點上開啟的終端機工作階段 (Linux)。
+service-force-help = 結束此節點上開啟的工作階段 (Linux)。
+service-force-help-reinstall = 安裝作業結束工作階段持有處理程序時，結束此節點上開啟的工作階段 (Linux)。
 service-help-example = 範例：{ $command }。
 service-run-about = 在前景啟動服務。
 service-run-log-level-help = 本次執行的日誌層級：info、debug 或 trace。RUST_LOG 會覆寫該層級；service.toml 中的 log_level 鍵為預設值。
@@ -636,6 +694,7 @@ service-logs-follow-help = 繼續讀取新行。
 service-logs-since-help = 顯示一段時間（10m、2h、1d）或時間戳記（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）之後的行。
 service-logs-since-invalid = 「{ $value }」不是一段時間（<N>m、<N>h、<N>d）或時間戳記（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）
 service-logs-json-help = 每行輸出一個 JSON 物件。
+error-service-sessions-unknown = 工作階段數量未知：服務在 { $secs } 秒內未提供數量，或工作階段持有處理程序在沒有服務的情況下執行；此命令可能會結束開啟的工作階段；請加入 --force 後再次執行
 error-service-no-home = HOME 未設定；單元資料夾未知
 error-service-io-run-tool = 無法執行 { $tool }：{ $error }
 error-service-io-binary-path = 無法讀取正在執行的二進位檔案路徑：{ $error }

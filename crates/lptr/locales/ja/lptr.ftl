@@ -280,6 +280,7 @@ msg-terminal-list-empty = 対象ポイントで実行中のターミナルセッ
 msg-terminal-holder-needs-restart = 対象ポイントのセッション保持プロセスは別のバージョンで実行されています。そのターミナルセッションを使用するには、このプロセスを再起動してください。
 error-session-not-found = その名前または ID のターミナルセッションは対象ポイントで実行されていません。ID を指定するには、'$3fa9c01b' のように '$' と ID をシェルの引用符で囲んで入力してください。
 error-result-not-found = そのハンドルの結果は対象ポイントで待機していません。結果は一度しか読み取れず、ターミナルセッションの終了時に破棄されます。
+error-result-restarted = 対象ポイントのセッション保持プロセスが再起動したため、結果の読み取りが終了しました。結果を読み取るには、コマンドをもう一度実行してください。
 error-name-in-use = その名前のターミナルセッションは対象ポイントで既に実行されています
 error-shell-invalid = 対象ポイントにそのシェルが存在しないか、実行できません
 error-pty-unavailable = 対象ポイントは端末デバイスを開けませんでした
@@ -287,6 +288,7 @@ error-resource-exhausted = 対象ポイントはセッション用のプロセ�
 error-size-too-large = ターミナルのサイズが制限外です。列数と行数は 1～10000、セルの合計サイズは最大 16 MiB です
 error-holder-version = 対象ポイントのセッション保持プロセスは別のバージョンで実行されています。そのターミナルセッションを使用するには、このプロセスを再起動してください。
 error-holder-lost = 対象ポイントのセッション保持プロセスが終了したため、そのターミナルセッションは失われました
+error-holder-lock = ポイントのセッション保持プロセスは停止後 5 秒経過してもロックを保持しています。その子プロセスはまだ実行中の可能性があります。後でもう一度停止してください。
 error-holder-unavailable = 対象ポイントのセッション保持プロセスを開始できませんでした。原因は対象ポイントのサービスログに記録されています。
 error-control-client = 制御クライアントはキーを送信しません
 error-not-a-terminal = このコマンドの入力と出力には端末が必要です。端末なしでセッションを開始するには `terminal new -d` を使用してください。
@@ -432,6 +434,62 @@ msg-terminal-holder-absent = このポイントではセッション保持プロ
 msg-terminal-list-empty-here = このポイントで実行中のターミナルセッションはありません
 msg-terminal-holder-needs-restart-here = このポイントのセッション保持プロセスは別のバージョンで実行されています。そのターミナルセッションを使用するには、このプロセスを再起動してください。
 msg-terminal-list-watch-help = 状態を表示し、コマンドを停止するまで各変更を表示します。監視はこのポイントだけを対象とするため、LPTR_POINT と既定のポイントは適用されません。
+
+# -- The session holder --
+msg-holder-help = ポイントのセッション保持プロセスを再起動または停止します。
+msg-holder-restart-help = ポイントのセッション保持プロセスを、その場でインストール済みバイナリへ移行します。各セッションのシェル、画面、スクロールバックは維持されます。
+msg-holder-restart-force-help = チェックに失敗した場合は、古いセッション保持プロセスを停止し、そのセッションを終了します。次の要求で新しいセッション保持プロセスが起動します。
+msg-holder-restart-dry-run-help = 再起動のチェックだけを実行し、何も変更しません。
+msg-holder-stop-help = ポイントのセッション保持プロセスを停止し、そのすべてのターミナルセッションとエージェントセッションを終了します。
+msg-holder-stop-force-help = セッション保持プロセスとともに開いているセッションを終了します。
+msg-holder-stop-dry-run-help = 停止によって終了するセッションを一覧表示し、何も停止しません。
+msg-holder-restarted =
+    { $count ->
+        [one] セッション保持プロセスは、その場で { $before } から { $after } へ移行し、{ $count } 件のセッションを維持しました。所要時間は { $millis } ms です
+       *[other] セッション保持プロセスは、その場で { $before } から { $after } へ移行し、{ $count } 件のセッションを維持しました。所要時間は { $millis } ms です
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] チェックに失敗したため、古いセッション保持プロセスが停止し、{ $count } 件のセッションが終了しました。新しいセッション保持プロセスがポイントに対応します
+       *[other] チェックに失敗したため、古いセッション保持プロセスが停止し、{ $count } 件のセッションが終了しました。新しいセッション保持プロセスがポイントに対応します
+    }
+msg-holder-none = ポイントではセッション保持プロセスが実行されていません
+msg-holder-stopped =
+    { $count ->
+        [one] セッション保持プロセスが停止し、{ $count } 件のセッションが終了しました
+       *[other] セッション保持プロセスが停止し、{ $count } 件のセッションが終了しました
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] 停止によって終了するセッションはありません
+        [one] 停止によって { $count } 件のセッションが終了します:
+       *[other] 停止によって { $count } 件のセッションが終了します:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = ターミナルセッション
+msg-holder-session-agent = エージェントセッション
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] チェックに合格しました。セッション保持プロセスを { $before } から { $after } へ移行しても、{ $count } 件のセッションが維持されます
+       *[other] チェックに合格しました。セッション保持プロセスを { $before } から { $after } へ移行しても、{ $count } 件のセッションが維持されます
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] チェックに失敗しました。holder restart --force を実行してもセッションは終了しません
+        [one] チェックに失敗しました。holder restart --force を実行すると { $count } 件のセッションが終了します:
+       *[other] チェックに失敗しました。holder restart --force を実行すると { $count } 件のセッションが終了します:
+    }
+msg-holder-old-runs = 古いセッション保持プロセスは各セッションとともにまだ実行中です。セッションを終了して新しいセッション保持プロセスを起動するには、次を実行してください: lptr holder restart --force
+warn-install-holder-socket-kept = 警告: セッション保持プロセスが実行中のため、そのソケットユニットでは古いテキストが維持され、セッションも維持されます。新しいテキストは、セッション保持プロセスの終了後にインストールすると適用されます。今すぐプロセスとセッションを終了するには、次を実行してください: lptr service install --force
+warn-install-holder-check = 警告: チェックに失敗したため、セッション保持プロセスでは以前のビルドが維持され、セッションも維持されます。セッションを終了して新しいビルドを起動するには、次を実行してください: lptr holder restart --force
+error-restart-unsupported = ポイントのセッション保持プロセスは、その場で再起動できないバージョンで実行されています
+error-state-version = 新しいバイナリは、実行中のセッション保持プロセスが保存した状態を読み取れません
+error-restart-failed = 新しいバイナリが起動する前に、セッション保持プロセスの再起動に失敗しました。ポイントのセッション保持プロセスのログに失敗した手順が記録されています。
+error-restart-running = セッション保持プロセスの別の再起動が実行中です。その終了後にもう一度実行してください。
+error-restart-input-stalled = セッション内のプログラムが 5 秒間入力を読み取らなかったため、セッション保持プロセスは再起動しませんでした
+error-sessions-open = セッション保持プロセスに開いているセッションがあり、停止すると終了します。--dry-run で一覧表示するか、--force で終了してください。
+error-service-holder-lock = このポイントのセッション保持プロセスは、サービスの停止後 5 秒経過しても実行中です。プロセスを終了してから、コマンドをもう一度実行してください。
+error-service-socket-path = セッション保持プロセスのソケットパス { $path } は 107 バイトを超えています。より短いデータディレクトリを使用してください。
 
 # -- The agent commands --
 msg-agent-help = ポイントのコーディングエージェントを登録し、その状態を確認します。
@@ -620,11 +678,11 @@ error-service-bootout-past-bound = launchctl bootout の { $secs } 秒後も lau
 error-service-start-silent = 起動後 { $secs } 秒以内にサービスが応答しませんでした。サービスマネージャーが報告する状態は { $state } です。次のコマンドで確認してください: lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] このポイントで { $count } 件のターミナルセッションが開いており、このコマンドによって終了します。--force を指定してもう一度実行してください
+        [one] このポイントで 1 件のセッションが開いており、このコマンドによって終了します。--force を指定してもう一度実行してください
+       *[other] このポイントで { $count } 件のセッションが開いており、このコマンドによって終了します。--force を指定してもう一度実行してください
     }
-error-service-sessions-unknown = サービスが { $secs } 秒以内にターミナルセッション数を返しませんでした。このコマンドは開いているセッションを終了する可能性があります。--force を指定してもう一度実行してください
-service-force-help = このポイントで開いているターミナルセッションを終了します（Linux）。
-service-force-help-reinstall = 再インストール時に、このポイントで開いているターミナルセッションを終了します（Linux）。
+service-force-help = このポイントで開いているセッションを終了します（Linux）。
+service-force-help-reinstall = インストールによってセッション保持プロセスが終了する場合に、このポイントで開いているセッションを終了します（Linux）。
 service-help-example = 例: { $command }。
 service-run-about = フォアグラウンドでサービスを起動します。
 service-run-log-level-help = この実行のログレベルです: info、debug、または trace。RUST_LOG がこの設定を上書きします。service.toml の log_level キーが既定値です。
@@ -635,6 +693,7 @@ service-logs-follow-help = 新しい行を引き続き読み取ります。
 service-logs-since-help = 期間（10m、2h、1d）またはタイムスタンプ（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）より後の行を表示します。
 service-logs-since-invalid = 「{ $value }」は期間（<N>m、<N>h、<N>d）でもタイムスタンプ（YYYY-MM-DD、YYYY-MM-DD HH:MM、YYYY-MM-DD HH:MM:SS）でもありません
 service-logs-json-help = 1 行に 1 つの JSON オブジェクトを表示します。
+error-service-sessions-unknown = セッション数が不明です。サービスが { $secs } 秒以内に数を返さなかったか、サービスなしでセッション保持プロセスが実行中です。このコマンドは開いているセッションを終了する可能性があります。--force を指定してもう一度実行してください
 error-service-no-home = HOME が設定されていないため、ユニットフォルダーが不明です
 error-service-io-run-tool = { $tool } を実行できません: { $error }
 error-service-io-binary-path = 実行中のバイナリのパスを読み取れません: { $error }

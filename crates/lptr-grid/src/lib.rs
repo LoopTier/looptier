@@ -426,6 +426,57 @@ impl PaneGrid {
             .collect()
     }
 
+    /// Exports every scrollback line with its wrap flag, oldest first.
+    ///
+    /// The text of each line is the colored text of
+    /// [`PaneGrid::scrollback`]. A cell that a print right after the cell
+    /// before it would join gets a NUL before it. [`PaneGrid::load_history`]
+    /// thus gives the same cells back. [`PaneGrid::history_scrolled`] gives
+    /// the count that goes with the lines.
+    pub fn history(&self) -> Vec<HistoryLine> {
+        let history = &self.screen.history;
+        (0..history.len())
+            .filter_map(|i| history.get(i))
+            .map(|line| HistoryLine {
+                wrapped: line.wrapped,
+                text: snapshot::history_export(line),
+            })
+            .collect()
+    }
+
+    /// The count of the newest scrollback lines that a taller screen can
+    /// take back.
+    ///
+    /// The lines that left the top of the screen by a scroll or by a lower
+    /// screen count. An erase of the screen into the scrollback sets the
+    /// count to 0.
+    pub fn history_scrolled(&self) -> usize {
+        self.screen.history.scrolled
+    }
+
+    /// Replaces the scrollback with `lines`, oldest first.
+    ///
+    /// Each line keeps its cells, its colors, and its wrap flag. `scrolled`
+    /// is the count of [`PaneGrid::history_scrolled`]. A taller screen then
+    /// takes back the same lines as the grid of the export. The line cap
+    /// and the byte budget apply as for any new line, so a smaller cap
+    /// keeps fewer lines. A count above the number of lines counts as that
+    /// number.
+    ///
+    /// Feed the snapshot first, then load the lines. The call reads the
+    /// text and keeps no reference to `lines`; the caller owns that
+    /// memory and wipes it.
+    pub fn load_history(&mut self, lines: &[HistoryLine], scrolled: usize) {
+        let history = &mut self.screen.history;
+        history.clear();
+        for saved in lines {
+            let mut line = read_history_line(&saved.text);
+            line.wrapped = saved.wrapped;
+            history.push(line);
+        }
+        history.scrolled = scrolled.min(history.len());
+    }
+
     /// The memory that the pane holds, in bytes.
     ///
     /// The count covers the fixed parts of the grid and the capacities of
@@ -436,6 +487,49 @@ impl PaneGrid {
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<PaneGrid>() + self.screen.heap_bytes() + self.decoder.heap_bytes()
     }
+}
+
+/// One scrollback line of [`PaneGrid::history`].
+///
+/// The text holds screen content. The owner wipes it after use. The debug
+/// form shows the wrap flag and the text length only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HistoryLine {
+    /// The text of this line runs on in the next line: an automatic wrap
+    /// at the right margin ended it.
+    pub wrapped: bool,
+    /// The colored text: SGR changes and the glyphs, from the default
+    /// style to the default style. A NUL keeps two cells apart.
+    pub text: Vec<u8>,
+}
+
+impl std::fmt::Debug for HistoryLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryLine")
+            .field("wrapped", &self.wrapped)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+/// The most cells of one line that [`PaneGrid::load_history`] reads. A
+/// pane is at most this wide, and a longer text writes over its last cell.
+const MAX_LINE_CELLS: usize = u16::MAX as usize + 1;
+
+/// Reads the colored text of one history line into a line of cells.
+///
+/// A screen of one row, wider than the text, reads it with no wrap. The
+/// text gives at most one cell per byte, so every cell fits. A fresh
+/// screen and parser read each line: no state of one line reaches the
+/// next.
+fn read_history_line(text: &[u8]) -> grid::Line {
+    let cols = text.len().min(MAX_LINE_CELLS) + 1;
+    let mut screen = Screen::new(cols, 1, 0);
+    screen.modes &= !mode::AUTOWRAP;
+    let mut replies = Replies::default();
+    Decoder::new().feed(&mut screen, text, &mut replies);
+    let lines = screen.saved_primary.take().unwrap_or(screen.lines);
+    lines.into_iter().next().unwrap_or_default()
 }
 
 fn to_u16(n: usize) -> u16 {

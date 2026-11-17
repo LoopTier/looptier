@@ -1,8 +1,7 @@
 //! The unit file of systemd and the plist of launchd as pure text
 //! builders, the folder rules of each, and the write of either file.
 
-use super::{IoOperation, ManagerError};
-use std::ffi::OsString;
+use super::{HolderUnitsDetail, IoOperation, ManagerError};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -26,8 +25,9 @@ pub struct UnitFile {
 impl UnitFile {
     /// The unit text.
     ///
-    /// The `Environment=` line appears only with a data directory. The
-    /// unit sets no `KillMode=`, no `TimeoutStopSec=`, no `After=`, and
+    /// The `Environment=` line of the data directory appears only with a
+    /// data directory. The line `Environment=LPTR_HOLDER_ACTIVATION=socket`
+    /// always appears. The unit sets no `KillMode=`, no `TimeoutStopSec=`, no `After=`, and
     /// no `Wants=`. The Service retries the network in its own loops.
     ///
     /// Each path is one unit word. A `%` is doubled in both words (a
@@ -51,6 +51,12 @@ impl UnitFile {
                 environment_word("LPTR_DATA_DIR", &data_dir.to_string_lossy())
             ));
         }
+        // The Service reaches the holder through the socket unit, and it
+        // never starts a holder itself.
+        text.push_str(&format!(
+            "Environment={}\n",
+            environment_word(HOLDER_ACTIVATION_VAR, HOLDER_ACTIVATION_SOCKET)
+        ));
         text.push_str("Restart=on-failure\n");
         text.push_str("RestartSec=1\n");
         text.push_str("RestartSteps=5\n");
@@ -58,6 +64,99 @@ impl UnitFile {
         text.push('\n');
         text.push_str("[Install]\n");
         text.push_str("WantedBy=default.target\n");
+        text
+    }
+}
+
+/// The variable that tells the Service how the holder starts.
+pub use lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_VAR as HOLDER_ACTIVATION_VAR;
+
+/// The value of [`HOLDER_ACTIVATION_VAR`] under the socket unit.
+pub use lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_SOCKET as HOLDER_ACTIVATION_SOCKET;
+
+/// The longest socket path that `sun_path` holds: 108 bytes with the
+/// closing zero (unix(7)).
+pub const MAX_SOCKET_PATH_BYTES: usize = 107;
+
+/// The socket unit of the session holder: `lptr-holder.socket`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderSocketUnit {
+    /// The absolute data directory. The unit names it always, also the
+    /// default one.
+    pub data_dir: PathBuf,
+}
+
+impl HolderSocketUnit {
+    /// The unit text.
+    ///
+    /// systemd binds `<data dir>/holder.sock` with the mode 0600, and it
+    /// makes a missing folder with the mode 0700. The socket starts at
+    /// boot through `sockets.target`, with linger.
+    ///
+    /// systemd expands `%` specifiers in `ListenStream=`, so `%` is
+    /// doubled. It takes the rest of the value as the path, with no quote
+    /// removal (`config_parse_socket_listen` and `sockaddr_un_set_path` of
+    /// systemd v257). A space thus stays as it is, and no quote is added.
+    ///
+    /// A socket path over [`MAX_SOCKET_PATH_BYTES`] fails with the detail
+    /// `socket_path`.
+    pub fn text(&self) -> Result<String, ManagerError> {
+        let path = self
+            .data_dir
+            .join(lptr_cap_terminal::holder::socket::SOCKET_NAME);
+        if path.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
+            return Err(ManagerError::HolderUnits {
+                detail: HolderUnitsDetail::SocketPath(path),
+            });
+        }
+        let mut text = String::new();
+        text.push_str("[Unit]\n");
+        text.push_str("Description=LoopTier session holder socket\n");
+        text.push('\n');
+        text.push_str("[Socket]\n");
+        text.push_str(&format!(
+            "ListenStream={}\n",
+            path.to_string_lossy().replace('%', "%%")
+        ));
+        text.push_str("SocketMode=0600\n");
+        text.push_str("DirectoryMode=0700\n");
+        text.push('\n');
+        text.push_str("[Install]\n");
+        text.push_str("WantedBy=sockets.target\n");
+        Ok(text)
+    }
+}
+
+/// The service unit of the session holder: `lptr-holder.service`.
+///
+/// The unit has no `[Install]` section: the socket unit alone starts it.
+/// It sets no `Restart=`, so the default `no` holds. A restart could not
+/// bring back the ptys of the sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderServiceUnit {
+    /// The absolute path of the binary that runs the holder.
+    pub binary: PathBuf,
+    /// The absolute data directory. The unit names it always.
+    pub data_dir: PathBuf,
+}
+
+impl HolderServiceUnit {
+    /// The unit text.
+    ///
+    /// The binary and the data directory are each one word of
+    /// `ExecStart=`, with the quote rule of the Service unit.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        text.push_str("[Unit]\n");
+        text.push_str("Description=LoopTier session holder\n");
+        text.push('\n');
+        text.push_str("[Service]\n");
+        text.push_str("Type=exec\n");
+        text.push_str(&format!(
+            "ExecStart={} --data-dir {} holder run\n",
+            exec_start_word(&self.binary.to_string_lossy()),
+            exec_start_word(&self.data_dir.to_string_lossy())
+        ));
         text
     }
 }
@@ -100,22 +199,7 @@ fn quote_unit_word(word: &str) -> String {
 /// The folder of the user units: `$XDG_CONFIG_HOME/systemd/user/`, else
 /// `~/.config/systemd/user/`.
 pub fn unit_dir() -> Option<PathBuf> {
-    unit_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-}
-
-/// The unit folder from the two variables.
-///
-/// systemd reads `XDG_CONFIG_HOME` only as an absolute path. A relative
-/// or empty value is ignored, and `HOME/.config` is used.
-fn unit_dir_from(config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let base = match config_home.map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() => dir,
-        _ => PathBuf::from(home?).join(".config"),
-    };
-    Some(base.join("systemd").join("user"))
+    lptr_cap_terminal::holder::activation::user_unit_dir()
 }
 
 /// The LaunchAgent plist for the Service.
@@ -292,6 +376,7 @@ mod tests {
             [Service]\n\
             Type=exec\n\
             ExecStart=/usr/local/bin/lptr service run\n\
+            Environment=LPTR_HOLDER_ACTIVATION=socket\n\
             Restart=on-failure\n\
             RestartSec=1\n\
             RestartSteps=5\n\
@@ -309,6 +394,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[6], "ExecStart=/usr/local/bin/lptr service run");
         assert_eq!(lines[7], "Environment=LPTR_DATA_DIR=/srv/lptr-data");
+        assert_eq!(lines[8], "Environment=LPTR_HOLDER_ACTIVATION=socket");
         assert_eq!(text.lines().count(), expected.lines().count() + 1);
         for text in [plain.text(), text.clone()] {
             for key in ["After=", "Wants=", "KillMode=", "TimeoutStopSec="] {
@@ -366,23 +452,143 @@ mod tests {
         );
     }
 
-    /// `XDG_CONFIG_HOME` counts only as an absolute path; a relative or
-    /// an empty value gives `HOME/.config`.
+    /// A data directory with a space and a `%` in its path.
+    const ODD_DATA_DIR: &str = "/home/a b/100%/data";
+
+    /// The socket unit equals the specification block line for line.
+    ///
+    /// The `%` of the path is doubled, as systemd expands specifiers in
+    /// `ListenStream=`. The space stays as it is with no quote: systemd
+    /// v257 takes the rest of the value as the path. The unit binds the
+    /// socket with the mode 0600 and starts it through `sockets.target`.
+    ///
+    /// Falsification: quote the `ListenStream=` path with
+    /// `quote_unit_word`. The odd path assertion goes RED.
     #[test]
-    fn a_relative_config_home_is_ignored() {
-        let home = Some(OsString::from("/home/u"));
-        assert_eq!(
-            unit_dir_from(Some(OsString::from("/etc/x")), home.clone()),
-            Some(PathBuf::from("/etc/x/systemd/user"))
+    fn holder_socket_unit_text() {
+        let plain = HolderSocketUnit {
+            data_dir: PathBuf::from("/home/u/.local/share/looptier"),
+        };
+        let expected = "[Unit]\n\
+            Description=LoopTier session holder socket\n\
+            \n\
+            [Socket]\n\
+            ListenStream=/home/u/.local/share/looptier/holder.sock\n\
+            SocketMode=0600\n\
+            DirectoryMode=0700\n\
+            \n\
+            [Install]\n\
+            WantedBy=sockets.target\n";
+        assert_eq!(plain.text().expect("the path fits"), expected);
+
+        let odd = HolderSocketUnit {
+            data_dir: PathBuf::from(ODD_DATA_DIR),
+        };
+        let text = odd.text().expect("the path fits");
+        assert!(
+            text.contains("\nListenStream=/home/a b/100%%/data/holder.sock\n"),
+            "the % is doubled and the space stays: {text}"
         );
-        for value in ["cfg", "./cfg", ""] {
-            assert_eq!(
-                unit_dir_from(Some(OsString::from(value)), home.clone()),
-                Some(PathBuf::from("/home/u/.config/systemd/user")),
-                "{value:?} is ignored"
+        assert_eq!(text.lines().count(), expected.lines().count());
+    }
+
+    /// The service unit of the holder equals the specification block.
+    ///
+    /// The unit names the binary and the data directory. Each is one word
+    /// with the quote rule of the Service unit. It has no `[Install]`
+    /// section and no `Restart=` line.
+    ///
+    /// Falsification: drop the `exec_start_word` of the data directory.
+    /// The odd path then splits into two words, and the assertion goes
+    /// RED.
+    #[test]
+    fn holder_service_unit_text() {
+        let plain = HolderServiceUnit {
+            binary: PathBuf::from("/usr/local/bin/lptr"),
+            data_dir: PathBuf::from("/home/u/.local/share/looptier"),
+        };
+        let expected = "[Unit]\n\
+            Description=LoopTier session holder\n\
+            \n\
+            [Service]\n\
+            Type=exec\n\
+            ExecStart=/usr/local/bin/lptr --data-dir /home/u/.local/share/looptier holder run\n";
+        assert_eq!(plain.text(), expected);
+
+        let odd = HolderServiceUnit {
+            binary: PathBuf::from("/opt/my tools/lptr"),
+            data_dir: PathBuf::from(ODD_DATA_DIR),
+        };
+        let text = odd.text();
+        assert!(
+            text.contains(
+                "\nExecStart=\"/opt/my tools/lptr\" --data-dir \"/home/a b/100%%/data\" holder run\n"
+            ),
+            "each path is one quoted word with the % doubled: {text}"
+        );
+        for key in ["[Install]", "Restart=", "KillMode="] {
+            assert!(!text.contains(key), "the holder unit must not carry {key}");
+        }
+    }
+
+    /// The Service unit names the activation of the holder, with and
+    /// without a data directory.
+    ///
+    /// Falsification: drop the activation line of `UnitFile::text`. Both
+    /// assertions go RED.
+    #[test]
+    fn service_unit_names_the_activation() {
+        for data_dir in [None, Some(PathBuf::from(ODD_DATA_DIR))] {
+            let text = UnitFile {
+                binary: PathBuf::from("/usr/local/bin/lptr"),
+                data_dir,
+            }
+            .text();
+            let service = text
+                .split("[Service]\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n\n").next())
+                .expect("the unit has a [Service] section");
+            assert!(
+                service
+                    .lines()
+                    .any(|line| line == "Environment=LPTR_HOLDER_ACTIVATION=socket"),
+                "the [Service] section names the activation: {text}"
             );
         }
-        assert_eq!(unit_dir_from(Some(OsString::from("cfg")), None), None);
+    }
+
+    /// A socket path of 108 bytes is refused with `manager_failed` and the
+    /// detail `socket_path`. A path of 107 bytes fits.
+    ///
+    /// unix(7): `sun_path` holds 108 bytes with the closing zero.
+    ///
+    /// Falsification: compare with `>=` 109 in `HolderSocketUnit::text`.
+    /// The 108-byte path then passes, and the refusal assertion goes RED.
+    #[test]
+    fn a_long_socket_path_is_refused() {
+        let suffix = "/holder.sock".len();
+        let dir_of = |len: usize| PathBuf::from(format!("/{}", "d".repeat(len - suffix - 1)));
+        let fits = HolderSocketUnit {
+            data_dir: dir_of(107),
+        };
+        assert_eq!(fits.data_dir.join("holder.sock").as_os_str().len(), 107);
+        assert!(fits.text().is_ok(), "a path of 107 bytes fits");
+
+        let long = HolderSocketUnit {
+            data_dir: dir_of(108),
+        };
+        let path = long.data_dir.join("holder.sock");
+        assert_eq!(path.as_os_str().len(), 108);
+        let error = long.text().expect_err("a path of 108 bytes must fail");
+        assert_eq!(error.code(), "manager_failed");
+        match &error {
+            ManagerError::HolderUnits { detail } => {
+                assert_eq!(detail, &HolderUnitsDetail::SocketPath(path));
+                assert_eq!(detail.word(), "socket_path");
+            }
+            other => panic!("the holder units refuse the path: {other:?}"),
+        }
     }
 
     /// The plist text equals the specification block. The

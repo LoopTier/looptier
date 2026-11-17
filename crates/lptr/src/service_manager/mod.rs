@@ -26,6 +26,14 @@ pub mod systemd;
 /// The name of the managed unit on Linux.
 pub const UNIT_NAME: &str = "lptr.service";
 
+/// The name of the socket unit of the session holder on Linux.
+pub const HOLDER_SOCKET_UNIT: &str = lptr_cap_terminal::holder::activation::SOCKET_UNIT;
+
+/// The name of the service unit of the session holder on Linux.
+///
+/// The socket unit of the same name starts it (systemd.socket(5)).
+pub const HOLDER_SERVICE_UNIT: &str = "lptr-holder.service";
+
 /// The bound for the first `service_info` answer after a managed start.
 pub const START_WAIT: Duration = Duration::from_secs(15);
 
@@ -62,15 +70,18 @@ pub enum ManagerError {
     /// No unit file or plist exists.
     #[error("the service is not installed")]
     NotInstalled,
-    /// Terminal sessions are open and the command would end them.
-    #[error("{count} terminal sessions are open")]
+    /// Sessions are open and the command would end them. The count holds
+    /// the terminal sessions and the Agent sessions.
+    #[error("{count} sessions are open")]
     SessionsOpen {
-        /// The number of open terminal sessions of this Point.
+        /// The number of open sessions of this Point.
         count: usize,
     },
-    /// A Service is reachable and gave no usable terminal session count
-    /// within [`SESSION_COUNT_WAIT`]. Sessions may be open.
-    #[error("the terminal session count is unknown")]
+    /// No usable session count exists, and sessions may be open.
+    ///
+    /// A reachable Service gave no count within [`SESSION_COUNT_WAIT`].
+    /// Or a session holder runs, and the move to the holder units ends it.
+    #[error("the session count is unknown")]
     SessionsUnknown,
     /// A manager tool exited with an error.
     #[error("{tool} exited with code {code}")]
@@ -91,6 +102,13 @@ pub enum ManagerError {
         secs: u64,
         /// The `state` word of the last `print`, such as `SIGTERMed`.
         state: Option<String>,
+    },
+    /// The holder units cannot take over the session holder. The code is
+    /// `manager_failed`, and the detail names the cause.
+    #[error("the holder units cannot start: {}", detail.word())]
+    HolderUnits {
+        /// The cause.
+        detail: HolderUnitsDetail,
     },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
@@ -140,6 +158,27 @@ impl std::fmt::Display for IoOperation {
     }
 }
 
+/// The cause of a [`ManagerError::HolderUnits`] failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolderUnitsDetail {
+    /// A holder of the old unit form still held its lock at the bound of
+    /// the wait.
+    HolderLock,
+    /// The socket path does not fit `sun_path`: 107 bytes and a closing
+    /// zero (unix(7)). The value is the path.
+    SocketPath(PathBuf),
+}
+
+impl HolderUnitsDetail {
+    /// The detail word of the specification.
+    pub fn word(&self) -> &'static str {
+        match self {
+            HolderUnitsDetail::HolderLock => "holder_lock",
+            HolderUnitsDetail::SocketPath(_) => "socket_path",
+        }
+    }
+}
+
 /// The host condition that a `no_user_manager` refusal names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCondition {
@@ -160,9 +199,9 @@ impl ManagerError {
             ManagerError::NotInstalled => "not_installed",
             ManagerError::SessionsOpen { .. } => "sessions_open",
             ManagerError::SessionsUnknown => "sessions_unknown",
-            ManagerError::ManagerFailed { .. } | ManagerError::BootoutPastBound { .. } => {
-                "manager_failed"
-            }
+            ManagerError::ManagerFailed { .. }
+            | ManagerError::BootoutPastBound { .. }
+            | ManagerError::HolderUnits { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
             ManagerError::ToolMissing(_) => "tool_missing",
@@ -515,6 +554,11 @@ pub struct InstallReport {
     pub reinstalled: bool,
     /// The linger state on Linux. macOS has no linger.
     pub linger: Option<LingerState>,
+    /// True when the socket unit of the holder kept its old text.
+    ///
+    /// A reinstall found a changed text while the holder ran, and no
+    /// `--force` was set. The new text then waits for the next install.
+    pub holder_socket_kept: bool,
 }
 
 /// The result of the manager check of one command.
@@ -549,6 +593,19 @@ impl Preflight {
     }
 }
 
+/// A manager command that can end the session holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// `service install`, a first install or a reinstall.
+    Install,
+    /// `service uninstall`.
+    Uninstall,
+    /// `service stop`.
+    Stop,
+    /// `service restart`.
+    Restart,
+}
+
 /// One service manager of a platform.
 pub trait Manager {
     /// The unit name or the label of the managed Service.
@@ -561,15 +618,21 @@ pub trait Manager {
     /// own rules, such as the terminal session rule, after this check
     /// and before the manager call.
     fn preflight(&self) -> Result<Preflight, ManagerError>;
-    /// True when a stop, a restart, or an uninstall under this manager
-    /// ends the session holder and its terminal sessions.
+    /// True when `command` under this manager ends the session holder
+    /// and its sessions.
     ///
-    /// The systemd unit kills its whole control group at a stop. A
-    /// LaunchAgent with `AbandonProcessGroup` leaves the holder alive.
-    fn ends_terminal_sessions(&self) -> bool;
+    /// On Linux under the holder units, the holder lives in its own unit.
+    /// A stop, a restart, and a reinstall of the Service then keep it, and
+    /// an uninstall ends it. An install that moves the host from the old
+    /// unit form ends the holder of the old form too. A LaunchAgent with
+    /// `AbandonProcessGroup` leaves the holder alive for each command.
+    fn ends_sessions(&self, command: SessionCommand) -> bool;
     /// Write the file, register it, enable the start at boot, and start.
     /// A file that existed at the check makes this a reinstall.
-    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError>;
+    ///
+    /// `force` lets the install end the session holder where a step needs
+    /// it. Without it, such a step waits, and the report says so.
+    fn install(&self, preflight: &Preflight, force: bool) -> Result<InstallReport, ManagerError>;
     /// Stop, disable, and remove the file. The data stays.
     fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Enable and start.
@@ -695,45 +758,69 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     }
 }
 
-/// The number of open terminal sessions of the Point of `data_dir`.
+/// The number of open sessions of the Point of `data_dir`.
 ///
 /// The count comes from the holder mirror of the Service, read with
-/// `process_list` for the kind `terminal`. A named session is one row
-/// without a `session` field. The hidden session of an ephemeral exec
-/// child is such a row as well. The count takes those rows. An exec
-/// child inside a named session carries that session and is left out.
+/// `process_list` for every kind. It takes the rows of the kinds
+/// `terminal` and `agent`. A terminal session and an Agent session are
+/// each one row without a `session` field. The hidden session of an
+/// ephemeral exec child is such a row as well. The count takes those
+/// rows. An exec child inside a session carries that session and is left
+/// out.
 ///
 /// A Service that is not reachable has no sessions: no socket, or a
-/// refused connection, gives zero. A reachable Service that gives no
+/// refused connection, gives zero. [`answered_session_count`] tells that
+/// case apart from a count of zero. A reachable Service that gives no
 /// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
 /// an IPC error, or a decode error therefore gives
 /// [`ManagerError::SessionsUnknown`].
 pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
+    answered_session_count(data_dir).map(|count| count.unwrap_or(0))
+}
+
+/// The number of open sessions of the Point of `data_dir`, as the Service
+/// answered it.
+///
+/// The answer is `None` when no Service is reachable: no socket, or a
+/// refused connection. Every other case reads as
+/// [`terminal_session_count`] describes.
+pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| ManagerError::SessionsUnknown)?;
     let count = runtime.block_on(async {
-        let params = lptr_ipc::encode_body(&ProcessListParams {
-            kind: Some("terminal".to_string()),
-        })
-        .map_err(|_| ManagerError::SessionsUnknown)?;
+        let params = lptr_ipc::encode_body(&ProcessListParams { kind: None })
+            .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
         match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
             Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
                 .map(|list| {
                     list.processes
                         .iter()
+                        .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
                         .filter(|process| process.session.is_none())
                         .count()
                 })
+                .map(Some)
                 .map_err(|_| ManagerError::SessionsUnknown),
-            Ok(Err(crate::client::ClientError::NoService)) => Ok(0),
+            Ok(Err(crate::client::ClientError::NoService)) => Ok(None),
             _ => Err(ManagerError::SessionsUnknown),
         }
     });
     runtime.shutdown_background();
     count
+}
+
+/// The process kinds whose rows the session count takes.
+const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];
+
+/// Report whether a session holder holds the holder lock of `data_dir`.
+///
+/// A lock that the call cannot test counts as held. No command then ends
+/// a holder that it cannot see.
+pub fn holder_lock_held(data_dir: &Path) -> bool {
+    lptr_cap_terminal::holder::socket::lock_held(data_dir).unwrap_or(true)
 }
 
 /// Wait for the first `service_info` answer after a managed start.

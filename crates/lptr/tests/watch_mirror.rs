@@ -859,3 +859,152 @@ async fn snapshot_after_restart() {
         assert_eq!(listed["holder"], "absent", "no holder: {listed}");
     }
 }
+
+/// Write a script that runs this build as the holder of a build text.
+fn holder_build(dir: &Path, build: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(build);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nLPTR_TEST_HOLDER_BUILD={build} exec {} \"$@\"\n",
+            assert_cmd::cargo::cargo_bin("lptr").display()
+        ),
+    )
+    .expect("the script must write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("the script must run");
+    path
+}
+
+/// Read the lines of a watch for a time, and answer them.
+fn lines_for(watch: &mut WatchChild, time: Duration) -> Vec<String> {
+    let deadline = Instant::now() + time;
+    let mut lines = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match watch.try_next(left) {
+            Some((_, line)) => lines.push(line),
+            None => break,
+        }
+    }
+    lines
+}
+
+/// The `removed` lines of a JSON watch.
+fn removed_lines(lines: &[String]) -> Vec<&String> {
+    lines
+        .iter()
+        .filter(|line| {
+            let value = json(line);
+            value["event"] == "change" && value["kind"] == "removed"
+        })
+        .collect()
+}
+
+/// `terminal list --watch` goes on across a holder restart and shows no
+/// session as removed.
+///
+/// Two terminal sessions run under a holder of build `build-a`. A JSON
+/// watch reads its snapshot. `holder restart` moves the holder to build
+/// `build-b` and exits 0. For 10 s the watch prints no `removed` line, and
+/// it still runs. A stop of one session then gives its `removed` line: the
+/// mirror follows the new image.
+///
+/// Falsification: let the feed read the restart event as the end of the
+/// holder (`FeedEnd::Closed`). The mirror then empties, the watch prints
+/// both sessions as removed, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_list_watch_survives_a_restart() {
+    let fixture = Fixture::start(1).await;
+    let target = fixture.target.dir();
+    let _holder = HolderGuard {
+        data_dir: target.to_path_buf(),
+    };
+    let scripts = tempfile::TempDir::new().expect("the script folder");
+    let terminal_service = fixture.target.daemon().terminal();
+    terminal_service.set_holder_exe(holder_build(scripts.path(), "build-a"));
+    new_session(&fixture, "one").await;
+    new_session(&fixture, "two").await;
+    let mut sessions = WatchChild::spawn(target, &["terminal", "list", "--watch", "--json"], "C");
+    let first = snapshot(&mut sessions);
+    assert_eq!(
+        first["sessions"].as_array().map(Vec::len),
+        Some(2),
+        "both sessions: {first}"
+    );
+    wait_watches(fixture.target.daemon(), 1).await;
+    terminal_service.set_holder_exe(holder_build(scripts.path(), "build-b"));
+    let restarted = fixture.target_run(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let lines = lines_for(&mut sessions, Duration::from_secs(10));
+    assert!(
+        removed_lines(&lines).is_empty(),
+        "no session reads as removed: {lines:#?}"
+    );
+    assert!(sessions.running(), "the watch stays open");
+    let stopped = Instant::now();
+    terminal(&fixture, &["stop", "one"]).await;
+    let (at, line) = sessions.until(STEP_BOUND, |line| {
+        let value = json(line);
+        value["kind"] == "removed" && value["row"]["name"] == "one"
+    });
+    in_time(at, stopped, "the stop after the restart");
+    assert!(!line.is_empty());
+}
+
+/// `agent session list --watch` goes on across a holder restart and shows
+/// no session as removed or ended.
+///
+/// An Agent session of the fake Codex agent runs. A JSON watch reads its
+/// snapshot. `holder restart` exits 0. For 10 s the watch prints no
+/// `removed` line and no row in another state than `running`. The watch
+/// still runs.
+///
+/// Falsification: let the feed read the restart event as the end of the
+/// holder (`FeedEnd::Closed`). The mirror then empties, the row reads as
+/// ended, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_session_list_watch_survives_a_restart() {
+    use common::fake_agent::{AgentBench, FakeType, Hup};
+    let bench = AgentBench::start().await;
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("codex-work-work");
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(
+        bench.fakes.wait_ready("codex-work", 1, STEP_BOUND),
+        "the agent starts"
+    );
+    let target = bench.fixture.target.dir();
+    let mut watch = WatchChild::spawn(
+        target,
+        &["agent", "session", "list", "--watch", "--json"],
+        "C",
+    );
+    let first = snapshot(&mut watch);
+    assert_eq!(
+        first["sessions"][0]["state"], "running",
+        "the session runs: {first}"
+    );
+    wait_watches(bench.fixture.target.daemon(), 1).await;
+    let scripts = tempfile::TempDir::new().expect("the script folder");
+    bench
+        .fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(holder_build(scripts.path(), "build-b"));
+    let restarted = bench.on_target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let lines = lines_for(&mut watch, Duration::from_secs(10));
+    assert!(
+        removed_lines(&lines).is_empty(),
+        "no session reads as removed: {lines:#?}"
+    );
+    for line in &lines {
+        let value = json(line);
+        if value["event"] == "change" && value["kind"] == "updated" {
+            assert_eq!(value["row"]["state"], "running", "the session runs: {line}");
+        }
+    }
+    assert!(watch.running(), "the watch stays open");
+}

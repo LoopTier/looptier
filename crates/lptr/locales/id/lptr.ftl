@@ -279,6 +279,7 @@ msg-terminal-list-empty = tidak ada sesi terminal yang berjalan di titik tujuan
 msg-terminal-holder-needs-restart = proses yang mempertahankan sesi terminal di titik tujuan menggunakan versi lain. Mulai ulang proses tersebut untuk menggunakan sesi terminalnya.
 error-session-not-found = tidak ada sesi terminal dengan nama atau ID tersebut yang berjalan di titik tujuan. Untuk ID, tulis '$' dan ID bersama-sama di dalam tanda petik tunggal, seperti '$3fa9c01b'.
 error-result-not-found = tidak ada hasil tertunda untuk handle tersebut di titik tujuan. Hasil hanya dapat dibaca sekali dan berakhir bersama sesi terminalnya.
+error-result-restarted = pembacaan hasil ini berakhir karena proses yang mempertahankan sesi di titik tujuan dimulai ulang. Jalankan lagi perintah untuk membaca hasilnya.
 error-name-in-use = sesi terminal dengan nama tersebut sudah berjalan di titik tujuan
 error-shell-invalid = shell tidak ada di titik tujuan atau tidak dapat dijalankan
 error-pty-unavailable = titik tujuan tidak dapat membuka perangkat terminal
@@ -286,6 +287,7 @@ error-resource-exhausted = titik tujuan tidak memiliki proses atau deskriptor be
 error-size-too-large = ukuran terminal berada di luar batas: 1 hingga 10000 kolom, 1 hingga 10000 baris, dan paling banyak 16 MiB untuk sel
 error-holder-version = proses yang mempertahankan sesi terminal di titik tujuan menggunakan versi lain. Mulai ulang proses tersebut untuk menggunakan sesi terminalnya.
 error-holder-lost = proses yang mempertahankan sesi terminal di titik tujuan telah berakhir dan sesi terminalnya hilang
+error-holder-lock = proses yang mempertahankan sesi di titik masih memegang kuncinya 5 detik setelah dihentikan. Prosesnya mungkin masih berjalan; hentikan lagi nanti.
 error-holder-unavailable = proses yang mempertahankan sesi di titik tujuan tidak dimulai. Log layanan di titik tujuan menunjukkan penyebabnya.
 error-control-client = klien kontrol tidak mengirim input tombol
 error-not-a-terminal = perintah ini memerlukan terminal untuk input dan outputnya. Gunakan `terminal new -d` untuk memulai sesi tanpa terminal.
@@ -431,6 +433,62 @@ msg-terminal-holder-absent = tidak ada proses yang mempertahankan sesi terminal 
 msg-terminal-list-empty-here = tidak ada sesi terminal yang berjalan di titik ini
 msg-terminal-holder-needs-restart-here = proses yang mempertahankan sesi terminal di titik ini menggunakan versi lain. Mulai ulang proses tersebut untuk menggunakan sesi terminalnya.
 msg-terminal-list-watch-help = Tampilkan status, lalu setiap perubahan, sampai Anda menghentikan perintah. Pemantauan hanya mengikuti titik ini: LPTR_POINT dan titik default tidak berlaku.
+
+# -- The session holder --
+msg-holder-help = Mulai ulang atau hentikan proses yang mempertahankan sesi pada sebuah titik.
+msg-holder-restart-help = Pindahkan proses yang mempertahankan sesi pada sebuah titik ke biner terinstal tanpa menghentikannya. Setiap sesi mempertahankan shell, layar, dan riwayat gulirnya.
+msg-holder-restart-force-help = Jika pemeriksaan gagal, hentikan proses lama dan akhiri sesinya. Permintaan berikutnya kemudian memulai proses baru.
+msg-holder-restart-dry-run-help = Jalankan hanya pemeriksaan mulai ulang dan jangan ubah apa pun.
+msg-holder-stop-help = Hentikan proses yang mempertahankan sesi pada sebuah titik, lalu akhiri setiap sesi terminal dan sesi agennya.
+msg-holder-stop-force-help = Akhiri sesi yang terbuka bersama proses yang mempertahankannya.
+msg-holder-stop-dry-run-help = Tampilkan sesi yang diakhiri oleh penghentian, dan jangan hentikan apa pun.
+msg-holder-restarted =
+    { $count ->
+        [one] proses yang mempertahankan sesi berpindah dari { $before } ke { $after } tanpa berhenti dengan { $count } sesi dalam { $millis } ms
+       *[other] proses yang mempertahankan sesi berpindah dari { $before } ke { $after } tanpa berhenti dengan { $count } sesi dalam { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] pemeriksaan gagal, sehingga proses lama berhenti dan { $count } sesi berakhir; proses baru melayani titik
+       *[other] pemeriksaan gagal, sehingga proses lama berhenti dan { $count } sesi berakhir; proses baru melayani titik
+    }
+msg-holder-none = tidak ada proses yang mempertahankan sesi yang berjalan di titik
+msg-holder-stopped =
+    { $count ->
+        [one] proses yang mempertahankan sesi berhenti dan { $count } sesi berakhir
+       *[other] proses yang mempertahankan sesi berhenti dan { $count } sesi berakhir
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] penghentian tidak mengakhiri sesi
+        [one] penghentian mengakhiri { $count } sesi:
+       *[other] penghentian mengakhiri { $count } sesi:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = sesi terminal
+msg-holder-session-agent = sesi agen
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] pemeriksaan berhasil: { $count } sesi akan tetap ada ketika proses yang mempertahankan sesi berpindah dari { $before } ke { $after }
+       *[other] pemeriksaan berhasil: { $count } sesi akan tetap ada ketika proses yang mempertahankan sesi berpindah dari { $before } ke { $after }
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] pemeriksaan gagal; holder restart --force tidak akan mengakhiri sesi
+        [one] pemeriksaan gagal; holder restart --force akan mengakhiri { $count } sesi:
+       *[other] pemeriksaan gagal; holder restart --force akan mengakhiri { $count } sesi:
+    }
+msg-holder-old-runs = proses lama masih berjalan bersama semua sesi. Akhiri sesi dan mulai proses baru dengan: lptr holder restart --force
+warn-install-holder-socket-kept = peringatan: unit soket proses yang mempertahankan sesi tetap memakai teks lama karena proses berjalan; sesi tetap ada. Teks baru berlaku pada instalasi setelah proses berakhir. Untuk mengakhiri proses dan sesinya sekarang, jalankan: lptr service install --force
+warn-install-holder-check = peringatan: proses yang mempertahankan sesi tetap memakai build sebelumnya karena pemeriksaannya gagal; sesi tetap ada. Untuk mengakhirinya dan memulai build baru, jalankan: lptr holder restart --force
+error-restart-unsupported = proses yang mempertahankan sesi di titik menjalankan versi yang tidak dapat dimulai ulang tanpa dihentikan
+error-state-version = biner baru tidak dapat membaca status tersimpan dari proses yang mempertahankan sesi yang sedang berjalan
+error-restart-failed = proses yang mempertahankan sesi gagal dimulai ulang sebelum biner baru dimulai. Log proses tersebut di titik menunjukkan langkahnya.
+error-restart-running = proses yang mempertahankan sesi sedang dimulai ulang oleh operasi lain. Coba lagi setelah operasi itu berakhir.
+error-restart-input-stalled = program dalam sebuah sesi tidak membaca masukan selama 5 detik, sehingga proses yang mempertahankan sesi tidak dimulai ulang
+error-sessions-open = ada sesi yang terbuka dalam proses yang mempertahankannya, dan penghentian akan mengakhirinya. Tampilkan dengan --dry-run atau akhiri dengan --force.
+error-service-holder-lock = proses yang mempertahankan sesi di titik ini masih berjalan 5 detik setelah layanan dihentikan. Akhiri proses, lalu jalankan lagi perintahnya.
+error-service-socket-path = jalur soket proses yang mempertahankan sesi, { $path }, lebih panjang dari 107 byte. Gunakan direktori data yang lebih pendek.
 
 # -- The agent commands --
 msg-agent-help = Daftarkan agen pemrograman pada sebuah titik dan baca statusnya.
@@ -621,11 +679,11 @@ error-service-bootout-past-bound = launchd masih mempertahankan agen { $secs } d
 error-service-start-silent = layanan tidak menjawab dalam { $secs } detik sejak dimulai; pengelola layanan melaporkan { $state }; baca: lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] { $count } sesi terminal terbuka di titik ini dan perintah ini mengakhirinya; jalankan lagi dengan --force
+        [one] satu sesi terbuka di titik ini dan perintah ini mengakhirinya; jalankan lagi dengan --force
+       *[other] { $count } sesi terbuka di titik ini dan perintah ini mengakhirinya; jalankan lagi dengan --force
     }
-error-service-sessions-unknown = layanan tidak memberikan jumlah sesi terminal dalam { $secs } detik; perintah ini dapat mengakhiri sesi yang terbuka; jalankan lagi dengan --force
-service-force-help = Akhiri sesi terminal yang terbuka di titik ini (Linux).
-service-force-help-reinstall = Akhiri sesi terminal yang terbuka di titik ini saat instalasi ulang (Linux).
+service-force-help = Akhiri sesi yang terbuka di titik ini (Linux).
+service-force-help-reinstall = Akhiri sesi yang terbuka di titik ini ketika instalasi mengakhiri proses yang mempertahankan sesi (Linux).
 service-help-example = Contoh: { $command }.
 service-run-about = Mulai layanan di latar depan.
 service-run-log-level-help = Tingkat log untuk proses ini: info, debug, atau trace. RUST_LOG menggantikannya; kunci log_level di service.toml adalah nilai default.
@@ -636,6 +694,7 @@ service-logs-follow-help = Terus baca baris baru.
 service-logs-since-help = Tampilkan baris setelah durasi (10m, 2h, 1d) atau stempel waktu (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = "{ $value }" bukan durasi (<N>m, <N>h, <N>d) atau stempel waktu (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = Tampilkan satu objek JSON per baris.
+error-service-sessions-unknown = jumlah sesi tidak diketahui: layanan tidak memberikan jumlah dalam { $secs } detik, atau proses yang mempertahankan sesi berjalan tanpa layanan; perintah ini dapat mengakhiri sesi yang terbuka; jalankan lagi dengan --force
 error-service-no-home = HOME tidak ditetapkan; folder unit tidak diketahui
 error-service-io-run-tool = tidak dapat menjalankan { $tool }: { $error }
 error-service-io-binary-path = tidak dapat membaca jalur biner yang berjalan: { $error }

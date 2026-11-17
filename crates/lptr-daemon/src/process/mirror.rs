@@ -22,7 +22,10 @@
 //! A holder that closes its feed with no notice thus ended, in every phase
 //! of the feed. Its sessions went with it. The mirror then names the holder
 //! absent and empties at once. On the lag notice the mirror keeps its rows
-//! and reads the list again at once. A feed that fails in any other way
+//! and reads the list again at once. On the restart event of a holder of
+//! protocol version 4 the mirror keeps its rows too. It closes its write
+//! half, and it opens a feed on the new image for at most
+//! [`RESTART_RETRY_BOUND`]. A feed that fails in any other way
 //! keeps the last rows, so the grant count keeps its value. The next
 //! call of [`HolderMirror::ensure`] reads the list again, and a complete
 //! list replaces the rows. The Service calls it before each
@@ -62,6 +65,16 @@ const LIST_BOUND: Duration = Duration::from_secs(10);
 /// the request that made the change. The event thus arrives within a
 /// moment. The bound only keeps a Controller from a feed that stalled.
 pub(crate) const SETTLE_BOUND: Duration = Duration::from_secs(2);
+
+/// The bound of the tries for a new feed after the restart event.
+///
+/// The connect waits while the holder runs its restart, so the first try
+/// often passes. A try that fails gives way to the next one after
+/// [`RESTART_RETRY_STEP`] until this bound.
+const RESTART_RETRY_BOUND: Duration = Duration::from_secs(15);
+
+/// The pause between two tries for a new feed after the restart event.
+const RESTART_RETRY_STEP: Duration = Duration::from_millis(100);
 
 /// The IDs of the end lines that the Service wrote and could not confirm.
 ///
@@ -146,6 +159,10 @@ enum FeedError {
     /// The list did not come within the bound.
     #[error("the list of the holder did not come within {} s", LIST_BOUND.as_secs())]
     Timeout,
+
+    /// The holder sent the restart event in place of the list.
+    #[error("the holder restarts")]
+    Restarting,
 }
 
 /// The list at the start of a feed.
@@ -298,17 +315,23 @@ impl Drop for HolderMirror {
 ///
 /// After the lag notice the task keeps the rows. It opens a new feed at
 /// once, on the same path as the first feed. Callers then wait for the new
-/// list. The setup notice, a timeout, a message out of order, and any other
-/// failure leave the last rows.
+/// list. The restart event keeps the rows too, and the task opens a new
+/// feed at once. Until a list comes, a failed try gives way to the next
+/// one, within [`RESTART_RETRY_BOUND`] of the first event. The setup
+/// notice, a timeout, a message out of order, and any other failure leave
+/// the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
     unconfirmed: Unconfirmed,
     report: watch::Sender<FeedState>,
 ) {
+    // The end of the tries after a restart event, while they run.
+    let mut retry_until: Option<tokio::time::Instant> = None;
     loop {
         let end = match open_feed(&data_dir).await {
             Ok((mut connection, list, deadline)) => {
+                retry_until = None;
                 processes.set_holder_state(HolderState::Running);
                 processes.mirror_replace(list.entries);
                 // A holder that reads no confirmation before the bound ends
@@ -355,6 +378,7 @@ async fn follow_holder(
                 processes.set_holder_state(HolderState::NeedsRestart);
                 FeedEnd::Failed
             }
+            Err(FeedError::Restarting) => FeedEnd::Restarted,
             // A Service that stalls past the holder handshake bounds reads
             // that close as a holder end until the next list.
             Err(FeedError::Holder(error))
@@ -376,7 +400,18 @@ async fn follow_holder(
                 report.send_replace(FeedState::Connecting);
                 continue;
             }
-            FeedEnd::Failed => {}
+            FeedEnd::Restarted => {
+                report.send_replace(FeedState::Connecting);
+                retry_until
+                    .get_or_insert_with(|| tokio::time::Instant::now() + RESTART_RETRY_BOUND);
+                continue;
+            }
+            FeedEnd::Failed => {
+                if retry_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+                    tokio::time::sleep(RESTART_RETRY_STEP).await;
+                    continue;
+                }
+            }
         }
         break;
     }
@@ -420,6 +455,7 @@ async fn read_list(connection: &mut HolderConnection) -> Result<FeedList, FeedEr
             ..
         } => (part, children, more),
         SessionMsg::Error { code, .. } => return Err(FeedError::Notice { code }),
+        SessionMsg::HolderRestarting { .. } => return Err(FeedError::Restarting),
         other => return Err(FeedError::OutOfOrder { got: other.kind() }),
     };
     loop {
@@ -568,6 +604,9 @@ enum FeedEnd {
     Closed,
     /// The holder sent the lag notice: it runs, and it closes the feed.
     Lagged,
+    /// The holder sent the restart event: it runs, and a new image serves
+    /// the next feed.
+    Restarted,
     /// Any other end. Examples are the setup notice, a version that does not
     /// meet, a timeout, and a message out of order. A failed read or write
     /// on an open connection is one too.
@@ -582,7 +621,10 @@ enum FeedEnd {
 /// read that finds the connection closed by the holder is the end of the
 /// holder. A confirmation that meets that closed connection reads on, so
 /// the read decides. Any other failed read or confirmation is a failure.
-/// The answer says why the feed ended.
+/// The restart event ends the feed too. Each confirmation of the feed
+/// went out before it. The task then closes its write half, and the
+/// holder reads the confirmations to that end. The answer says why the
+/// feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
@@ -641,6 +683,12 @@ async fn run_feed(
             }
             Ok(SessionMsg::Error { code, .. }) if code == ERR_WATCH_LAGGED => {
                 return FeedEnd::Lagged;
+            }
+            Ok(SessionMsg::HolderRestarting { .. }) => {
+                use tokio::io::AsyncWriteExt;
+                let mut stream = connection.into_stream();
+                let _ = stream.shutdown().await;
+                return FeedEnd::Restarted;
             }
             Err(error) if closed_by_holder(&error) => return FeedEnd::Closed,
             _ => return FeedEnd::Failed,
@@ -740,8 +788,13 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         let (feeds, scripts) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let feeds = feeds.clone();
                 tokio::spawn(async move {
@@ -1179,6 +1232,85 @@ mod tests {
             processes.sync_children_of("p-full"),
             0,
             "the new list names the end"
+        );
+    }
+
+    /// The restart event keeps the rows, and the mirror follows the new
+    /// image.
+    ///
+    /// The list of a feed holds session 1. The holder then sends the
+    /// restart event and closes. The mirror keeps the row and the holder
+    /// state `running`, and it connects again at once. That feed gets the
+    /// setup notice, as a new image that is not ready yet. The mirror tries
+    /// again within its bound, and the third list replaces the rows.
+    ///
+    /// Falsification: let the feed read the event as the end of the holder
+    /// (`FeedEnd::Closed`). The mirror then empties, and the assertion of
+    /// the rows goes RED. Let a failed try end the tries. No third feed
+    /// then comes, and its wait goes RED.
+    #[tokio::test]
+    async fn a_restart_event_keeps_the_rows_and_follows_the_new_image() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        let _ = script.send(Some(SessionMsg::HolderRestarting { client: None }));
+        let _ = script.send(None);
+        let second = tokio::time::timeout(Duration::from_secs(5), scripts.recv())
+            .await
+            .expect("the mirror must connect again at once")
+            .expect("the holder must run");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "the event keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "the event keeps the holder running"
+        );
+        let _ = second.send(Some(SessionMsg::Error {
+            code: lptr_cap_terminal::session_msg::ERR_WATCH_FAILED.to_string(),
+            id: None,
+        }));
+        let _ = second.send(None);
+        let third = tokio::time::timeout(Duration::from_secs(5), scripts.recv())
+            .await
+            .expect("the mirror must try again")
+            .expect("the holder must run");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a failed try keeps the rows"
+        );
+        let ensure = tokio::spawn({
+            let mirror = Arc::clone(&mirror);
+            async move { mirror.ensure().await }
+        });
+        let _ = third.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001"), summary("00000002")],
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(
+            ensure.await.expect("the task must end"),
+            "a caller joins the new feed"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001", "00000002"],
+            "the list of the new image replaces the rows"
         );
     }
 
@@ -1716,7 +1848,12 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let bodies = bodies.clone();
                 tokio::spawn(async move {
@@ -1992,7 +2129,12 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((connection, _)) = listener.accept().await {
                 tokio::spawn(serve(connection));
             }
@@ -2084,7 +2226,7 @@ mod tests {
     /// A holder of a range that does not meet needs a restart.
     ///
     /// The mirror holds session A, and the holder state reads `running`. The
-    /// holder answers the `hello` with the range 4..=4 and keeps the
+    /// holder answers the `hello` with the range 5..=5 and keeps the
     /// connection open. The connect of the mirror fails on the version. The
     /// call answers that no feed runs. The holder state reads
     /// `needs_restart`, and the mirror keeps its row.
@@ -2100,7 +2242,7 @@ mod tests {
         let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
         earlier_feed(&processes);
         bare_holder(&data_dir, |mut connection| async move {
-            let range = socket::VersionRange { min: 4, max: 4 };
+            let range = socket::VersionRange { min: 5, max: 5 };
             let _ = socket::exchange_hello(&mut connection, range).await;
             std::future::pending::<()>().await;
         });
@@ -2390,11 +2532,16 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         let count = Arc::new(AtomicUsize::new(0));
         let answer = Arc::new(AtomicBool::new(false));
         let accepted = Arc::clone(&count);
         let switch = Arc::clone(&answer);
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let accepted = Arc::clone(&accepted);
                 let answers = switch.load(Ordering::SeqCst);

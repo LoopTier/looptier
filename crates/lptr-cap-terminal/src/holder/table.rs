@@ -40,17 +40,20 @@
 //! new exec child. It never drops a record.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::holder::job::{EndCell, ResultCell, StopSignal};
+use crate::holder::job::{EndCell, JobParts, PauseSignal, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
+use crate::holder::restart::Gate;
 use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
+use crate::holder::state::{ChildState, EphemeralState, RunningChild, TableState};
 use crate::session_msg::{
-    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ERR_RESOURCE_EXHAUSTED,
-    ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary,
-    split_handle, split_watch_list,
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_HOLDER_LOST, ERR_NAME_IN_USE,
+    ERR_RESOURCE_EXHAUSTED, ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError,
+    SessionSummary, split_handle, split_watch_list,
 };
 
 /// The number of events that may wait for one watcher.
@@ -125,6 +128,95 @@ pub(crate) struct ChildEntry {
     pub result: Option<Arc<ResultCell>>,
     /// The end of the child, for a `child_stop`.
     pub ended: EndCell,
+    /// The pause of the child for a restart in place.
+    pub pause: PauseSignal,
+    /// The process group and the pipe descriptors of the child while it
+    /// runs, for the holder state document. The job owns the pipes.
+    pub running: Option<RunningChild>,
+    /// A copy of the connection that a restart in place keeps for this
+    /// child. It is the stream of a synchronous child. For an asynchronous
+    /// child it is the first reader that waits for the result. The task of
+    /// the connection owns the connection itself. The entry owns this copy
+    /// for its whole life. The number of the copy thus never names a closed
+    /// or reused descriptor in the holder state document.
+    pub exec_keep: Option<OwnedFd>,
+}
+
+impl ChildEntry {
+    /// Copy the child for the holder state document.
+    ///
+    /// A child whose end is known holds no process and no pipe. The copy
+    /// names the kept connection of the child (see
+    /// [`ChildState::exec_fd`]).
+    fn export(&self) -> ChildState {
+        ChildState {
+            summary: self.summary.clone(),
+            running: self.running.filter(|_| self.summary.end.is_none()),
+            result: self.result.as_ref().map(|cell| cell.export()),
+            exec_fd: self.exec_keep.as_ref().map(AsRawFd::as_raw_fd),
+        }
+    }
+
+    /// The parts that the job task of this child holds.
+    pub(crate) fn task_parts(&self) -> JobParts {
+        JobParts {
+            stop: self.stop.clone(),
+            pause: self.pause.clone(),
+            result: self.result.clone(),
+            ended: self.ended.clone(),
+        }
+    }
+
+    /// Build a child from the holder state document.
+    ///
+    /// The child gets a new ask for its end and a pause with the gate of
+    /// the holder. A child whose end is known gets that end in its end
+    /// cell. Its result blocks move out of `saved` with no copy. The kept
+    /// connection stays with the caller, which gives it to a task. The
+    /// task then gives the entry its copy (see
+    /// [`SessionTable::keep_exec_fd`]).
+    pub(crate) fn import(saved: &mut ChildState, gate: &Arc<Gate>) -> Self {
+        let ended = EndCell::new();
+        if let Some(end) = saved.summary.end {
+            ended.record(end);
+        }
+        Self {
+            summary: saved.summary.clone(),
+            stop: StopSignal::new(),
+            result: saved.result.as_mut().map(ResultCell::import),
+            ended,
+            pause: PauseSignal::with_gate(Arc::clone(gate)),
+            running: saved.running,
+            exec_keep: None,
+        }
+    }
+}
+
+/// The parts of the session table for the holder state document.
+#[derive(Debug)]
+pub(crate) struct TableExport {
+    /// The counters and the end records.
+    pub table: TableState,
+    /// The terminal sessions, in the order of their IDs.
+    pub sessions: Vec<SessionExport>,
+    /// The ephemeral sessions, each with its one child.
+    pub ephemeral: Vec<EphemeralState>,
+    /// The running exec children whose session ended.
+    pub orphans: Vec<ChildState>,
+}
+
+/// One terminal session of a [`TableExport`]. The pane task gives the
+/// state of its pane.
+#[derive(Debug)]
+pub(crate) struct SessionExport {
+    /// The fields that a list answer shows.
+    pub summary: SessionSummary,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<ClientInfo>,
+    /// The channels of the pane task.
+    pub pane: PaneHandle,
+    /// The exec children, in the order of their IDs.
+    pub children: Vec<ChildState>,
 }
 
 impl SessionEntry {
@@ -193,6 +285,8 @@ pub(crate) struct SessionTable {
     watchers: Vec<Watcher>,
     /// The last watcher ID that the table gave.
     last_watcher: u64,
+    /// Whether a holder stop was decided. No session registers after it.
+    stopping: bool,
     /// The ID that the next draw tries first, for a test.
     #[cfg(test)]
     id_hint: Option<String>,
@@ -202,6 +296,93 @@ impl SessionTable {
     /// Build an empty table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Copy every part of the table for the holder state document.
+    ///
+    /// The copy holds the handle counters, the last pane ID, and the end
+    /// records. It also holds every session with its clients and its
+    /// children, the ephemeral sessions, and the orphans. The watchers stay out: each
+    /// watch feed opens again after the restart. The reservations stay out
+    /// too: each start ends before the export.
+    pub fn export(&self) -> TableExport {
+        let sessions = self
+            .sessions
+            .values()
+            .map(|entry| SessionExport {
+                summary: entry.summary.clone(),
+                clients: entry.clients.clone(),
+                pane: entry.pane.clone(),
+                children: entry.children.values().map(ChildEntry::export).collect(),
+            })
+            .collect();
+        let ephemeral = self
+            .ephemeral
+            .iter()
+            .map(|(session, child)| EphemeralState {
+                session: session.clone(),
+                child: child.export(),
+            })
+            .collect();
+        TableExport {
+            table: TableState {
+                handles: self
+                    .handles
+                    .iter()
+                    .map(|(name, n)| (name.clone(), *n))
+                    .collect(),
+                last_pane: self.last_pane,
+                ended: self.ended.clone(),
+            },
+            sessions,
+            ephemeral,
+            orphans: self.orphans.values().map(ChildEntry::export).collect(),
+        }
+    }
+
+    /// Take the counters and the end records of the holder state
+    /// document.
+    ///
+    /// No ID, handle number, or pane ID of the old image then comes again.
+    /// The sessions and the children follow with [`SessionTable::insert`],
+    /// [`SessionTable::add_ephemeral`], and [`SessionTable::add_orphan`].
+    pub fn import(&mut self, saved: TableState) {
+        self.handles = saved.handles.into_iter().collect();
+        self.last_pane = saved.last_pane;
+        self.ended = saved.ended;
+    }
+
+    /// The pause signals of every exec child that runs, for the quiesce of
+    /// a restart in place.
+    pub fn pause_signals(&self) -> Vec<PauseSignal> {
+        self.sessions
+            .values()
+            .flat_map(|entry| entry.children.values())
+            .chain(self.ephemeral.values())
+            .chain(self.orphans.values())
+            .filter(|child| child.summary.end.is_none())
+            .map(|child| child.pause.clone())
+            .collect()
+    }
+
+    /// Send the restart event to every watcher, and close each feed.
+    ///
+    /// A watcher of an earlier holder version gets the close alone.
+    pub fn end_watchers_for_restart(&mut self) {
+        for watcher in self.watchers.drain(..) {
+            if watcher.version >= crate::holder::socket::RESTART_VERSION {
+                watcher
+                    .queue
+                    .push_msg(&SessionMsg::HolderRestarting { client: None });
+            }
+            watcher.queue.close();
+        }
+    }
+
+    /// Add one running exec child whose session ended, from the holder
+    /// state document.
+    pub fn add_orphan(&mut self, child: ChildEntry) {
+        self.orphans.insert(child.summary.id.clone(), child);
     }
 
     /// The number of sessions.
@@ -251,8 +432,12 @@ impl SessionTable {
     /// one of them until the entry registers, or until the start gives
     /// them back with [`SessionTable::release`]. When one draw gives no
     /// ID, the call gives every drawn ID back and answers
-    /// `resource_exhausted`.
+    /// `resource_exhausted`. After a decided holder stop it answers
+    /// `holder_lost` and draws nothing.
     pub fn reserve_ids(&mut self, count: usize) -> Result<Vec<String>, &'static str> {
+        if self.stopping {
+            return Err(ERR_HOLDER_LOST);
+        }
         let mut ids = Vec::with_capacity(count);
         for _ in 0..count {
             let Some(id) = self.free_id() else {
@@ -418,6 +603,17 @@ impl SessionTable {
     pub fn next_pane_id(&mut self) -> u32 {
         self.last_pane = self.last_pane.wrapping_add(1);
         self.last_pane
+    }
+
+    /// Report whether a holder stop was decided.
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Decide a holder stop. Each later reservation of a start fails with
+    /// `holder_lost`, and so does each later registration.
+    pub fn mark_stopping(&mut self) {
+        self.stopping = true;
     }
 
     /// Add one session, and tell every watcher.
@@ -611,6 +807,57 @@ impl SessionTable {
     /// Take one exec child out of its session, for the read of its result.
     pub fn take_child(&mut self, session: &str, child: &str) -> Option<ChildEntry> {
         self.sessions.get_mut(session)?.children.remove(child)
+    }
+
+    /// Find one exec child by its session and its ID.
+    ///
+    /// The child runs in a terminal session or in an ephemeral one, or
+    /// its session ended before it. The search order is that of
+    /// [`SessionTable::child_ended`].
+    fn child_mut(&mut self, session: &str, child: &str) -> Option<&mut ChildEntry> {
+        if self
+            .ephemeral
+            .get(session)
+            .is_some_and(|entry| entry.summary.id == child)
+        {
+            return self.ephemeral.get_mut(session);
+        }
+        match self.sessions.get_mut(session) {
+            Some(entry) => entry.children.get_mut(child),
+            None => self.orphans.get_mut(child),
+        }
+    }
+
+    /// Keep a copy of the connection of one child across a restart in
+    /// place.
+    ///
+    /// The connection streams a synchronous child, or it is a reader that
+    /// waits for the result of an asynchronous child. Only the first such
+    /// connection of a child is kept. The entry owns the copy until it
+    /// leaves the table, or until [`SessionTable::drop_exec_fd`]. The
+    /// answer is true when this connection is the kept one. A copy that
+    /// the system refuses keeps nothing: the exec then closes the
+    /// connection.
+    pub fn keep_exec_fd(&mut self, session: &str, child: &str, fd: BorrowedFd<'_>) -> bool {
+        match self.child_mut(session, child) {
+            Some(child) if child.exec_keep.is_none() => match fd.try_clone_to_owned() {
+                Ok(copy) => {
+                    child.exec_keep = Some(copy);
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Close the kept copy of the connection of one child.
+    ///
+    /// Only the task whose connection is the kept one calls this.
+    pub fn drop_exec_fd(&mut self, session: &str, child: &str) {
+        if let Some(child) = self.child_mut(session, child) {
+            child.exec_keep = None;
+        }
     }
 
     /// Put a child back after a read of its result failed.
@@ -1007,5 +1254,66 @@ mod tests {
             session_msg::decode(&removed),
             Ok(SessionMsg::SessionRemoved { session }) if session == ids[0]
         ));
+    }
+
+    /// An imported child keeps the end that the document names.
+    ///
+    /// A child that ended with code 3 comes back with that end in its end
+    /// cell. A `child_stop` thus reads it at once. A running child comes
+    /// back with no end and its process group.
+    ///
+    /// Falsification: let `ChildEntry::import` skip the end record. The
+    /// wait for the end then passes its bound, and that assertion goes RED.
+    #[tokio::test]
+    async fn an_imported_child_keeps_its_end() {
+        let summary = ChildSummary {
+            id: "0000a0a0".to_string(),
+            session: "0a0a0a0a".to_string(),
+            handle: Some("work:1".to_string()),
+            controller: ControllerInfo {
+                id: String::new(),
+                short_id: String::new(),
+                name: String::new(),
+            },
+            command: "true".to_string(),
+            cwd: "/".to_string(),
+            pid: 5151,
+            created: 0,
+            end: Some(ChildEnd::Code(3)),
+            ephemeral: false,
+        };
+        let mut ended = ChildState {
+            summary: summary.clone(),
+            running: None,
+            result: None,
+            exec_fd: None,
+        };
+        let child = ChildEntry::import(&mut ended, &Gate::new());
+        let end = tokio::time::timeout(std::time::Duration::from_secs(1), child.ended.wait())
+            .await
+            .expect("the end must be known at once");
+        assert_eq!(end, Some(ChildEnd::Code(3)));
+        assert_eq!(child.summary, summary);
+        assert!(child.result.is_none());
+
+        let running = RunningChild {
+            pgid: 5151,
+            stdout_fd: 11,
+            stderr_fd: 12,
+        };
+        let mut live = ChildState {
+            summary: ChildSummary {
+                end: None,
+                ..summary
+            },
+            running: Some(running),
+            result: None,
+            exec_fd: None,
+        };
+        let child = ChildEntry::import(&mut live, &Gate::new());
+        assert_eq!(child.running, Some(running));
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(100), child.ended.wait()).await;
+        assert!(waited.is_err(), "a running child has no end yet");
     }
 }

@@ -311,6 +311,9 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        // A holder command waits for the holder, as a terminal command
+        // does.
+        CMD_HOLDER_RESTART | CMD_HOLDER_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         // A clipboard command opens its stream on the path of a terminal
         // command. The same bounds therefore hold its first reply.
         CMD_CLIPBOARD_GET | CMD_CLIPBOARD_SET | CMD_CLIPBOARD_WATCH => {
@@ -1401,6 +1404,8 @@ mod tests {
             (CMD_TERMINAL_SHOW, TERMINAL),
             (CMD_TERMINAL_STOP, TERMINAL),
             (CMD_TERMINAL_RESULT, None),
+            (CMD_HOLDER_RESTART, TERMINAL),
+            (CMD_HOLDER_STOP, TERMINAL),
             (CMD_PROCESS_LIST, SIMPLE),
             (CMD_PROCESS_SHOW, SIMPLE),
             (CMD_PROCESS_STOP, SIMPLE),

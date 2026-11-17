@@ -110,13 +110,17 @@ enum Command {
         /// typed fields of `add` and `set` take room.
         action: Box<commands::agent::AgentAction>,
     },
-    /// Run the session holder of this Point.
+    /// Restart or stop the session holder of a Point.
     ///
-    /// The Service starts the holder at the first request that needs
-    /// one. The holder keeps the terminal sessions alive across a restart
-    /// of the Service. The help output hides the command.
-    #[command(hide = true)]
-    Holder,
+    /// Without an action, the command runs the session holder of this
+    /// Point. The Service of an earlier build starts the holder in that
+    /// form. The help texts come from the catalog (`localize_help`).
+    ///
+    /// Example: `lptr holder restart`.
+    Holder {
+        #[command(subcommand)]
+        action: Option<HolderAction>,
+    },
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -150,6 +154,68 @@ const RETIRED_CONTROL_GROUP: &str = concat!("pa", "ir");
 ///
 /// The two parts keep the retired command word out of the source text.
 const RETIRED_GRANT_GROUP: &str = concat!("acc", "ess");
+
+/// The actions of the `holder` group.
+///
+/// The help texts of `restart` and `stop` come from the catalog
+/// (`localize_holder_help`). `run` and `formats` serve the Service and
+/// the state check, and the help output hides them.
+#[derive(Subcommand)]
+enum HolderAction {
+    /// Move the session holder of a Point to the installed binary in
+    /// place.
+    #[command(
+        override_usage = "lptr holder restart [<point>] [--network <name>] [--force | --dry-run]"
+    )]
+    Restart {
+        /// The Point (prefix or full Device ID).
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// When a check fails, stop the old holder and end its sessions.
+        #[arg(long)]
+        force: bool,
+        /// Run the checks of the restart only, and change nothing.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Stop the session holder of a Point and end its sessions.
+    #[command(
+        override_usage = "lptr holder stop [<point>] [--network <name>] [--force | --dry-run]"
+    )]
+    Stop {
+        /// The Point (prefix or full Device ID).
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// End the open sessions with the holder.
+        #[arg(long)]
+        force: bool,
+        /// List the sessions that the stop ends, and stop nothing.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Run the session holder of this Point.
+    ///
+    /// With `--resume-fd` and `--keeper-pid`, the new image of a restart
+    /// loads the saved state of the old image.
+    #[command(hide = true)]
+    Run {
+        /// The read end of the pipe of the saved state. A number below 3
+        /// names a standard stream and is a usage error.
+        #[arg(long, requires = "keeper_pid", value_parser = clap::value_parser!(i32).range(3..))]
+        resume_fd: Option<i32>,
+        /// The process ID of the state keeper. A number below 1 is a usage
+        /// error.
+        #[arg(long, requires = "resume_fd", value_parser = clap::value_parser!(i32).range(1..))]
+        keeper_pid: Option<i32>,
+    },
+    /// Print the state formats and the holder range of this binary.
+    #[command(hide = true)]
+    Formats,
+}
 
 #[derive(Subcommand)]
 enum ProcessAction {
@@ -1196,6 +1262,9 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
         if group.get_name() == "agent" {
             return commands::agent::localize_help(group, cat);
         }
+        if group.get_name() == "holder" {
+            return localize_holder_help(group, cat);
+        }
         if group.get_name() == "file" {
             return group.mut_subcommands(|action| match action.get_name() {
                 "agent" => localize_file_agent_help(action, cat),
@@ -1213,6 +1282,47 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
             "run" => localize_run_help(action, cat),
             "logs" => localize_logs_help(action, cat),
             _ => action,
+        })
+    })
+}
+
+/// Set the help texts of the `holder` group from the catalog.
+///
+/// The group and its two visible actions get their summary and an
+/// example line. The flags of each action get their help.
+fn localize_holder_help(group: clap::Command, cat: &Catalog) -> clap::Command {
+    let group = set_about(
+        group,
+        cat,
+        cat.get("msg-holder-help"),
+        "`lptr holder restart`",
+    );
+    group.mut_subcommands(|action| {
+        let (about, example, force, dry_run) = match action.get_name() {
+            "restart" => (
+                "msg-holder-restart-help",
+                "`lptr holder restart <point> --dry-run`",
+                "msg-holder-restart-force-help",
+                "msg-holder-restart-dry-run-help",
+            ),
+            "stop" => (
+                "msg-holder-stop-help",
+                "`lptr holder stop <point> --dry-run`",
+                "msg-holder-stop-force-help",
+                "msg-holder-stop-dry-run-help",
+            ),
+            _ => return action,
+        };
+        let action = set_about(action, cat, cat.get(about), example);
+        action.mut_args(|arg| {
+            let key = match arg.get_id().as_str() {
+                "point" => "msg-agent-point-help",
+                "network" => "msg-agent-network-help",
+                "force" => force,
+                "dry_run" => dry_run,
+                _ => return arg,
+            };
+            arg.help(cat.get(key))
         })
     })
 }
@@ -1371,11 +1481,21 @@ fn localize_logs_help(action: clap::Command, cat: &Catalog) -> clap::Command {
 }
 
 fn main() {
+    // The Go runtime of the embedded overlay starts on a thread of its own
+    // when the process loads. Its package init writes the environment
+    // through `os.Setenv`. An exported Go call waits until that init is done
+    // (`runtime/cgocall.go`). This first call thus ends the init before this
+    // program reads or changes the environment, as the holder does.
+    #[cfg(feature = "net-tailscale")]
+    let _ = lptr_transport::tailscale::log_upload_disabled();
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
-    // `service run` installs the sink of the Service itself.
-    if !matches!(
+    // `service run` installs the sink of the Service itself. The holder
+    // process writes its lines at `info` also without `RUST_LOG`.
+    if holder_process(&cli.command) {
+        install_holder_log_sink();
+    } else if !matches!(
         &cli.command,
         Command::Service {
             action: ServiceAction::Run { .. }
@@ -1953,7 +2073,7 @@ fn main() {
                 )
             }
         },
-        Command::Holder => cmd_holder(&cat, &data_dir),
+        Command::Holder { action } => cmd_holder_group(&cat, &data_dir, action),
         Command::Status { json, watch: true } => cmd_watch(
             &cat,
             &data_dir,
@@ -3144,6 +3264,80 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
     })
 }
 
+/// `lptr holder [<action>]`: run, restart, or stop the session holder.
+///
+/// No action and `run` without `--resume-fd` run the holder of the data
+/// directory. `formats` prints the line of the state check: the state
+/// formats and the holder range of this binary. `run` with `--resume-fd`
+/// is the new image of a restart in place. It loads the saved state of the
+/// old image and serves. A failed load ends with one error line and
+/// the exit code 1. `restart` sends its IPC command to the Service.
+/// `stop` runs [`commands::holder::run_stop`].
+fn cmd_holder_group(
+    cat: &Catalog,
+    data_dir: &Path,
+    action: Option<HolderAction>,
+) -> Result<(), CliError> {
+    match action {
+        None
+        | Some(HolderAction::Run {
+            resume_fd: None, ..
+        }) => cmd_holder(cat, data_dir),
+        Some(HolderAction::Run {
+            resume_fd: Some(resume_fd),
+            keeper_pid,
+        }) => {
+            // SAFETY: the holder runs on the main thread. This program has
+            // started no thread of its own. The Go runtime of the embedded
+            // overlay has its threads already, and they own only descriptors
+            // with close-on-exec. The take of the resume refuses such a
+            // number.
+            // The old image passed `resume_fd` and every descriptor of its
+            // state without the flag. No value of this process owns them.
+            let resumed = unsafe {
+                lptr_cap_terminal::holder::resume(data_dir, resume_fd, keeper_pid.unwrap_or(0))
+            };
+            if let Err(error) = resumed {
+                eprintln!("{}: {error}", cat.error_prefix());
+                process::exit(EXIT_CODE_ERROR);
+            }
+            Ok(())
+        }
+        Some(HolderAction::Formats) => {
+            println!("{}", lptr_cap_terminal::holder::state::formats_line());
+            Ok(())
+        }
+        Some(HolderAction::Restart {
+            point,
+            force,
+            dry_run,
+            network,
+        }) => {
+            let args = commands::holder::RestartArgs {
+                point: point.into_iter().next(),
+                force,
+                dry_run,
+                network: network.network,
+            };
+            process::exit(commands::holder::run_restart(cat, data_dir, args));
+        }
+        Some(HolderAction::Stop {
+            point,
+            force,
+            dry_run,
+            network,
+        }) => {
+            let args = commands::holder::StopArgs {
+                point: point.into_iter().next(),
+                force,
+                dry_run,
+                network: network.network,
+            };
+            process::exit(commands::holder::run_stop(cat, data_dir, args));
+        }
+    }
+}
+
 /// `lptr holder`: run the session holder of the data directory.
 ///
 /// The holder takes the data directory of `service run`. A second holder
@@ -3152,11 +3346,42 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
 /// device. An error line therefore reaches a person only on a manual
 /// start.
 fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    if let Err(error) = lptr_cap_terminal::holder::run(data_dir) {
+    // SAFETY: the holder runs on the main thread of this process. This
+    // program has started no thread of its own: the catalog, the parser,
+    // and the log sink start none. The Go runtime of the embedded overlay
+    // has its threads already. The first step of `main` waited for its
+    // package init, which writes the environment. After that init no Go
+    // code of the holder process runs, so no Go thread writes the
+    // environment. Go reads it from the copy that it took at its start. The
+    // run starts its runtime after its change of the environment.
+    if let Err(error) = unsafe { lptr_cap_terminal::holder::run(data_dir) } {
         eprintln!("{}: {error}", cat.error_prefix());
         process::exit(EXIT_CODE_ERROR);
     }
     Ok(())
+}
+
+/// Whether the command runs the session holder process: the bare
+/// `holder` and `holder run`.
+fn holder_process(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Holder {
+            action: None | Some(HolderAction::Run { .. })
+        }
+    )
+}
+
+/// Install the stderr log sink of the holder process.
+///
+/// The filter is the value of `RUST_LOG`, else `info`. The holder writes
+/// one line per restart in place. Under the holder unit its stderr goes
+/// to the journal. A holder that the Service started has stderr on the
+/// null device. A failed install leaves the holder without lines.
+fn install_holder_log_sink() {
+    let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
+    let selection = lptr_log::select(env_filter.as_deref(), None, &lptr_log::ConfigLevel::Absent);
+    let _ = lptr_log::install_stderr(&selection);
 }
 
 /// Install the stderr log sink of a client process under `RUST_LOG`.

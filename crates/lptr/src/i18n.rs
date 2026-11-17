@@ -177,6 +177,17 @@ impl Catalog {
         strip_bidi(&self.loader.get_args_concrete(key, args))
     }
 
+    /// Look up a message with one numeric argument and text arguments.
+    /// The number selects the plural form.
+    pub fn get_count_args(&self, key: &str, count: (&str, i64), texts: &[(&str, &str)]) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(count.0, FluentValue::from(count.1));
+        for (name, value) in texts {
+            args.insert(name, FluentValue::String((*value).into()));
+        }
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
     /// Look up a message with two numeric arguments.
     pub fn getn2(&self, key: &str, n1: &str, v1: i64, n2: &str, v2: i64) -> String {
         let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
@@ -1197,7 +1208,7 @@ impl Catalog {
     pub fn error_service_io_remove_file(&self, path: &str, error: &str) -> String {
         self.get2("error-service-io-remove-file", "path", path, "error", error)
     }
-    /// The refusal of a command that would end open terminal sessions.
+    /// The refusal of a command that would end open sessions.
     pub fn error_service_sessions_open(&self, count: usize) -> String {
         self.getn1(
             "error-service-sessions-open",
@@ -1254,8 +1265,9 @@ impl Catalog {
     pub fn service_logs_json_help(&self) -> String {
         self.get("service-logs-json-help")
     }
-    /// The refusal when a reachable Service gives no terminal session
-    /// count within `secs` seconds.
+    /// The refusal when no session count is known. A reachable Service
+    /// gives none within `secs` seconds. Or a session holder runs, and the
+    /// install ends it.
     pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
         self.getn1(
             "error-service-sessions-unknown",

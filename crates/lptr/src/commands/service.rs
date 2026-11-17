@@ -10,7 +10,7 @@ use lptr::i18n::Catalog;
 use lptr::service_manager::logs::{self, LogsArgs, LogsOutcome};
 use lptr::service_manager::{
     self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
-    Preflight,
+    Preflight, SessionCommand,
 };
 use lptr_ipc::{
     CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
@@ -19,8 +19,12 @@ use lptr_ipc::{
 use std::path::Path;
 
 /// `lptr service install [--force]`: write the unit or the plist, enable
-/// linger on Linux, and start. The manager check comes first. A reinstall restarts the
-/// Service, so it then follows the terminal session rule.
+/// linger on Linux, and start. The manager check comes first. A reinstall
+/// that ends the session holder follows the session rule. On Linux, that
+/// is the move from the old unit form to the holder units. An install
+/// that makes the move also refuses a held holder lock without `--force`.
+/// A session count of the Service lifts that refusal. The Service then
+/// answers, and the install moves a holder of another build in place.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -30,12 +34,27 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
-    if preflight.is_installed()
-        && let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force)
-    {
+    // A first install has no Service of the manager to end. A Service
+    // that runs by hand refuses the install as a foreground Service.
+    let mut counted = false;
+    if preflight.is_installed() {
+        match refuse_open_sessions(
+            cat,
+            manager.as_ref(),
+            data_dir,
+            force,
+            SessionCommand::Install,
+        ) {
+            Ok(answered) => counted = answered,
+            Err(code) => return code,
+        }
+    }
+    // A count of the Service knows every session, so the lock test adds
+    // nothing then.
+    if !counted && let Err(code) = refuse_running_holder(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
-    let report = match manager.install(&preflight) {
+    let report = match manager.install(&preflight, force) {
         Ok(report) => report,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
@@ -50,9 +69,15 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     if let Some(LingerState::Refused { user }) = &report.linger {
         eprintln!("{}", cat.service_linger_refused(user));
     }
+    if report.holder_socket_kept {
+        eprintln!("{}", cat.get("warn-install-holder-socket-kept"));
+    }
     match service_manager::wait_for_service(data_dir, service_manager::START_WAIT) {
         Some(info) => {
             super::status::print_service_info(cat, &info);
+            // The Service is installed and runs, so the upgrade step of the
+            // holder keeps exit code 0 on every result.
+            super::holder::upgrade_after_install(cat, data_dir);
             0
         }
         None => {
@@ -109,7 +134,13 @@ pub fn run_uninstall(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) = refuse_open_sessions(
+        cat,
+        manager.as_ref(),
+        data_dir,
+        force,
+        SessionCommand::Uninstall,
+    ) {
         return code;
     }
     match manager.uninstall(&preflight) {
@@ -151,7 +182,9 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) =
+        refuse_open_sessions(cat, manager.as_ref(), data_dir, force, SessionCommand::Stop)
+    {
         return code;
     }
     match manager.stop(&preflight) {
@@ -174,7 +207,13 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) = refuse_open_sessions(
+        cat,
+        manager.as_ref(),
+        data_dir,
+        force,
+        SessionCommand::Restart,
+    ) {
         return code;
     }
     match manager.restart(&preflight) {
@@ -392,29 +431,58 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
     );
 }
 
-/// The terminal session rule of a command that ends the holder.
+/// The session rule of a command that ends the holder.
 ///
-/// Some managers end the holder at a stop. Under such a manager, open
-/// terminal sessions refuse the command with `sessions_open` and their count.
-/// A reachable Service without a usable count refuses with
-/// `sessions_unknown`. `force` skips both refusals. A manager that keeps
+/// The manager answers whether `command` ends the holder. When it does,
+/// open sessions refuse the command with `sessions_open` and their count.
+/// The count holds the terminal sessions and the Agent sessions. A
+/// reachable Service without a usable count refuses with
+/// `sessions_unknown`. `force` skips both refusals. A command that keeps
 /// the holder alive never refuses. A Service that is not reachable has
-/// no sessions. The answer is the exit code of the refusal.
+/// no sessions.
+///
+/// The answer is true when a Service answered a count of zero. It is
+/// false when the rule made no count or no Service answered. A refusal
+/// gives the exit code.
 fn refuse_open_sessions(
     cat: &Catalog,
     manager: &dyn Manager,
     data_dir: &Path,
     force: bool,
-) -> Result<(), i32> {
-    if force || !manager.ends_terminal_sessions() {
-        return Ok(());
+    command: SessionCommand,
+) -> Result<bool, i32> {
+    if force || !manager.ends_sessions(command) {
+        return Ok(false);
     }
-    let count = service_manager::terminal_session_count(data_dir)
+    let count = service_manager::answered_session_count(data_dir)
         .map_err(|error| report_error(cat, &error))?;
-    if count == 0 {
+    match count {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(count) => Err(report_error(cat, &ManagerError::SessionsOpen { count })),
+    }
+}
+
+/// Refuse an install that ends a running holder, unless `force` is set.
+///
+/// An install that ends the holder moves the host from the old unit form
+/// to the holder units. The session count of the Service misses a holder
+/// that outlived its Service. When no Service answered a count, a held
+/// holder lock refuses the install with `sessions_unknown`, on a first
+/// install too. The holder can hold sessions, and nothing is written.
+fn refuse_running_holder(
+    cat: &Catalog,
+    manager: &dyn Manager,
+    data_dir: &Path,
+    force: bool,
+) -> Result<(), i32> {
+    if force || !manager.ends_sessions(SessionCommand::Install) {
         return Ok(());
     }
-    Err(report_error(cat, &ManagerError::SessionsOpen { count }))
+    if service_manager::holder_lock_held(data_dir) {
+        return Err(report_error(cat, &ManagerError::SessionsUnknown));
+    }
+    Ok(())
 }
 
 /// Run the manager check and the unit check of a command that ends the
@@ -467,6 +535,12 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
             let state = state.clone().unwrap_or_else(|| cat.service_value_unknown());
             cat.error_service_bootout_past_bound(*secs, &state)
         }
+        ManagerError::HolderUnits { detail } => match detail {
+            service_manager::HolderUnitsDetail::HolderLock => cat.get("error-service-holder-lock"),
+            service_manager::HolderUnitsDetail::SocketPath(path) => {
+                cat.get1("error-service-socket-path", "path", &path.to_string_lossy())
+            }
+        },
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::NoHome => cat.error_service_no_home(),
         ManagerError::ToolMissing(tool) => cat.error_service_tool_missing(tool),

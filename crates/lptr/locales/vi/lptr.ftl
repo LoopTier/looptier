@@ -287,6 +287,7 @@ msg-terminal-list-empty = không có phiên đầu cuối nào đang chạy trê
 msg-terminal-holder-needs-restart = tiến trình giữ phiên trên điểm đích đang chạy một phiên bản khác. Khởi động lại tiến trình này để dùng các phiên đầu cuối của nó.
 error-session-not-found = không có phiên đầu cuối nào với tên hoặc ID đó đang chạy trên điểm đích. Đối với ID, hãy đặt '$' và ID trong dấu nháy của vỏ lệnh, ví dụ '$3fa9c01b'.
 error-result-not-found = không có kết quả nào cho định danh kết quả đó đang chờ trên điểm đích. Mỗi kết quả chỉ được đọc một lần và kết thúc cùng phiên đầu cuối của nó.
+error-result-restarted = lần đọc kết quả này đã kết thúc vì tiến trình giữ phiên của điểm đích đã khởi động lại. Để đọc kết quả, hãy chạy lại lệnh.
 error-name-in-use = đã có một phiên đầu cuối với tên đó đang chạy trên điểm đích
 error-shell-invalid = vỏ lệnh không tồn tại trên điểm đích hoặc không thể chạy
 error-pty-unavailable = điểm đích không thể mở thiết bị đầu cuối
@@ -294,6 +295,7 @@ error-resource-exhausted = điểm đích không có tiến trình hoặc bộ m
 error-size-too-large = kích thước đầu cuối nằm ngoài giới hạn: từ 1 đến 10000 cột và hàng, và các ô chiếm tối đa 16 MiB
 error-holder-version = tiến trình giữ phiên trên điểm đích đang chạy một phiên bản khác. Khởi động lại tiến trình này để dùng các phiên đầu cuối của nó.
 error-holder-lost = tiến trình giữ phiên trên điểm đích đã kết thúc và các phiên đầu cuối của nó đã mất
+error-holder-lock = tiến trình giữ phiên của điểm vẫn giữ khóa sau 5 giây kể từ khi dừng. Các tiến trình của nó có thể vẫn chạy; hãy chạy lại thao tác dừng sau.
 error-holder-unavailable = tiến trình giữ phiên trên điểm đích không khởi động. Nhật ký của dịch vụ trên điểm đích nêu nguyên nhân.
 error-control-client = máy khách điều khiển không gửi phím nào
 error-not-a-terminal = lệnh này cần đầu cuối cho cả đầu vào và đầu ra. Dùng `terminal new -d` để bắt đầu phiên đầu cuối mà không cần đầu cuối.
@@ -439,6 +441,62 @@ msg-terminal-holder-absent = không có tiến trình giữ phiên nào đang ch
 msg-terminal-list-empty-here = không có phiên đầu cuối nào đang chạy trên điểm này
 msg-terminal-holder-needs-restart-here = tiến trình giữ phiên của điểm này đang chạy một phiên bản khác. Hãy khởi động lại tiến trình này để dùng các phiên đầu cuối của nó.
 msg-terminal-list-watch-help = In trạng thái rồi in từng thay đổi cho đến khi bạn dừng lệnh. Việc theo dõi chỉ áp dụng cho điểm này: LPTR_POINT và điểm mặc định không áp dụng.
+
+# -- The session holder --
+msg-holder-help = Khởi động lại hoặc dừng tiến trình giữ phiên của một điểm.
+msg-holder-restart-help = Chuyển tại chỗ tiến trình giữ phiên của một điểm sang tệp nhị phân đã cài đặt. Mỗi phiên giữ nguyên vỏ lệnh, màn hình và vùng cuộn ngược.
+msg-holder-restart-force-help = Khi một bước kiểm tra thất bại, hãy dừng tiến trình giữ cũ và kết thúc các phiên của nó. Yêu cầu tiếp theo sẽ khởi động tiến trình giữ mới.
+msg-holder-restart-dry-run-help = Chỉ chạy các bước kiểm tra khởi động lại và không thay đổi gì.
+msg-holder-stop-help = Dừng tiến trình giữ phiên của một điểm và kết thúc mọi phiên đầu cuối và phiên tác nhân của tiến trình đó.
+msg-holder-stop-force-help = Kết thúc các phiên đang mở cùng tiến trình giữ.
+msg-holder-stop-dry-run-help = Liệt kê các phiên mà thao tác dừng sẽ kết thúc, nhưng không thực hiện thao tác dừng.
+msg-holder-restarted =
+    { $count ->
+        [one] tiến trình giữ phiên đã chuyển tại chỗ từ { $before } sang { $after } với { $count } phiên trong { $millis } ms
+       *[other] tiến trình giữ phiên đã chuyển tại chỗ từ { $before } sang { $after } với { $count } phiên trong { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] bước kiểm tra thất bại, nên tiến trình giữ phiên cũ đã dừng và { $count } phiên đã kết thúc; tiến trình giữ mới đang phục vụ điểm
+       *[other] bước kiểm tra thất bại, nên tiến trình giữ phiên cũ đã dừng và { $count } phiên đã kết thúc; tiến trình giữ mới đang phục vụ điểm
+    }
+msg-holder-none = không có tiến trình giữ phiên nào đang chạy trên điểm
+msg-holder-stopped =
+    { $count ->
+        [one] tiến trình giữ phiên đã dừng và { $count } phiên đã kết thúc
+       *[other] tiến trình giữ phiên đã dừng và { $count } phiên đã kết thúc
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [0] thao tác dừng không kết thúc phiên nào
+        [one] thao tác dừng sẽ kết thúc { $count } phiên:
+       *[other] thao tác dừng sẽ kết thúc { $count } phiên:
+    }
+msg-holder-session = { $name } (${ $id }), { $kind }
+msg-holder-session-terminal = một phiên đầu cuối
+msg-holder-session-agent = một phiên tác nhân
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] kiểm tra đã đạt: { $count } phiên sẽ được giữ nguyên khi tiến trình giữ phiên chuyển từ { $before } sang { $after }
+       *[other] kiểm tra đã đạt: { $count } phiên sẽ được giữ nguyên khi tiến trình giữ phiên chuyển từ { $before } sang { $after }
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] kiểm tra thất bại; holder restart --force sẽ không kết thúc phiên nào
+        [one] kiểm tra thất bại; holder restart --force sẽ kết thúc { $count } phiên:
+       *[other] kiểm tra thất bại; holder restart --force sẽ kết thúc { $count } phiên:
+    }
+msg-holder-old-runs = tiến trình giữ phiên cũ vẫn chạy cùng tất cả các phiên. Để kết thúc các phiên và khởi động tiến trình giữ mới, hãy chạy: lptr holder restart --force
+warn-install-holder-socket-kept = cảnh báo: đơn vị socket của tiến trình giữ phiên giữ nguyên nội dung cũ vì tiến trình giữ đang chạy; các phiên vẫn còn. Nội dung mới sẽ áp dụng trong lần cài đặt sau khi tiến trình giữ kết thúc. Để kết thúc tiến trình giữ và các phiên ngay, hãy chạy: lptr service install --force
+warn-install-holder-check = cảnh báo: tiến trình giữ phiên giữ nguyên bản dựng trước vì bước kiểm tra thất bại; các phiên vẫn còn. Để kết thúc chúng và khởi động bản dựng mới, hãy chạy: lptr holder restart --force
+error-restart-unsupported = tiến trình giữ phiên của điểm đang chạy một phiên bản không thể khởi động lại tại chỗ
+error-state-version = tệp nhị phân mới không thể đọc trạng thái đã lưu của tiến trình giữ phiên đang chạy
+error-restart-failed = tiến trình giữ phiên không khởi động lại được trước khi tệp nhị phân mới bắt đầu. Nhật ký của tiến trình giữ phiên trên điểm nêu rõ bước lỗi.
+error-restart-running = một lần khởi động lại khác của tiến trình giữ phiên đang chạy. Hãy thử lại khi lần đó kết thúc.
+error-restart-input-stalled = một chương trình trong phiên không đọc dữ liệu đầu vào trong 5 giây, nên tiến trình giữ phiên không khởi động lại
+error-sessions-open = tiến trình giữ phiên có các phiên đang mở và thao tác dừng sẽ kết thúc chúng. Liệt kê chúng bằng --dry-run hoặc kết thúc chúng bằng --force.
+error-service-holder-lock = tiến trình giữ phiên của điểm này vẫn chạy sau 5 giây kể từ khi dịch vụ dừng. Hãy kết thúc tiến trình giữ rồi chạy lại lệnh.
+error-service-socket-path = đường dẫn socket của tiến trình giữ { $path } dài hơn 107 byte. Hãy dùng thư mục dữ liệu ngắn hơn.
 
 # -- The agent commands --
 msg-agent-help = Đăng ký các tác nhân lập trình của một điểm và đọc trạng thái của chúng.
@@ -629,11 +687,11 @@ error-service-bootout-past-bound = launchd vẫn giữ tác nhân sau { $secs } 
 error-service-start-silent = dịch vụ không trả lời trong { $secs } giây sau khi khởi động; trình quản lý dịch vụ báo trạng thái { $state }; hãy xem: lptr service status
 error-service-sessions-open =
     { $count ->
-       *[other] { $count } phiên đầu cuối đang mở trên điểm này và lệnh này sẽ kết thúc chúng; hãy chạy lại lệnh với --force
+        [one] một phiên đang mở trên điểm này và lệnh này sẽ kết thúc phiên đó; hãy chạy lại lệnh với --force
+       *[other] { $count } phiên đang mở trên điểm này và lệnh này sẽ kết thúc chúng; hãy chạy lại lệnh với --force
     }
-error-service-sessions-unknown = dịch vụ không cung cấp số phiên đầu cuối trong { $secs } giây; lệnh này có thể kết thúc các phiên đang mở; hãy chạy lại lệnh với --force
-service-force-help = Kết thúc các phiên đầu cuối đang mở của điểm này (Linux).
-service-force-help-reinstall = Kết thúc các phiên đầu cuối đang mở của điểm này khi cài đặt lại (Linux).
+service-force-help = Kết thúc các phiên đang mở của điểm này (Linux).
+service-force-help-reinstall = Kết thúc các phiên đang mở của điểm này khi việc cài đặt kết thúc tiến trình giữ phiên (Linux).
 service-help-example = Ví dụ: { $command }.
 service-run-about = Khởi động dịch vụ ở tiền cảnh.
 service-run-log-level-help = Mức nhật ký của lần chạy này: info, debug hoặc trace. RUST_LOG sẽ ghi đè mức này; khóa log_level trong service.toml là giá trị mặc định.
@@ -644,6 +702,7 @@ service-logs-follow-help = Tiếp tục đọc các dòng mới.
 service-logs-since-help = Hiển thị các dòng sau một khoảng thời gian (10m, 2h, 1d) hoặc một dấu thời gian (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = "{ $value }" không phải là một khoảng thời gian (<N>m, <N>h, <N>d) hoặc một dấu thời gian (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = In một đối tượng JSON trên mỗi dòng.
+error-service-sessions-unknown = không xác định được số phiên: dịch vụ không cung cấp số lượng trong { $secs } giây hoặc tiến trình giữ phiên chạy mà không có dịch vụ; lệnh này có thể kết thúc các phiên đang mở; hãy chạy lại lệnh với --force
 error-service-no-home = HOME chưa được đặt; không xác định được thư mục đơn vị
 error-service-io-run-tool = không thể chạy { $tool }: { $error }
 error-service-io-binary-path = không thể đọc đường dẫn của tệp nhị phân đang chạy: { $error }

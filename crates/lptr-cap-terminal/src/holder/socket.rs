@@ -42,8 +42,20 @@ pub const LOCK_NAME: &str = "holder.lock";
 /// [`WATCH_LAGGED_VERSION`]), and the notice before the close of a feed
 /// that the holder could not set up (see [`WATCH_FAILED_VERSION`]).
 /// Version 3 adds the start form, the kind of a session, and the
-/// key-sequence input (see [`PROGRAM_VERSION`]).
-pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 3 };
+/// key-sequence input (see [`PROGRAM_VERSION`]). Version 4 adds the
+/// restart request, the stop request, the restart event, and the rejoin
+/// (see [`RESTART_VERSION`]).
+pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 4 };
+
+/// The first holder protocol version that serves the restart in place
+/// and the stop of the holder.
+///
+/// From this version on, the Service may send `holder_restart` and
+/// `holder_stop`. The holder sends `holder_restarting` on each attach
+/// connection and each watch feed before a restart. `session_attach`
+/// takes `rejoin`, the client ID of the image before the restart. A
+/// holder whose range ends below this version cannot restart in place.
+pub const RESTART_VERSION: u32 = 4;
 
 /// The first holder protocol version that serves the start form and the
 /// key-sequence input.
@@ -167,6 +179,23 @@ pub struct HolderLock {
     _file: File,
 }
 
+impl HolderLock {
+    /// The descriptor of the lock, for the restart in place.
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self._file)
+    }
+
+    /// Take the lock that the image before a restart in place held.
+    ///
+    /// The lock of `flock(2)` belongs to the open file, and it stays
+    /// across `execve(2)`. The descriptor thus still holds it.
+    pub fn from_fd(fd: OwnedFd) -> Self {
+        Self {
+            _file: File::from(fd),
+        }
+    }
+}
+
 /// Take the holder lock of a data directory.
 ///
 /// The answer is nothing when another process holds the lock. That
@@ -188,6 +217,41 @@ pub fn take_lock(data_dir: &Path) -> Result<Option<HolderLock>, HolderError> {
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(source)) => Err(HolderError::Io {
             context: format!("lock {}", path.display()),
+            source,
+        }),
+    }
+}
+
+/// Report whether a holder holds the lock of a data directory.
+///
+/// The call takes the lock in shared mode for an instant and gives it
+/// back. A free lock means that no holder runs, so a caller can answer
+/// "no holder" with no connect. Under a socket unit, a connect starts a
+/// holder. Every connect that must not start one thus tests the lock
+/// first.
+///
+/// A missing lock file is a free lock. The call never creates the file.
+/// The shared lock and the exclusive lock of [`take_lock`] are both
+/// `flock(2)` locks on Linux and on macOS. The two calls thus exclude each
+/// other, also inside one process.
+pub fn lock_held(data_dir: &Path) -> Result<bool, HolderError> {
+    let path = lock_path(data_dir);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(HolderError::Io {
+                context: format!("open the holder lock {}", path.display()),
+                source,
+            });
+        }
+    };
+    match file.try_lock_shared() {
+        // The close of the file gives the shared lock back.
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(source)) => Err(HolderError::Io {
+            context: format!("test the holder lock {}", path.display()),
             source,
         }),
     }
@@ -216,10 +280,31 @@ pub fn bind(data_dir: &Path, _lock: &HolderLock) -> Result<UnixListener, HolderE
     Ok(listener)
 }
 
+/// Take the listening socket that systemd passed to the holder.
+///
+/// The socket unit owns the socket file, so the call removes no file and
+/// sets no mode. The unit sets the mode 0600 (`SocketMode=`). The lock
+/// argument proves that this process holds the holder lock, as for
+/// [`bind`]. A holder with this listener never calls [`remove_socket`].
+pub fn inherited_listener(fd: OwnedFd, _lock: &HolderLock) -> Result<UnixListener, HolderError> {
+    let listener = std::os::unix::net::UnixListener::from(fd);
+    listener
+        .set_nonblocking(true)
+        .map_err(|source| HolderError::Io {
+            context: "set the socket of systemd non-blocking".to_string(),
+            source,
+        })?;
+    UnixListener::from_std(listener).map_err(|source| HolderError::Io {
+        context: "register the socket of systemd".to_string(),
+        source,
+    })
+}
+
 /// Remove the holder socket file.
 ///
 /// The holder calls this at its end, while it still holds the lock. A
-/// socket file that is already gone is no error.
+/// socket file that is already gone is no error. An activated holder
+/// never calls it: the socket unit owns the file.
 pub fn remove_socket(data_dir: &Path) {
     let _ = fs::remove_file(socket_path(data_dir));
 }
@@ -350,11 +435,24 @@ pub async fn exchange_hello<S>(stream: &mut S, ours: VersionRange) -> Result<Agr
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    exchange_hello_as(stream, ours, BUILD).await
+}
+
+/// Run the `hello` exchange as [`exchange_hello`] does, with the build
+/// text `build` in the own `hello`.
+pub async fn exchange_hello_as<S>(
+    stream: &mut S,
+    ours: VersionRange,
+    build: &str,
+) -> Result<Agreed, HolderError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let exchange = async {
         let hello = SessionMsg::Hello {
             min: ours.min,
             max: ours.max,
-            build: BUILD.to_string(),
+            build: build.to_string(),
         };
         write_msg(stream, &hello).await?;
         match read_msg(stream).await? {
@@ -443,8 +541,8 @@ mod tests {
     /// The table covers equal ranges, overlapping ranges in both orders,
     /// and ranges that do not meet. The socket part runs the exchange
     /// against the connection handler of the holder, whose range is
-    /// 1..=3. A client of 1..=4 agrees on version 3, and a client of 1..=1
-    /// on version 1. A client of 4..=4 gets the error code
+    /// 1..=4. A client of 1..=5 agrees on version 4, and a client of 1..=1
+    /// on version 1. A client of 5..=5 gets the error code
     /// `holder_version`, and the holder closes the connection.
     ///
     /// Falsification: let `common_max` answer `self.max`. The ranges
@@ -473,10 +571,10 @@ mod tests {
                 "the rule must be the same from both ends: {theirs} and {ours}"
             );
         }
-        assert_eq!(HOLDER_PROTOCOL, range(1, 3), "the holder range");
+        assert_eq!(HOLDER_PROTOCOL, range(1, 4), "the holder range");
 
         // Clients with a range that meets the holder range.
-        for (ours, expected) in [(range(1, 4), 3), (range(1, 1), 1)] {
+        for (ours, expected) in [(range(1, 5), 4), (range(1, 1), 1)] {
             let (mut client, server) = connected().await;
             let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
             let agreed = exchange_hello(&mut client, ours)
@@ -484,7 +582,7 @@ mod tests {
                 .expect("the ranges meet");
             assert_eq!(
                 agreed.version, expected,
-                "the common maximum of {ours} and 1..=3"
+                "the common maximum of {ours} and 1..=4"
             );
             assert_eq!(agreed.peer, HOLDER_PROTOCOL);
             assert_eq!(agreed.peer_build, BUILD);
@@ -495,12 +593,12 @@ mod tests {
         // A client with a range that does not meet the holder range.
         let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-        let error = exchange_hello(&mut client, range(4, 4))
+        let error = exchange_hello(&mut client, range(5, 5))
             .await
             .expect_err("the ranges do not meet");
         match &error {
             HolderError::Version { ours, peer } => {
-                assert_eq!(*ours, range(4, 4));
+                assert_eq!(*ours, range(5, 5));
                 assert_eq!(*peer, HOLDER_PROTOCOL);
             }
             other => panic!("expected the version refusal, got {other:?}"),

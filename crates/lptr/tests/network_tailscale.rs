@@ -1686,6 +1686,7 @@ impl HeadscaleFixture {
              listen_addr: 127.0.0.1:{port}\n\
              metrics_listen_addr: 127.0.0.1:0\n\
              grpc_listen_addr: 127.0.0.1:0\n\
+             disable_check_updates: true\n\
              noise:\n  private_key_path: {n}\n\
              private_key_path: {p}\n\
              database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
@@ -1697,7 +1698,7 @@ impl HeadscaleFixture {
              \x20 override_local_dns: false\n  nameservers:\n    global: []\n\
              derp:\n  server:\n    enabled: true\n    region_id: 999\n\
              \x20   region_code: test\n    region_name: Test\n\
-             \x20   stun_listen_addr: 0.0.0.0:0\n\
+             \x20   stun_listen_addr: 127.0.0.1:0\n\
              \x20   automatically_add_embedded_derp_region: true\n\
              \x20   private_key_path: {dk}\n",
             url = url,

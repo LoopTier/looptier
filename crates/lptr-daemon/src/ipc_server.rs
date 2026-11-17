@@ -339,6 +339,12 @@ async fn serve_request(
                 || cmd == CMD_TERMINAL_STOP
             {
                 handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_HOLDER_STOP {
+                let reply = handle_holder_stop(daemon, &params).await;
+                timed_write_msg(&mut writer, &reply).await?;
+            } else if cmd == CMD_HOLDER_RESTART {
+                let reply = handle_holder_restart(daemon, &params).await;
+                timed_write_msg(&mut writer, &reply).await?;
             } else if cmd == CMD_AGENT_LIST
                 || cmd == CMD_AGENT_SHOW
                 || cmd == CMD_AGENT_ADD
@@ -863,7 +869,12 @@ async fn relay_child(
             }
             SessionMsg::Error { code, .. } => {
                 handle.close().await;
-                return timed_write_msg(writer, &ServerMsg::err(terminal_error(&code))).await;
+                let error = if stops_child {
+                    terminal_error(&code)
+                } else {
+                    result_error(&code)
+                };
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
             }
             _ => {
                 handle.report_violation().await;
@@ -1773,14 +1784,7 @@ async fn open_agent_session_stream(
     point: Option<&str>,
     network: Option<&str>,
 ) -> Result<StreamHandle, ServerMsg> {
-    let own = point.is_none_or(|point| {
-        lptr_identity::DeviceId::resolve_prefix(
-            point,
-            std::slice::from_ref(daemon.identity().device_id()),
-        )
-        .is_ok()
-    });
-    if own {
+    if is_own_point(daemon, point) {
         if network.is_some() {
             return Err(agent_session_invalid(lptr_cap_agent::DETAIL_NETWORK));
         }
@@ -1806,6 +1810,16 @@ async fn open_agent_session_stream(
 async fn next_agent_answer(
     handle: &mut StreamHandle,
 ) -> Result<lptr_cap_agent::agent_msg::AgentMsg, ServerMsg> {
+    next_agent_part(handle).await.map(|(message, _)| message)
+}
+
+/// Read the next message of the Target on an agent stream, with its body.
+///
+/// The rules of [`next_agent_answer`] apply. A join of a split answer
+/// counts the body with [`part_fits`].
+async fn next_agent_part(
+    handle: &mut StreamHandle,
+) -> Result<(lptr_cap_agent::agent_msg::AgentMsg, Vec<u8>), ServerMsg> {
     loop {
         let body = match handle.recv().await {
             Some(StreamEvent::Data(body)) => body,
@@ -1815,7 +1829,7 @@ async fn next_agent_answer(
         let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
         let _ = handle.grant_credit(taken).await;
         return match lptr_cap_agent::agent_msg::decode(&body) {
-            Ok(message) if !message.is_request() => Ok(message),
+            Ok(message) if !message.is_request() => Ok((message, body)),
             _ => {
                 handle.report_violation().await;
                 Err(exec_session_lost())
@@ -1948,12 +1962,17 @@ async fn handle_agent_session_flow(
 }
 
 /// Collect a session list and its parts into one final.
+///
+/// The parts together hold at most one IPC reply ([`part_fits`]). A
+/// longer answer gives the lost Session.
 async fn collect_agent_sessions(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_agent::agent_msg::AgentMsg;
     let mut result: Option<AgentSessionListResult> = None;
+    let mut joined = 0_usize;
     loop {
-        let message = match next_agent_answer(handle).await {
-            Ok(message) => message,
+        let message = match next_agent_part(handle).await {
+            Ok((message, body)) if part_fits(&mut joined, &body) => message,
+            Ok(_) => return exec_session_lost(),
             Err(reply) => return reply,
         };
         let more = match (message, result.as_mut()) {
@@ -1999,12 +2018,17 @@ async fn collect_agent_sessions(handle: &mut StreamHandle) -> ServerMsg {
 }
 
 /// Collect a show answer and its parts into one final.
+///
+/// The parts together hold at most one IPC reply ([`part_fits`]). A
+/// longer answer gives the lost Session.
 async fn collect_agent_session_info(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_agent::agent_msg::AgentMsg;
     let mut result: Option<AgentSessionShowResult> = None;
+    let mut joined = 0_usize;
     loop {
-        let message = match next_agent_answer(handle).await {
-            Ok(message) => message,
+        let message = match next_agent_part(handle).await {
+            Ok((message, body)) if part_fits(&mut joined, &body) => message,
+            Ok(_) => return exec_session_lost(),
             Err(reply) => return reply,
         };
         let more = match (message, result.as_mut()) {
@@ -2100,6 +2124,7 @@ async fn attach_agent_session(
         rows,
         control,
         controller: None,
+        rejoin: None,
     };
     // The watch reads no byte of the client. The task below reads every
     // message of it.
@@ -3348,6 +3373,317 @@ async fn handle_terminal_session_flow(
     }
 }
 
+/// Handle `holder_stop` and give its one final.
+///
+/// The own Point runs the stop with its own holder (see
+/// [`crate::process::terminal::TerminalService::stop_holder`]). So does a
+/// command without a Point. `--network` is then an error: the own Point
+/// takes no network. Every other Point gets one `terminal` stream with
+/// the `holder_stop` request. The gate of the Target needs the terminal
+/// grant for it. A dry run with `force` is an error of the params.
+async fn handle_holder_stop(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{self, SessionMsg};
+    let Ok(p) = decode_body::<HolderStopParams>(params) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    if p.force && p.dry_run {
+        return ServerMsg::err(invalid_params_detail("dry_run"));
+    }
+    if is_own_point(daemon, p.point.as_deref()) {
+        if p.network.is_some() {
+            return ServerMsg::err(invalid_params_detail("network"));
+        }
+        return match daemon.terminal().stop_holder(p.force, p.dry_run).await {
+            Ok(result) => match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            },
+            Err(code) => ServerMsg::err(terminal_error(&code)),
+        };
+    }
+    let point = p.point.unwrap_or_default();
+    let request = SessionMsg::HolderStop {
+        force: p.force,
+        dry_run: p.dry_run,
+    };
+    let Ok(body) = session_msg::encode(&request) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, p.network.as_deref()).await
+    {
+        Ok(opened) => opened,
+        Err(reply) => return reply,
+    };
+    if handle.send(body).await.is_err() {
+        return exec_session_lost();
+    }
+    let reply = collect_holder_stopped(&mut handle).await;
+    handle.close().await;
+    reply
+}
+
+/// Serve the IPC `holder_restart` command.
+///
+/// The own Point restarts its holder at once. A remote Point gets one
+/// `terminal` stream with the request. Its Target runs the restart with
+/// its own holder and its own install path.
+async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{self, SessionMsg};
+    let Ok(p) = decode_body::<lptr_ipc::HolderRestartParams>(params) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    if p.force && p.dry_run {
+        return ServerMsg::err(invalid_params_detail("dry_run"));
+    }
+    if is_own_point(daemon, p.point.as_deref()) {
+        if p.network.is_some() {
+            return ServerMsg::err(invalid_params_detail("network"));
+        }
+        let terminal = daemon.terminal();
+        let answer = if p.dry_run {
+            terminal.check_holder_restart().await
+        } else {
+            terminal.restart_holder(p.force, p.only_other_build).await
+        };
+        return match answer {
+            Ok(result) => match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            },
+            Err(code) => ServerMsg::err(terminal_error(&code)),
+        };
+    }
+    let point = p.point.unwrap_or_default();
+    let request = SessionMsg::HolderRestart {
+        exe: String::new(),
+        force: p.force,
+        dry_run: p.dry_run,
+    };
+    let Ok(body) = session_msg::encode(&request) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, p.network.as_deref()).await
+    {
+        Ok(opened) => opened,
+        Err(reply) => return reply,
+    };
+    if handle.send(body).await.is_err() {
+        return exec_session_lost();
+    }
+    if p.dry_run {
+        let reply = collect_holder_restart_checked(&mut handle).await;
+        handle.close().await;
+        return reply;
+    }
+    let reply = match next_session_msg(&mut handle).await {
+        Some(Ok((
+            SessionMsg::HolderRestarted {
+                before,
+                after,
+                sessions,
+                millis,
+                running,
+                forced,
+            },
+            _,
+        ))) => {
+            let running = running.unwrap_or(true);
+            let forced = forced.unwrap_or(false);
+            let present = |text: String| (!text.is_empty()).then_some(text);
+            let result = lptr_ipc::HolderRestartResult {
+                running,
+                restarted: running && !forced,
+                forced,
+                before: present(before),
+                after: present(after),
+                sessions: running.then_some(sessions),
+                millis: (running && !forced).then_some(millis),
+                check: None,
+            };
+            match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    };
+    handle.close().await;
+    reply
+}
+
+/// Count the bytes of one more part of a split answer of the Target.
+///
+/// The join goes to the client in one IPC reply, and one reply holds at
+/// most [`lptr_ipc::MAX_MESSAGE_SIZE`] bytes. The answer is false when the
+/// parts so far hold more. Each part holds at least its message head, so
+/// a Target that sends parts without end also meets this bound.
+fn part_fits(joined: &mut usize, body: &[u8]) -> bool {
+    *joined = joined.saturating_add(body.len());
+    *joined <= usize::try_from(lptr_ipc::MAX_MESSAGE_SIZE).unwrap_or(usize::MAX)
+}
+
+/// Collect the answer of a dry run of a holder restart on a `terminal`
+/// stream into one final. The parts are `holder_restart_checked` and its
+/// `holder_restart_checked_more` parts.
+async fn collect_holder_restart_checked(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut result: Option<lptr_ipc::HolderRestartResult> = None;
+    let mut joined = 0_usize;
+    loop {
+        let (message, body) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        if !part_fits(&mut joined, &body) {
+            return exec_session_lost();
+        }
+        let (sessions, more) = match (message, result.as_mut()) {
+            (
+                SessionMsg::HolderRestartChecked {
+                    passed,
+                    code,
+                    running,
+                    before,
+                    after,
+                    sessions,
+                    more,
+                },
+                None,
+            ) => {
+                let running = running.unwrap_or(true);
+                result = Some(lptr_ipc::HolderRestartResult {
+                    running,
+                    before,
+                    after,
+                    check: running.then_some(lptr_ipc::HolderRestartCheck {
+                        passed,
+                        code,
+                        sessions: Vec::new(),
+                    }),
+                    ..Default::default()
+                });
+                (sessions, more)
+            }
+            (SessionMsg::HolderRestartCheckedMore { sessions, more }, Some(_)) => (sessions, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a dry-run answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if let Some(check) = result.as_mut().and_then(|result| result.check.as_mut()) {
+            check
+                .sessions
+                .extend(sessions.into_iter().map(|session| HolderSessionRef {
+                    id: session.id,
+                    name: session.name,
+                    kind: session.kind,
+                }));
+        }
+        if !more {
+            break;
+        }
+    }
+    if let Some(result) = result.as_mut()
+        && let Some(check) = &result.check
+    {
+        result.sessions = Some(u32::try_from(check.sessions.len()).unwrap_or(u32::MAX));
+    }
+    match result.map(|result| encode_body(&result)) {
+        Some(Ok(body)) => ServerMsg::ok_result(body),
+        _ => exec_session_lost(),
+    }
+}
+
+/// Collect the answer of a holder stop of a `terminal` stream into one
+/// final: `holder_stopped` and its `holder_stopped_more` parts.
+async fn collect_holder_stopped(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut result: Option<HolderStopResult> = None;
+    let mut joined = 0_usize;
+    loop {
+        let (message, body) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        if !part_fits(&mut joined, &body) {
+            return exec_session_lost();
+        }
+        let (sessions, more) = match (message, result.as_mut()) {
+            (
+                SessionMsg::HolderStopped {
+                    stopped,
+                    running,
+                    sessions,
+                    more,
+                },
+                None,
+            ) => {
+                result = Some(HolderStopResult {
+                    running: running.unwrap_or(true),
+                    stopped,
+                    sessions: Vec::new(),
+                });
+                (sessions, more)
+            }
+            (SessionMsg::HolderStoppedMore { sessions, more }, Some(_)) => (sessions, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a stop answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if let Some(result) = result.as_mut() {
+            result
+                .sessions
+                .extend(sessions.into_iter().map(|session| HolderSessionRef {
+                    id: session.id,
+                    name: session.name,
+                    kind: session.kind,
+                }));
+        }
+        if !more {
+            break;
+        }
+    }
+    match result.map(|result| encode_body(&result)) {
+        Some(Ok(body)) => ServerMsg::ok_result(body),
+        _ => exec_session_lost(),
+    }
+}
+
+/// The `invalid_params` error that names one field.
+fn invalid_params_detail(detail: &str) -> IpcError {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail.to_string());
+    IpcError::with_args(ERR_INVALID_PARAMS, "error-invalid-params-detail", args)
+}
+
+/// Report whether a command runs on this Point.
+///
+/// A command without a Point does. So does a command with a prefix of the
+/// own Device ID.
+fn is_own_point(daemon: &Daemon, point: Option<&str>) -> bool {
+    point.is_none_or(|point| {
+        lptr_identity::DeviceId::resolve_prefix(
+            point,
+            std::slice::from_ref(daemon.identity().device_id()),
+        )
+        .is_ok()
+    })
+}
+
 /// Build the request of one terminal session command.
 fn session_request(
     cmd: &str,
@@ -3389,6 +3725,7 @@ fn session_request(
                 rows: p.rows,
                 control: p.control,
                 controller: None,
+                rejoin: None,
             };
             Some((p.point, p.network, request, SessionFlow::Attach))
         }
@@ -3450,11 +3787,15 @@ async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut holder = None;
     let mut sessions = Vec::new();
+    let mut joined = 0_usize;
     loop {
-        let (message, _) = match next_session_msg(handle).await {
+        let (message, body) = match next_session_msg(handle).await {
             Some(Ok(item)) => item,
             _ => return exec_session_lost(),
         };
+        if !part_fits(&mut joined, &body) {
+            return exec_session_lost();
+        }
         let (list, more) = match (message, holder) {
             (
                 SessionMsg::Sessions {
@@ -3529,17 +3870,23 @@ pub(crate) fn session_entry(
 /// The first message is `session_info`, and `session_info_more` parts
 /// follow until one carries `more: false`. An error first ends the flow
 /// with that error. Every other message breaks the order of the answer:
-/// the Session closes, and the client gets the lost Session.
+/// the Session closes, and the client gets the lost Session. The parts
+/// together hold at most one IPC reply ([`part_fits`]). A longer answer
+/// gives the lost Session too.
 async fn collect_show(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut session = None;
     let mut clients = Vec::new();
     let mut children = Vec::new();
+    let mut joined = 0_usize;
     loop {
-        let (message, _) = match next_session_msg(handle).await {
+        let (message, body) = match next_session_msg(handle).await {
             Some(Ok(item)) => item,
             _ => return exec_session_lost(),
         };
+        if !part_fits(&mut joined, &body) {
+            return exec_session_lost();
+        }
         let (part_clients, part_children, more) = match (message, session.is_some()) {
             (
                 SessionMsg::SessionInfo {
@@ -3848,9 +4195,31 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
         msg::ERR_HOLDER_UNAVAILABLE => "error-holder-unavailable",
         msg::ERR_CONTROL_CLIENT => "error-control-client",
         msg::ERR_RESULT_NOT_FOUND => "error-result-not-found",
+        crate::process::terminal::ERR_HOLDER_LOCK => "error-holder-lock",
+        msg::ERR_RESTART_UNSUPPORTED => "error-restart-unsupported",
+        msg::ERR_STATE_VERSION => "error-state-version",
+        msg::ERR_RESTART_FAILED => "error-restart-failed",
+        msg::ERR_RESTART_RUNNING => "error-restart-running",
+        // Only a restart of the holder gives this code on a terminal
+        // command. The input of an Agent session maps it on its own path.
+        msg::ERR_INPUT_STALLED => "error-restart-input-stalled",
         other => return exec_error(other),
     };
     IpcError::simple(code, key)
+}
+
+/// Map an error code of a result read to the error of the client.
+///
+/// A restart of the holder keeps the connection of the first reader of a
+/// result only. Each later reader gets `restart_running` at the restart
+/// event. Its line names the restart, not a lost holder. The restart can
+/// still fail after the event, so the line says only that a restart ran.
+/// Every other code maps as [`terminal_error`] maps it.
+pub(crate) fn result_error(code: &str) -> IpcError {
+    if code == lptr_cap_terminal::session_msg::ERR_RESTART_RUNNING {
+        return IpcError::simple(code, "error-result-restarted");
+    }
+    terminal_error(code)
 }
 
 /// A Session of a terminal command with the hold of the dial gate.
@@ -5835,6 +6204,10 @@ mod tests {
         assert_eq!(attach.code, "holder_lost");
         assert_eq!(attach.key, "error-agent-holder-lost");
         assert_eq!(terminal_error(ERR_HOLDER_LOST).key, "error-holder-lost");
+        let restarted = result_error(lptr_cap_terminal::session_msg::ERR_RESTART_RUNNING);
+        assert_eq!(restarted.code, "restart_running");
+        assert_eq!(restarted.key, "error-result-restarted");
+        assert_eq!(result_error(ERR_HOLDER_LOST).key, "error-holder-lost");
 
         for error in [
             agent_session_error(ERR_HOLDER_UNAVAILABLE, None, None),
@@ -7356,6 +7729,520 @@ mod tests {
         target_says(&end, &[refused]).await;
         let reply = read_stop(&mut handle).await;
         assert_eq!(final_code(&reply).as_deref(), Some("session_not_found"));
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
+    }
+
+    /// One session of a split answer of a Target, with a long name.
+    fn session_ref(index: usize) -> lptr_cap_terminal::session_msg::SessionRef {
+        lptr_cap_terminal::session_msg::SessionRef {
+            id: format!("{index:08x}"),
+            name: format!("{index:0>64}"),
+            kind: "terminal".to_string(),
+        }
+    }
+
+    /// The three joins of a split answer end at the bound of one reply.
+    ///
+    /// A hostile Target sends a head and then `more` parts without end.
+    /// Each part holds 100 sessions. Three joins read such a Target: the
+    /// list, the holder stop, and the dry run. Each one gives the lost
+    /// Session within the bound of the test. One IPC reply holds at most `MAX_MESSAGE_SIZE` bytes, so no
+    /// honest answer is longer.
+    ///
+    /// Falsification: let `part_fits` always pass. The joins then read
+    /// for ever, and the time assertion goes RED.
+    #[tokio::test]
+    async fn the_joins_end_at_the_bound_of_one_reply() {
+        use lptr_cap_terminal::session_msg::{HolderState, SessionMsg, SessionSummary};
+        let refs: Vec<_> = (0..100).map(session_ref).collect();
+        let summaries: Vec<SessionSummary> = refs
+            .iter()
+            .map(|session| SessionSummary {
+                id: session.id.clone(),
+                name: session.name.clone(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/tmp".to_string(),
+                created: 1,
+                creator: lptr_cap_terminal::session_msg::ControllerInfo {
+                    id: "full".to_string(),
+                    short_id: "short".to_string(),
+                    name: "desk".to_string(),
+                },
+                shell_pid: 42,
+                attached: 0,
+                state: "running".to_string(),
+                kind: "terminal".to_string(),
+                agent: None,
+                command: None,
+            })
+            .collect();
+        let flows = [
+            (
+                SessionMsg::Sessions {
+                    holder: HolderState::Running,
+                    list: summaries.clone(),
+                    children: Vec::new(),
+                    more: true,
+                },
+                SessionMsg::SessionsMore {
+                    list: summaries,
+                    children: Vec::new(),
+                    more: true,
+                },
+            ),
+            (
+                SessionMsg::HolderStopped {
+                    stopped: false,
+                    running: Some(true),
+                    sessions: refs.clone(),
+                    more: true,
+                },
+                SessionMsg::HolderStoppedMore {
+                    sessions: refs.clone(),
+                    more: true,
+                },
+            ),
+            (
+                SessionMsg::HolderRestartChecked {
+                    passed: false,
+                    code: Some("state_version".to_string()),
+                    running: Some(true),
+                    before: None,
+                    after: None,
+                    sessions: refs.clone(),
+                    more: true,
+                },
+                SessionMsg::HolderRestartCheckedMore {
+                    sessions: refs,
+                    more: true,
+                },
+            ),
+        ];
+        for (index, (head, part)) in flows.into_iter().enumerate() {
+            let (mut handle, end) = target_stream();
+            let feeder = tokio::spawn(async move {
+                let head = lptr_cap_terminal::session_msg::encode(&head).expect("the head encodes");
+                let part = lptr_cap_terminal::session_msg::encode(&part).expect("the part encodes");
+                if end.events.send(StreamEvent::Data(head)).await.is_err() {
+                    return;
+                }
+                while end
+                    .events
+                    .send(StreamEvent::Data(part.clone()))
+                    .await
+                    .is_ok()
+                {}
+            });
+            let joined = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                match index {
+                    0 => collect_list(&mut handle).await,
+                    1 => collect_holder_stopped(&mut handle).await,
+                    _ => collect_holder_restart_checked(&mut handle).await,
+                }
+            })
+            .await;
+            drop(handle);
+            let reply = joined.unwrap_or_else(|_| panic!("join {index} must end"));
+            assert_eq!(
+                final_code(&reply).as_deref(),
+                Some(ERR_SESSION_LOST),
+                "join {index}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), feeder)
+                .await
+                .expect("the feeder must end with the stream")
+                .expect("the feeder must not panic");
+        }
+    }
+
+    /// A Target stream that sends `head` and then `part` without end.
+    ///
+    /// The feeder ends when the flow drops its handle.
+    fn endless_parts(head: Vec<u8>, part: Vec<u8>) -> (StreamHandle, tokio::task::JoinHandle<()>) {
+        let (handle, end) = target_stream();
+        let feeder = tokio::spawn(async move {
+            if end.events.send(StreamEvent::Data(head)).await.is_err() {
+                return;
+            }
+            while end
+                .events
+                .send(StreamEvent::Data(part.clone()))
+                .await
+                .is_ok()
+            {}
+        });
+        (handle, feeder)
+    }
+
+    /// Check that a join of endless parts gave the lost Session within the
+    /// bound of the test. Then check that the feeder ended.
+    async fn assert_lost_at_the_bound(
+        joined: Result<ServerMsg, tokio::time::error::Elapsed>,
+        handle: StreamHandle,
+        feeder: tokio::task::JoinHandle<()>,
+        join: &str,
+    ) {
+        drop(handle);
+        let reply = joined.unwrap_or_else(|_| panic!("the {join} join must end"));
+        assert_eq!(
+            final_code(&reply).as_deref(),
+            Some(ERR_SESSION_LOST),
+            "the {join} join"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), feeder)
+            .await
+            .expect("the feeder must end with the stream")
+            .expect("the feeder must not panic");
+    }
+
+    /// The bound of the test for one join of endless parts.
+    const JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// The show join of a terminal session ends at the bound of one reply.
+    ///
+    /// A hostile Target sends a `session_info` head and then
+    /// `session_info_more` parts without end. Each part holds 100 clients.
+    /// The join gives the lost Session within the bound of the test.
+    ///
+    /// Falsification: let `collect_show` skip `part_fits`. The join then
+    /// reads for ever, and the time assertion goes RED.
+    #[tokio::test]
+    async fn the_show_join_ends_at_the_bound_of_one_reply() {
+        use lptr_cap_terminal::session_msg::{
+            ClientInfo, ClientKind, ControllerInfo, SessionMsg, SessionSummary,
+        };
+        let who = ControllerInfo {
+            id: "full".to_string(),
+            short_id: "short".to_string(),
+            name: "desk".to_string(),
+        };
+        let head = SessionMsg::SessionInfo {
+            session: SessionSummary {
+                id: "0a1b2c3d".to_string(),
+                name: "build".to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/tmp".to_string(),
+                created: 1,
+                creator: who.clone(),
+                shell_pid: 42,
+                attached: 1,
+                state: "running".to_string(),
+                kind: "terminal".to_string(),
+                agent: None,
+                command: None,
+            },
+            clients: Vec::new(),
+            children: Vec::new(),
+            more: true,
+        };
+        let part = SessionMsg::SessionInfoMore {
+            clients: (0..100)
+                .map(|client| ClientInfo {
+                    client,
+                    controller: who.clone(),
+                    attached: 1,
+                    kind: ClientKind::Control,
+                })
+                .collect(),
+            children: Vec::new(),
+            more: true,
+        };
+        let encode = |message| lptr_cap_terminal::session_msg::encode(message).expect("encodes");
+        let (mut handle, feeder) = endless_parts(encode(&head), encode(&part));
+        let joined = tokio::time::timeout(JOIN_BOUND, collect_show(&mut handle)).await;
+        assert_lost_at_the_bound(joined, handle, feeder, "show").await;
+    }
+
+    /// One saved session of an Agent list part.
+    fn saved_row(index: usize) -> lptr_ipc::SavedSessionEntry {
+        lptr_ipc::SavedSessionEntry {
+            agent: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            native_id: format!("{index:0>36}"),
+            directory: Some("/home/user/src".to_string()),
+            created: Some(1),
+        }
+    }
+
+    /// The Agent list join ends at the bound of one reply.
+    ///
+    /// A hostile Target sends an `agent_sessions` head and then
+    /// `agent_sessions_more` parts without end. Each part holds 100 saved
+    /// sessions. The join gives the lost Session within the bound of the
+    /// test.
+    ///
+    /// Falsification: let `collect_agent_sessions` skip `part_fits`. The
+    /// join then reads for ever, and the time assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_list_join_ends_at_the_bound_of_one_reply() {
+        use lptr_cap_agent::agent_msg::{AgentMsg, encode};
+        let head = AgentMsg::AgentSessions {
+            holder: "running".to_string(),
+            list: Vec::new(),
+            saved: Vec::new(),
+            warnings: Vec::new(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionsMore {
+            list: Vec::new(),
+            saved: (0..100).map(saved_row).collect(),
+            more: true,
+        };
+        let (mut handle, feeder) = endless_parts(
+            encode(&head).expect("encodes"),
+            encode(&part).expect("encodes"),
+        );
+        let joined = tokio::time::timeout(JOIN_BOUND, collect_agent_sessions(&mut handle)).await;
+        assert_lost_at_the_bound(joined, handle, feeder, "Agent list").await;
+    }
+
+    /// The Agent show join ends at the bound of one reply.
+    ///
+    /// A hostile Target sends an `agent_session_info` head and then
+    /// `agent_session_info_more` parts without end. Each part holds 100
+    /// clients. The join gives the lost Session within the bound of the
+    /// test.
+    ///
+    /// Falsification: let `collect_agent_session_info` skip `part_fits`.
+    /// The join then reads for ever, and the time assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_show_join_ends_at_the_bound_of_one_reply() {
+        use lptr_cap_agent::agent_msg::{AgentMsg, encode};
+        let head = AgentMsg::AgentSessionInfo {
+            record: lptr_ipc::AgentSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "task-1".to_string(),
+                agent: "codex-work".to_string(),
+                agent_name: "Codex (work)".to_string(),
+                agent_type: "codex".to_string(),
+                directory: "/home/user/src".to_string(),
+                branch: None,
+                created: 1,
+                creator_short_id: "cccccccc".to_string(),
+                creator_name: "desk".to_string(),
+                state: "running".to_string(),
+                session: None,
+                pid: None,
+                started: None,
+                attached: 1,
+                native_id: None,
+            },
+            clients: Vec::new(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionInfoMore {
+            clients: (0..100)
+                .map(|client| lptr_ipc::TerminalClientEntry {
+                    client,
+                    short_id: "cccccccc".to_string(),
+                    name: "desk".to_string(),
+                    attached: 1,
+                    kind: "control".to_string(),
+                })
+                .collect(),
+            more: true,
+        };
+        let (mut handle, feeder) = endless_parts(
+            encode(&head).expect("encodes"),
+            encode(&part).expect("encodes"),
+        );
+        let joined =
+            tokio::time::timeout(JOIN_BOUND, collect_agent_session_info(&mut handle)).await;
+        assert_lost_at_the_bound(joined, handle, feeder, "Agent show").await;
+    }
+
+    /// Send the encoded Agent messages of a Target to a flow, and answer
+    /// the sum of their body lengths.
+    async fn agent_target_says(
+        end: &TargetEnd,
+        messages: &[lptr_cap_agent::agent_msg::AgentMsg],
+    ) -> usize {
+        let mut bytes = 0;
+        for message in messages {
+            let body = lptr_cap_agent::agent_msg::encode(message).expect("the message must encode");
+            bytes += body.len();
+            end.events
+                .send(StreamEvent::Data(body))
+                .await
+                .expect("the flow must take the message");
+        }
+        bytes
+    }
+
+    /// Check that two parts of a join hold more than a small reply and
+    /// fit in one IPC reply.
+    fn assert_two_parts_under_the_bound(bytes: usize) {
+        let bound = usize::try_from(lptr_ipc::MAX_MESSAGE_SIZE).expect("a length");
+        assert!(
+            bytes > 8192 && bytes < bound,
+            "the parts hold {bytes} bytes, under the bound of {bound}"
+        );
+    }
+
+    /// The final of an answer, decoded.
+    fn final_result<T: serde::de::DeserializeOwned>(reply: ServerMsg) -> T {
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("the join must give its final: {reply:?}");
+        };
+        decode_body(&body).expect("the result must decode")
+    }
+
+    /// The Agent list join of two parts under the bound gives the whole
+    /// list.
+    ///
+    /// The Target sends an `agent_sessions` head with 60 saved sessions,
+    /// then one `agent_sessions_more` part with 60 more. The two bodies
+    /// hold more than 8 KiB, under the bound of one reply. The final holds
+    /// all 120 saved sessions in their order.
+    ///
+    /// Falsification: let `collect_agent_sessions` refuse a join past a
+    /// small bound. The final is then the lost Session, and the result
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_list_join_of_two_parts_under_the_bound_gives_the_whole_list() {
+        use lptr_cap_agent::agent_msg::AgentMsg;
+        let head = AgentMsg::AgentSessions {
+            holder: "running".to_string(),
+            list: Vec::new(),
+            saved: (0..60).map(saved_row).collect(),
+            warnings: Vec::new(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionsMore {
+            list: Vec::new(),
+            saved: (60..120).map(saved_row).collect(),
+            more: false,
+        };
+        let (mut handle, end) = target_stream();
+        assert_two_parts_under_the_bound(agent_target_says(&end, &[head, part]).await);
+        let reply = tokio::time::timeout(JOIN_BOUND, collect_agent_sessions(&mut handle))
+            .await
+            .expect("the join must end");
+        let listed: AgentSessionListResult = final_result(reply);
+        let ids: Vec<String> = listed.saved.into_iter().map(|row| row.native_id).collect();
+        let expected: Vec<String> = (0..120).map(|index| saved_row(index).native_id).collect();
+        assert_eq!(ids, expected, "the final holds every saved session");
+        assert_eq!(listed.holder, "running");
+        assert_eq!(violations(&end, 0).await, 0, "no violation");
+    }
+
+    /// The Agent show join of two parts under the bound gives every
+    /// client.
+    ///
+    /// The Target sends an `agent_session_info` head with 100 clients,
+    /// then one `agent_session_info_more` part with 100 more. The two
+    /// bodies hold more than 8 KiB, under the bound of one reply. The
+    /// final holds the session and all 200 clients in their order.
+    ///
+    /// Falsification: let `collect_agent_session_info` refuse a join past
+    /// a small bound. The final is then the lost Session, and the result
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_agent_show_join_of_two_parts_under_the_bound_gives_every_client() {
+        use lptr_cap_agent::agent_msg::AgentMsg;
+        let client = |client| lptr_ipc::TerminalClientEntry {
+            client,
+            short_id: "cccccccc".to_string(),
+            name: "desk".to_string(),
+            attached: 1,
+            kind: "control".to_string(),
+        };
+        let head = AgentMsg::AgentSessionInfo {
+            record: lptr_ipc::AgentSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "task-1".to_string(),
+                agent: "codex-work".to_string(),
+                agent_name: "Codex (work)".to_string(),
+                agent_type: "codex".to_string(),
+                directory: "/home/user/src".to_string(),
+                branch: None,
+                created: 1,
+                creator_short_id: "cccccccc".to_string(),
+                creator_name: "desk".to_string(),
+                state: "running".to_string(),
+                session: None,
+                pid: None,
+                started: None,
+                attached: 200,
+                native_id: None,
+            },
+            clients: (0..100).map(client).collect(),
+            more: true,
+        };
+        let part = AgentMsg::AgentSessionInfoMore {
+            clients: (100..200).map(client).collect(),
+            more: false,
+        };
+        let (mut handle, end) = target_stream();
+        assert_two_parts_under_the_bound(agent_target_says(&end, &[head, part]).await);
+        let reply = tokio::time::timeout(JOIN_BOUND, collect_agent_session_info(&mut handle))
+            .await
+            .expect("the join must end");
+        let shown: AgentSessionShowResult = final_result(reply);
+        let clients: Vec<u32> = shown.clients.iter().map(|entry| entry.client).collect();
+        assert_eq!(
+            clients,
+            (0..200).collect::<Vec<u32>>(),
+            "the final holds every client"
+        );
+        assert_eq!(shown.session.name, "task-1");
+        assert_eq!(violations(&end, 0).await, 0, "no violation");
+    }
+
+    /// A dry-run answer in two parts joins into one final.
+    ///
+    /// The head names one session, and one `more` part names the second.
+    /// The final holds both sessions in their order and the count 2.
+    ///
+    /// Falsification: let the join stop after the first part. The final
+    /// then holds one session, and the list assertion goes RED.
+    #[tokio::test]
+    async fn a_dry_run_answer_joins_every_part() {
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let (mut handle, end) = target_stream();
+        target_says(
+            &end,
+            &[
+                SessionMsg::HolderRestartChecked {
+                    passed: false,
+                    code: Some("state_version".to_string()),
+                    running: Some(true),
+                    before: Some("build-a".to_string()),
+                    after: Some("build-b".to_string()),
+                    sessions: vec![session_ref(1)],
+                    more: true,
+                },
+                SessionMsg::HolderRestartCheckedMore {
+                    sessions: vec![session_ref(2)],
+                    more: false,
+                },
+            ],
+        )
+        .await;
+        let reply = collect_holder_restart_checked(&mut handle).await;
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("a dry run in two parts must pass: {reply:?}");
+        };
+        let result: lptr_ipc::HolderRestartResult =
+            decode_body(&body).expect("the result must decode");
+        let check = result.check.expect("the check must come");
+        let ids: Vec<String> = check
+            .sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ids, [session_ref(1).id, session_ref(2).id]);
+        assert_eq!(result.sessions, Some(2));
         assert_eq!(end.violations.load(Ordering::SeqCst), 0);
     }
 

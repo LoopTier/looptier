@@ -355,7 +355,7 @@ impl Write for LogSink {
 
 /// A holder of another protocol range makes the list ask for a restart.
 ///
-/// A test build of the holder offers the range 4 to 4. It runs for the
+/// A test build of the holder offers the range 5 to 5. It runs for the
 /// data directory of the Target. The Service offers 1 to 3, so the
 /// ranges do not meet. `terminal list` prints the `needs_restart` line
 /// and exits with code 0. `terminal new -d` prints the `holder_version`
@@ -377,7 +377,7 @@ async fn range_mismatch_needs_restart() {
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("holder")
-        .env(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR, "4-4")
+        .env(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR, "5-5")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -348,6 +348,14 @@ fn set_flag(fd: &OwnedFd, get: libc::c_int, set: libc::c_int, flag: libc::c_int)
     Ok(())
 }
 
+/// Make reads and writes of one descriptor return at once.
+///
+/// The flag belongs to the open file, so it holds for every copy of the
+/// descriptor. An adopted master end gets it again after a restart.
+pub(crate) fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    set_flag(fd, libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK)
+}
+
 /// Map a failed pty open.
 fn open_error(error: io::Error) -> StartError {
     match error.raw_os_error() {

@@ -16,7 +16,7 @@ mod common;
 use common::holders::{HolderGuard, holder_pids, parent_of};
 use common::services::{Fixture, Guard, Output, wait_for_output};
 use common::{FakeTools, FullBacklogService, ServiceProcess, SilentService};
-use lptr::service_manager::files::UnitFile;
+use lptr::service_manager::files::{HolderServiceUnit, HolderSocketUnit, UnitFile};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,6 +72,35 @@ impl Folders {
         .text();
         fs::write(&path, &text).unwrap();
         text
+    }
+
+    /// Write the three units of the holder form for `binary` and
+    /// `data_dir`, as an install of this build leaves them.
+    fn write_units(&self, binary: &Path, data_dir: &Path) {
+        self.write_unit(binary, data_dir);
+        let socket = HolderSocketUnit {
+            data_dir: data_dir.to_path_buf(),
+        }
+        .text()
+        .unwrap();
+        let service = HolderServiceUnit {
+            binary: binary.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        }
+        .text();
+        fs::write(self.unit_file("lptr-holder.socket"), socket).unwrap();
+        fs::write(self.unit_file("lptr-holder.service"), service).unwrap();
+    }
+
+    /// The path of one file of the unit folder.
+    fn unit_file(&self, name: &str) -> PathBuf {
+        self.unit_path().with_file_name(name)
+    }
+
+    /// Report whether each of the three units exists.
+    fn units_exist(&self) -> [bool; 3] {
+        ["lptr.service", "lptr-holder.socket", "lptr-holder.service"]
+            .map(|name| self.unit_file(name).is_file())
     }
 }
 
@@ -176,7 +205,7 @@ async fn restart_warns_with_sessions_and_forces() {
     let output = run(cmd).await;
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
-        output.stderr.contains("2 terminal sessions are open") && output.stderr.contains("--force"),
+        output.stderr.contains("2 sessions are open") && output.stderr.contains("--force"),
         "the refusal names the count and the flag: {}",
         output.stderr
     );
@@ -212,11 +241,13 @@ async fn restart_warns_with_sessions_and_forces() {
     );
 }
 
-/// With sessions open, `stop`, `uninstall`, and a reinstall refuse in
-/// the same way and change nothing. With `--force` each runs its manager
-/// calls. The stop disables, the reinstall rewrites and restarts, and
-/// the uninstall removes the unit. A first install with sessions open
-/// does not warn.
+/// In the old unit form, sessions are open. `stop`, `uninstall`, and a
+/// reinstall then refuse in the same way and change nothing. With
+/// `--force` each runs its manager calls. The stop disables. The
+/// reinstall moves the host to the holder units. It stops the Service
+/// and ends the old holder. It then writes the three units and starts
+/// the Service once. The uninstall then removes the units. A first
+/// install after that does not warn.
 ///
 /// Falsification: let `run_stop` or `run_install` pass `false` for
 /// `force` to the session rule. The forced stop or the forced reinstall
@@ -244,7 +275,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         let output = run(cmd).await;
         assert_eq!(output.code, 1, "{args:?}: stderr: {}", output.stderr);
         assert!(
-            output.stderr.contains("2 terminal sessions are open"),
+            output.stderr.contains("2 sessions are open"),
             "{args:?}: the refusal names the count: {}",
             output.stderr
         );
@@ -287,13 +318,19 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         [
             MANAGER_CHECK,
             "systemctl --user show -p ActiveState lptr.service",
+            "systemctl --user stop lptr.service",
             "systemctl --user daemon-reload",
+            "systemctl --user enable --now lptr-holder.socket",
             "systemctl --user enable --now lptr.service",
-            "systemctl --user restart lptr.service",
             "loginctl --no-ask-password enable-linger",
             linger_readback.as_str(),
         ],
-        "the forced reinstall checks the manager and the active unit, rewrites, and restarts"
+        "the forced reinstall of the old form stops the Service, writes the three units, \
+         and starts the socket unit"
+    );
+    assert!(
+        holder_pids(data_dir).is_empty(),
+        "the forced reinstall ends the holder of the old form"
     );
     let unit = fs::read_to_string(folders.unit_path()).unwrap();
     assert_ne!(unit, old_unit, "the forced reinstall rewrites the unit");
@@ -311,10 +348,11 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         new_records(&tools, before),
         [
             "systemctl --user is-system-running",
-            "systemctl --user disable --now lptr.service",
+            "systemctl --user disable --now lptr.service lptr-holder.socket",
+            "systemctl --user stop lptr-holder.service",
             "systemctl --user daemon-reload",
         ],
-        "the forced uninstall checks the manager, disables, then reloads"
+        "the forced uninstall disables both units, stops the holder, then reloads"
     );
     assert!(!folders.unit_path().exists(), "the unit file is gone");
 
@@ -323,7 +361,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
     let output = run(cmd).await;
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert!(
-        !output.stderr.contains("terminal sessions"),
+        !names_open_sessions(&output.stderr),
         "a first install does not warn: {}",
         output.stderr
     );
@@ -403,7 +441,8 @@ async fn a_missing_unit_with_sessions_reports_not_installed() {
 const MANAGER_CHECK: &str = "systemctl --user is-system-running";
 
 /// The refusal text of an uncertain session count.
-const SESSIONS_UNKNOWN: &str = "error: the service gave no terminal session count within 2 seconds; \
+const SESSIONS_UNKNOWN: &str = "error: the session count is not known: the service gave no count \
+                                within 2 seconds, or a session holder runs without the service; \
                                 this command can end open sessions; run it again with --force\n";
 
 /// The calls that one command added to the records.
@@ -936,4 +975,166 @@ fn keys(value: &serde_json::Value) -> Vec<&str> {
         .collect();
     keys.sort_unstable();
     keys
+}
+
+/// Report whether an output names the session refusal.
+fn names_open_sessions(text: &str) -> bool {
+    text.contains("sessions are open") || text.contains("session is open")
+}
+
+/// Under the holder units, `service stop`, `start`, and `restart` keep
+/// the holder, so they need no `--force` with sessions open.
+///
+/// Two terminal sessions run. Each command exits 0 and never names open
+/// sessions. Each runs the manager calls of the old form. The holder stays the
+/// same process with the same parent.
+///
+/// Falsification: let `Systemd::ends_sessions` answer true for `Stop`.
+/// The stop then refuses, and its exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_stop_and_restart_need_no_force() {
+    let fixture = Fixture::start(1).await;
+    open_two_sessions(&fixture).await;
+    let data_dir = fixture.target.dir();
+    let folders = Folders::new();
+    folders.write_units(&lptr_bin(), data_dir);
+    let tools = FakeTools::builder().write();
+    let holder = holder_and_parent(data_dir);
+
+    for (action, calls) in [
+        ("stop", vec!["systemctl --user disable --now lptr.service"]),
+        (
+            "start",
+            vec![
+                "systemctl --user show -p ActiveState lptr.service",
+                "systemctl --user enable --now lptr.service",
+            ],
+        ),
+        (
+            "restart",
+            vec![
+                "systemctl --user enable lptr.service",
+                "systemctl --user restart lptr.service",
+            ],
+        ),
+    ] {
+        let before = tools.records().len();
+        let mut cmd = folders.cmd(&tools, data_dir);
+        cmd.args(["service", action]);
+        let output = run(cmd).await;
+        assert_eq!(output.code, 0, "{action}: stderr: {}", output.stderr);
+        assert!(
+            !names_open_sessions(&output.stderr) && !names_open_sessions(&output.stdout_text()),
+            "{action}: no session refusal: {}",
+            output.stderr
+        );
+        let mut expected = vec![MANAGER_CHECK];
+        expected.extend(calls);
+        assert_eq!(new_records(&tools, before), expected, "{action}: the calls");
+    }
+    assert_eq!(
+        holder_and_parent(data_dir),
+        holder,
+        "the holder stays the same process"
+    );
+}
+
+/// Under the holder units, `service uninstall` with sessions refuses
+/// without `--force` and changes nothing. With `--force` it ends the
+/// holder and removes the three units.
+///
+/// The first uninstall exits 1 with the count 2, runs the manager check
+/// alone, and keeps the three files. The forced uninstall runs, in order,
+/// `disable --now lptr.service lptr-holder.socket`, `stop
+/// lptr-holder.service`, and `daemon-reload`. The three files are gone.
+///
+/// Falsification: let `Systemd::ends_sessions` answer false for
+/// `Uninstall`. The first uninstall then runs, and its exit code
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uninstall_with_sessions_needs_force() {
+    let fixture = Fixture::start(1).await;
+    open_two_sessions(&fixture).await;
+    let data_dir = fixture.target.dir();
+    let folders = Folders::new();
+    folders.write_units(&lptr_bin(), data_dir);
+    let tools = FakeTools::builder().write();
+
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.args(["service", "uninstall"]);
+    let output = run(cmd).await;
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output.stderr.contains("2 sessions are open"),
+        "the refusal names the count: {}",
+        output.stderr
+    );
+    assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
+    assert_eq!(folders.units_exist(), [true; 3], "the units stay");
+
+    let before = tools.records().len();
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.args(["service", "uninstall", "--force"]);
+    let output = run(cmd).await;
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        new_records(&tools, before),
+        [
+            MANAGER_CHECK,
+            "systemctl --user disable --now lptr.service lptr-holder.socket",
+            "systemctl --user stop lptr-holder.service",
+            "systemctl --user daemon-reload",
+        ],
+        "the forced uninstall ends both units, then reloads"
+    );
+    assert_eq!(
+        folders.units_exist(),
+        [false; 3],
+        "the three units are gone"
+    );
+}
+
+/// The session guard counts the Agent sessions beside the terminal
+/// sessions.
+///
+/// One terminal session and one Agent session of the fake agent run on
+/// the Target. `service uninstall` refuses with the count 2.
+///
+/// Falsification: count the kind `terminal` alone in
+/// `terminal_session_count`. The count is then 1, and the assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guard_counts_agent_sessions() {
+    use common::fake_agent::{AgentBench, FakeType, Hup};
+    let bench = AgentBench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(
+        bench
+            .fakes
+            .wait_ready("codex-work", 1, std::time::Duration::from_secs(30)),
+        "the fake agent must start"
+    );
+    let prefix = bench.prefix();
+    let started = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--shell", "/bin/sh"])
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    bench.fixture.wait_entries(2).await;
+
+    let data_dir = bench.fixture.target.dir();
+    let folders = Folders::new();
+    folders.write_units(&lptr_bin(), data_dir);
+    let tools = FakeTools::builder().write();
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.args(["service", "uninstall"]);
+    let output = run(cmd).await;
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output.stderr.contains("2 sessions are open"),
+        "the count holds the Agent session: {}",
+        output.stderr
+    );
+    assert_eq!(folders.units_exist(), [true; 3], "the units stay");
 }

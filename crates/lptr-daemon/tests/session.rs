@@ -364,6 +364,7 @@ async fn silent_peer_closes() {
             rows: Some(24),
             control: false,
             controller: None,
+            rejoin: None,
         })
         .await
         .expect("the request must go out");
@@ -456,6 +457,7 @@ async fn silent_peer_closes() {
                 rows: Some(30),
                 control: false,
                 controller: None,
+                rejoin: None,
             },
         )
         .await;

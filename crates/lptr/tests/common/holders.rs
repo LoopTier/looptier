@@ -73,17 +73,19 @@ impl Drop for HolderGuard {
 /// Return the process IDs of the live holders of one data directory.
 ///
 /// The process table gives the whole arguments of each process. A holder
-/// runs with `--data-dir <dir> holder`. A holder that ended and waits for its
-/// parent shows no arguments, so the list holds live holders only.
+/// runs with `--data-dir <dir> holder`, or with `holder run` and the resume
+/// arguments after a restart in place. A holder that ended and waits for
+/// its parent shows no arguments, so the list holds live holders only.
 pub fn holder_pids(data_dir: &Path) -> Vec<i32> {
     let needle = format!("--data-dir {} holder", data_dir.display());
+    let resumed = format!("{needle} run ");
     let output = Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=", "-o", "args="])
         .output()
         .expect("ps must run");
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter(|line| line.trim_end().ends_with(&needle))
+        .filter(|line| line.trim_end().ends_with(&needle) || line.contains(&resumed))
         .filter_map(|line| line.split_whitespace().next()?.parse().ok())
         .collect()
 }

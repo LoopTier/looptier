@@ -156,6 +156,27 @@ pub const ERR_INPUT_STALLED: &str = "input_stalled";
 /// The holder sends it in place of the list, and it then closes the feed.
 /// Only a feed of holder protocol version 2 or later gets it.
 pub const ERR_WATCH_FAILED: &str = "watch_failed";
+/// The error code of a restart request to a holder whose protocol range
+/// ends below [`RESTART_VERSION`](crate::holder::socket::RESTART_VERSION).
+///
+/// Such a holder cannot restart in place.
+pub const ERR_RESTART_UNSUPPORTED: &str = "restart_unsupported";
+/// The error code of a new binary that does not read the holder state.
+///
+/// The state check of the new binary failed. The binary printed another
+/// range, failed, or passed the bound of the check. A binary of an
+/// earlier build fails it too.
+pub const ERR_STATE_VERSION: &str = "state_version";
+/// The error code of a restart that failed before or at the exec.
+///
+/// The binary check, the quiesce, or the exec failed. The old holder
+/// runs on with every session.
+pub const ERR_RESTART_FAILED: &str = "restart_failed";
+/// The error code of a restart or a stop while another restart of the
+/// holder runs.
+pub const ERR_RESTART_RUNNING: &str = "restart_running";
+/// The error code of a holder stop with open sessions and no flag.
+pub const ERR_SESSIONS_OPEN: &str = "sessions_open";
 
 /// The smallest number of columns or rows of a pane.
 pub const MIN_PANE_DIMENSION: u16 = 1;
@@ -453,6 +474,36 @@ pub struct SessionSummary {
     pub command: Option<String>,
 }
 
+/// One session in the answer of a holder stop on a `terminal` stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    /// The session ID.
+    pub id: String,
+    /// The session name.
+    pub name: String,
+    /// The kind word of the session: `terminal` or `agent`.
+    pub kind: String,
+}
+
+impl SessionRef {
+    /// Check every bound of this reference.
+    fn check(&self) -> Result<(), SessionMsgError> {
+        label("id", &self.id)?;
+        check_session_name(&self.name)?;
+        label("kind", &self.kind)
+    }
+}
+
+impl From<&SessionSummary> for SessionRef {
+    fn from(summary: &SessionSummary) -> Self {
+        Self {
+            id: summary.id.clone(),
+            name: summary.name.clone(),
+            kind: summary.kind.clone(),
+        }
+    }
+}
+
 impl SessionSummary {
     /// Check every bound of this summary.
     fn check(&self) -> Result<(), SessionMsgError> {
@@ -597,6 +648,10 @@ pub enum SessionMsg {
         /// The Controller. The Service sets it on the holder socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         controller: Option<ControllerInfo>,
+        /// The client ID of the image before a restart. The attach takes
+        /// the slot of that client back. Holder protocol version 4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejoin: Option<u32>,
     },
     /// List the terminal sessions.
     SessionList {
@@ -704,6 +759,133 @@ pub enum SessionMsg {
     SessionInputDone {
         /// The session ID.
         session: String,
+    },
+    /// Move the holder to a new binary in place. The Service alone sends
+    /// it. Holder protocol version 4.
+    ///
+    /// The new image answers [`SessionMsg::HolderRestarted`] on the same
+    /// connection. The old image answers an `error` with its code. With
+    /// `force` after a failed check, it answers
+    /// [`SessionMsg::HolderStopped`] and stops.
+    HolderRestart {
+        /// The absolute path of the new binary.
+        exe: String,
+        /// Whether a failed check stops the old holder.
+        force: bool,
+        /// Whether the holder runs the binary check and the state check
+        /// alone, and changes nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
+    },
+    /// The result of the checks of a dry run of `holder_restart`. Holder
+    /// protocol version 4.
+    ///
+    /// The holder then sends `sessions` and `sessions_more` with the
+    /// sessions of both kinds. On a `terminal` stream the Target answers
+    /// with every field, and `holder_restart_checked_more` parts follow
+    /// while `more` is true.
+    HolderRestartChecked {
+        /// Whether the checks passed.
+        passed: bool,
+        /// The code of the check that failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// Whether a holder ran when the request came. The stream form
+        /// alone carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<bool>,
+        /// The build text of the running holder. The stream form alone
+        /// carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// The build text of the install path. The stream form alone
+        /// carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        /// The sessions of the holder, of both kinds. The stream form
+        /// alone carries them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<SessionRef>,
+        /// Whether `holder_restart_checked_more` parts follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// The next part of a split `holder_restart_checked` of a `terminal`
+    /// stream.
+    HolderRestartCheckedMore {
+        /// The next sessions.
+        sessions: Vec<SessionRef>,
+        /// Whether more parts follow.
+        more: bool,
+    },
+    /// The new image of the holder loaded the state. Holder protocol
+    /// version 4.
+    HolderRestarted {
+        /// The build text of the old image.
+        before: String,
+        /// The build text of the new image.
+        after: String,
+        /// The number of sessions that moved.
+        sessions: u32,
+        /// The time from the end of the quiesce to this answer, in
+        /// milliseconds.
+        millis: u64,
+        /// Whether a holder ran when the request came. The stream form
+        /// alone carries it. A holder that ran not gives empty builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<bool>,
+        /// Whether a forced restart stopped the old holder. The stream
+        /// form alone carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced: Option<bool>,
+    },
+    /// End the holder and every session. The Service alone sends it.
+    /// Holder protocol version 4.
+    ///
+    /// The holder answers `sessions` and `sessions_more` with the sessions
+    /// of both kinds, then [`SessionMsg::HolderStopped`].
+    HolderStop {
+        /// Whether open sessions end with the holder.
+        force: bool,
+        /// Whether the holder only lists its sessions and stops nothing.
+        dry_run: bool,
+    },
+    /// The end of the answer to `holder_stop`. Holder protocol version 4.
+    ///
+    /// The holder sends `stopped` alone. On a `terminal` stream the Target
+    /// answers with all four fields, and `holder_stopped_more` parts
+    /// follow while `more` is true.
+    HolderStopped {
+        /// Whether the holder stops.
+        stopped: bool,
+        /// Whether a holder ran when the request came. The stream form
+        /// alone carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<bool>,
+        /// The sessions of the holder, of both kinds. The stream form
+        /// alone carries them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<SessionRef>,
+        /// Whether `holder_stopped_more` parts follow.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// The next part of a split `holder_stopped` of a `terminal` stream.
+    HolderStoppedMore {
+        /// The next sessions.
+        sessions: Vec<SessionRef>,
+        /// Whether more parts follow.
+        more: bool,
+    },
+    /// The holder restarts: an event before the restart in place. Holder
+    /// protocol version 4.
+    ///
+    /// The holder sends it on each attach connection, with the client ID
+    /// of that connection. It sends it on each watch feed without one.
+    HolderRestarting {
+        /// The client ID of the attach connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<u32>,
     },
 
     // -- A Controller during an attach or an exec --
@@ -1015,6 +1197,14 @@ impl SessionMsg {
             Self::ChildStopped { .. } => "child_stopped",
             Self::SessionInput { .. } => "session_input",
             Self::SessionInputDone { .. } => "session_input_done",
+            Self::HolderRestart { .. } => "holder_restart",
+            Self::HolderRestarted { .. } => "holder_restarted",
+            Self::HolderRestartChecked { .. } => "holder_restart_checked",
+            Self::HolderRestartCheckedMore { .. } => "holder_restart_checked_more",
+            Self::HolderStop { .. } => "holder_stop",
+            Self::HolderStopped { .. } => "holder_stopped",
+            Self::HolderStoppedMore { .. } => "holder_stopped_more",
+            Self::HolderRestarting { .. } => "holder_restarting",
             Self::Input { .. } => "input",
             Self::Resize { .. } => "resize",
             Self::Scrollback { .. } => "scrollback",
@@ -1064,16 +1254,19 @@ impl SessionMsg {
                 | Self::SessionStop { .. }
                 | Self::ExecStart { .. }
                 | Self::ExecResult { .. }
+                | Self::HolderStop { .. }
         )
     }
 
     /// The lowest holder protocol version that serves this message.
     ///
     /// The start form and the key-sequence input need
-    /// [`PROGRAM_VERSION`](crate::holder::socket::PROGRAM_VERSION). Every
-    /// other message serves every version.
+    /// [`PROGRAM_VERSION`](crate::holder::socket::PROGRAM_VERSION). The
+    /// restart, the stop, the restart event, and an attach with `rejoin`
+    /// need [`RESTART_VERSION`](crate::holder::socket::RESTART_VERSION).
+    /// Every other message serves every version.
     pub fn needs_version(&self) -> u32 {
-        use crate::holder::socket::PROGRAM_VERSION;
+        use crate::holder::socket::{PROGRAM_VERSION, RESTART_VERSION};
         match self {
             Self::SessionNew {
                 kind,
@@ -1082,6 +1275,17 @@ impl SessionMsg {
                 ..
             } if kind.is_some() || agent.is_some() || program.is_some() => PROGRAM_VERSION,
             Self::SessionInput { .. } | Self::SessionInputDone { .. } => PROGRAM_VERSION,
+            Self::SessionAttach {
+                rejoin: Some(_), ..
+            } => RESTART_VERSION,
+            Self::HolderRestart { .. }
+            | Self::HolderRestarted { .. }
+            | Self::HolderRestartChecked { .. }
+            | Self::HolderRestartCheckedMore { .. }
+            | Self::HolderStop { .. }
+            | Self::HolderStopped { .. }
+            | Self::HolderStoppedMore { .. }
+            | Self::HolderRestarting { .. } => RESTART_VERSION,
             _ => 1,
         }
     }
@@ -1164,6 +1368,28 @@ impl SessionMsg {
                 bound("data", data.len(), MAX_DATA_BYTES)
             }
             Self::SessionInputDone { session } => label("session", session),
+            Self::HolderRestart { exe, .. } => bound("exe", exe.len(), MAX_PATH_BYTES),
+            Self::HolderRestartChecked {
+                code,
+                before,
+                after,
+                sessions,
+                ..
+            } => {
+                for (field, text) in [("code", code), ("before", before), ("after", after)] {
+                    if let Some(text) = text {
+                        label(field, text)?;
+                    }
+                }
+                sessions.iter().try_for_each(SessionRef::check)
+            }
+            Self::HolderRestartCheckedMore { sessions, .. } => {
+                sessions.iter().try_for_each(SessionRef::check)
+            }
+            Self::HolderRestarted { before, after, .. } => {
+                label("before", before)?;
+                label("after", after)
+            }
             Self::SessionAttach {
                 session,
                 controller,
@@ -1276,7 +1502,12 @@ impl SessionMsg {
             | Self::ChildStopped { id, .. } => label("id", id),
             // The body bound covers the bytes of a snapshot and of the
             // scrollback stream. The other messages carry numbers only.
+            Self::HolderStopped { sessions, .. } | Self::HolderStoppedMore { sessions, .. } => {
+                sessions.iter().try_for_each(SessionRef::check)
+            }
             Self::Watch {}
+            | Self::HolderStop { .. }
+            | Self::HolderRestarting { .. }
             | Self::Resize { .. }
             | Self::Scrollback { .. }
             | Self::Continue {}
@@ -1840,6 +2071,119 @@ pub fn split_sessions(
     Ok(messages)
 }
 
+/// Split the answer of a holder stop of a `terminal` stream into messages
+/// of one body each.
+///
+/// The first message is a `holder_stopped` with all four fields, and
+/// `holder_stopped_more` messages follow. Every message but the last
+/// carries `more: true`.
+pub fn split_holder_stopped(
+    running: bool,
+    stopped: bool,
+    sessions: Vec<SessionRef>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    // A part without sessions leaves the field out. The plan counts the
+    // field in every part: its key and the head of an empty list.
+    let field = item_len(&"sessions")? + cbor_head_len(0);
+    let first_base = encoded_len(&SessionMsg::HolderStopped {
+        stopped,
+        running: Some(running),
+        sessions: Vec::new(),
+        more: true,
+    })? + field;
+    let next_base = encoded_len(&SessionMsg::HolderStoppedMore {
+        sessions: Vec::new(),
+        more: true,
+    })?;
+    let sizes = sessions
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[sizes]).map_err(item_too_long)?;
+    let mut sessions = sessions.into_iter();
+    let count = plan.len();
+    let messages = plan
+        .into_iter()
+        .enumerate()
+        .map(|(index, taken)| {
+            let part: Vec<SessionRef> = sessions.by_ref().take(taken[0]).collect();
+            let more = index + 1 < count;
+            if index == 0 {
+                SessionMsg::HolderStopped {
+                    stopped,
+                    running: Some(running),
+                    sessions: part,
+                    more,
+                }
+            } else {
+                SessionMsg::HolderStoppedMore {
+                    sessions: part,
+                    more,
+                }
+            }
+        })
+        .collect();
+    Ok(messages)
+}
+
+/// Split the stream answer of a dry run of `holder_restart` into messages
+/// of one body each.
+///
+/// The first message is `holder_restart_checked` with every field. The
+/// sessions go into it and into `holder_restart_checked_more` parts, by
+/// the split rule of [`split_holder_stopped`]. Every message but the last
+/// carries `more: true`.
+pub fn split_holder_restart_checked(
+    running: bool,
+    passed: bool,
+    code: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+    sessions: Vec<SessionRef>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    let head = |sessions: Vec<SessionRef>, more: bool| SessionMsg::HolderRestartChecked {
+        passed,
+        code: code.clone(),
+        running: Some(running),
+        before: before.clone(),
+        after: after.clone(),
+        sessions,
+        more,
+    };
+    // A part without sessions leaves the field out. The plan counts the
+    // field in every part: its key and the head of an empty list.
+    let field = item_len(&"sessions")? + cbor_head_len(0);
+    let first_base = encoded_len(&head(Vec::new(), true))? + field;
+    let next_base = encoded_len(&SessionMsg::HolderRestartCheckedMore {
+        sessions: Vec::new(),
+        more: true,
+    })?;
+    let sizes = sessions
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[sizes]).map_err(item_too_long)?;
+    let mut sessions = sessions.into_iter();
+    let count = plan.len();
+    let messages = plan
+        .into_iter()
+        .enumerate()
+        .map(|(index, taken)| {
+            let part: Vec<SessionRef> = sessions.by_ref().take(taken[0]).collect();
+            let more = index + 1 < count;
+            if index == 0 {
+                head(part, more)
+            } else {
+                SessionMsg::HolderRestartCheckedMore {
+                    sessions: part,
+                    more,
+                }
+            }
+        })
+        .collect();
+    Ok(messages)
+}
+
 /// Split the list at the start of a watch feed into messages of one body
 /// each.
 ///
@@ -2244,6 +2588,182 @@ pub enum SessionMsgError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each message of holder protocol version 4 round-trips with its
+    /// bounds, and each one needs version 4.
+    ///
+    /// The samples are the restart and its answer, and the stop and its
+    /// answer. They also hold the restart event with and without a client,
+    /// and an attach with `rejoin`. An `exe` over the path bound and a build text over the
+    /// label bound fail the encode and the decode. An attach without
+    /// `rejoin` keeps version 1.
+    ///
+    /// Falsification: map `HolderStop` to version 1 in `needs_version`.
+    /// The version assertion goes RED. Drop the `exe` check of
+    /// `HolderRestart` in `check`. The bound assertions go RED.
+    #[test]
+    fn each_holder_message_round_trips() {
+        use crate::holder::socket::RESTART_VERSION;
+        assert_eq!(RESTART_VERSION, 4);
+        let attach = |rejoin| SessionMsg::SessionAttach {
+            session: "build".to_string(),
+            cols: Some(80),
+            rows: Some(24),
+            control: false,
+            controller: None,
+            rejoin,
+        };
+        let version_four = [
+            SessionMsg::HolderRestart {
+                exe: "/usr/local/bin/lptr".to_string(),
+                force: false,
+                dry_run: false,
+            },
+            SessionMsg::HolderRestarted {
+                before: "build-a".to_string(),
+                after: "build-b".to_string(),
+                sessions: 2,
+                millis: 40,
+                running: None,
+                forced: None,
+            },
+            SessionMsg::HolderStop {
+                force: true,
+                dry_run: false,
+            },
+            SessionMsg::HolderStopped {
+                stopped: false,
+                running: None,
+                sessions: Vec::new(),
+                more: false,
+            },
+            SessionMsg::HolderStoppedMore {
+                sessions: Vec::new(),
+                more: false,
+            },
+            SessionMsg::HolderRestartChecked {
+                passed: true,
+                code: None,
+                running: None,
+                before: None,
+                after: None,
+                sessions: Vec::new(),
+                more: false,
+            },
+            SessionMsg::HolderRestartCheckedMore {
+                sessions: Vec::new(),
+                more: false,
+            },
+            SessionMsg::HolderRestarting { client: Some(9) },
+            SessionMsg::HolderRestarting { client: None },
+            attach(Some(9)),
+        ];
+        for msg in version_four {
+            let body = encode(&msg).unwrap_or_else(|error| panic!("{msg:?}: {error}"));
+            assert_eq!(
+                decode(&body).as_ref(),
+                Ok(&msg),
+                "{} round-trips",
+                msg.kind()
+            );
+            assert_eq!(msg.needs_version(), RESTART_VERSION, "{}", msg.kind());
+        }
+        assert_eq!(attach(None).needs_version(), 1, "a plain attach");
+
+        let long_exe = SessionMsg::HolderRestart {
+            exe: format!("/{}", "a".repeat(MAX_PATH_BYTES)),
+            force: false,
+            dry_run: false,
+        };
+        let long_build = SessionMsg::HolderRestarted {
+            before: "b".repeat(MAX_LABEL_BYTES + 1),
+            after: "build-b".to_string(),
+            sessions: 0,
+            millis: 0,
+            running: None,
+            forced: None,
+        };
+        for (msg, field) in [(long_exe, "exe"), (long_build, "before")] {
+            match encode(&msg) {
+                Err(SessionMsgError::FieldTooLong { field: got, .. }) => {
+                    assert_eq!(got, field, "the encode names the field")
+                }
+                other => panic!("the encode of a long {field} must fail: {other:?}"),
+            }
+            // The decode runs the same check on a body that no check
+            // built.
+            let mut body = Vec::new();
+            ciborium::into_writer(&msg, &mut body).expect("the raw body encodes");
+            match decode(&body) {
+                Err(SessionMsgError::FieldTooLong { field: got, .. }) => {
+                    assert_eq!(got, field, "the decode names the field")
+                }
+                other => panic!("the decode of a long {field} must fail: {other:?}"),
+            }
+        }
+    }
+
+    /// The stream answer of a dry run splits by the bound of one body.
+    ///
+    /// 3000 sessions do not fit one body. The first part carries every
+    /// field of the check, and the later parts carry sessions alone. Each
+    /// part fits the bound, and only the last part ends the answer. The
+    /// parts hold every session once, in order.
+    ///
+    /// Falsification: let the split put every session into the first
+    /// part. That part then passes the bound, and the bound assertion
+    /// goes RED.
+    #[test]
+    fn the_restart_check_answer_splits_by_the_body_bound() {
+        let sessions: Vec<SessionRef> = (0..3000)
+            .map(|index| SessionRef {
+                id: format!("{index:08x}"),
+                name: format!("session-{index}"),
+                kind: "terminal".to_string(),
+            })
+            .collect();
+        let parts = split_holder_restart_checked(
+            true,
+            false,
+            Some(ERR_STATE_VERSION.to_string()),
+            Some("build-a".to_string()),
+            Some("build-b".to_string()),
+            sessions.clone(),
+        )
+        .expect("the answer must split");
+        assert!(parts.len() > 1, "3000 sessions need more than one part");
+        let mut joined = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let body = encode(part).unwrap_or_else(|error| panic!("part {index}: {error}"));
+            assert!(body.len() <= MAX_BODY_BYTES, "part {index} fits one body");
+            let last = index + 1 == parts.len();
+            match part {
+                SessionMsg::HolderRestartChecked {
+                    passed,
+                    code,
+                    running,
+                    before,
+                    after,
+                    sessions,
+                    more,
+                } if index == 0 => {
+                    assert!(!passed);
+                    assert_eq!(code.as_deref(), Some(ERR_STATE_VERSION));
+                    assert_eq!(*running, Some(true));
+                    assert_eq!(before.as_deref(), Some("build-a"));
+                    assert_eq!(after.as_deref(), Some("build-b"));
+                    assert_eq!(*more, !last);
+                    joined.extend(sessions.iter().cloned());
+                }
+                SessionMsg::HolderRestartCheckedMore { sessions, more } if index > 0 => {
+                    assert_eq!(*more, !last);
+                    joined.extend(sessions.iter().cloned());
+                }
+                other => panic!("part {index} has the wrong type: {other:?}"),
+            }
+        }
+        assert_eq!(joined, sessions, "every session once, in order");
+    }
 
     /// A stream that never ends stops at the byte bound of the join.
     ///

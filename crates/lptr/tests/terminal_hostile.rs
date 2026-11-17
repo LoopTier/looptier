@@ -1129,6 +1129,7 @@ async fn forged_controller_field() {
         rows: None,
         control: false,
         controller: Some(forged),
+        rejoin: None,
     };
     hostile
         .send(&encode(&request).expect("the request must encode"))

@@ -232,6 +232,7 @@ impl ControlFixture {
         let config = format!(
             "server_url: {url}\nlisten_addr: 127.0.0.1:{port}\n\
              metrics_listen_addr: 127.0.0.1:0\ngrpc_listen_addr: 127.0.0.1:0\n\
+             disable_check_updates: true\n\
              noise:\n  private_key_path: {n}\nprivate_key_path: {p}\n\
              database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
              unix_socket: {s}\nprefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
@@ -239,7 +240,7 @@ impl ControlFixture {
              dns:\n  base_domain: test.local\n  magic_dns: false\n  override_local_dns: false\n\
              \x20 nameservers:\n    global: []\n\
              derp:\n  server:\n    enabled: true\n    region_id: 999\n    region_code: test\n\
-             \x20   region_name: Test\n    stun_listen_addr: 0.0.0.0:0\n\
+             \x20   region_name: Test\n    stun_listen_addr: 127.0.0.1:0\n\
              \x20   automatically_add_embedded_derp_region: true\n\
              \x20   private_key_path: {dk}\n",
             url = url,

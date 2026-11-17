@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::holder::HolderError;
 use crate::holder::socket::{self, Agreed, HOLDER_PROTOCOL};
-use crate::session_msg::SessionMsg;
+use crate::session_msg::{SessionMsg, SessionSummary};
 use crate::spawn::{DescriptorSweep, reset_signals, service_uid};
 
 /// The bound of the wait for a started holder.
@@ -106,6 +106,97 @@ impl HolderConnection {
         }
     }
 
+    /// Ask the holder to stop, and read its answer.
+    ///
+    /// The holder lists its sessions of both kinds and decides in one
+    /// step: with `dry_run` it stops nothing. Else it stops with `force`,
+    /// and also when no session runs. The answer holds the list and the
+    /// decision. A stopped holder closes every pty and then ends. A
+    /// holder before protocol version 4 gets nothing (see
+    /// [`HolderConnection::send`]). An `error` of the holder gives
+    /// [`StopError::Holder`] with its code.
+    pub async fn stop(
+        &mut self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<HolderStopAnswer, StopError> {
+        self.send(&SessionMsg::HolderStop { force, dry_run })
+            .await?;
+        let sessions = self.read_list().await?;
+        match self.recv().await? {
+            SessionMsg::HolderStopped { stopped, .. } => Ok(HolderStopAnswer { sessions, stopped }),
+            other => Err(StopError::Connection(HolderError::Unexpected {
+                got: other.kind(),
+                expected: "holder_stopped",
+            })),
+        }
+    }
+
+    /// Ask the holder to run the checks of a restart to `exe` alone, and
+    /// read the result and the sessions.
+    ///
+    /// The answer is the error code of the check that failed, or nothing,
+    /// and the sessions of both kinds. A holder before protocol version 4
+    /// gets nothing (see [`HolderConnection::send`]).
+    pub async fn restart_check(
+        &mut self,
+        exe: &str,
+    ) -> Result<(Option<String>, Vec<SessionSummary>), StopError> {
+        self.send(&SessionMsg::HolderRestart {
+            exe: exe.to_string(),
+            force: false,
+            dry_run: true,
+        })
+        .await?;
+        let code = match self.recv().await? {
+            SessionMsg::HolderRestartChecked { code, .. } => code,
+            SessionMsg::Error { code, .. } => return Err(StopError::Holder(code)),
+            other => {
+                return Err(StopError::Connection(HolderError::Unexpected {
+                    got: other.kind(),
+                    expected: "holder_restart_checked",
+                }));
+            }
+        };
+        let sessions = self.read_list().await?;
+        Ok((code, sessions))
+    }
+
+    /// Ask the holder for its sessions, and read the list.
+    ///
+    /// The list holds the sessions of both kinds, in the order of their
+    /// start. Every holder protocol version serves it. An `error` of the
+    /// holder gives [`StopError::Holder`] with its code.
+    pub async fn list(&mut self) -> Result<Vec<SessionSummary>, StopError> {
+        self.send(&SessionMsg::SessionList { controller: None })
+            .await?;
+        self.read_list().await
+    }
+
+    /// Read one list answer: a `sessions` and its `sessions_more` parts.
+    async fn read_list(&mut self) -> Result<Vec<SessionSummary>, StopError> {
+        let mut sessions = Vec::new();
+        let mut listed = false;
+        loop {
+            let (list, more) = match self.recv().await? {
+                SessionMsg::Sessions { list, more, .. } if !listed => (list, more),
+                SessionMsg::SessionsMore { list, more, .. } if listed => (list, more),
+                SessionMsg::Error { code, .. } if !listed => return Err(StopError::Holder(code)),
+                other => {
+                    return Err(StopError::Connection(HolderError::Unexpected {
+                        got: other.kind(),
+                        expected: "sessions",
+                    }));
+                }
+            };
+            listed = true;
+            sessions.extend(list);
+            if !more {
+                return Ok(sessions);
+            }
+        }
+    }
+
     /// Receive one message from the holder.
     pub async fn recv(&mut self) -> Result<SessionMsg, HolderError> {
         socket::read_msg(&mut self.stream).await
@@ -115,6 +206,26 @@ impl HolderConnection {
     pub fn into_stream(self) -> UnixStream {
         self.stream
     }
+}
+
+/// The answer of a holder to `holder_stop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderStopAnswer {
+    /// The sessions of the holder, of both kinds, at the decision.
+    pub sessions: Vec<SessionSummary>,
+    /// Whether the holder stops.
+    pub stopped: bool,
+}
+
+/// Why a holder stop or a holder list got no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum StopError {
+    /// The holder answered an `error` with this code.
+    #[error("the holder refused the request: {0}")]
+    Holder(String),
+    /// The connection failed or carried a message out of order.
+    #[error(transparent)]
+    Connection(#[from] HolderError),
 }
 
 /// Why a key-sequence input did not reach the pane.
@@ -130,11 +241,28 @@ pub enum InputError {
 
 /// Connect to the running holder of a data directory.
 ///
-/// The call starts no holder. A missing socket and a socket without a
-/// listener both give [`HolderError::NotRunning`]. The call checks that
-/// the holder runs as the user of this process, then runs the `hello`
-/// exchange.
+/// The call starts no holder. It tests the holder lock first: a free lock
+/// gives [`HolderError::NotRunning`] with no connect. Under a socket unit
+/// a connect would start a holder. The test thus keeps every caller of
+/// this call from a start. A missing socket and a socket without a listener
+/// give the same error. The call checks that the holder runs as the user
+/// of this process, then runs the `hello` exchange.
 pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
+    if !socket::lock_held(data_dir)? {
+        return Err(HolderError::NotRunning {
+            path: socket::socket_path(data_dir),
+        });
+    }
+    connect_socket(data_dir).await
+}
+
+/// Connect to the holder socket of a data directory, with no lock test.
+///
+/// Under a socket unit, this connect starts the holder. systemd holds the
+/// listening socket, and it starts the holder at the first connect. A
+/// caller that may start a holder uses this call. A missing socket and a
+/// socket without a listener give [`HolderError::NotRunning`].
+pub async fn connect_socket(data_dir: &Path) -> Result<HolderConnection, HolderError> {
     let path = socket::socket_path(data_dir);
     let stream = match UnixStream::connect(&path).await {
         Ok(stream) => stream,
@@ -167,6 +295,40 @@ pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
     })
 }
 
+/// The process ID of the peer of the holder socket of a data directory.
+///
+/// The call connects and reads the credentials of the kernel. It runs no
+/// `hello` exchange and sends no byte, so a holder of any protocol range
+/// answers. A peer of another user fails with
+/// [`HolderError::ForeignPeer`]. A missing socket and a socket without a
+/// listener give [`HolderError::NotRunning`]. The answer is nothing when
+/// the kernel names no process.
+pub async fn socket_peer_pid(data_dir: &Path) -> Result<Option<i32>, HolderError> {
+    let path = socket::socket_path(data_dir);
+    let stream = match UnixStream::connect(&path).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(HolderError::NotRunning { path });
+        }
+        Err(source) => {
+            return Err(HolderError::Io {
+                context: format!("connect to {}", path.display()),
+                source,
+            });
+        }
+    };
+    socket::check_peer(&stream, service_uid())?;
+    Ok(stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid()))
+}
+
 /// Connect to the holder of a data directory, and start one when none
 /// answers.
 ///
@@ -185,7 +347,10 @@ pub async fn connect_or_start(
     data_dir: &Path,
     exe: &Path,
 ) -> Result<HolderConnection, HolderError> {
-    match connect(data_dir).await {
+    // The call may start a holder, so it needs no lock test. The test
+    // would also take the shared lock at the lock take of the started
+    // holder. That holder would then exit.
+    match connect_socket(data_dir).await {
         Err(HolderError::NotRunning { .. }) => {}
         other => return other,
     }
@@ -193,7 +358,7 @@ pub async fn connect_or_start(
     let mut retried = false;
     let deadline = Instant::now() + START_BOUND;
     loop {
-        match connect(data_dir).await {
+        match connect_socket(data_dir).await {
             Err(HolderError::NotRunning { .. }) if Instant::now() < deadline => {
                 if !retried && exited.try_recv().is_ok() {
                     retried = true;
@@ -291,6 +456,63 @@ fn start(data_dir: &Path, exe: &Path) -> Result<oneshot::Receiver<ExitStatus>, H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A free lock gives `NotRunning` with no connect.
+    ///
+    /// A listening socket at `holder.sock` counts its accepts, as a socket
+    /// unit with no holder does. No process holds the holder lock. The
+    /// call gives `NotRunning`, and the socket counts zero accepts. With
+    /// the lock held by a holder of the test, the same call connects. A
+    /// lock file with no holder reads as free, and so does a missing one.
+    ///
+    /// Falsification: drop the lock test of `connect`. The connect then
+    /// reaches the socket, and the accept count goes RED.
+    #[tokio::test]
+    async fn a_free_lock_gives_not_running_with_no_connect() {
+        use crate::holder::socket::{lock_held, socket_path, take_lock};
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let data_dir = dir.path();
+        assert!(
+            !lock_held(data_dir).expect("the test must run"),
+            "no lock file"
+        );
+        let listener =
+            tokio::net::UnixListener::bind(socket_path(data_dir)).expect("the socket must bind");
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket::exchange_hello(&mut stream, HOLDER_PROTOCOL).await;
+            }
+        });
+
+        // A lock file that no holder holds is a free lock.
+        drop(take_lock(data_dir).expect("the lock must open"));
+        let error = connect(data_dir).await.expect_err("no holder runs");
+        assert!(
+            matches!(error, HolderError::NotRunning { .. }),
+            "the free lock gives not running: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the call never reaches the socket"
+        );
+
+        let lock = take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
+        assert!(lock_held(data_dir).expect("the test must run"));
+        let connection = connect(data_dir)
+            .await
+            .expect("the held lock lets the connect pass");
+        assert_eq!(connection.version(), HOLDER_PROTOCOL.max);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(lock);
+        server.abort();
+    }
 
     /// A started holder that ends while no socket answers gets one more
     /// start.

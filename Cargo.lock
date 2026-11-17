@@ -3306,6 +3306,7 @@ dependencies = [
  "lptr-cap-terminal",
  "lptr-grid",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "serde",
  "serde_bytes",
@@ -3313,6 +3314,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
+ "zeroize",
 ]
 
 [[package]]

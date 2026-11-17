@@ -137,8 +137,24 @@ fn write_color(out: &mut Vec<u8>, color: Color, basic: usize, bright: usize, ext
 /// The line starts in the default style and ends in it. A wide character
 /// appears once.
 pub(crate) fn history_line(line: &Line) -> Vec<u8> {
+    colored_text(line, false)
+}
+
+/// The colored text of one history line for a load into a new grid.
+///
+/// The text is the text of [`history_line`]. A cell that would join the
+/// cell before it gets a NUL first, as in a snapshot. The load then gives
+/// the same cells.
+pub(crate) fn history_export(line: &Line) -> Vec<u8> {
+    colored_text(line, true)
+}
+
+/// The colored text of `line`. With `apart`, a NUL keeps two cells apart
+/// that a print one after the other would join.
+fn colored_text(line: &Line, apart: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut style = Style::default();
+    let mut prev: Option<Cell> = None;
     for x in 0..line.len() {
         let cell = line.get(x);
         if cell.padding {
@@ -147,8 +163,16 @@ pub(crate) fn history_line(line: &Line) -> Vec<u8> {
         if cell.style != style {
             write_sgr(&mut out, &cell.style);
             style = cell.style;
+            prev = None;
+        }
+        if apart
+            && let (Some(prev), Some(first)) = (prev, cell.glyph.first())
+            && joins(&prev, first, width::width(first), true).is_some()
+        {
+            out.push(0);
         }
         out.extend_from_slice(cell.glyph.as_bytes());
+        prev = Some(cell);
     }
     if style != Style::default() {
         out.extend_from_slice(b"\x1b[0m");

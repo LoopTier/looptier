@@ -1236,9 +1236,9 @@ mod tests {
             warnings: Vec::new(),
         };
         let target = "the session holder of the target point runs another version. \
-                      Restart the holder to use Agent sessions.";
+                      To use Agent sessions, run: lptr holder restart <point>";
         let here = "the session holder of this point runs another version. \
-                    Restart the holder to use Agent sessions.";
+                    To use Agent sessions, run: lptr holder restart";
         assert_eq!(list_table(&cat, &result), format!("{target}\n"));
         assert_eq!(own_list_table(&cat, &result), format!("{here}\n"));
 

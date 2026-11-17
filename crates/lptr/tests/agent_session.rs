@@ -1020,7 +1020,7 @@ async fn an_old_holder_refuses_the_start_form() {
     assert_eq!(started.code, 1, "{}", started.stderr);
     let line = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
         .get("error-agent-holder-version");
-    assert!(line.contains("Restart the holder"), "{line}");
+    assert!(line.contains("lptr holder restart"), "{line}");
     assert!(line.contains("Agent session"), "{line}");
     assert!(
         started.stderr.contains(&line),
@@ -1478,7 +1478,7 @@ async fn new_of_a_remote_claude_agent_that_ends_at_once_names_the_point_twice() 
 /// Agent sessions.
 ///
 /// `task-1` runs, and its row reads `running`. A second holder with the
-/// range 4 to 4 then takes the path of the holder socket. The first
+/// range 5 to 5 then takes the path of the holder socket. The first
 /// holder runs on, and the Service keeps its feed. Each new connect meets
 /// the second holder. `agent session attach` under a pty exits 1. Its
 /// line says that the holder runs a version without Agent sessions, and
@@ -1501,7 +1501,7 @@ async fn an_attach_under_a_holder_of_another_version_gives_the_agent_line() {
 
     let side = bench.folder("side");
     let home = bench.root.path().join("home");
-    let _second = HomeHolder::start(&side, &home, Some("4-4"));
+    let _second = HomeHolder::start(&side, &home, Some("5-5"));
     std::fs::rename(socket_path(&side), socket_path(bench.fixture.target.dir()))
         .expect("the second holder takes the socket path");
     let row = bench.row("task-1").await.expect("the row");
@@ -1517,7 +1517,7 @@ async fn an_attach_under_a_holder_of_another_version_gives_the_agent_line() {
     assert_eq!(
         line,
         "the session holder of the target point runs a version without Agent sessions. \
-         Restart the holder to start an Agent session."
+         To start an Agent session, run: lptr holder restart <point>"
     );
     assert!(raw.contains(&line), "the line of the Agent sessions: {raw}");
     assert!(
@@ -1610,7 +1610,7 @@ async fn a_holder_that_does_not_start_names_no_terminal_session() {
 /// A holder of another protocol range gives the restart line of the
 /// Agent sessions.
 ///
-/// The holder of the Target offers the range 4 to 4, so the ranges do
+/// The holder of the Target offers the range 5 to 5, so the ranges do
 /// not meet. `agent session list` of the Controller exits 0 and prints
 /// one line. The line says that the session holder of the target point
 /// runs another version. It names the restart of the holder and Agent
@@ -1622,7 +1622,7 @@ async fn a_holder_that_does_not_start_names_no_terminal_session() {
 /// case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_holder_of_another_range_gives_the_agent_restart_line() {
-    let bench = Bench::start_with_range(Some("4-4")).await;
+    let bench = Bench::start_with_range(Some("5-5")).await;
     let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
     let prefix = bench.prefix();
     let listed = bench
@@ -1633,7 +1633,7 @@ async fn a_holder_of_another_range_gives_the_agent_restart_line() {
     assert_eq!(
         line,
         "the session holder of the target point runs another version. \
-         Restart the holder to use Agent sessions."
+         To use Agent sessions, run: lptr holder restart <point>"
     );
     assert_eq!(listed.stdout_text().trim(), line);
 
@@ -1647,7 +1647,7 @@ async fn a_holder_of_another_range_gives_the_agent_restart_line() {
     assert_eq!(
         here,
         "the session holder of this point runs another version. \
-         Restart the holder to use Agent sessions."
+         To use Agent sessions, run: lptr holder restart"
     );
     assert_eq!(first.trim(), here);
 }
@@ -1854,17 +1854,21 @@ async fn a_false_absent_ends_no_record() {
 ///
 /// One session runs. A listener of the test takes the path of the holder
 /// socket. It stands for the listener that a dying holder has not closed
-/// yet. SIGKILL then ends the holder. The Service reads the close of its
-/// feed and connects once more. That connect waits in the queue of the
-/// stand-in. The test closes the stand-in, and the kernel resets the
-/// connection. No listener is left on the path. The record file then
-/// reads `ended` with no process, and no command ran.
+/// yet. A lock of the test takes the path of the holder lock in the same
+/// way. That lock stays held after the holder ends. SIGKILL then ends
+/// the holder. The Service reads the close of its feed and runs the
+/// absent check. The check finds the held lock and connects, and the
+/// connect waits in the queue of the stand-in. The test closes the
+/// stand-in, and the kernel resets the connection. Then the test gives
+/// the lock back. The next connect of the check finds no holder. The
+/// record file then reads `ended` with no process, and no command ran.
 ///
 /// Falsification: let `holder_is_absent` of `agent_session.rs` answer
 /// after its first connect. The record then keeps `running`, and the case
 /// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connect_to_a_dying_holder_still_ends_the_record() {
+    use lptr_cap_terminal::holder::socket::{lock_path, socket_path, take_lock};
     let bench = Bench::start().await;
     let work = bench.folder("work");
     bench.add("codex-work", FakeType::Codex, Hup::Default).await;
@@ -1874,27 +1878,35 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
     assert_eq!(before["state"], "running", "{before}");
 
     let data_dir = bench.fixture.target.dir().to_path_buf();
-    let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
     let side = data_dir.join("stand-in.sock");
     let stand_in = std::os::unix::net::UnixListener::bind(&side).expect("the stand-in binds");
     stand_in
         .set_nonblocking(true)
         .expect("the stand-in takes the mode");
     let stand_in = tokio::io::unix::AsyncFd::new(stand_in).expect("the stand-in registers");
-    std::fs::rename(&side, &socket).expect("the stand-in takes the socket path");
+    std::fs::rename(&side, socket_path(&data_dir)).expect("the stand-in takes the socket path");
+    let side_dir = data_dir.join("stand-in");
+    std::fs::create_dir(&side_dir).expect("the folder of the stand-in lock");
+    let lock = take_lock(&side_dir)
+        .expect("the lock test runs")
+        .expect("the stand-in lock is free");
+    std::fs::rename(lock_path(&side_dir), lock_path(&data_dir))
+        .expect("the stand-in lock takes the lock path");
 
     let holders = common::holders::holder_pids(&data_dir);
     assert_eq!(holders.len(), 1, "one holder: {holders:?}");
     send_signal(holders[0], libc::SIGKILL);
 
-    // The connect of the absent check waits in the queue of the stand-in.
-    // The stand-in accepts nothing.
-    let connected = tokio::time::timeout(Duration::from_secs(10), stand_in.readable())
+    let arrived = tokio::time::timeout(WAIT_BOUND, stand_in.readable())
         .await
-        .is_ok_and(|ready| ready.is_ok());
-    assert!(connected, "the absent check connects");
+        .map(|ready| ready.is_ok());
+    assert!(
+        matches!(arrived, Ok(true)),
+        "the absent check connects to the stand-in: {arrived:?}"
+    );
     // The close of a listener resets each connection in its queue.
     drop(stand_in);
+    drop(lock);
 
     let ended = common::holders::wait_until(WAIT_BOUND, || {
         let record = &bench.records()["sessions"][0];

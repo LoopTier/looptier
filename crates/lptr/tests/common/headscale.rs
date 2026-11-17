@@ -15,13 +15,18 @@ use super::fixture_log::{End, Tracked};
 /// How long the fixture waits for the headscale server to listen.
 const START_BUDGET: Duration = Duration::from_secs(15);
 
+/// The number of lines of the error output that a failed start names.
+const ERROR_OUTPUT_LINES: usize = 20;
+
 /// How long the tailnet settles after both services joined.
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// The bound of one administrative call of a headscale fixture.
 ///
-/// A call of headscale ends in about one second. The bound holds a
-/// loaded host, and it ends a call that never answers.
+/// The configuration of the fixture turns the release check off, so a
+/// call sends no request off the host. A call then ends in a fraction of
+/// a second. The bound holds a loaded host, and it ends a call that
+/// never answers.
 const ADMIN_CALL_BOUND: Duration = Duration::from_secs(60);
 
 /// Run one administrative call of a headscale fixture inside a bound.
@@ -68,6 +73,8 @@ pub struct HeadscaleFixture {
     bin: std::path::PathBuf,
     /// The path of the configuration file of the server.
     cfg: String,
+    /// The file of the error output of the server.
+    errors: std::path::PathBuf,
 }
 
 #[allow(dead_code)]
@@ -88,9 +95,15 @@ impl HeadscaleFixture {
         drop(listener);
         let url = format!("http://127.0.0.1:{port}");
         let cfg_path = dir.path().join("config.yaml");
+        // The server asks a public release list for a newer version before
+        // each command. It waits for the answer before it listens. The
+        // key `disable_check_updates` turns that check off. No call of the
+        // fixture then leaves the host, and a slow network cannot hold the
+        // start.
         let config = format!(
             "server_url: {url}\nlisten_addr: 127.0.0.1:{port}\n\
              metrics_listen_addr: 127.0.0.1:0\ngrpc_listen_addr: 127.0.0.1:0\n\
+             disable_check_updates: true\n\
              noise:\n  private_key_path: {n}\nprivate_key_path: {p}\n\
              database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
              unix_socket: {s}\nprefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
@@ -98,7 +111,7 @@ impl HeadscaleFixture {
              dns:\n  base_domain: test.local\n  magic_dns: false\n  override_local_dns: false\n\
              \x20 nameservers:\n    global: []\n\
              derp:\n  server:\n    enabled: true\n    region_id: 999\n    region_code: test\n\
-             \x20   region_name: Test\n    stun_listen_addr: 0.0.0.0:0\n\
+             \x20   region_name: Test\n    stun_listen_addr: 127.0.0.1:0\n\
              \x20   automatically_add_embedded_derp_region: true\n\
              \x20   private_key_path: {dk}\n",
             url = url,
@@ -110,39 +123,14 @@ impl HeadscaleFixture {
             dk = dir.path().join("derp.key").display(),
         );
         std::fs::write(&cfg_path, &config).expect("the fixture configuration must be written");
-
-        let mut command = Command::new(&hs_bin);
-        command
-            .args([
-                "serve",
-                "--config",
-                cfg_path.to_str().expect("the path must be text"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().expect("the headscale server must start");
-        let tracked = Tracked::child(&command, &child)
-            .listen(format!("127.0.0.1:{port}"))
-            .config(&cfg_path);
-        tracked.log_start();
-
-        let deadline = Instant::now() + START_BUDGET;
-        loop {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                tracked.log_stop(End::of_wait(child.wait()));
-                panic!("the headscale server did not listen inside {START_BUDGET:?}");
-            }
-            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-
         let cfg = cfg_path
             .to_str()
             .expect("the path must be text")
             .to_string();
+        // The directory of the fixture sits under the temporary folder of
+        // the test run. The error output thus stays in the scratch folder.
+        let errors = dir.path().join("headscale.err");
+        let (child, tracked) = serve(&hs_bin, &cfg, &errors, port);
 
         // The value owns the server from here on. A failed call below
         // therefore ends the server through the drop of the value.
@@ -155,6 +143,7 @@ impl HeadscaleFixture {
             tracked,
             bin: hs_bin.clone(),
             cfg: cfg.clone(),
+            errors,
         };
         let cfg = cfg.as_str();
 
@@ -213,27 +202,14 @@ impl HeadscaleFixture {
             .next()
             .and_then(|port| port.parse::<u16>().ok())
             .expect("the URL of the fixture ends with its port");
-        let mut command = Command::new(&self.bin);
-        command
-            .args(["serve", "--config", self.cfg.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = command
-            .spawn()
-            .expect("the headscale server must start again");
+        let (child, tracked) = serve(&self.bin, &self.cfg, &self.errors, port);
         self.child = child;
-        self.tracked = Tracked::child(&command, &self.child)
-            .listen(format!("127.0.0.1:{port}"))
-            .config(std::path::Path::new(&self.cfg));
-        self.tracked.log_start();
-        let deadline = Instant::now() + START_BUDGET;
-        while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "the headscale server did not listen again inside {START_BUDGET:?}"
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        self.tracked = tracked;
+    }
+
+    /// The process ID of the server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Create one more reusable pre-auth key of the fixture tailnet.
@@ -333,6 +309,73 @@ impl Drop for HeadscaleFixture {
         let _ = self.child.kill();
         self.tracked.log_stop(End::of_wait(self.child.wait()));
     }
+}
+
+/// Start `headscale serve` on `port`, and wait until it listens.
+///
+/// The error output of the server goes to the file `errors`. A file
+/// takes it, because a pipe without a reader would hold the server at a
+/// full buffer. The wait watches the child too. An exit of the child ends
+/// the wait at once, and the panic names the exit status. A wait past
+/// [`START_BUDGET`] kills the child. Both panics name the last lines of
+/// the error output.
+#[allow(dead_code)]
+pub fn serve(
+    bin: &std::path::Path,
+    cfg: &str,
+    errors: &std::path::Path,
+    port: u16,
+) -> (Child, Tracked) {
+    let error_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(errors)
+        .expect("the error file of the fixture must open");
+    let mut command = Command::new(bin);
+    command
+        .args(["serve", "--config", cfg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(error_file));
+    let mut child = command.spawn().expect("the headscale server must start");
+    let tracked = Tracked::child(&command, &child)
+        .listen(format!("127.0.0.1:{port}"))
+        .config(std::path::Path::new(cfg));
+    tracked.log_start();
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            tracked.log_stop(End::of(status));
+            panic!(
+                "the headscale server of port {port} left with {status} after {:?}. \
+                 The error output holds:\n{}",
+                start.elapsed(),
+                error_output(errors)
+            );
+        }
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return (child, tracked);
+        }
+        if start.elapsed() > START_BUDGET {
+            let _ = child.kill();
+            tracked.log_stop(End::of_wait(child.wait()));
+            panic!(
+                "the headscale server of port {port} did not listen inside {START_BUDGET:?}. \
+                 The error output holds:\n{}",
+                error_output(errors)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The last lines of the error output of the server.
+fn error_output(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return "(no error output)".to_string();
+    }
+    lines[lines.len().saturating_sub(ERROR_OUTPUT_LINES)..].join("\n")
 }
 
 /// Create one reusable pre-auth key of the fixture tailnet.

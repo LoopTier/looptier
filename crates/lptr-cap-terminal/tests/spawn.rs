@@ -1516,6 +1516,10 @@ async fn a_stalled_pty_gives_input_stalled() {
 #[tokio::test]
 async fn an_old_range_refuses_a_program() {
     let dir = tempfile::TempDir::new().expect("the data directory must exist");
+    // The client connects only to a holder that holds the lock.
+    let _lock = lptr_cap_terminal::holder::socket::take_lock(dir.path())
+        .expect("the lock must open")
+        .expect("no other holder runs");
     let listener =
         tokio::net::UnixListener::bind(socket_path(dir.path())).expect("the socket must bind");
     let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
