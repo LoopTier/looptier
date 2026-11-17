@@ -3325,6 +3325,72 @@ async fn install_with_another_failure_prints_the_error_line_alone() {
     );
 }
 
+/// A same-build reinstall sends no `holder_restart` to the holder.
+///
+/// The install path is a script that records its arguments and then runs
+/// the `lptr` binary of this build. The holder thus reports the build of
+/// the Service. After a first install, a session starts, and the record
+/// holds the one start of the holder. A second install with the same
+/// binary exits 0 with no restart line and no warning. The record still
+/// holds that one start: the holder ran no state check (`holder formats`)
+/// and no new image (`holder run --resume-fd`). So no `holder_restart`
+/// reached it. The holder keeps its process ID, and the session stays.
+///
+/// Falsification: let the Service skip its test of equal builds
+/// (`run_holder_restart`). The holder then runs its state check, and the
+/// record assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_build_install_sends_no_holder_restart() {
+    let bench = UpgradeBench::start(None).await;
+    let calls = bench.scripts.path().join("calls");
+    bench.set_install_path(
+        "same-build",
+        &format!(
+            "echo \"$@\" >> {}\nexec {} \"$@\"",
+            calls.display(),
+            lptr_bin().display()
+        ),
+    );
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    bench.new_session("keep").await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    let record = || fs::read_to_string(&calls).unwrap_or_default();
+    let started = record();
+    assert_eq!(
+        started.lines().count(),
+        1,
+        "one start of the holder: {started}"
+    );
+    assert!(
+        started.trim_end().ends_with(" holder"),
+        "the start of the holder: {started}"
+    );
+
+    let (code, stdout, stderr) = bench.install().await;
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        restart_lines(&stdout).is_empty(),
+        "no restart line: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error:") && !stderr.contains("warning:"),
+        "{stderr}"
+    );
+    assert_eq!(
+        record(),
+        started,
+        "the holder ran no state check and no new image"
+    );
+    assert_eq!(
+        bench.holder_pid(),
+        holder,
+        "the holder keeps its process ID"
+    );
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+}
+
 /// An install with no holder or with a holder of the same build prints no
 /// restart line.
 ///
