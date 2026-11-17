@@ -2512,9 +2512,9 @@ mod tests {
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
             .expect("the shell must run");
         let pane = Pane::start(&shell, dir.path(), 80, 24).expect("the pane must start");
-        // A hang-up before the trap ends the shell with SIGHUP. The first
-        // start of a new script can take about 0.5 s on macOS, so the test
-        // waits for the mark and not for a fixed time.
+        // A hang-up before the trap ends the shell with SIGHUP. On macOS,
+        // the first start of a new script can take about 0.5 s. The test
+        // thus waits for the mark and not for a fixed time.
         read_until(&pane, "ready-42").await;
         let pid = pane.shell_pid();
         let gate = restart::Gate::new();
