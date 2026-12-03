@@ -827,13 +827,16 @@ mod tests {
     /// prompt is its bytes and CR. A prompt with a line feed, and a prompt
     /// of the paste form, stand inside the markers. An empty prompt is CR
     /// alone. Codex and Claude Code take every prompt in the paste form.
-    /// An empty prompt of these two types is CR alone too.
+    /// A one-line prompt of 91 bytes of these two types also stands inside
+    /// the markers. An empty prompt of these two types is CR alone too.
     ///
     /// Falsification: give the custom type Esc as its interrupt key. The
     /// custom row then reads `1b`, and the test goes RED. Give OpenCode
     /// one Esc write. Its row then holds one write, and the test goes RED.
     /// Set `paste_always` of Codex or of Claude Code to false. The one-line
     /// prompt of that type then has no markers, and the test goes RED.
+    /// Keep `paste_always` only for a prompt of at most 64 bytes. The
+    /// prompt of 91 bytes then has no markers, and the test goes RED.
     #[test]
     fn the_key_table_of_each_type() {
         for agent_type in [
@@ -925,6 +928,17 @@ mod tests {
                 "an empty {agent_type} prompt is the Enter key alone"
             );
             assert_eq!(prompt_keys(&keys, b"", true), b"\r", "{agent_type}");
+            let long = b"run the test suite of the agent crate, then write a short note on each failure that you see";
+            assert_eq!(long.len(), 91);
+            let bytes = prompt_keys(&keys, long, false);
+            assert!(
+                bytes.starts_with(b"\x1b[200~"),
+                "a one-line {agent_type} prompt of 91 bytes starts with the start marker"
+            );
+            assert!(
+                bytes.ends_with(b"\x1b[201~\r"),
+                "a one-line {agent_type} prompt of 91 bytes ends with the end marker and Enter"
+            );
         }
     }
 
