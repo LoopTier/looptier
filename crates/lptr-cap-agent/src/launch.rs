@@ -28,8 +28,11 @@
 //! between them (see [`InterruptKey`]).
 //!
 //! Codex reads a fast run of typed keys as a paste. An Enter inside that
-//! run adds a new line and does not submit. The key table of Codex thus
-//! sends every prompt in the paste form (see [`KeyTable::paste_always`]).
+//! run adds a new line and does not submit. Claude Code reads a long write
+//! of typed keys as a paste too. From about 70 bytes on, the Enter key in
+//! that write does not submit. The key tables of Codex and Claude Code
+//! thus send every prompt in the paste form (see
+//! [`KeyTable::paste_always`]).
 
 use std::time::Duration;
 
@@ -192,7 +195,7 @@ const CODEX: TypeTable = TypeTable {
     },
 };
 
-/// The table of `claude`.
+/// The table of `claude`: every prompt takes the paste form.
 const CLAUDE: TypeTable = TypeTable {
     launch_args: &[],
     flags: &[("permission_mode", "--permission-mode")],
@@ -201,6 +204,7 @@ const CLAUDE: TypeTable = TypeTable {
     resume: Some(ResumeForm::Flag("--resume")),
     keys: KeyTable {
         stop: b"\x04\x04",
+        paste_always: true,
         ..TUI_KEYS
     },
 };
@@ -822,14 +826,17 @@ mod tests {
     /// pause of 300 ms. A custom Agent takes one write of Ctrl+C. A one-line
     /// prompt is its bytes and CR. A prompt with a line feed, and a prompt
     /// of the paste form, stand inside the markers. An empty prompt is CR
-    /// alone. Codex alone takes every prompt in the paste form. An empty
-    /// Codex prompt is CR alone too.
+    /// alone. Codex and Claude Code take every prompt in the paste form.
+    /// A one-line prompt of 91 bytes of these two types also stands inside
+    /// the markers. An empty prompt of these two types is CR alone too.
     ///
     /// Falsification: give the custom type Esc as its interrupt key. The
     /// custom row then reads `1b`, and the test goes RED. Give OpenCode
     /// one Esc write. Its row then holds one write, and the test goes RED.
-    /// Set `paste_always` of Codex to false. The one-line Codex prompt then
-    /// has no markers, and the test goes RED.
+    /// Set `paste_always` of Codex or of Claude Code to false. The one-line
+    /// prompt of that type then has no markers, and the test goes RED.
+    /// Keep `paste_always` only for a prompt of at most 64 bytes. The
+    /// prompt of 91 bytes then has no markers, and the test goes RED.
     #[test]
     fn the_key_table_of_each_type() {
         for agent_type in [
@@ -893,12 +900,7 @@ mod tests {
             "an empty prompt has no paste markers"
         );
 
-        for agent_type in [
-            AgentType::Claude,
-            AgentType::Pi,
-            AgentType::Opencode,
-            AgentType::Custom,
-        ] {
+        for agent_type in [AgentType::Pi, AgentType::Opencode, AgentType::Custom] {
             let keys = table(&agent_type).expect("a table").keys;
             assert!(!keys.paste_always, "{agent_type}");
             assert_eq!(
@@ -907,22 +909,37 @@ mod tests {
                 "{agent_type}"
             );
         }
-        let codex = table(&AgentType::Codex).expect("a table").keys;
-        assert_eq!(
-            prompt_keys(&codex, b"run the tests", false),
-            b"\x1b[200~run the tests\x1b[201~\r",
-            "a one-line Codex prompt takes the paste form"
-        );
-        assert_eq!(
-            prompt_keys(&codex, b"a\nb", false),
-            b"\x1b[200~a\nb\x1b[201~\r"
-        );
-        assert_eq!(
-            prompt_keys(&codex, b"", false),
-            b"\r",
-            "an empty Codex prompt is the Enter key alone"
-        );
-        assert_eq!(prompt_keys(&codex, b"", true), b"\r");
+        for agent_type in [AgentType::Codex, AgentType::Claude] {
+            let keys = table(&agent_type).expect("a table").keys;
+            assert!(keys.paste_always, "{agent_type}");
+            assert_eq!(
+                prompt_keys(&keys, b"run the tests", false),
+                b"\x1b[200~run the tests\x1b[201~\r",
+                "a one-line {agent_type} prompt takes the paste form"
+            );
+            assert_eq!(
+                prompt_keys(&keys, b"a\nb", false),
+                b"\x1b[200~a\nb\x1b[201~\r",
+                "{agent_type}"
+            );
+            assert_eq!(
+                prompt_keys(&keys, b"", false),
+                b"\r",
+                "an empty {agent_type} prompt is the Enter key alone"
+            );
+            assert_eq!(prompt_keys(&keys, b"", true), b"\r", "{agent_type}");
+            let long = b"run the test suite of the agent crate, then write a short note on each failure that you see";
+            assert_eq!(long.len(), 91);
+            let bytes = prompt_keys(&keys, long, false);
+            assert!(
+                bytes.starts_with(b"\x1b[200~"),
+                "a one-line {agent_type} prompt of 91 bytes starts with the start marker"
+            );
+            assert!(
+                bytes.ends_with(b"\x1b[201~\r"),
+                "a one-line {agent_type} prompt of 91 bytes ends with the end marker and Enter"
+            );
+        }
     }
 
     /// The cut keeps each character whole and every byte in order.
