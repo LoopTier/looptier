@@ -116,7 +116,8 @@ fn session_of(kind: FakeType) -> String {
 
 /// One line reaches the agent as keys and Enter, with no attach.
 ///
-/// A control client is attached to the Claude Code session `task-1`.
+/// A control client is attached to the Pi session `task-1`. Pi takes a
+/// one-line prompt in the typed form.
 /// `send <point> task-1 "run the tests"` exits 0 within 5 s and prints the
 /// byte count 14. `keys.txt` holds the bytes of the text, then `0d`, and
 /// nothing else. The control client gets the echoed line as `output`.
@@ -129,7 +130,7 @@ fn session_of(kind: FakeType) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn send_one_line_reaches_the_agent() {
     let bench = Bench::start().await;
-    start(&bench, "claude-1", FakeType::Claude, "task-1").await;
+    start(&bench, "pi-1", FakeType::Pi, "task-1").await;
     let control = ControlClient::spawn(&bench, "task-1");
     assert_eq!(control.next_type().as_deref(), Some("attached"));
     let prefix = bench.prefix();
@@ -152,9 +153,9 @@ async fn send_one_line_reaches_the_agent() {
     let mut want = hex(b"run the tests");
     want.push("0d".to_string());
     assert!(
-        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        wait_until(WAIT_BOUND, || bench.fakes.keys("pi-1") == want),
         "the keys: {:?}",
-        bench.fakes.keys("claude-1")
+        bench.fakes.keys("pi-1")
     );
     assert!(
         control.wait_output("run the tests"),
@@ -172,9 +173,9 @@ async fn send_one_line_reaches_the_agent() {
     assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
     want.push("0d".to_string());
     assert!(
-        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        wait_until(WAIT_BOUND, || bench.fakes.keys("pi-1") == want),
         "the empty prompt sends Enter alone: {:?}",
-        bench.fakes.keys("claude-1")
+        bench.fakes.keys("pi-1")
     );
     let (empty, _) = with_stdin(
         bench.fixture.controllers[0].dir(),
@@ -187,28 +188,49 @@ async fn send_one_line_reaches_the_agent() {
     assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
     want.push("0d".to_string());
     assert!(
-        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        wait_until(WAIT_BOUND, || bench.fakes.keys("pi-1") == want),
         "the empty prompt from the standard input sends Enter alone: {:?}",
-        bench.fakes.keys("claude-1")
+        bench.fakes.keys("pi-1")
     );
     assert_eq!(control.detach(), Some(0));
 }
 
 /// A one-line prompt to Codex takes the paste form.
 ///
-/// `send <point> task-1 "run the tests"` to a Codex session exits 0
-/// within 5 s and prints the byte count 26. `keys.txt` holds the start
-/// marker, the bytes of the text, the end marker, and `0d`, and nothing
-/// else. The fake agent prints the line once. An empty prompt then sends
-/// `0d` alone, with no paste markers.
+/// The steps and the checks are those of [`one_line_takes_the_paste_form`].
 ///
 /// Falsification: set `paste_always` of the Codex key table in
 /// `launch.rs` to false. `keys.txt` then holds no markers, and the case
 /// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_codex_prompt_of_one_line_uses_the_paste_form() {
+    one_line_takes_the_paste_form(FakeType::Codex).await;
+}
+
+/// A one-line prompt to Claude Code takes the paste form.
+///
+/// The steps and the checks are those of [`one_line_takes_the_paste_form`].
+///
+/// Falsification: set `paste_always` of the Claude Code key table in
+/// `launch.rs` to false. `keys.txt` then holds no markers, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_prompt_of_one_line_uses_the_paste_form() {
+    one_line_takes_the_paste_form(FakeType::Claude).await;
+}
+
+/// Send a one-line prompt to a session of a type that takes every prompt
+/// in the paste form.
+///
+/// `send <point> task-1 "run the tests"` exits 0 within 5 s and prints
+/// the byte count 26. `keys.txt` holds the start marker, the bytes of
+/// the text, the end marker, and `0d`, and nothing else. The fake agent
+/// prints the line once. An empty prompt then sends `0d` alone, with no
+/// paste markers.
+async fn one_line_takes_the_paste_form(kind: FakeType) {
     let bench = Bench::start().await;
-    start(&bench, "codex-1", FakeType::Codex, "task-1").await;
+    let agent = agent_of(kind);
+    start(&bench, &agent, kind, "task-1").await;
     let prefix = bench.prefix();
 
     let (sent, took) = timed(
@@ -223,41 +245,41 @@ async fn a_codex_prompt_of_one_line_uses_the_paste_form() {
         ],
     )
     .await;
-    assert_eq!(sent.code, 0, "{}", sent.stderr);
-    assert!(took < COMMAND_BOUND, "the send took {took:?}");
-    assert_eq!(sent.stdout_text().trim(), "sent 26 bytes");
+    assert_eq!(sent.code, 0, "{agent}: {}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "{agent}: the send took {took:?}");
+    assert_eq!(sent.stdout_text().trim(), "sent 26 bytes", "{agent}");
     let mut want = pasted(b"run the tests");
     assert!(
-        wait_until(WAIT_BOUND, || bench.fakes.keys("codex-1") == want),
-        "the keys: {:?}",
-        bench.fakes.keys("codex-1")
+        wait_until(WAIT_BOUND, || bench.fakes.keys(&agent) == want),
+        "{agent}: the keys: {:?}",
+        bench.fakes.keys(&agent)
     );
     assert!(
         wait_until(WAIT_BOUND, || bench
             .fakes
-            .printed("codex-1")
+            .printed(&agent)
             .contains(&"line run the tests".to_string())),
-        "the agent reads one prompt: {:?}",
-        bench.fakes.printed("codex-1")
+        "{agent}: the agent reads one prompt: {:?}",
+        bench.fakes.printed(&agent)
     );
 
     let (empty, _) = timed(&bench, &["agent", "session", "send", &prefix, "task-1", ""]).await;
-    assert_eq!(empty.code, 0, "{}", empty.stderr);
-    assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
+    assert_eq!(empty.code, 0, "{agent}: {}", empty.stderr);
+    assert_eq!(empty.stdout_text().trim(), "sent 1 byte", "{agent}");
     want.push("0d".to_string());
     assert!(
-        wait_until(WAIT_BOUND, || bench.fakes.keys("codex-1") == want),
-        "the empty prompt sends Enter alone: {:?}",
-        bench.fakes.keys("codex-1")
+        wait_until(WAIT_BOUND, || bench.fakes.keys(&agent) == want),
+        "{agent}: the empty prompt sends Enter alone: {:?}",
+        bench.fakes.keys(&agent)
     );
-    let printed = bench.fakes.printed("codex-1");
+    let printed = bench.fakes.printed(&agent);
     assert_eq!(
         printed
             .iter()
             .filter(|line| *line == "line run the tests")
             .count(),
         1,
-        "the agent printed the line once: {printed:?}"
+        "{agent}: the agent printed the line once: {printed:?}"
     );
 }
 
