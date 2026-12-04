@@ -42,5 +42,5 @@ script copies them over the module files of the submodule. These two
 names are the only overlay files that replace a submodule file.
 
 A move of the submodule therefore does not move the Tailscale release.
-To move the release, change the crate `go.mod`, then run `go mod tidy`
-in a staged copy of the package and copy both files back.
+To move the release, change the crate `go.mod`. Then run `go mod tidy`
+in a staged copy of the package, and copy both files back.
