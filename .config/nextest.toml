@@ -24,6 +24,9 @@ threads-required = "num-test-threads"
 # test of another binary carries the `lan_tailscale_` prefix, and the
 # prefix rule selects it.
 #
+# The tunnel test of the Tailcat library starts two such nodes, a
+# tunnel server, and a tunnel client. Its binary joins the group too.
+#
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
 # test. The listener tests need no node, so they stay out of the group.
@@ -40,7 +43,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr-transport::tailcat_node) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
@@ -107,7 +110,7 @@ fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr-transport::tailcat_node) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 

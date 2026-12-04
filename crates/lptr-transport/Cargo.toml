@@ -11,6 +11,10 @@ build = "build.rs"
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = ["dep:zeroize"]
 net-easytier = ["dep:easytier-ffi", "dep:easytier-core", "dep:getrandom", "dep:toml"]
+# The tunnel of the Tailcat library. Its Go code joins the archive of
+# the Tailscale stack, so the feature needs `net-tailscale`. The build
+# script passes the Go build tag `looptier_tailcat` with this feature.
+net-tailcat = ["net-tailscale"]
 # Test only. Never turn this feature on for a shipped build.
 #
 # The test hooks of the Tailscale overlay. The set holds the start
@@ -81,6 +85,6 @@ zeroconf = { path = "../../vendor/zeroconf" }
 [build-dependencies]
 
 [dev-dependencies]
-lptr-transport = { path = ".", features = ["tsnet-test-hooks"] }
+lptr-transport = { path = ".", features = ["tsnet-test-hooks", "net-tailcat"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }

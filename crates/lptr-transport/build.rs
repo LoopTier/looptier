@@ -136,9 +136,19 @@ fn build_libtailscale() {
 
     // The test hooks of the overlay stand behind a Go build tag. The
     // cargo feature of this crate turns them on for the tests of the
-    // crate, and for no other build.
-    #[cfg(feature = "tsnet-test-hooks")]
-    cmd.args(["-tags", "looptier_testhooks"]);
+    // crate, and for no other build. The tunnel of the Tailcat library
+    // stands behind a second tag, which the feature `net-tailcat`
+    // turns on.
+    let tags: Vec<&str> = [
+        (cfg!(feature = "tsnet-test-hooks"), "looptier_testhooks"),
+        (cfg!(feature = "net-tailcat"), "looptier_tailcat"),
+    ]
+    .into_iter()
+    .filter_map(|(on, tag)| on.then_some(tag))
+    .collect();
+    if !tags.is_empty() {
+        cmd.args(["-tags", &tags.join(",")]);
+    }
 
     // Stamp the version of the Tailscale module into the node. A
     // missing requirement line keeps the build, without a stamp.
