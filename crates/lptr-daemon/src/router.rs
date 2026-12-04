@@ -1312,6 +1312,7 @@ pub(crate) fn process_list_marked(
         Some(None) => {
             return ProcessListResult {
                 processes: Vec::new(),
+                holder_state: Some(holder_state_word(daemon)),
             };
         }
     };
@@ -1322,7 +1323,19 @@ pub(crate) fn process_list_marked(
         .iter()
         .map(|row| daemon.row_info(row))
         .collect();
-    ProcessListResult { processes }
+    ProcessListResult {
+        processes,
+        holder_state: Some(holder_state_word(daemon)),
+    }
+}
+
+/// The word of the holder state that the mirror of the Service holds.
+///
+/// A holder whose `hello` failed on the protocol range reads as
+/// `needs_restart`. The install then knows that the empty list is no
+/// count of zero sessions.
+fn holder_state_word(daemon: &Daemon) -> String {
+    crate::ipc_server::holder_word(daemon.processes().holder_state()).to_string()
 }
 
 /// Convert a count of the Service to the width of the IPC body.

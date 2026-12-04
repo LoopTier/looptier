@@ -29,8 +29,9 @@ fi
 # that adds the names below it.
 hook_names() {
     sed -e '/^#/d' -e '/^$/d' <<'NAMES'
-# test-util of lptr, lptr-cap-terminal, and lptr-trust
+# test-util of lptr, lptr-cap-terminal, lptr-daemon, and lptr-trust
 LPTR_TEST_SERVICE_MANAGER
+LPTR_TEST_SERVICE_BUILD
 LPTR_TEST_PUT_TREE_HOLD_STEPS
 LPTR_TEST_ATTACH_EVENT_LOG
 LPTR_TEST_HOLDER_BUILD

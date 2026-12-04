@@ -591,6 +591,13 @@ pub enum ServerMsg {
         /// The structured error (present when `ok` is false).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<IpcError>,
+        /// The build text of the Service that sent the reply.
+        ///
+        /// A Service of an earlier build sends no value. A reader of an
+        /// earlier build skips the field. The text is boxed, so the
+        /// message stays below the size bound of an error variant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<Box<str>>,
     },
 }
 
@@ -1597,6 +1604,7 @@ impl ServerMsg {
             ok: true,
             result: Some(result),
             error: None,
+            build: None,
         }
     }
 
@@ -1606,6 +1614,7 @@ impl ServerMsg {
             ok: true,
             result: None,
             error: None,
+            build: None,
         }
     }
 
@@ -1615,6 +1624,7 @@ impl ServerMsg {
             ok: false,
             result: None,
             error: Some(error),
+            build: None,
         }
     }
 }
@@ -3781,6 +3791,11 @@ pub struct ProcessInfo {
 pub struct ProcessListResult {
     /// The entries of the registry, in start order.
     pub processes: Vec<ProcessInfo>,
+    /// The state of the session holder: `running`, `absent`, or
+    /// `needs_restart`. A holder whose `hello` failed reads as
+    /// `needs_restart`. A Service of an earlier build sends no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_state: Option<String>,
 }
 
 /// The result of the `process_stop` command.
@@ -6284,6 +6299,7 @@ mod tests {
                 ok,
                 result: Some(data),
                 error: None,
+                ..
             } => {
                 assert!(ok);
                 let info: SelfInfo = decode_body(&data).unwrap();
@@ -6347,6 +6363,7 @@ mod tests {
                 ok,
                 result: None,
                 error: Some(e),
+                ..
             } => {
                 assert!(!ok);
                 assert_eq!(e.code, ERR_TARGET_NOT_FOUND);
@@ -6620,6 +6637,96 @@ mod tests {
         safe.push(0x00);
         let ok = decode_body::<ciborium::Value>(&safe);
         assert!(ok.is_ok(), "depth within the limit must succeed");
+    }
+
+    /// The `final` message of a Service before the build text.
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "type")]
+    enum OldServerMsg {
+        #[serde(rename = "final")]
+        Final {
+            ok: bool,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                with = "option_serde_bytes"
+            )]
+            result: Option<Vec<u8>>,
+        },
+    }
+
+    /// The `process_list` result of a Service before the holder state.
+    #[derive(Serialize, Deserialize)]
+    struct OldProcessListResult {
+        processes: Vec<ProcessInfo>,
+    }
+
+    /// A `final` of an earlier Service decodes with no build, and a new
+    /// `final` keeps its build through one encode and decode. A reader of
+    /// an earlier build still decodes the new `final`. The same holds for
+    /// the holder state of the `process_list` result.
+    ///
+    /// Falsification: make the `build` field of `ServerMsg::Final` a
+    /// `String`. The decode of the old form then fails with a missing
+    /// field error, and the first `expect` goes RED.
+    #[test]
+    fn a_final_without_a_build_still_decodes() {
+        let old = OldServerMsg::Final {
+            ok: true,
+            result: Some(vec![1, 2]),
+        };
+        let body = encode_body(&old).expect("the old final must encode");
+        let msg: ServerMsg = decode_body(&body).expect("a final without a build must decode");
+        let ServerMsg::Final {
+            ok, result, build, ..
+        } = msg
+        else {
+            panic!("the message must be a final");
+        };
+        assert!(ok);
+        assert_eq!(result, Some(vec![1, 2]));
+        assert_eq!(build, None);
+
+        let new = ServerMsg::Final {
+            ok: true,
+            result: Some(vec![3]),
+            error: None,
+            build: Some("0.1.0+aaaaaaaaa".into()),
+        };
+        let body = encode_body(&new).expect("the new final must encode");
+        let ServerMsg::Final { build, .. } =
+            decode_body::<ServerMsg>(&body).expect("the new final must decode")
+        else {
+            panic!("the message must be a final");
+        };
+        assert_eq!(build.as_deref(), Some("0.1.0+aaaaaaaaa"));
+        let OldServerMsg::Final { ok, result } =
+            decode_body(&body).expect("an old reader must decode the new final");
+        assert!(ok);
+        assert_eq!(result, Some(vec![3]));
+        let empty = encode_body(&ServerMsg::ok_empty()).expect("a final must encode");
+        assert!(
+            !String::from_utf8_lossy(&empty).contains("build"),
+            "a final with no build sends no key"
+        );
+
+        let list: ProcessListResult = decode_body(
+            &encode_body(&OldProcessListResult {
+                processes: Vec::new(),
+            })
+            .expect("the old list must encode"),
+        )
+        .expect("a list without the holder state must decode");
+        assert_eq!(list.holder_state, None);
+        let body = encode_body(&ProcessListResult {
+            processes: Vec::new(),
+            holder_state: Some("needs_restart".to_string()),
+        })
+        .expect("the new list must encode");
+        let again: ProcessListResult = decode_body(&body).expect("the new list must decode");
+        assert_eq!(again.holder_state.as_deref(), Some("needs_restart"));
+        let old: OldProcessListResult = decode_body(&body).expect("an old reader must decode");
+        assert!(old.processes.is_empty());
     }
 
     /// The `service_info` result of a Service before the build text.
@@ -7002,6 +7109,7 @@ mod tests {
                     pid: Some(4242),
                     session: Some("0a0b0c0d".to_string()),
                 }],
+                holder_state: None,
             })
             .expect("the result must encode"),
         )

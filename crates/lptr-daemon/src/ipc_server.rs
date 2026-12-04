@@ -209,11 +209,28 @@ pub const WRITE_STALL_TIMEOUT_SECS: u64 = 10;
 ///
 /// Returns `CodecError` when the message exceeds the protocol cap or
 /// when the write stalls beyond [`WRITE_STALL_TIMEOUT_SECS`].
-pub(crate) async fn timed_write_msg<T: serde::Serialize>(
+///
+/// A `final` gets the build text of this Service ([`service_build`]) when
+/// it names none. Each reply of the Service passes here, so each `final`
+/// names the build.
+pub(crate) async fn timed_write_msg(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
-    value: &T,
+    value: &ServerMsg,
 ) -> Result<(), CodecError> {
-    let frame = encode_frame(value)?;
+    let frame = match value {
+        ServerMsg::Final {
+            ok,
+            result,
+            error,
+            build: None,
+        } => encode_frame(&ServerMsg::Final {
+            ok: *ok,
+            result: result.clone(),
+            error: error.clone(),
+            build: service_build().map(String::into_boxed_str),
+        })?,
+        _ => encode_frame(value)?,
+    };
     let timeout = tokio::time::Duration::from_secs(WRITE_STALL_TIMEOUT_SECS);
     match tokio::time::timeout(timeout, writer.write_all(&frame)).await {
         Ok(Ok(())) => Ok(()),
@@ -223,6 +240,25 @@ pub(crate) async fn timed_write_msg<T: serde::Serialize>(
             "write stall timeout: the client is not reading",
         ))),
     }
+}
+
+/// The variable that sets the build text of the `final` messages in a
+/// test build. An empty value sends no build text. Only a build with the
+/// `test-util` feature reads it.
+#[cfg(feature = "test-util")]
+pub const SERVICE_BUILD_VAR: &str = "LPTR_TEST_SERVICE_BUILD";
+
+/// The build text that each `final` of this Service names.
+///
+/// It is the build text of this binary. A test build can set another
+/// text, or none, with [`SERVICE_BUILD_VAR`].
+fn service_build() -> Option<String> {
+    #[cfg(feature = "test-util")]
+    if let Some(value) = std::env::var_os(SERVICE_BUILD_VAR) {
+        let value = value.to_string_lossy();
+        return (!value.is_empty()).then(|| value.into_owned());
+    }
+    Some(lptr_build::BUILD.to_string())
 }
 
 /// Wipe a borrowed buffer at the drop of the guard.
@@ -6178,6 +6214,50 @@ fn grant_add_outcome(
 mod tests {
     use super::*;
 
+    /// Each `final` of the Service names the build text of the Service.
+    /// A `final` with a build keeps it, and an `update` stays as it is.
+    ///
+    /// Falsification: let `timed_write_msg` encode the message as it is.
+    /// The `final` then names no build, and the first assertion goes RED.
+    #[tokio::test]
+    async fn each_final_names_the_build_of_the_service() {
+        let decode = |bytes: &[u8]| -> ServerMsg {
+            lptr_ipc::decode_frame::<ServerMsg>(bytes)
+                .expect("the frame must decode")
+                .0
+        };
+        let mut out = Vec::new();
+        timed_write_msg(&mut out, &ServerMsg::ok_empty())
+            .await
+            .expect("the write must pass");
+        let ServerMsg::Final { build, .. } = decode(&out) else {
+            panic!("the message must be a final");
+        };
+        assert_eq!(build.as_deref(), Some(lptr_build::BUILD));
+
+        let mut out = Vec::new();
+        let named = ServerMsg::Final {
+            ok: true,
+            result: None,
+            error: None,
+            build: Some("0.1.0+aaaaaaaaa".into()),
+        };
+        timed_write_msg(&mut out, &named)
+            .await
+            .expect("the write must pass");
+        let ServerMsg::Final { build, .. } = decode(&out) else {
+            panic!("the message must be a final");
+        };
+        assert_eq!(build.as_deref(), Some("0.1.0+aaaaaaaaa"));
+
+        let mut out = Vec::new();
+        let update = ServerMsg::Update { body: vec![7] };
+        timed_write_msg(&mut out, &update)
+            .await
+            .expect("the write must pass");
+        assert!(matches!(decode(&out), ServerMsg::Update { body } if body == [7]));
+    }
+
     /// A lost holder of an Agent session gets the line of an Agent
     /// session. A command and an attach both get it.
     ///
@@ -7248,6 +7328,7 @@ mod tests {
                 ok,
                 result: Some(body),
                 error,
+                ..
             } => {
                 assert!(ok, "the final must be ok=true (not an error)");
                 assert!(error.is_none(), "the final must have no error field");

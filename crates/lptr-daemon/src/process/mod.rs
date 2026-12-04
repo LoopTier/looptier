@@ -28,3 +28,33 @@ pub use registry::{
     ProcessStopError,
 };
 pub use terminal::TerminalService;
+
+#[cfg(test)]
+mod tests {
+    use lptr_cap_terminal::session_msg::HolderState;
+
+    /// The `process_list` result carries the holder state of the mirror.
+    /// A holder whose `hello` failed on the range reads `needs_restart`,
+    /// also with no row.
+    ///
+    /// Falsification: leave the holder state out of the result in
+    /// `process_list_marked`. The first assertion goes RED.
+    #[test]
+    fn the_list_carries_the_holder_state() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            crate::Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
+        daemon
+            .processes()
+            .set_holder_state(HolderState::NeedsRestart);
+        let mut marks = crate::watch::SnapshotMarks::new(0);
+        let list = crate::router::process_list_marked(&daemon, None, &mut marks);
+        assert_eq!(list.holder_state.as_deref(), Some("needs_restart"));
+        assert!(list.processes.is_empty(), "no row");
+        let none = crate::router::process_list_marked(&daemon, Some("no-such-kind"), &mut marks);
+        assert_eq!(none.holder_state.as_deref(), Some("needs_restart"));
+        daemon.processes().set_holder_state(HolderState::Absent);
+        let list = crate::router::process_list_marked(&daemon, None, &mut marks);
+        assert_eq!(list.holder_state.as_deref(), Some("absent"));
+    }
+}

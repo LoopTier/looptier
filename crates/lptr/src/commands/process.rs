@@ -363,6 +363,7 @@ mod tests {
     fn table_of(cat: &Catalog, command: &str, width: Option<usize>) -> Vec<String> {
         let result = ProcessListResult {
             processes: vec![entry("running", command)],
+            holder_state: None,
         };
         process_table(cat, &result, width)
             .lines()
@@ -640,6 +641,7 @@ mod tests {
             assert_ne!(word, state, "the Japanese catalog holds the state {state}");
             let result = ProcessListResult {
                 processes: vec![entry(state, "sleep 600")],
+                holder_state: None,
             };
             let table = process_table(&japanese, &result, None);
             assert!(
