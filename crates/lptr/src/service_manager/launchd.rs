@@ -352,6 +352,10 @@ impl Manager for Launchd {
         self.plist.text()
     }
 
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
+        Ok(vec![(self.plist_path()?, self.plist.text())])
+    }
+
     fn preflight(&self) -> Result<Preflight, ManagerError> {
         let path = self.plist_path()?;
         let installed = path.is_file();

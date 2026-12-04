@@ -4094,6 +4094,16 @@ async fn install_of_the_same_build_prints_no_restart_line() {
 /// [`SilentService::answering`] gives one frame to each request. Thus the
 /// steps of `service upgrade` read their answers from this one body.
 fn upgrade_answer(build: &str, holder_state: Option<&str>) -> Vec<u8> {
+    upgrade_answer_with(build, None, holder_state)
+}
+
+/// An answer of [`upgrade_answer`] that names `holder_build` as the build
+/// of the running holder.
+fn upgrade_answer_with(
+    build: &str,
+    holder_build: Option<&str>,
+    holder_state: Option<&str>,
+) -> Vec<u8> {
     let mut body = serde_json::json!({
         "state": "running",
         "version": "0.1.0",
@@ -4105,6 +4115,9 @@ fn upgrade_answer(build: &str, holder_state: Option<&str>) -> Vec<u8> {
     });
     if let Some(state) = holder_state {
         body["holder_state"] = serde_json::Value::from(state);
+    }
+    if let Some(holder) = holder_build {
+        body["holder_build"] = serde_json::Value::from(holder);
     }
     lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
         ok: true,
@@ -4381,6 +4394,102 @@ fn upgrade_with_an_unknown_count_exits_1() {
             tools.records()
         );
     }
+}
+
+/// The current check reads each part on its own. One part that is not
+/// current makes the step run the reinstall, and the Service restarts.
+///
+/// 1. The builds are current, and only the text of `lptr-holder.socket`
+///    differs. The holder runs. The step keeps the old socket unit,
+///    prints the one warning that names `service install --force`, and
+///    exits 0.
+/// 2. The Service runs another build, and the holder and the units are
+///    current.
+/// 3. The Service and the units are current. A holder holds the lock,
+///    and the Service names no build of it.
+///
+/// Wrong product: a check that compares the text of `lptr.service`
+/// alone. The first case then reads as current, and the restart
+/// assertion goes RED. A check with no Service build reads the second
+/// case as current. A check that takes an unknown holder as current
+/// reads the third case so.
+#[test]
+fn upgrade_reads_each_part_of_the_current_check() {
+    let restarted =
+        |tools: &FakeTools| tools.records().contains(&systemctl("restart lptr.service"));
+
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let socket_unit = case.unit_file("lptr-holder.socket");
+    let changed = format!("{}# changed\n", fs::read_to_string(&socket_unit).unwrap());
+    fs::write(&socket_unit, &changed).unwrap();
+    let service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer_with(lptr_build::BUILD, Some(lptr_build::BUILD), None),
+    );
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    tools.set_holder_active("active");
+    tools.set_holder_socket_active("active");
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(restarted(&tools), "the socket text: {:?}", tools.records());
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("lptr service install --force"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&socket_unit).unwrap(),
+        changed,
+        "the old socket unit stays"
+    );
+    drop(service);
+
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer_with("0.1.0+aaaaaaaaa", Some(lptr_build::BUILD), None),
+    );
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        restarted(&tools),
+        "the Service build: {:?}",
+        tools.records()
+    );
+    assert!(
+        stdout.contains("the service moved from 0.1.0+aaaaaaaaa to"),
+        "{stdout}"
+    );
+    drop(service);
+
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let _stand_in = StandIn::start(case.data_dir());
+    let _service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer_with(lptr_build::BUILD, None, Some("running")),
+    );
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        restarted(&tools),
+        "the unknown holder: {:?}",
+        tools.records()
+    );
 }
 
 /// A unit path that names another file than the running program changes

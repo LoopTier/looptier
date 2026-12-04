@@ -240,6 +240,20 @@ impl Manager for Systemd {
         self.unit.text()
     }
 
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
+        Ok(vec![
+            (self.unit_path()?, self.unit.text()),
+            (
+                self.holder_unit_path(HOLDER_SOCKET_UNIT)?,
+                self.holder_socket.text()?,
+            ),
+            (
+                self.holder_unit_path(HOLDER_SERVICE_UNIT)?,
+                self.holder_service.text(),
+            ),
+        ])
+    }
+
     fn preflight(&self) -> Result<Preflight, ManagerError> {
         self.check_manager()?;
         let path = self.unit_path()?;

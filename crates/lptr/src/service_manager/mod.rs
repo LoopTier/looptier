@@ -639,6 +639,11 @@ pub trait Manager {
     fn name(&self) -> &'static str;
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
+    /// The path and the text of each file that the install writes.
+    ///
+    /// On Linux these are the Service unit and the two holder units. On
+    /// macOS it is the plist alone.
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError>;
     /// Run the manager check and look for the unit file or the plist.
     ///
     /// Every command except `status` starts here. A command applies its

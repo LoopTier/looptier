@@ -160,8 +160,10 @@ impl UpgradeReason {
 ///    unit. No second Service starts. The kernel names the process of the
 ///    answer, so a main process of the manager alone is no proof.
 /// 3. The unit path names another file than the running program.
-/// 4. The Service, the holder, and the unit text are of this build. No
-///    holder counts as current.
+/// 4. The Service, the holder, and the unit text are of this build. The
+///    unit text is the text of each file that the install writes. No
+///    holder counts as current. A holder with no known build is not
+///    current.
 ///
 /// Else the reinstall of `service install` runs with no `--force`, and
 /// the unit path stays. The holder step then moves the holder in place.
@@ -235,11 +237,17 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(manager) => manager,
         Err(error) => return report_error(cat, &error),
     };
-    let holder_current = info
-        .and_then(|info| info.holder_build.as_deref())
-        .is_none_or(|holder| holder == lptr_build::BUILD);
-    let text_current =
-        std::fs::read_to_string(preflight.path()).is_ok_and(|text| text == manager.file_text());
+    // A running holder whose build the Service does not know is not
+    // current. No holder at all is current.
+    let holder_current = match info.and_then(|info| info.holder_build.as_deref()) {
+        Some(holder) => holder == lptr_build::BUILD,
+        None => !service_manager::holder_lock_held(data_dir),
+    };
+    let text_current = manager.install_files().is_ok_and(|files| {
+        files
+            .iter()
+            .all(|(path, text)| std::fs::read_to_string(path).is_ok_and(|on_disk| on_disk == *text))
+    });
     if before.as_deref() == Some(lptr_build::BUILD) && holder_current && text_current {
         return unchanged(
             UpgradeReason::Current,
