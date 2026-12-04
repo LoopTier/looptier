@@ -1824,6 +1824,50 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 #[cfg(feature = "test-util")]
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 
+/// The variable that makes the new image of a restart open one descriptor
+/// of its own, with close-on-exec.
+///
+/// A test build reads it. The value is a descriptor number of 3 or more.
+/// At the start of the load, before the take of the state pipe, the new
+/// image opens `/dev/null` at that number with close-on-exec. A test thus
+/// meets a descriptor of the new image at a known number, with or without
+/// the Go runtime of the embedded overlay. The image opens nothing when
+/// the number is open already. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const CLOEXEC_FD_VAR: &str = "LPTR_TEST_HOLDER_CLOEXEC_FD";
+
+/// Open the descriptor of [`CLOEXEC_FD_VAR`] in the new image of a
+/// restart.
+///
+/// No value owns the descriptor. It stays open until the process ends, as
+/// a descriptor of the Go runtime does.
+#[cfg(feature = "test-util")]
+fn open_cloexec_hook() {
+    use std::os::fd::AsRawFd;
+    let Some(target) = std::env::var(CLOEXEC_FD_VAR)
+        .ok()
+        .and_then(|value| value.parse::<RawFd>().ok())
+        .filter(|target| *target >= 3)
+    else {
+        return;
+    };
+    let Ok(null) = std::fs::File::open("/dev/null") else {
+        return;
+    };
+    // SAFETY: `fcntl` takes plain numbers and touches no memory of this
+    // process. `F_DUPFD_CLOEXEC` gives the lowest closed number from
+    // `target` up, so it closes no descriptor of another owner. The copy
+    // has close-on-exec.
+    let copy = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, target) };
+    if copy != -1 && copy != target {
+        // SAFETY: the number `target` was open, so the call gave a higher
+        // number. This function opened that copy and closes it once.
+        unsafe {
+            libc::close(copy);
+        }
+    }
+}
+
 /// The variable that sends SIGTERM to the new image at the start of its
 /// load.
 ///
@@ -2135,9 +2179,11 @@ pub unsafe fn resume(
     resume_fd: RawFd,
     keeper_pid: i32,
 ) -> Result<(), HolderError> {
+    #[cfg(feature = "test-util")]
+    open_cloexec_hook();
     // The state pipe goes through the take as each descriptor of the
     // document does. A number with close-on-exec belongs to this image,
-    // such as descriptor 3 of the Go runtime, and keeps its owner.
+    // such as a descriptor of the Go runtime, and keeps its owner.
     // SAFETY: the take owns `resume_fd` only when it is open without
     // close-on-exec. The contract of this call gives such a number no other
     // owner.
