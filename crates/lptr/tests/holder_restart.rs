@@ -588,6 +588,90 @@ async fn restart_in_place_keeps_pids_screens_and_scrollback() {
     }
 }
 
+/// Send `holder_restart` with `only_other_build` to the Service of the
+/// bench, and answer the result.
+async fn upgrade_step(bench: &Bench) -> lptr_ipc::HolderRestartResult {
+    let params = lptr_ipc::encode_body(&lptr_ipc::HolderRestartParams {
+        only_other_build: true,
+        ..Default::default()
+    })
+    .expect("the params encode");
+    let body = lptr::client::call_with_params(bench.dir(), lptr_ipc::CMD_HOLDER_RESTART, &params)
+        .await
+        .expect("the restart must answer")
+        .expect("the answer holds a body");
+    lptr_ipc::decode_body(&body).expect("the answer decodes")
+}
+
+/// A bench whose holder runs the build text `holder` with one session
+/// `alpha`. The install path then names the build text of this build,
+/// which is the build of the Service.
+async fn bench_with_holder_build(holder: &str) -> Bench {
+    let bench = Bench::empty().await;
+    bench.install(holder);
+    bench.new_session("alpha", "exec /bin/sh").await;
+    bench.install(lptr_build::BUILD);
+    bench
+}
+
+/// One version and two commits are two builds, so the upgrade step moves
+/// the holder.
+///
+/// The holder runs `<version>+aaaaaaaaa`. The Service runs the build text
+/// of this build: the same version and another commit. The step moves the
+/// holder in place: `before` and `after` differ, and the shell keeps its
+/// process ID.
+///
+/// Falsification: let the Service compare the version part alone in
+/// `holder_restart`. The equal versions then restart nothing, and the
+/// restart assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_commits_of_one_version_move_the_holder() {
+    let other = format!("{}+aaaaaaaaa", lptr_build::VERSION);
+    assert_ne!(other, lptr_build::BUILD, "two commits");
+    let bench = bench_with_holder_build(&other).await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+
+    let result = upgrade_step(&bench).await;
+    assert!(result.running && result.restarted, "{result:?}");
+    assert_eq!(result.before.as_deref(), Some(other.as_str()));
+    assert_eq!(result.after.as_deref(), Some(lptr_build::BUILD));
+    assert_ne!(result.before, result.after, "two builds");
+    let before = lptr_build::parse(&other).expect("the holder text parses");
+    let after = lptr_build::parse(lptr_build::BUILD).expect("the own text parses");
+    assert_eq!(before.version, after.version, "one version");
+    assert_ne!(before.commit, after.commit, "two commits");
+
+    assert_eq!(bench.holder_pid(), holder, "the holder moves in place");
+    let moved = bench.sessions().await;
+    assert_eq!(moved, sessions, "the shell keeps its process ID");
+    let shell = i32::try_from(sessions[0].3).unwrap_or(0);
+    assert!(alive(shell), "the shell runs on");
+}
+
+/// Equal build texts change nothing.
+///
+/// The holder runs the build text of the Service. The upgrade step
+/// restarts nothing, and `before` equals `after`.
+///
+/// Falsification: drop the equal-build check of `holder_restart`. The
+/// step then restarts the holder, and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn equal_build_texts_change_nothing() {
+    let bench = bench_with_holder_build(lptr_build::BUILD).await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+
+    let result = upgrade_step(&bench).await;
+    assert!(result.running && !result.restarted, "{result:?}");
+    assert_eq!(result.before.as_deref(), Some(lptr_build::BUILD));
+    assert_eq!(result.before, result.after, "one build");
+    assert_eq!(bench.holder_pid(), holder, "the same holder runs");
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+}
+
 /// The Service writes the line of a restart and of a failed restart
 /// into its own log.
 ///

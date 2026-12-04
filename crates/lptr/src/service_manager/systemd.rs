@@ -419,10 +419,8 @@ impl Manager for Systemd {
         status.pid = get("MainPID").parse::<u32>().ok().filter(|pid| *pid != 0);
         status.restarts = get("NRestarts").parse::<u64>().ok();
         status.last_exit = parse_last_exit(get("ExecMainCode"), get("ExecMainStatus"));
-        status.binary = exec_start_path(get("ExecStart")).map(|path| BinaryInfo {
-            version_on_disk: super::version_on_disk(&self.runner, &path),
-            path,
-        });
+        status.binary =
+            exec_start_path(get("ExecStart")).map(|path| BinaryInfo::read(&self.runner, path));
         Ok(status)
     }
 }

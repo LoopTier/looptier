@@ -83,6 +83,9 @@ pub fn status_json(result: &StatusResult) -> serde_json::Value {
         "service": {
             "state": result.service.state,
             "version": result.service.version,
+            "commit": checked_build(result.service.build.as_deref())
+                .and_then(lptr_build::parse)
+                .and_then(|parts| parts.commit),
             "uptime_seconds": result.service.uptime_seconds,
         },
         "links": {
@@ -102,11 +105,28 @@ pub fn status_json(result: &StatusResult) -> serde_json::Value {
 }
 
 /// Print the service info (for `lptr service status`).
+///
+/// The line names the build text of the Service. A Service before the
+/// build text names its package version.
 pub fn print_service_info(cat: &Catalog, result: &ServiceInfoResult) {
     println!(
         "{}",
-        cat.status_service_line(&result.state, &result.version, result.uptime_seconds)
+        cat.status_service_line(&result.state, service_build(result), result.uptime_seconds)
     );
+}
+
+/// The build text of the Service of a `service_info` answer, or its
+/// package version when it sends no build text.
+pub fn service_build(result: &ServiceInfoResult) -> &str {
+    checked_build(result.build.as_deref()).unwrap_or(&result.version)
+}
+
+/// A build text of an IPC answer, when it has the form of a build text.
+///
+/// The CLI prints the text. A text with a space, a path, or a control
+/// byte thus reads as no text.
+pub fn checked_build(build: Option<&str>) -> Option<&str> {
+    build.filter(|build| lptr_cap_terminal::holder::state::is_build_text(build))
 }
 
 /// The view of `status --watch`.
@@ -202,6 +222,7 @@ mod tests {
                 state: "running".to_string(),
                 version: "0.1.0".to_string(),
                 uptime_seconds: 5,
+                build: Some("0.1.0+012345678".to_string()),
             },
             links: StatusLinks {
                 control: 0,

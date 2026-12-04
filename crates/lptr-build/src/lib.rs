@@ -38,8 +38,7 @@ pub struct BuildParts<'a> {
     /// The package version.
     pub version: &'a str,
     /// The nine hex digits of the commit. `None` means that the build
-    /// had no git data, or that the text is the bare version of a build
-    /// before the build text.
+    /// had no git data. It also means the bare version of an older build.
     pub commit: Option<&'a str>,
     /// True when the build came from a changed tree.
     pub dirty: bool,
@@ -49,9 +48,9 @@ pub struct BuildParts<'a> {
 ///
 /// The text `<version>+<commit>[.dirty]` gives each part. `<commit>` is
 /// nine lower-case hex digits, or `unknown` without the mark. A text with
-/// no `+` is the bare version of a build before the build text: it gives
-/// the version alone. Every other text gives `None`. A version holds
-/// ASCII letters, digits, `.`, and `-` only.
+/// no `+` is the bare version of an older build. It gives the version
+/// alone. Every other text gives `None`. A version starts
+/// with a digit and holds ASCII letters, digits, `.`, and `-` only.
 pub fn parse(build: &str) -> Option<BuildParts<'_>> {
     let (version, rest) = match build.split_once('+') {
         Some((version, rest)) => (version, Some(rest)),
@@ -89,10 +88,10 @@ pub fn parse(build: &str) -> Option<BuildParts<'_>> {
     })
 }
 
-/// True when `text` is a package version: one or more ASCII letters,
-/// digits, `.`, and `-`.
+/// True when `text` is a package version: an ASCII digit first, then
+/// ASCII letters, digits, `.`, and `-`.
 fn is_version(text: &str) -> bool {
-    !text.is_empty()
+    text.starts_with(|first: char| first.is_ascii_digit())
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
@@ -187,8 +186,8 @@ mod tests {
         assert_eq!(forty.text, "0.1.0+012345678");
     }
 
-    /// A value of 8 digits, of 41 digits, or with a letter that is not a
-    /// hex digit gives an error that names the variable.
+    /// Each bad value gives an error that names the variable. The bad
+    /// values have 8 digits, 41 digits, or a letter that is no hex digit.
     ///
     /// Falsification: let the length check take 8 digits. The first
     /// value then passes, and the assertion goes RED.
@@ -259,6 +258,7 @@ mod tests {
             "+012345678",
             "0.1.0+",
             "0.1 0",
+            "build-a",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }

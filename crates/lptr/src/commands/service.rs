@@ -226,7 +226,9 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
 }
 
 /// `lptr service status [--json]`: the Service line, the manager line,
-/// and the binary line. The exit codes are 0, 3, and 1.
+/// the binary line, and the holder line. The three lines name the build
+/// of the Service, of the binary at the unit path, and of the holder.
+/// The exit codes are 0, 3, and 1.
 pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let probe = probe_service(data_dir);
     let manager = service_manager::current_binary()
@@ -305,6 +307,7 @@ fn print_status(
         ServiceProbe::Stopped => println!("{}", cat.service_status_stopped()),
         ServiceProbe::NotResponding => eprintln!("{}", cat.service_status_not_responding()),
     }
+    let unknown = cat.service_value_unknown();
     match manager {
         Ok(status) => {
             println!(
@@ -312,9 +315,8 @@ fn print_status(
                 cat.service_manager_line(status.kind, &manager_fields(cat, status))
             );
             if let Some(binary) = &status.binary {
-                let unknown = cat.service_value_unknown();
                 let running = match probe {
-                    ServiceProbe::Running(info) => info.version.as_str(),
+                    ServiceProbe::Running(info) => super::status::service_build(info),
                     _ => unknown.as_str(),
                 };
                 println!(
@@ -329,6 +331,38 @@ fn print_status(
         }
         Err(error) => println!("{}", cat.service_manager_unknown(&error_text(cat, error))),
     }
+    // The third build: the running session holder, as the mirror of the
+    // Service knows it. The read starts no holder.
+    println!(
+        "{}",
+        cat.get1(
+            "service-holder-line",
+            "build",
+            holder_build(probe).unwrap_or(&unknown)
+        )
+    );
+}
+
+/// The build text of the running session holder in a `service_info`
+/// answer, when the Service names one.
+fn holder_build(probe: &ServiceProbe) -> Option<&str> {
+    match probe {
+        ServiceProbe::Running(info) => super::status::checked_build(info.holder_build.as_deref()),
+        _ => None,
+    }
+}
+
+/// The JSON keys of one build text: `version`, `commit`, and `dirty`.
+///
+/// A text that is not a build text gives `null` in each key. The bare
+/// version of an older build gives its version and a `null` commit.
+fn build_json(build: Option<&str>) -> serde_json::Value {
+    let parts = super::status::checked_build(build).and_then(lptr_build::parse);
+    serde_json::json!({
+        "version": parts.map(|parts| parts.version),
+        "commit": parts.and_then(|parts| parts.commit),
+        "dirty": parts.map(|parts| parts.dirty),
+    })
 }
 
 /// The comma-separated fields of the manager line.
@@ -361,20 +395,31 @@ fn manager_fields(cat: &Catalog, status: &ManagerStatus) -> String {
 
 /// Print the status as one JSON object with stable keys.
 fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, ManagerError>) {
+    // `version` keeps the package version of the Service. `commit` and
+    // `dirty` come from its build text.
     let service = match probe {
-        ServiceProbe::Running(info) => serde_json::json!({
-            "state": info.state,
-            "version": info.version,
-            "uptime_seconds": info.uptime_seconds,
-        }),
+        ServiceProbe::Running(info) => {
+            let build = build_json(info.build.as_deref());
+            serde_json::json!({
+                "state": info.state,
+                "version": info.version,
+                "commit": build["commit"],
+                "dirty": build["dirty"],
+                "uptime_seconds": info.uptime_seconds,
+            })
+        }
         ServiceProbe::Stopped => serde_json::json!({
             "state": "stopped",
             "version": serde_json::Value::Null,
+            "commit": serde_json::Value::Null,
+            "dirty": serde_json::Value::Null,
             "uptime_seconds": serde_json::Value::Null,
         }),
         ServiceProbe::NotResponding => serde_json::json!({
             "state": "not_responding",
             "version": serde_json::Value::Null,
+            "commit": serde_json::Value::Null,
+            "dirty": serde_json::Value::Null,
             "uptime_seconds": serde_json::Value::Null,
         }),
     };
@@ -396,11 +441,8 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
                 },
             }),
             match &status.binary {
-                Some(binary) => serde_json::json!({
-                    "path": binary.path.to_string_lossy(),
-                    "version_on_disk": binary.version_on_disk,
-                }),
-                None => serde_json::json!({ "path": null, "version_on_disk": null }),
+                Some(binary) => binary_json(Some(binary)),
+                None => binary_json(None),
             },
         ),
         // The key set stays the same on the failure path: every field
@@ -417,18 +459,34 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
                 "restarts": null,
                 "last_exit": null,
             }),
-            serde_json::json!({ "path": null, "version_on_disk": null }),
+            binary_json(None),
         ),
     };
     let json = serde_json::json!({
         "service": service,
         "manager": manager_json,
         "binary": binary,
+        "holder": build_json(holder_build(probe)),
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// The `binary` object of the status JSON. It holds the path, the text on
+/// disk, and the keys of [`build_json`] for that text. With no binary,
+/// every key is `null`.
+fn binary_json(binary: Option<&service_manager::BinaryInfo>) -> serde_json::Value {
+    let on_disk = binary.and_then(|binary| binary.version_on_disk.as_deref());
+    let build = build_json(on_disk);
+    serde_json::json!({
+        "path": binary.map(|binary| binary.path.to_string_lossy()),
+        "version_on_disk": on_disk,
+        "version": build["version"],
+        "commit": build["commit"],
+        "dirty": build["dirty"],
+    })
 }
 
 /// The session rule of a command that ends the holder.

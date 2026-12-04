@@ -499,8 +499,20 @@ pub enum LastExit {
 pub struct BinaryInfo {
     /// The path from the unit file or the plist.
     pub path: PathBuf,
-    /// The version that `<path> --version` prints, without the name.
+    /// The build text that `<path> --version` prints, without the name.
+    /// An older build prints its package version alone.
     pub version_on_disk: Option<String>,
+}
+
+impl BinaryInfo {
+    /// Read the binary at `path`: the build text that it prints.
+    pub fn read(runner: &ToolRunner, path: PathBuf) -> Self {
+        let version_on_disk = version_on_disk(runner, &path);
+        Self {
+            path,
+            version_on_disk,
+        }
+    }
 }
 
 /// The state of the managed Service as the manager reports it.

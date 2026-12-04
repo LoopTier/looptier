@@ -718,6 +718,7 @@ service-manager-last-exit = last exit { $code }
 service-manager-last-signal = last exit signal { $signal }
 service-binary-line = binary: { $path }, version on disk { $disk }, running { $running }
 service-value-unknown = unknown
+service-holder-line = holder: { $build }
 service-manual-setup = { $reason }; the unit file text follows for a manual setup
 error-service-no-runtime-dir = XDG_RUNTIME_DIR is not set; no user service manager is reachable from this session
 error-service-no-user-manager = no systemd user manager on this host ({ $condition })

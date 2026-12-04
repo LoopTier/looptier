@@ -332,6 +332,7 @@ async fn follow_holder(
         let end = match open_feed(&data_dir).await {
             Ok((mut connection, list, deadline)) => {
                 retry_until = None;
+                processes.set_holder_build(Some(connection.holder_build()));
                 processes.set_holder_state(HolderState::Running);
                 processes.mirror_replace(list.entries);
                 // A holder that reads no confirmation before the bound ends
@@ -375,6 +376,7 @@ async fn follow_holder(
                 }
             }
             Err(FeedError::Holder(HolderError::Version { .. })) => {
+                processes.set_holder_build(None);
                 processes.set_holder_state(HolderState::NeedsRestart);
                 FeedEnd::Failed
             }
@@ -393,6 +395,7 @@ async fn follow_holder(
         };
         match end {
             FeedEnd::Closed => {
+                processes.set_holder_build(None);
                 processes.set_holder_state(HolderState::Absent);
                 processes.mirror_clear();
             }
@@ -939,7 +942,8 @@ mod tests {
     /// feed then goes on, and the wait for its end goes RED. Let
     /// `run_feed` empty the mirror at each end. The rows after the feed out
     /// of order then go, and that assertion goes RED. Let a closed feed keep
-    /// the rows, or the holder state. The assertions after the close go RED.
+    /// the rows, the holder state, or the holder build. The assertions after
+    /// the close go RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mirror_follows_the_feed() {
         let tmp = tempfile::tempdir().expect("the directory must open");
@@ -951,6 +955,7 @@ mod tests {
         assert!(!mirror.ensure().await, "no holder runs");
         assert!(mirrored(&processes).is_empty(), "no holder, no session");
         assert_eq!(processes.holder_state(), HolderState::Absent);
+        assert_eq!(processes.holder_build(), None, "no holder, no build");
 
         let mut scripts = scripted_holder(&data_dir);
         let (ensure, script) = start_feed(&mirror, &mut scripts).await;
@@ -975,6 +980,11 @@ mod tests {
             processes.holder_state(),
             HolderState::Running,
             "a feed start sets the holder state"
+        );
+        assert_eq!(
+            processes.holder_build().as_deref(),
+            Some(socket::BUILD),
+            "a feed start keeps the build of the holder hello"
         );
         let _ = script.send(Some(SessionMsg::SessionAdded {
             session: summary("00000004"),
@@ -1056,6 +1066,11 @@ mod tests {
             processes.holder_state(),
             HolderState::Absent,
             "a holder that closes its feed ended"
+        );
+        assert_eq!(
+            processes.holder_build(),
+            None,
+            "a holder that ended has no build"
         );
         std::fs::remove_file(socket::socket_path(&data_dir)).expect("the socket must go");
         assert!(!mirror.ensure().await, "no holder answers");

@@ -453,10 +453,9 @@ impl Manager for Launchd {
         status.sub_state = fields.state;
         status.pid = fields.pid;
         status.last_exit = fields.last_exit;
-        status.binary = fields.program.map(|path| BinaryInfo {
-            version_on_disk: super::version_on_disk(&self.runner, &path),
-            path,
-        });
+        status.binary = fields
+            .program
+            .map(|path| BinaryInfo::read(&self.runner, path));
         Ok(status)
     }
 }

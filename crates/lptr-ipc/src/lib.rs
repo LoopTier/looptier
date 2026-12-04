@@ -2606,10 +2606,14 @@ pub struct StatusPoint {
 pub struct StatusService {
     /// The service state label (e.g. "running").
     pub state: String,
-    /// The service version string.
+    /// The package version of the Service.
     pub version: String,
     /// The service uptime in seconds.
     pub uptime_seconds: u64,
+    /// The build text of the Service. A Service before the build text
+    /// sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// The link counts in the status overview.
@@ -2642,10 +2646,19 @@ pub struct StatusDiscovery {
 pub struct ServiceInfoResult {
     /// The service state label.
     pub state: String,
-    /// The service version string.
+    /// The package version of the Service.
     pub version: String,
     /// The service uptime in seconds.
     pub uptime_seconds: u64,
+    /// The build text of the Service. A Service before the build text
+    /// sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The build text of the running session holder, as the mirror of the
+    /// Service last found it. It is absent with no holder. The read
+    /// starts no holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_build: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -6607,6 +6620,61 @@ mod tests {
         safe.push(0x00);
         let ok = decode_body::<ciborium::Value>(&safe);
         assert!(ok.is_ok(), "depth within the limit must succeed");
+    }
+
+    /// The `service_info` result of a Service before the build text.
+    #[derive(Serialize, Deserialize)]
+    struct OldServiceInfoResult {
+        state: String,
+        version: String,
+        uptime_seconds: u64,
+    }
+
+    /// The `service_info` result of a Service before the build text
+    /// decodes, and both build fields read as absent. A new result keeps
+    /// both fields through one encode and decode, and an old reader
+    /// still decodes it.
+    ///
+    /// Falsification: remove `#[serde(default)]` from
+    /// `ServiceInfoResult::holder_build`. The decode of the old form
+    /// fails with a missing field error.
+    #[test]
+    fn service_info_result_decodes_without_the_builds() {
+        let old = OldServiceInfoResult {
+            state: "running".to_string(),
+            version: "0.1.0".to_string(),
+            uptime_seconds: 7,
+        };
+        let body = encode_body(&old).expect("the old payload must encode");
+        let result: ServiceInfoResult =
+            decode_body(&body).expect("a payload without the builds must decode");
+        assert_eq!(result.version, "0.1.0");
+        assert_eq!(result.uptime_seconds, 7);
+        assert_eq!(result.build, None);
+        assert_eq!(result.holder_build, None);
+
+        let new = ServiceInfoResult {
+            build: Some("0.1.0+012345678".to_string()),
+            holder_build: Some("0.1.0+abcdef012.dirty".to_string()),
+            ..result
+        };
+        let body = encode_body(&new).expect("the new payload must encode");
+        let again: ServiceInfoResult = decode_body(&body).expect("the new payload must decode");
+        assert_eq!(again.build.as_deref(), Some("0.1.0+012345678"));
+        assert_eq!(again.holder_build.as_deref(), Some("0.1.0+abcdef012.dirty"));
+        let old: OldServiceInfoResult = decode_body(&body).expect("an old reader must decode");
+        assert_eq!(old.version, "0.1.0");
+
+        let service: StatusService = decode_body(
+            &encode_body(&OldServiceInfoResult {
+                state: "running".to_string(),
+                version: "0.1.0".to_string(),
+                uptime_seconds: 1,
+            })
+            .expect("the old status part must encode"),
+        )
+        .expect("a status part without the build must decode");
+        assert_eq!(service.build, None);
     }
 
     /// The reply shape of an older daemon, before the state field

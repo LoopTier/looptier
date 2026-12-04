@@ -702,7 +702,13 @@ fn runtime_dir_unset_names_the_variable() {
     );
     assert_eq!(
         json["binary"],
-        serde_json::json!({ "path": null, "version_on_disk": null })
+        serde_json::json!({
+            "path": null,
+            "version_on_disk": null,
+            "version": null,
+            "commit": null,
+            "dirty": null,
+        })
     );
 }
 
@@ -881,7 +887,7 @@ fn reinstall_rewrites_and_restarts() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
-    let version = env!("CARGO_PKG_VERSION");
+    let version = lptr_build::BUILD;
     assert!(
         stdout.contains(&format!("service: running (v{version}")),
         "the service line: {stdout}"
@@ -925,7 +931,7 @@ fn status_reads_the_version_from_the_unit_binary() {
         fake_bin.display()
     );
     let tools = FakeTools::builder().show(&show).write();
-    let running = env!("CARGO_PKG_VERSION");
+    let running = lptr_build::BUILD;
     assert_ne!(running, "9.9.9");
 
     let output = case
@@ -955,7 +961,9 @@ fn status_reads_the_version_from_the_unit_binary() {
     assert_eq!(output.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["binary"]["version_on_disk"], "9.9.9");
-    assert_eq!(json["service"]["version"], running);
+    assert_eq!(json["binary"]["version"], "9.9.9");
+    assert_eq!(json["binary"]["commit"], serde_json::Value::Null);
+    assert_eq!(json["service"]["version"], lptr_build::VERSION);
 }
 
 /// A binary that does not answer `--version` does not hold `service
@@ -996,7 +1004,7 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
         fake_bin.display()
     );
     let tools = FakeTools::builder().show(&show).write();
-    let running = env!("CARGO_PKG_VERSION");
+    let running = lptr_build::BUILD;
     let bound = lptr::service_manager::VERSION_PROBE_WAIT + Duration::from_secs(4);
 
     let started = Instant::now();
@@ -1039,7 +1047,7 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["binary"]["version_on_disk"], serde_json::Value::Null);
-    assert_eq!(json["service"]["version"], running);
+    assert_eq!(json["service"]["version"], lptr_build::VERSION);
     assert_probe_gone(&pid_file, "the JSON status");
 
     // The test process is the parent here, so an unreaped probe stays a
@@ -1081,7 +1089,7 @@ fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
         .without_local_discovery()
         .start();
     let bin_dir = TempDir::new().unwrap();
-    let running = env!("CARGO_PKG_VERSION");
+    let running = lptr_build::BUILD;
     let bound = lptr::service_manager::VERSION_PROBE_WAIT + Duration::from_secs(4);
     let fakes = [("waits", "wait\n"), ("exits", "echo 'lptr 9.9.9'\n")];
     for (name, tail) in fakes {
@@ -1437,7 +1445,7 @@ fn launchctl_calls_match_the_table() {
         stdout.contains("manager: launchd, installed, loaded (running), pid 4242, last exit 1\n"),
         "the manager line: {stdout}"
     );
-    let version = env!("CARGO_PKG_VERSION");
+    let version = lptr_build::BUILD;
     assert!(
         stdout.contains(&format!(
             "binary: {}, version on disk {version}, running unknown",
@@ -3180,6 +3188,174 @@ impl UpgradeBench {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     }
+}
+
+impl UpgradeBench {
+    /// Run `service status` with `args` after `status`. The fake tools
+    /// report a running unit that names the `lptr` binary of this build.
+    async fn status(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let mut cmd = self.case.cmd_in(&tools, &self.dir());
+        cmd.args(["service", "status"]).args(args);
+        let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// The holder build of the `service_info` answer of the Service.
+    async fn holder_build(&self) -> Option<String> {
+        let body = lptr::client::call_simple(&self.dir(), lptr_ipc::CMD_SERVICE_INFO)
+            .await
+            .expect("the Service answers")
+            .expect("the answer holds a body");
+        let info: lptr_ipc::ServiceInfoResult =
+            lptr_ipc::decode_body(&body).expect("the answer decodes");
+        info.holder_build
+    }
+
+    /// Wait until the Service names `build` as the holder build.
+    async fn wait_holder_build(&self, build: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let named = self.holder_build().await;
+            if named.as_deref() == build {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Service names {named:?}, not {build:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The `systemctl show` answer of a running unit that names `binary`.
+fn running_show(binary: &Path) -> String {
+    format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        binary.display(),
+        binary.display()
+    )
+}
+
+/// `service status` names three builds: the running Service, the binary
+/// at the unit path, and the running session holder. After the holder
+/// stops, the holder part reads the unknown word, and the status starts
+/// no holder.
+///
+/// The holder runs build `build-a` with one session. The Service and the
+/// binary at the unit path are this build.
+///
+/// Falsification: let `holder_build` of `run_status` read nothing. The
+/// holder line then reads `unknown` in the first status, and that
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_names_three_builds() {
+    let bench = UpgradeBench::installed_with_a_session("build-a").await;
+    bench.wait_holder_build(Some("build-a")).await;
+    let build = lptr_build::BUILD;
+
+    let (code, stdout, stderr) = bench.status(&[]).await;
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "four lines: {stdout}");
+    assert!(
+        lines[0].starts_with(&format!("service: running (v{build}, uptime ")),
+        "the build of the running Service: {}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "binary: {}, version on disk {build}, running {build}",
+            lptr_bin().display()
+        ),
+        "the build of the binary at the unit path"
+    );
+    assert_eq!(lines[3], "holder: build-a", "the build of the holder");
+
+    // The stop runs on the own Point of the data directory: no default
+    // Point of the user config applies.
+    let config = TempDir::new().unwrap();
+    let mut stop = common::services::Fixture::command(&bench.dir(), "C");
+    stop.env("LPTR_CONFIG_DIR", config.path())
+        .env_remove("LPTR_POINT")
+        .args(["holder", "stop", "--force"]);
+    let stopped = tokio::task::spawn_blocking(move || stop.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !common::holders::holder_pids(&bench.dir()).is_empty() {
+        assert!(Instant::now() < deadline, "the holder must end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bench.wait_holder_build(None).await;
+
+    let (code, stdout, stderr) = bench.status(&[]).await;
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(
+        stdout.lines().nth(3),
+        Some("holder: unknown"),
+        "no holder reads the unknown word: {stdout}"
+    );
+    let (code, _, _) = bench.status(&["--json"]).await;
+    assert_eq!(code, Some(0));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        common::holders::holder_pids(&bench.dir()).is_empty(),
+        "the status starts no holder"
+    );
+}
+
+/// `service status --json` gives the keys `version`, `commit`, and
+/// `dirty` for each of the three builds. `version` of the Service keeps
+/// the package version. The holder text `build-a` has no form of a
+/// build text, so its three keys are `null`.
+///
+/// Falsification: drop `commit` from `build_json`. Each commit
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_json_splits_version_and_commit() {
+    let bench = UpgradeBench::installed_with_a_session("build-a").await;
+    bench.wait_holder_build(Some("build-a")).await;
+    let own = lptr_build::parse(lptr_build::BUILD).expect("the own text parses");
+
+    let (code, stdout, stderr) = bench.status(&["--json"]).await;
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    for part in ["service", "binary", "holder"] {
+        for key in ["version", "commit", "dirty"] {
+            assert!(json[part].get(key).is_some(), "{part}.{key} exists: {json}");
+        }
+    }
+    assert_eq!(json["service"]["version"], lptr_build::VERSION);
+    assert_eq!(json["service"]["commit"].as_str(), own.commit);
+    assert_eq!(json["service"]["dirty"], own.dirty);
+    assert_eq!(json["binary"]["version_on_disk"], lptr_build::BUILD);
+    assert_eq!(json["binary"]["version"], lptr_build::VERSION);
+    assert_eq!(json["binary"]["commit"].as_str(), own.commit);
+    assert_eq!(json["binary"]["dirty"], own.dirty);
+    assert_eq!(
+        json["holder"],
+        serde_json::json!({ "version": null, "commit": null, "dirty": null }),
+        "a test holder text has no parts"
+    );
 }
 
 /// The lines of an output that name a move of the session holder.

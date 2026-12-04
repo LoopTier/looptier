@@ -655,7 +655,7 @@ fn status_shows_manager_and_binary_lines() {
     let tools = FakeTools::builder()
         .show(&running_sample(&lptr_bin()))
         .write();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = lptr_build::BUILD;
 
     let output = folders
         .cmd(&tools, data.path())
@@ -665,7 +665,7 @@ fn status_shows_manager_and_binary_lines() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "three lines: {stdout}");
+    assert_eq!(lines.len(), 4, "four lines: {stdout}");
     assert!(
         lines[0].starts_with(&format!("service: running (v{version}, uptime ")),
         "the service line: {}",
@@ -690,10 +690,10 @@ fn status_shows_manager_and_binary_lines() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(keys(&json), ["binary", "manager", "service"]);
+    assert_eq!(keys(&json), ["binary", "holder", "manager", "service"]);
     assert_eq!(
         keys(&json["service"]),
-        ["state", "uptime_seconds", "version"]
+        ["commit", "dirty", "state", "uptime_seconds", "version"]
     );
     assert_eq!(
         keys(&json["manager"]),
@@ -709,9 +709,12 @@ fn status_shows_manager_and_binary_lines() {
             "sub_state",
         ]
     );
-    assert_eq!(keys(&json["binary"]), ["path", "version_on_disk"]);
+    assert_eq!(
+        keys(&json["binary"]),
+        ["commit", "dirty", "path", "version", "version_on_disk"]
+    );
     assert_eq!(json["service"]["state"], "running");
-    assert_eq!(json["service"]["version"], version);
+    assert_eq!(json["service"]["version"], lptr_build::VERSION);
     assert_eq!(json["manager"]["kind"], "systemd");
     assert_eq!(json["manager"]["name"], "lptr.service");
     assert_eq!(json["manager"]["installed"], true);
@@ -774,7 +777,13 @@ fn status_shows_manager_and_binary_lines() {
     }
     assert_eq!(
         json["binary"],
-        serde_json::json!({ "path": null, "version_on_disk": null })
+        serde_json::json!({
+            "path": null,
+            "version_on_disk": null,
+            "version": null,
+            "commit": null,
+            "dirty": null,
+        })
     );
 
     // The third setting: the unit waits before an automatic restart. No

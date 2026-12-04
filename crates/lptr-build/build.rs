@@ -44,8 +44,8 @@ fn main() {
 /// `git` answers.
 ///
 /// The call also names the trigger files of the tree. Only the `.git`
-/// entry of the core tree counts, so a copy of the tree inside another
-/// repository reads no commit of that repository.
+/// entry of the core tree counts. A copy of the tree inside another
+/// repository thus reads no commit of that repository.
 fn git_state(tree: &Path) -> Option<build_text::GitState> {
     let git_dir = git_dir(&tree.join(".git"))?;
     watch_head(&git_dir);
@@ -93,8 +93,8 @@ fn git_dir(entry: &Path) -> Option<PathBuf> {
 /// `packed-refs`; that file is then the trigger.
 ///
 /// Each trigger is a file that exists. cargo runs a script again at each
-/// build when a trigger file is missing, and each crate that reads the
-/// text then compiles again.
+/// build when a trigger file is missing. Each crate that reads the text
+/// then compiles again.
 fn watch_head(git_dir: &Path) {
     let head = git_dir.join("HEAD");
     let Ok(text) = std::fs::read_to_string(&head) else {
