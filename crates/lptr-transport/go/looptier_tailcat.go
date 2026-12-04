@@ -10,15 +10,16 @@
 // tag looptier_tailcat when the cargo feature net-tailcat is on. A
 // build without that feature links no Tailcat code.
 //
-// This file holds the first three calls. The first starts a tunnel
-// server with its listener. The second accepts one connection of that
-// listener. The third dials through a tunnel client. A connection
-// reaches the host program as the C end of a socket pair. A connection
-// of the tsnet node has the same form (trackDialedConn of
-// go/looptier_dial.go).
+// The file holds one call for each step of the tunnel. A server and a
+// client each have a handle. A connection reaches the host program as
+// the C end of a socket pair. A connection of the tsnet node has the
+// same form (trackDialedConn of go/looptier_dial.go).
 //
-// The server and the client log nothing yet. Their lines can hold a
-// key or a token, so they go nowhere until the log bridge takes them.
+// The log lines of a server and of its clients go to the log route of
+// the server. They pass the bridge of go/looptier_logs.go. The bridge
+// drops each line that holds a key or a token. The library also
+// writes some lines through the standard Go logger. The init function
+// of this file sends that logger to the same bridge.
 //
 // Each call turns a panic of the library into an error value. A panic
 // that crossed the C boundary would end the host process.
@@ -32,20 +33,53 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
+	"net/netip"
+	"os"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/tailscale/tailcat"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/logger"
+	"tailscale.com/types/key"
 )
 
-// tailcatServer is one tunnel server and the listener of its port.
+// tailcatMapFailed is the return code of a server start whose fetch of
+// the relay map failed.
+const tailcatMapFailed = -2
+
+// tailcatStartBound bounds the fetch of the relay map and the pick of
+// the region at a server start.
+const tailcatStartBound = 30 * time.Second
+
+// tailcatServer is one tunnel server, its listener, and its log route.
 type tailcatServer struct {
-	srv *tailcat.Server
-	ln  net.Listener
+	srv   *tailcat.Server
+	route *logRoute
+	// secrets holds the key, the pre-shared key, and the token of the
+	// server. The log bridge drops a line that holds one of them.
+	secrets [][]byte
+
+	mu    sync.Mutex
+	allow map[key.NodePublic]bool
+	ln    net.Listener
+}
+
+// allows reports whether the allow list of the server holds k.
+func (s *tailcatServer) allows(k key.NodePublic) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allow[k]
+}
+
+// tailcatClient is one tunnel client and the secrets of its token.
+type tailcatClient struct {
+	c       *tailcat.Client
+	secrets [][]byte
 }
 
 // tailcatTable holds the servers and the clients of the tunnel, by
@@ -55,13 +89,70 @@ var tailcatTable struct {
 	mu      sync.Mutex
 	next    C.int
 	servers map[C.int]*tailcatServer
-	clients map[C.int]*tailcat.Client
+	clients map[C.int]*tailcatClient
 }
 
 // newTailcatHandle gives the next handle. The caller holds the mutex.
 func newTailcatHandle() C.int {
 	tailcatTable.next++
 	return tailcatTable.next
+}
+
+// tailcatServerOf gives the server of a handle, or nil.
+func tailcatServerOf(h C.int) *tailcatServer {
+	tailcatTable.mu.Lock()
+	defer tailcatTable.mu.Unlock()
+	return tailcatTable.servers[h]
+}
+
+// tailcatClientOf gives the client of a handle, or nil.
+func tailcatClientOf(h C.int) *tailcatClient {
+	tailcatTable.mu.Lock()
+	defer tailcatTable.mu.Unlock()
+	return tailcatTable.clients[h]
+}
+
+// init sends the standard Go logger to the log bridge.
+//
+// The library writes its address lines through the standard logger
+// when the variable TS_DEBUG_ADDR is set. Those lines hold the
+// pre-shared key. The logger also takes the lines of a library value
+// without its own logger.
+func init() {
+	log.SetOutput(tunnelStdLog{})
+}
+
+// tunnelStdLog is the output of the standard Go logger.
+//
+// Each line passes the bridge. A kept line goes to the log route of
+// each live tunnel server. With no live server, it goes to the error
+// output of the process, as before.
+type tunnelStdLog struct{}
+
+// Write takes the text of one or more lines.
+func (tunnelStdLog) Write(p []byte) (int, error) {
+	for _, text := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		line, ok := keptLogLine(text)
+		if !ok {
+			continue
+		}
+		tailcatTable.mu.Lock()
+		routes := make([]*logRoute, 0, len(tailcatTable.servers))
+		for _, s := range tailcatTable.servers {
+			if s.route != nil {
+				routes = append(routes, s.route)
+			}
+		}
+		tailcatTable.mu.Unlock()
+		if len(routes) == 0 {
+			io.WriteString(os.Stderr, line+"\n")
+			continue
+		}
+		for _, r := range routes {
+			r.write(line)
+		}
+	}
+	return len(p), nil
 }
 
 // writeCText writes text and a NUL byte into the buffer buf of n bytes.
@@ -89,6 +180,25 @@ func failTailcat(errOut *C.char, errLen C.int, err error) C.int {
 	return -1
 }
 
+// textOut writes text into the buffer out. It gives 0, or ERANGE for a
+// buffer that is too short.
+func textOut(out *C.char, outLen C.int, text string) C.int {
+	if !writeCText(out, outLen, text) {
+		return C.ERANGE
+	}
+	return 0
+}
+
+// jsonOut writes the JSON text of v into the buffer out. It gives 0,
+// ERANGE for a buffer that is too short, or -1 with the error text.
+func jsonOut(out *C.char, outLen C.int, v any, errOut *C.char, errLen C.int) C.int {
+	text, err := json.Marshal(v)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	return textOut(out, outLen, string(text))
+}
+
 // recoverTailcat turns a panic of one call into the error code -1.
 //
 // A call defers it with a pointer to its own result.
@@ -98,75 +208,323 @@ func recoverTailcat(rc *C.int, errOut *C.char, errLen C.int) {
 	}
 }
 
-// TailcatServerStart starts one tunnel server and its listener.
+// parseNodeKey reads the text of a private node key. A nil text gives
+// a new key.
+func parseNodeKey(text *C.char) (key.NodePrivate, error) {
+	if text == nil {
+		return key.NewNode(), nil
+	}
+	var k key.NodePrivate
+	if err := k.UnmarshalText([]byte(C.GoString(text))); err != nil {
+		return key.NodePrivate{}, errors.New("looptier: the node key is not valid")
+	}
+	return k, nil
+}
+
+// TailcatNewKeys makes one private node key and one pre-shared key.
 //
-// region is the JSON text of one relay region. The server then fetches
-// no relay map. port is the TCP port of the listener. The server makes
-// its own keys. The token of the server goes into tokenOut, a buffer
-// of tokenLen bytes.
+// The text of the node key goes into keyOut, and the text of the
+// pre-shared key into pskOut. A client key needs the node key only.
+//
+// It returns 0 on success, and ERANGE when a buffer is too short.
+//
+//export TailcatNewKeys
+func TailcatNewKeys(keyOut *C.char, keyLen C.int, pskOut *C.char, pskLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	nodeText, err := key.NewNode().MarshalText()
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	pskText, err := tailcat.NewPresharedKey().MarshalText()
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	if rc := textOut(keyOut, keyLen, string(nodeText)); rc != 0 {
+		return rc
+	}
+	return textOut(pskOut, pskLen, string(pskText))
+}
+
+// TailcatKeyPublic gives the public key of a private node key.
+//
+// An allow list and a path offer name a client by its public key. The
+// text of the public key goes into pubOut.
+//
+// It returns 0 on success, and ERANGE when the buffer is too short. It
+// returns -1 for a key text that is not valid.
+//
+//export TailcatKeyPublic
+func TailcatKeyPublic(privText *C.char, pubOut *C.char, pubLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	if privText == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no node key"))
+	}
+	k, err := parseNodeKey(privText)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	return textOut(pubOut, pubLen, k.Public().String())
+}
+
+// TailcatServerStart starts one tunnel server.
+//
+// nodeKey and psk are the texts of the keys of the server. A nil text
+// makes a new key. region is the JSON text of one relay region. The
+// server then fetches no relay map. A nil region takes the region
+// regionID of the public relay map. A regionID of zero picks the
+// nearest region. mapURL replaces the address of the public relay map;
+// a nil text keeps the default address. logFd is the write end of the
+// log route of the server, or a number below zero for no log. The Go
+// runtime owns the descriptor after the call, also after a failure.
+//
+// The allow list of a new server is empty, so it admits no client.
+//
+// The number of the region of the server goes into regionOut. The
+// token does not carry that number, so the caller saves it for the
+// next start.
 //
 // It returns the handle of the server, a positive number. It returns
-// -1 for a failed start, with the error text in errOut. A tokenOut that
-// is too short also fails the start, and the server stops again.
+// -2 when the fetch of the relay map failed, and -1 for another
+// failure. Both carry the error text in errOut.
 //
 //export TailcatServerStart
-func TailcatServerStart(region *C.char, port C.int, tokenOut *C.char, tokenLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.char, logFd C.int, regionOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	route := newLogRoute(logFd)
+	started := false
+	defer func() {
+		if !started {
+			route.close()
+		}
+	}()
 	defer recoverTailcat(&rc, errOut, errLen)
-	if region == nil {
-		return failTailcat(errOut, errLen, errors.New("looptier: no relay region"))
-	}
-	var reg tailcfg.DERPRegion
-	if err := json.Unmarshal([]byte(C.GoString(region)), &reg); err != nil {
-		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the relay region: %w", err))
-	}
-	if port <= 0 || port > 65535 {
-		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the port %d is out of range", port))
-	}
-	srv := &tailcat.Server{Region: &reg, Logf: logger.Discard}
-	if err := srv.Start(); err != nil {
-		return failTailcat(errOut, errLen, err)
-	}
-	ln, err := srv.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+	k, err := parseNodeKey(nodeKey)
 	if err != nil {
-		srv.Close()
 		return failTailcat(errOut, errLen, err)
 	}
-	if !writeCText(tokenOut, tokenLen, string(srv.TailcatAddr())) {
-		ln.Close()
-		srv.Close()
-		return failTailcat(errOut, errLen, errors.New("looptier: the token buffer is too short"))
+	var p tailcat.PresharedKey
+	if psk == nil {
+		p = tailcat.NewPresharedKey()
+	} else if err := p.UnmarshalText([]byte(C.GoString(psk))); err != nil || p.IsZero() {
+		return failTailcat(errOut, errLen, errors.New("looptier: the pre-shared key is not valid"))
 	}
+	ts := &tailcatServer{route: route, allow: map[key.NodePublic]bool{}}
+	srv := &tailcat.Server{Key: k, PresharedKey: p, Logf: route.logf, AllowClient: ts.allows}
+	raw := k.Raw32()
+	ts.secrets = [][]byte{raw[:], p[:]}
+	if region != nil {
+		var reg tailcfg.DERPRegion
+		if err := json.Unmarshal([]byte(C.GoString(region)), &reg); err != nil {
+			return failTailcat(errOut, errLen, fmt.Errorf("looptier: the relay region: %w", err))
+		}
+		srv.Region = &reg
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), tailcatStartBound)
+	defer cancel()
+	if srv.Region == nil {
+		// The fetch runs here, so its failure keeps its own code. The
+		// pick of the region then reads the fetched map, and the
+		// server starts on the picked region.
+		opts := []any{tailcat.ExpandForServer}
+		if mapURL != nil {
+			opts = append(opts, tailcat.DERPMapURL(C.GoString(mapURL)))
+		}
+		dm, err := tailcat.FetchDERPMap(ctx, opts...)
+		if err != nil {
+			writeCText(errOut, errLen, err.Error())
+			return tailcatMapFailed
+		}
+		ci := &tailcat.ConnInfo{RegionID: tailcfg.DERPRegionID(regionID)}
+		if regionID == 0 {
+			ci.RegionID = -1
+		}
+		if err := ci.Expand(ctx, dm, tailcat.ExpandForServer); err != nil {
+			return failTailcat(errOut, errLen, err)
+		}
+		srv.Region = ci.Region[0]
+	}
+	addLogSecrets(ts.secrets...)
+	if err := srv.StartContext(ctx); err != nil {
+		removeLogSecrets(ts.secrets...)
+		return failTailcat(errOut, errLen, err)
+	}
+	token := []byte(srv.TailcatAddr())
+	addLogSecrets(token)
+	ts.secrets = append(ts.secrets, token)
+	ts.srv = srv
+	*regionOut = C.int(srv.Region.RegionID)
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
 	if tailcatTable.servers == nil {
 		tailcatTable.servers = map[C.int]*tailcatServer{}
 	}
 	h := newTailcatHandle()
-	tailcatTable.servers[h] = &tailcatServer{srv: srv, ln: ln}
+	tailcatTable.servers[h] = ts
+	started = true
 	return h
+}
+
+// TailcatServerToken gives the token of a server.
+//
+// It returns 0 on success, EBADF for an unknown handle, and ERANGE
+// when the buffer is too short.
+//
+//export TailcatServerToken
+func TailcatServerToken(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	return textOut(out, outLen, string(s.srv.TailcatAddr()))
+}
+
+// TailcatServerAddr gives the tunnel address of a server.
+//
+// It returns 0 on success, EBADF for an unknown handle, and ERANGE
+// when the buffer is too short.
+//
+//export TailcatServerAddr
+func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	return textOut(out, outLen, s.srv.Addr().String())
+}
+
+// TailcatServerAllow replaces the allow list of a server.
+//
+// keys is a JSON array of the texts of public node keys. The list
+// decides the admission of a client that is not connected. A client
+// that is connected stays: TailcatServerDrop ends it.
+//
+// It returns 0 on success, EBADF for an unknown handle, and -1 for a
+// list that is not valid. A list that is not valid changes nothing.
+//
+//export TailcatServerAllow
+func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	if keys == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no allow list"))
+	}
+	var texts []string
+	if err := json.Unmarshal([]byte(C.GoString(keys)), &texts); err != nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the allow list: %w", err))
+	}
+	allow := make(map[key.NodePublic]bool, len(texts))
+	for _, text := range texts {
+		var k key.NodePublic
+		if err := k.UnmarshalText([]byte(text)); err != nil {
+			return failTailcat(errOut, errLen, fmt.Errorf("looptier: the allow list: %w", err))
+		}
+		allow[k] = true
+	}
+	s.mu.Lock()
+	s.allow = allow
+	s.mu.Unlock()
+	return 0
+}
+
+// TailcatServerDrop ends the tunnel of one client of a server.
+//
+// pub is the text of the public key of the client. droppedOut gets 1
+// when the client was connected, and 0 when it was not. An open
+// connection of the client gets no error; the host program closes it.
+//
+// It returns 0 on success, EBADF for an unknown handle, and -1 for a
+// key text that is not valid.
+//
+//export TailcatServerDrop
+func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	if pub == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no client key"))
+	}
+	var k key.NodePublic
+	if err := k.UnmarshalText([]byte(C.GoString(pub))); err != nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the client key: %w", err))
+	}
+	*droppedOut = 0
+	if s.srv.DisconnectClient(k) {
+		*droppedOut = 1
+	}
+	return 0
+}
+
+// TailcatServerListen opens the listener of a server on one TCP port.
+//
+// A server has one listener.
+//
+// It returns 0 on success, and EBADF for an unknown handle. It returns
+// EBUSY for a server that already listens, and -1 for a failed listen.
+//
+//export TailcatServerListen
+func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	if port <= 0 || port > 65535 {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the port %d is out of range", port))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln != nil {
+		return C.EBUSY
+	}
+	ln, err := s.srv.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	s.ln = ln
+	return 0
 }
 
 // TailcatServerAccept takes one connection of the listener of a server.
 //
 // The call blocks until a client connects, or until the listener
 // closes. The C end of the socket pair of the connection goes into
-// connOut.
+// connOut. The text of the public key of the client goes into keyOut.
 //
-// It returns 0 on success. It returns EBADF for an unknown handle. It
-// returns -1 for a failed accept, with the error text in errOut.
+// It returns 0 on success. It returns EBADF for an unknown handle, and
+// for a server without a listener. It returns -1 for a failed accept,
+// with the error text in errOut.
 //
 //export TailcatServerAccept
-func TailcatServerAccept(h C.int, connOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	tailcatTable.mu.Lock()
-	s := tailcatTable.servers[h]
-	tailcatTable.mu.Unlock()
+	s := tailcatServerOf(h)
 	if s == nil {
 		return C.EBADF
 	}
-	conn, err := s.ln.Accept()
+	s.mu.Lock()
+	ln := s.ln
+	s.mu.Unlock()
+	if ln == nil {
+		return C.EBADF
+	}
+	conn, err := ln.Accept()
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
+	}
+	k, ok := s.srv.PeerKey(conn.RemoteAddr())
+	if !ok {
+		conn.Close()
+		return failTailcat(errOut, errLen, errors.New("looptier: the connection names no client"))
+	}
+	if !writeCText(keyOut, keyLen, k.String()) {
+		conn.Close()
+		return C.ERANGE
 	}
 	if _, err := trackDialedConn(conn, connOut); err != nil {
 		return failTailcat(errOut, errLen, err)
@@ -174,19 +532,83 @@ func TailcatServerAccept(h C.int, connOut *C.int, errOut *C.char, errLen C.int) 
 	return 0
 }
 
+// tailcatStatusRow is one client of TailcatServerStatus.
+type tailcatStatusRow struct {
+	Key   string `json:"key"`
+	Addr  string `json:"addr"`
+	Relay string `json:"relay"`
+}
+
+// TailcatServerStatus gives one JSON row for each client of a server.
+//
+// A row holds the public key of the client, its current direct
+// address, and its relay region. An empty address means no direct
+// path.
+//
+// It returns 0 on success, EBADF for an unknown handle, and ERANGE
+// when the buffer is too short.
+//
+//export TailcatServerStatus
+func TailcatServerStatus(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	rows := []tailcatStatusRow{}
+	for k, p := range s.srv.Status().Peer {
+		if p == nil {
+			continue
+		}
+		rows = append(rows, tailcatStatusRow{Key: k.String(), Addr: p.CurAddr, Relay: p.Relay})
+	}
+	return jsonOut(out, outLen, rows, errOut, errLen)
+}
+
+// TailcatServerClose ends a server, its listener, and its log route.
+//
+// A blocked accept of the server returns an error. A client that
+// names the server for its log keeps no route.
+//
+// It returns 0, or EBADF for an unknown handle.
+//
+//export TailcatServerClose
+func TailcatServerClose(h C.int) (rc C.int) {
+	defer recoverTailcat(&rc, nil, 0)
+	tailcatTable.mu.Lock()
+	s := tailcatTable.servers[h]
+	delete(tailcatTable.servers, h)
+	tailcatTable.mu.Unlock()
+	if s == nil {
+		return C.EBADF
+	}
+	s.mu.Lock()
+	if s.ln != nil {
+		s.ln.Close()
+	}
+	s.mu.Unlock()
+	s.srv.Close()
+	s.route.close()
+	removeLogSecrets(s.secrets...)
+	return 0
+}
+
 // TailcatDial makes a tunnel client for one token and dials one port
 // of its server.
 //
-// The client makes its own key. The dial gives up after timeoutMs
-// milliseconds. The C end of the socket pair of the connection goes
-// into connOut. The handle of the client goes into clientOut. The
-// client lives on after the call, because the connection needs it.
+// nodeKey is the text of the private key of the client. A nil text
+// makes a new key. The dial gives up after timeoutMs milliseconds.
+// The log lines of the client go to the route of the server logServer.
+// A handle that names no server discards them. The C end of the socket
+// pair of the connection goes into connOut. The handle of the client
+// goes into clientOut. The client lives on after the call, because the
+// connection needs it.
 //
 // It returns 0 on success. It returns -1 for a failed dial, with the
 // error text in errOut. The client of a failed dial is closed.
 //
 //export TailcatDial
-func TailcatDial(token *C.char, port C.int, timeoutMs C.int, connOut *C.int, clientOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connOut, clientOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
 	if token == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no token"))
@@ -197,25 +619,185 @@ func TailcatDial(token *C.char, port C.int, timeoutMs C.int, connOut *C.int, cli
 	if timeoutMs <= 0 {
 		return failTailcat(errOut, errLen, errors.New("looptier: a dial needs a bound"))
 	}
-	c := &tailcat.Client{Server: tailcat.Addr(C.GoString(token)), Logf: logger.Discard}
+	k, err := parseNodeKey(nodeKey)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	addr := tailcat.Addr(C.GoString(token))
+	info, err := tailcat.ParseAddr(addr)
+	if err != nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the token: %w", err))
+	}
+	raw := k.Raw32()
+	secrets := [][]byte{raw[:], []byte(addr)}
+	if !info.PresharedKey.IsZero() {
+		secrets = append(secrets, info.PresharedKey[:])
+	}
+	addLogSecrets(secrets...)
+	var route *logRoute
+	if s := tailcatServerOf(logServer); s != nil {
+		route = s.route
+	}
+	c := &tailcat.Client{Server: addr, Key: k, Logf: route.logf}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	conn, err := c.DialTCPPort(ctx, uint16(port))
 	if err != nil {
 		c.Close()
+		removeLogSecrets(secrets...)
 		return failTailcat(errOut, errLen, err)
 	}
 	if _, err := trackDialedConn(conn, connOut); err != nil {
 		c.Close()
+		removeLogSecrets(secrets...)
 		return failTailcat(errOut, errLen, err)
 	}
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
 	if tailcatTable.clients == nil {
-		tailcatTable.clients = map[C.int]*tailcat.Client{}
+		tailcatTable.clients = map[C.int]*tailcatClient{}
 	}
 	h := newTailcatHandle()
-	tailcatTable.clients[h] = c
+	tailcatTable.clients[h] = &tailcatClient{c: c, secrets: secrets}
 	*clientOut = h
 	return 0
+}
+
+// tailcatPath is the answer of TailcatClientPath.
+type tailcatPath struct {
+	Endpoint  string  `json:"endpoint"`
+	Relay     string  `json:"relay"`
+	LatencyMs float64 `json:"latency_ms"`
+}
+
+// TailcatClientPath pings the server of a live client, and gives the
+// path of the answer as JSON.
+//
+// The endpoint is the direct address of the server, or empty when the
+// answer came through the relay. The relay is the code of the relay
+// region of such an answer. The ping gives up after timeoutMs
+// milliseconds.
+//
+// It returns 0 on success, and EBADF for an unknown handle. It returns
+// ERANGE when the buffer is too short, and -1 for a failed ping.
+//
+//export TailcatClientPath
+func TailcatClientPath(h C.int, timeoutMs C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	c := tailcatClientOf(h)
+	if c == nil {
+		return C.EBADF
+	}
+	if timeoutMs <= 0 {
+		return failTailcat(errOut, errLen, errors.New("looptier: a ping needs a bound"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	res, err := c.c.DiscoPing(ctx)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	path := tailcatPath{Endpoint: res.Endpoint, LatencyMs: res.LatencySeconds * 1000}
+	if path.Endpoint == "" {
+		path.Relay = res.DERPRegionCode
+	}
+	return jsonOut(out, outLen, path, errOut, errLen)
+}
+
+// TailcatClientClose ends a client and each connection of it.
+//
+// It returns 0, or EBADF for an unknown handle.
+//
+//export TailcatClientClose
+func TailcatClientClose(h C.int) (rc C.int) {
+	defer recoverTailcat(&rc, nil, 0)
+	tailcatTable.mu.Lock()
+	c := tailcatTable.clients[h]
+	delete(tailcatTable.clients, h)
+	tailcatTable.mu.Unlock()
+	if c == nil {
+		return C.EBADF
+	}
+	c.c.Close()
+	removeLogSecrets(c.secrets...)
+	return 0
+}
+
+// tailcatRelay is one relay server of a token.
+type tailcatRelay struct {
+	Host     string `json:"host"`
+	IPv4     string `json:"ipv4"`
+	IPv6     string `json:"ipv6"`
+	Port     int    `json:"port"`
+	STUNPort int    `json:"stun_port"`
+}
+
+// tailcatTokenInfo is the answer of TailcatTokenInfo.
+type tailcatTokenInfo struct {
+	NodeKey          string         `json:"node_key"`
+	Address          string         `json:"address"`
+	Relays           []tailcatRelay `json:"relays"`
+	InsecureForTests bool           `json:"insecure_for_tests"`
+}
+
+// TailcatTokenInfo reads a token, and gives its public facts as JSON.
+//
+// The facts are the public node key of the server, its tunnel
+// address, and each relay server with its ports. A relay port of zero
+// reads 443. The token does not carry the number of its region. The flag insecure_for_tests is true
+// when a relay server of the token skips the check of its
+// certificate. The answer holds no pre-shared key.
+//
+// It returns 0 on success, and ERANGE when the buffer is too short. It
+// returns -1 for a token that is not valid.
+//
+//export TailcatTokenInfo
+func TailcatTokenInfo(token *C.char, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	if token == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no token"))
+	}
+	ci, err := tailcat.ParseAddr(tailcat.Addr(C.GoString(token)))
+	if err != nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the token: %w", err))
+	}
+	info := tailcatTokenInfo{
+		NodeKey: ci.ServerPublic.NodePublic.String(),
+		Address: tunnelAddrOf(ci.ServerPublic.NodePublic).String(),
+		Relays:  []tailcatRelay{},
+	}
+	for _, r := range ci.Region {
+		if r == nil {
+			continue
+		}
+		for _, n := range r.Nodes {
+			if n == nil {
+				continue
+			}
+			port := n.DERPPort
+			if port == 0 {
+				port = 443
+			}
+			info.Relays = append(info.Relays, tailcatRelay{
+				Host: n.HostName, IPv4: n.IPv4, IPv6: n.IPv6, Port: port, STUNPort: n.STUNPort,
+			})
+			if n.InsecureForTests {
+				info.InsecureForTests = true
+			}
+		}
+	}
+	return jsonOut(out, outLen, info, errOut, errLen)
+}
+
+// tunnelAddrOf gives the tunnel address of a public node key.
+//
+// The address is the prefix fd7a:115c:a1e0::/48 with the first 10
+// bytes of the key. The library holds the same rule in tcAddrForKey of
+// tailcat.go, and it keeps that function to itself.
+func tunnelAddrOf(k key.NodePublic) netip.Addr {
+	var a [16]byte
+	copy(a[:6], []byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0})
+	r := k.Raw32()
+	copy(a[6:], r[:10])
+	return netip.AddrFrom16(a)
 }

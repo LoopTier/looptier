@@ -1455,6 +1455,48 @@ func TsnetLogFilesCreated() C.int {
 	return C.int(logFilesCreated.Load())
 }
 
+// droppedLogLines counts the lines that the log bridge dropped.
+var droppedLogLines atomic.Int64
+
+// noteDroppedLogLine counts one line that held a secret.
+func noteDroppedLogLine() {
+	droppedLogLines.Add(1)
+}
+
+// TsnetTestDroppedLogLines reports the count of log lines that the
+// bridge dropped because they held a secret.
+//
+// A test of the filter reads the count. A count of zero shows that no
+// line of the test held a secret, so the test proves nothing.
+//
+//export TsnetTestDroppedLogLines
+func TsnetTestDroppedLogLines() C.int {
+	return C.int(droppedLogLines.Load())
+}
+
+// TsnetTestLogLine writes one line through the log route of a node.
+//
+// text holds n bytes. They can hold a NUL byte. The line goes to the
+// file descriptor fd through the same logger as the log of a node.
+// The caller keeps the descriptor.
+//
+// It returns 0 on success, and EBADF for a descriptor below zero.
+//
+//export TsnetTestLogLine
+func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
+	if fd < 0 || n < 0 {
+		return C.EBADF
+	}
+	dup, err := dupCloseOnExec(int(fd))
+	if err != nil {
+		return C.EBADF
+	}
+	f := os.NewFile(uintptr(dup), "test-log")
+	defer f.Close()
+	fileLogf(f)("%s", C.GoBytes(unsafe.Pointer(text), n))
+	return 0
+}
+
 // logFileCloses counts the log files that the overlay closed.
 var logFileCloses atomic.Int64
 

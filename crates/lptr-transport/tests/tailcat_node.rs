@@ -4,15 +4,20 @@
 //!
 //! The Tailcat library joins the Go archive of the Tailscale stack. One
 //! process then runs a Tailscale node, a tunnel server, and a tunnel
-//! client. The test of this file proves that each of them carries bytes
-//! while the others run.
+//! client. The joint test of this file proves that each of them carries
+//! bytes while the others run. The other tests call each export of the
+//! tunnel: one call, a second call, a call after the close, and a call
+//! with a wrong handle.
 //!
 //! The tunnel uses the test relay server of the overlay. It runs on the
 //! loopback address inside the test process, so no test reaches a public
-//! relay server. The Tailscale nodes use the headscale fixture.
+//! relay server. A start without a region names a closed local port as
+//! the address of the relay map. The Tailscale nodes use the headscale
+//! fixture.
 
 use std::ffi::{CStr, CString};
-use std::os::fd::FromRawFd;
+use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int};
 use std::time::{Duration, Instant};
 
@@ -32,9 +37,11 @@ mod control;
 use control::ControlFixture;
 
 // SAFETY: these functions are the exports of the overlay files
-// `go/looptier_tailcat.go` and `go/looptier_tailcat_testhooks.go`.
-// Each one takes C strings that end with a NUL byte and buffers with
-// their length. Each one writes at most that length into a buffer.
+// `go/looptier_tailcat.go`, `go/looptier_tailcat_testhooks.go`, and
+// `go/looptier_testhooks.go`. Each one takes C strings that end with a
+// NUL byte, or null pointers where its comment allows them. Each one
+// takes buffers with their length, and it writes at most that length
+// into a buffer.
 unsafe extern "C" {
     fn TailcatTestRelayStart(
         region_out: *mut c_char,
@@ -42,37 +49,136 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatNewKeys(
+        key_out: *mut c_char,
+        key_len: c_int,
+        psk_out: *mut c_char,
+        psk_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatKeyPublic(
+        private_key: *const c_char,
+        pub_out: *mut c_char,
+        pub_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
     fn TailcatServerStart(
+        node_key: *const c_char,
+        psk: *const c_char,
         region: *const c_char,
+        region_id: c_int,
+        map_url: *const c_char,
+        log_fd: c_int,
+        region_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerToken(
+        server: c_int,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerAddr(
+        server: c_int,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerAllow(
+        server: c_int,
+        keys: *const c_char,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerDrop(
+        server: c_int,
+        key: *const c_char,
+        dropped_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerListen(
+        server: c_int,
         port: c_int,
-        token_out: *mut c_char,
-        token_len: c_int,
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
     fn TailcatServerAccept(
         server: c_int,
         conn_out: *mut c_int,
+        key_out: *mut c_char,
+        key_len: c_int,
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatServerStatus(
+        server: c_int,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatServerClose(server: c_int) -> c_int;
     fn TailcatDial(
         token: *const c_char,
+        node_key: *const c_char,
         port: c_int,
         timeout_ms: c_int,
+        log_server: c_int,
         conn_out: *mut c_int,
         client_out: *mut c_int,
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatClientPath(
+        client: c_int,
+        timeout_ms: c_int,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatClientClose(client: c_int) -> c_int;
+    fn TailcatTokenInfo(
+        token: *const c_char,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TsnetTestDroppedLogLines() -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
 /// listen on it, each in its own network stack.
 const PORT: u16 = DEFAULT_PORT;
 
+/// A second port. A server that listens on it refuses a dial to
+/// [`PORT`].
+const OTHER_PORT: u16 = DEFAULT_PORT + 17;
+
 /// The size of each text buffer of a call.
 const TEXT_BUFFER: usize = 4096;
+
+/// The code of a wrong handle.
+const EBADF: c_int = libc::EBADF;
+
+/// The code of a buffer that is too short.
+const ERANGE: c_int = libc::ERANGE;
+
+/// The code of a second listener of one server.
+const EBUSY: c_int = libc::EBUSY;
+
+/// The code of a server start whose fetch of the relay map failed.
+const MAP_FAILED: c_int = -2;
+
+/// The region number of the test relay server.
+const TEST_REGION_ID: i64 = 900;
 
 /// The wait for one node to see the other node of the tailnet.
 const PEER_WAIT: Duration = Duration::from_secs(60);
@@ -84,6 +190,15 @@ const CONNECT_WAIT: Duration = Duration::from_secs(60);
 
 /// The bound of the dial of one tunnel client, in milliseconds.
 const TUNNEL_DIAL_BOUND_MS: c_int = 15_000;
+
+/// The bound of a dial that the server must refuse, in milliseconds.
+///
+/// A server ignores a client outside its allow list, so the dial ends
+/// at its bound.
+const REFUSED_DIAL_BOUND_MS: c_int = 3_000;
+
+/// The bound of one path ping of a client, in milliseconds.
+const PATH_BOUND_MS: c_int = 10_000;
 
 /// The wait for the accept of the tunnel server.
 const ACCEPT_WAIT: Duration = Duration::from_secs(20);
@@ -110,6 +225,21 @@ const SHORT_DIAL_LIMIT: Duration = Duration::from_secs(5);
 /// of both nodes.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
+/// The handles that name no server and no client.
+const WRONG_HANDLES: [c_int; 3] = [0, -7, 1_000_000];
+
+/// The variable that marks the child run of the debug line test.
+const CHILD_VAR: &str = "LPTR_TEST_TUNNEL_CHILD";
+
+/// The variables that carry the keys of the debug line test to the
+/// child run.
+const CHILD_KEY_VAR: &str = "LPTR_TEST_TUNNEL_KEY";
+const CHILD_PSK_VAR: &str = "LPTR_TEST_TUNNEL_PSK";
+const CHILD_CLIENT_VAR: &str = "LPTR_TEST_TUNNEL_CLIENT";
+
+/// The debug variable of the library that prints the address lines.
+const DEBUG_ADDR_VAR: &str = "TS_DEBUG_ADDR";
+
 /// The text of a NUL-terminated buffer.
 fn text_of(buf: &[u8]) -> String {
     CStr::from_bytes_until_nul(buf)
@@ -117,125 +247,450 @@ fn text_of(buf: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// A C string of a test text.
+fn c_text(text: &str) -> CString {
+    CString::new(text).expect("the text holds no NUL byte")
+}
+
+/// The pointer of an optional C string, or a null pointer.
+fn ptr_of(text: Option<&CString>) -> *const c_char {
+    text.map_or(std::ptr::null(), |t| t.as_ptr())
+}
+
+/// Run one call that writes a text into an out buffer of `len` bytes.
+///
+/// The call gets the out buffer and the error buffer, each with its
+/// length. It gives the text for a code of zero, or the code and the
+/// error text.
+fn text_call(
+    len: usize,
+    call: impl FnOnce(*mut c_char, c_int, *mut c_char, c_int) -> c_int,
+) -> Result<String, (c_int, String)> {
+    let mut out = vec![0u8; len];
+    let mut err = vec![0u8; TEXT_BUFFER];
+    let rc = call(
+        out.as_mut_ptr().cast(),
+        len as c_int,
+        err.as_mut_ptr().cast(),
+        TEXT_BUFFER as c_int,
+    );
+    if rc == 0 {
+        Ok(text_of(&out))
+    } else {
+        Err((rc, text_of(&err)))
+    }
+}
+
+/// Run one call that writes only into the error buffer.
+fn plain_call(call: impl FnOnce(*mut c_char, c_int) -> c_int) -> Result<(), (c_int, String)> {
+    let mut err = vec![0u8; TEXT_BUFFER];
+    let rc = call(err.as_mut_ptr().cast(), TEXT_BUFFER as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err((rc, text_of(&err)))
+    }
+}
+
 /// Start the test relay server, and give the JSON text of its region.
 fn start_test_relay() -> String {
-    let mut region = vec![0u8; TEXT_BUFFER];
-    let mut err = vec![0u8; TEXT_BUFFER];
     // SAFETY: both buffers are writable and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatTestRelayStart(out, len, err, err_len)
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the test relay must start: code {rc}: {e}"))
+}
+
+/// Make one node key and one pre-shared key, as texts.
+fn new_keys() -> (String, String) {
+    let mut key = vec![0u8; TEXT_BUFFER];
+    let mut psk = vec![0u8; TEXT_BUFFER];
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the three buffers are writable and carry their true length.
     let rc = unsafe {
-        TailcatTestRelayStart(
-            region.as_mut_ptr().cast(),
+        TailcatNewKeys(
+            key.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+            psk.as_mut_ptr().cast(),
             TEXT_BUFFER as c_int,
             err.as_mut_ptr().cast(),
             TEXT_BUFFER as c_int,
         )
     };
-    assert_eq!(rc, 0, "the test relay must start: {}", text_of(&err));
-    text_of(&region)
+    assert_eq!(rc, 0, "the keys must come: {}", text_of(&err));
+    (text_of(&key), text_of(&psk))
 }
 
-/// Start a tunnel server on `port`, and give its handle and its token.
-fn start_tunnel_server(region: &str, port: u16) -> (c_int, String) {
-    let region = CString::new(region).expect("the region holds no NUL byte");
-    try_start_tunnel_server(Some(&region), c_int::from(port), TEXT_BUFFER)
-        .unwrap_or_else(|e| panic!("the tunnel server must start: {e}"))
+/// Give the public key of a private key text.
+fn key_public(private_key: &str) -> Result<String, (c_int, String)> {
+    let private_key = c_text(private_key);
+    // SAFETY: the key ends with a NUL byte. Both buffers are writable
+    // and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatKeyPublic(private_key.as_ptr(), out, len, err, err_len)
+    })
 }
 
-/// Start a tunnel server, and give its handle and its token, or the
-/// error text.
-///
-/// `region` of `None` passes a null pointer. The token buffer has
-/// `token_len` bytes.
-fn try_start_tunnel_server(
-    region: Option<&CStr>,
-    port: c_int,
-    token_len: usize,
-) -> Result<(c_int, String), String> {
-    let mut token = vec![0u8; token_len];
+/// The inputs of one server start. `None` passes a null pointer.
+#[derive(Default)]
+struct StartArgs<'a> {
+    key: Option<&'a str>,
+    psk: Option<&'a str>,
+    region: Option<&'a str>,
+    region_id: c_int,
+    map_url: Option<&'a str>,
+    log_fd: Option<c_int>,
+}
+
+/// Start a tunnel server. Give its handle and the number of its
+/// region, or the code and the error text.
+fn try_server_start(args: &StartArgs<'_>) -> Result<(c_int, c_int), (c_int, String)> {
+    let key = args.key.map(c_text);
+    let psk = args.psk.map(c_text);
+    let region = args.region.map(c_text);
+    let map_url = args.map_url.map(c_text);
+    let mut region_id: c_int = 0;
     let mut err = vec![0u8; TEXT_BUFFER];
-    // SAFETY: the region is null or ends with a NUL byte. Both buffers
-    // are writable and carry their true length.
+    // SAFETY: each text is null or ends with a NUL byte. The out value
+    // and the buffer are writable, and the buffer carries its true
+    // length. The log descriptor moves to the overlay.
     let handle = unsafe {
         TailcatServerStart(
-            region.map_or(std::ptr::null(), CStr::as_ptr),
-            port,
-            token.as_mut_ptr().cast(),
-            token_len as c_int,
+            ptr_of(key.as_ref()),
+            ptr_of(psk.as_ref()),
+            ptr_of(region.as_ref()),
+            args.region_id,
+            ptr_of(map_url.as_ref()),
+            args.log_fd.unwrap_or(-1),
+            &mut region_id,
             err.as_mut_ptr().cast(),
             TEXT_BUFFER as c_int,
         )
     };
     if handle > 0 {
-        Ok((handle, text_of(&token)))
+        Ok((handle, region_id))
     } else {
-        Err(format!("code {handle}: {}", text_of(&err)))
+        Err((handle, text_of(&err)))
     }
 }
 
-/// Turn the descriptor of one connection into a stream.
-///
-/// The descriptor is the C end of a Unix socket that the overlay made.
-fn stream_of(fd: c_int) -> tokio::net::UnixStream {
-    // SAFETY: the overlay gave this descriptor to the caller, and no
-    // other value owns it.
-    let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    std_stream
-        .set_nonblocking(true)
-        .expect("the stream must turn non-blocking");
-    tokio::net::UnixStream::from_std(std_stream).expect("the stream must join the runtime")
+/// Start a tunnel server on the region `region`, with new keys and no
+/// log.
+fn server_start(region: &str) -> c_int {
+    try_server_start(&StartArgs {
+        region: Some(region),
+        ..StartArgs::default()
+    })
+    .map(|(handle, _)| handle)
+    .unwrap_or_else(|(rc, e)| panic!("the tunnel server must start: code {rc}: {e}"))
+}
+
+/// Give the token of a server.
+fn server_token(server: c_int) -> Result<String, (c_int, String)> {
+    server_token_in(server, TEXT_BUFFER)
+}
+
+/// Give the token of a server through a buffer of `len` bytes.
+fn server_token_in(server: c_int, len: usize) -> Result<String, (c_int, String)> {
+    // SAFETY: both buffers are writable and carry their true length.
+    text_call(len, |out, len, err, err_len| unsafe {
+        TailcatServerToken(server, out, len, err, err_len)
+    })
+}
+
+/// Give the tunnel address of a server.
+fn server_addr(server: c_int) -> Result<String, (c_int, String)> {
+    // SAFETY: both buffers are writable and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatServerAddr(server, out, len, err, err_len)
+    })
+}
+
+/// Replace the allow list of a server with the JSON text `keys`.
+fn server_allow(server: c_int, keys: &str) -> Result<(), (c_int, String)> {
+    let keys = c_text(keys);
+    // SAFETY: the list ends with a NUL byte. The buffer is writable and
+    // carries its true length.
+    plain_call(|err, err_len| unsafe { TailcatServerAllow(server, keys.as_ptr(), err, err_len) })
+}
+
+/// Replace the allow list of a server with the public keys `keys`.
+fn allow_keys(server: c_int, keys: &[&str]) {
+    let list = serde_json::to_string(keys).expect("a list of texts is JSON");
+    server_allow(server, &list)
+        .unwrap_or_else(|(rc, e)| panic!("the allow list must take: code {rc}: {e}"));
+}
+
+/// Drop one client of a server. Give whether it was connected.
+fn server_drop(server: c_int, public_key: &str) -> Result<bool, (c_int, String)> {
+    let public_key = c_text(public_key);
+    let mut dropped: c_int = -1;
+    // SAFETY: the key ends with a NUL byte. The out value and the
+    // buffer are writable, and the buffer carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatServerDrop(server, public_key.as_ptr(), &mut dropped, err, err_len)
+    })?;
+    Ok(dropped == 1)
+}
+
+/// Open the listener of a server.
+fn server_listen(server: c_int, port: c_int) -> Result<(), (c_int, String)> {
+    // SAFETY: the buffer is writable and carries its true length.
+    plain_call(|err, err_len| unsafe { TailcatServerListen(server, port, err, err_len) })
 }
 
 /// Accept one connection of the tunnel server. The call blocks.
-fn accept_tunnel(server: c_int) -> Result<c_int, String> {
+///
+/// It gives the descriptor and the public key of the client.
+fn accept_tunnel(server: c_int) -> Result<(c_int, String), String> {
     let mut conn: c_int = -1;
-    let mut err = vec![0u8; TEXT_BUFFER];
-    // SAFETY: the out value and the buffer are writable, and the
-    // buffer carries its true length.
-    let rc = unsafe {
-        TailcatServerAccept(
-            server,
-            &mut conn,
-            err.as_mut_ptr().cast(),
-            TEXT_BUFFER as c_int,
-        )
-    };
-    if rc == 0 {
-        Ok(conn)
-    } else {
-        Err(format!("code {rc}: {}", text_of(&err)))
-    }
+    // SAFETY: the out value and both buffers are writable, and the
+    // buffers carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatServerAccept(server, &mut conn, out, len, err, err_len)
+    })
+    .map(|key| (conn, key))
+    .map_err(|(rc, e)| format!("code {rc}: {e}"))
 }
 
-/// Dial `port` through a new tunnel client of `token`. The call blocks.
-fn dial_tunnel(token: &str, port: u16) -> Result<c_int, String> {
-    try_dial_tunnel(token, c_int::from(port), TUNNEL_DIAL_BOUND_MS)
+/// Give the status rows of a server.
+fn server_status(server: c_int) -> Result<serde_json::Value, (c_int, String)> {
+    // SAFETY: both buffers are writable and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatServerStatus(server, out, len, err, err_len)
+    })
+    .map(|text| serde_json::from_str(&text).expect("the status is JSON"))
 }
 
-/// Dial `port` through a new tunnel client of `token`, with a bound of
-/// `bound_ms` milliseconds. The call blocks.
-fn try_dial_tunnel(token: &str, port: c_int, bound_ms: c_int) -> Result<c_int, String> {
-    let token = CString::new(token).expect("the token holds no NUL byte");
+/// Close a server, and give the code.
+fn server_close(server: c_int) -> c_int {
+    // SAFETY: the call takes one number.
+    unsafe { TailcatServerClose(server) }
+}
+
+/// Start a tunnel server on `port`, and give its handle and its token.
+fn start_tunnel_server(region: &str, port: u16) -> (c_int, String) {
+    let server = server_start(region);
+    server_listen(server, c_int::from(port))
+        .unwrap_or_else(|(rc, e)| panic!("the listener must open: code {rc}: {e}"));
+    let token = server_token(server)
+        .unwrap_or_else(|(rc, e)| panic!("the token must come: code {rc}: {e}"));
+    (server, token)
+}
+
+/// Make a new client key, and put its public key on the allow list of
+/// the server. Give the private key text.
+fn admit_new_client(server: c_int) -> String {
+    let (key, _) = new_keys();
+    let public_key = key_public(&key).expect("a new key has a public key");
+    allow_keys(server, &[&public_key]);
+    key
+}
+
+/// One dial of a tunnel client.
+struct DialArgs<'a> {
+    token: &'a str,
+    key: Option<&'a str>,
+    port: c_int,
+    bound_ms: c_int,
+    log_server: c_int,
+}
+
+/// Dial through a new tunnel client. The call blocks.
+///
+/// It gives the descriptor of the connection and the client handle.
+fn try_dial(args: &DialArgs<'_>) -> Result<(c_int, c_int), String> {
+    let token = c_text(args.token);
+    let key = args.key.map(c_text);
     let mut conn: c_int = -1;
     let mut client: c_int = 0;
-    let mut err = vec![0u8; TEXT_BUFFER];
-    // SAFETY: the token ends with a NUL byte. The out values and the
-    // buffer are writable, and the buffer carries its true length.
-    let rc = unsafe {
+    // SAFETY: the token and the key end with a NUL byte, or the key is
+    // null. The out values and the buffer are writable, and the buffer
+    // carries its true length.
+    plain_call(|err, err_len| unsafe {
         TailcatDial(
             token.as_ptr(),
-            port,
-            bound_ms,
+            ptr_of(key.as_ref()),
+            args.port,
+            args.bound_ms,
+            args.log_server,
             &mut conn,
             &mut client,
-            err.as_mut_ptr().cast(),
-            TEXT_BUFFER as c_int,
+            err,
+            err_len,
         )
-    };
-    if rc == 0 {
-        Ok(conn)
-    } else {
-        Err(format!("code {rc}: {}", text_of(&err)))
+    })
+    .map(|()| (conn, client))
+    .map_err(|(rc, e)| format!("code {rc}: {e}"))
+}
+
+/// Dial `port` through a new tunnel client with the key `key`. The
+/// call blocks.
+fn dial_tunnel(token: &str, key: &str, port: u16) -> Result<c_int, String> {
+    try_dial(&DialArgs {
+        token,
+        key: Some(key),
+        port: c_int::from(port),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: 0,
+    })
+    .map(|(conn, _)| conn)
+}
+
+/// Give the path of a live client.
+fn client_path(client: c_int) -> Result<serde_json::Value, (c_int, String)> {
+    // SAFETY: both buffers are writable and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatClientPath(client, PATH_BOUND_MS, out, len, err, err_len)
+    })
+    .map(|text| serde_json::from_str(&text).expect("the path is JSON"))
+}
+
+/// Close a client, and give the code.
+fn client_close(client: c_int) -> c_int {
+    // SAFETY: the call takes one number.
+    unsafe { TailcatClientClose(client) }
+}
+
+/// Give the facts of a token.
+fn token_info(token: &str) -> Result<serde_json::Value, (c_int, String)> {
+    let token = c_text(token);
+    // SAFETY: the token ends with a NUL byte. Both buffers are writable
+    // and carry their true length.
+    text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+        TailcatTokenInfo(token.as_ptr(), out, len, err, err_len)
+    })
+    .map(|text| serde_json::from_str(&text).expect("the token facts are JSON"))
+}
+
+/// Give the count of log lines that the bridge dropped.
+fn dropped_log_lines() -> i64 {
+    // SAFETY: the call takes no argument and reads one counter.
+    i64::from(unsafe { TsnetTestDroppedLogLines() })
+}
+
+/// Open a pipe. Give the read end and the raw write end.
+fn log_pipe() -> (OwnedFd, c_int) {
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: the array holds two writable numbers.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    assert_eq!(rc, 0, "the pipe must open");
+    // SAFETY: the pipe gave this descriptor, and nothing else owns it.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    (read, fds[1])
+}
+
+/// Read every line of a log route on a thread, until the end of file.
+fn collect_lines(read: OwnedFd) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        let reader = StdBufReader::new(std::fs::File::from(read));
+        reader
+            .split(b'\n')
+            .map_while(Result::ok)
+            .map(|line| String::from_utf8_lossy(&line).into_owned())
+            .collect()
+    })
+}
+
+/// A local address of the relay map whose port has no listener.
+fn closed_map_url() -> String {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
+    let port = socket
+        .local_addr()
+        .expect("the socket has an address")
+        .port();
+    drop(socket);
+    format!("http://127.0.0.1:{port}/derpmap.json")
+}
+
+/// Serve one relay map on the loopback address, and give its address.
+///
+/// The map holds the region `region` under its number. The server
+/// answers each request with the map, and it lives until the process
+/// ends.
+fn serve_relay_map(region: &str) -> String {
+    let region: serde_json::Value = serde_json::from_str(region).expect("the region is JSON");
+    let id = region["RegionID"].to_string();
+    let body = serde_json::json!({ "Regions": { id: region } }).to_string();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
+    let port = socket
+        .local_addr()
+        .expect("the socket has an address")
+        .port();
+    std::thread::spawn(move || {
+        for stream in socket.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = StdBufReader::new(stream.try_clone().expect("the stream must clone"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                line.clear();
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    format!("http://127.0.0.1:{port}/derpmap.json")
+}
+
+/// Write `bytes` to the connection `fd` and read the same count back.
+fn echo_round(fd: c_int, peer: c_int, bytes: &[u8]) -> bool {
+    // SAFETY: both descriptors are open, and the test owns them. The
+    // files leave them open: `into_raw_fd` gives each one back.
+    let mut out = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut back = unsafe { std::fs::File::from_raw_fd(peer) };
+    let mut buf = vec![0u8; bytes.len()];
+    let ok = out.write_all(bytes).is_ok() && back.read_exact(&mut buf).is_ok() && buf == bytes;
+    use std::os::fd::IntoRawFd;
+    let _ = out.into_raw_fd();
+    let _ = back.into_raw_fd();
+    ok
+}
+
+/// Close a descriptor of the test.
+fn close_fd(fd: c_int) {
+    // SAFETY: the descriptor is open, and this test owns it.
+    unsafe { libc::close(fd) };
+}
+
+/// The lower-case hex form of `bytes`.
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The base64 form of `bytes` without padding, with the alphabet
+/// `alphabet`.
+fn base64_of(bytes: &[u8], alphabet: &[u8; 64]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(char::from(alphabet[(n >> (18 - 6 * i) & 63) as usize]));
+        }
     }
+    out
+}
+
+/// The standard alphabet of base64.
+const BASE64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The URL alphabet of base64.
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The bytes of a key text with a prefix and a hex part.
+fn key_bytes(text: &str, prefix: &str) -> Vec<u8> {
+    let hex = text
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("{text} starts with {prefix}"));
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("the key text is hex"))
+        .collect()
 }
 
 /// Send each line back until the end of the stream.
@@ -275,6 +730,19 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, label: &str) -> 
         tokio::time::sleep(LINE_GAP).await;
     }
     good
+}
+
+/// Turn the descriptor of one connection into a stream.
+///
+/// The descriptor is the C end of a Unix socket that the overlay made.
+fn stream_of(fd: c_int) -> tokio::net::UnixStream {
+    // SAFETY: the overlay gave this descriptor to the caller, and no
+    // other value owns it.
+    let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    std_stream
+        .set_nonblocking(true)
+        .expect("the stream must turn non-blocking");
+    tokio::net::UnixStream::from_std(std_stream).expect("the stream must join the runtime")
 }
 
 /// Wait until `ready` answers true, or until the bound passes.
@@ -385,8 +853,10 @@ fn lan_tailscale_node_and_a_tunnel_pass_bytes_together() {
     let region = start_test_relay();
     let (server, token) = start_tunnel_server(&region, PORT);
     phase("the tunnel server runs");
-    let accepted = std::thread::spawn(move || accept_tunnel(server));
-    let dialed = dial_tunnel(&token, PORT).unwrap_or_else(|e| panic!("the tunnel dial: {e}"));
+    let client_key = admit_new_client(server);
+    let accepted = std::thread::spawn(move || accept_tunnel(server).map(|(fd, _)| fd));
+    let dialed =
+        dial_tunnel(&token, &client_key, PORT).unwrap_or_else(|e| panic!("the tunnel dial: {e}"));
     assert!(
         wait_until(ACCEPT_WAIT, || accepted.is_finished()),
         "the tunnel accept must return inside {ACCEPT_WAIT:?}"
@@ -440,47 +910,97 @@ fn lan_tailscale_node_and_a_tunnel_pass_bytes_together() {
 /// The test needs no control server. It starts the test relay server
 /// and gives each call one bad value at a time.
 ///
-/// - A server start has no region.
-/// - A server start has a port out of range.
-/// - A server start has a token buffer of exactly the token length.
-/// - A dial has a port out of range.
-/// - A dial has a bound of zero.
+/// - A server start has a key, a pre-shared key, or a region that is
+///   not valid.
+/// - A listen has a port out of range.
+/// - A token read has a buffer of exactly the token length.
+/// - A dial has a port out of range or a bound of zero.
+/// - A dial has a key or a token that is not valid.
 ///
 /// A token buffer with one more byte takes the token. A dial to a
 /// server whose relay server does not answer ends at its bound.
 #[test]
 fn lan_tailscale_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
     let region = start_test_relay();
-    let region_text = CString::new(region.as_str()).expect("the region holds no NUL byte");
-
-    let no_region = try_start_tunnel_server(None, c_int::from(PORT), TEXT_BUFFER)
-        .expect_err("a start without a region must fail");
-    assert!(no_region.contains("no relay region"), "{no_region}");
-    for port in [0, 65_536] {
-        let refused = try_start_tunnel_server(Some(&region_text), port, TEXT_BUFFER)
-            .expect_err("a start with a port out of range must fail");
-        assert!(refused.contains("out of range"), "port {port}: {refused}");
+    for (args, what) in [
+        (
+            StartArgs {
+                key: Some("privkey:00"),
+                region: Some(&region),
+                ..StartArgs::default()
+            },
+            "node key",
+        ),
+        (
+            StartArgs {
+                psk: Some("psk:zz"),
+                region: Some(&region),
+                ..StartArgs::default()
+            },
+            "pre-shared key",
+        ),
+        (
+            StartArgs {
+                region: Some("{"),
+                ..StartArgs::default()
+            },
+            "relay region",
+        ),
+    ] {
+        let (rc, e) = try_server_start(&args).expect_err("a start with a bad value must fail");
+        assert_eq!(rc, -1, "{what}: {e}");
+        assert!(e.contains(what), "{what}: {e}");
     }
 
-    // The token of a server with the same region has the same length.
-    let (_, token) = start_tunnel_server(&region, PORT);
-    let exact = try_start_tunnel_server(Some(&region_text), c_int::from(PORT), token.len())
-        .expect_err("a token buffer without room for the NUL byte must fail");
-    assert!(exact.contains("too short"), "{exact}");
-    let (handle, fitted) =
-        try_start_tunnel_server(Some(&region_text), c_int::from(PORT), token.len() + 1)
-            .unwrap_or_else(|e| panic!("a token buffer with room for the NUL byte must do: {e}"));
-    assert!(handle > 0);
-    assert_eq!(fitted.len(), token.len());
-
+    let (server, token) = start_tunnel_server(&region, PORT);
+    let other = server_start(&region);
     for port in [0, 65_536] {
-        let refused = try_dial_tunnel(&token, port, TUNNEL_DIAL_BOUND_MS)
+        let (rc, e) = server_listen(other, port).expect_err("a port out of range must fail");
+        assert_eq!(rc, -1);
+        assert!(e.contains("out of range"), "port {port}: {e}");
+    }
+    let (rc, _) = server_token_in(server, token.len())
+        .expect_err("a token buffer without room for the NUL byte must fail");
+    assert_eq!(rc, ERANGE);
+    let fitted = server_token_in(server, token.len() + 1).unwrap_or_else(|(rc, e)| {
+        panic!("a token buffer with room for the NUL byte must do: code {rc}: {e}")
+    });
+    assert_eq!(fitted, token);
+
+    let key = admit_new_client(server);
+    let dial = |token: &str, key: Option<&str>, port: c_int, bound_ms: c_int| {
+        try_dial(&DialArgs {
+            token,
+            key,
+            port,
+            bound_ms,
+            log_server: 0,
+        })
+    };
+    for port in [0, 65_536] {
+        let refused = dial(&token, Some(&key), port, TUNNEL_DIAL_BOUND_MS)
             .expect_err("a dial with a port out of range must fail");
         assert!(refused.contains("out of range"), "port {port}: {refused}");
     }
-    let unbounded = try_dial_tunnel(&token, c_int::from(PORT), 0)
+    let unbounded = dial(&token, Some(&key), c_int::from(PORT), 0)
         .expect_err("a dial without a bound must fail");
     assert!(unbounded.contains("needs a bound"), "{unbounded}");
+    let bad_key = dial(
+        &token,
+        Some("privkey:00"),
+        c_int::from(PORT),
+        TUNNEL_DIAL_BOUND_MS,
+    )
+    .expect_err("a dial with a bad key must fail");
+    assert!(bad_key.contains("node key"), "{bad_key}");
+    let bad_token = dial(
+        "tcnot-a-token",
+        Some(&key),
+        c_int::from(PORT),
+        TUNNEL_DIAL_BOUND_MS,
+    )
+    .expect_err("a dial with a bad token must fail");
+    assert!(bad_token.contains("the token"), "{bad_token}");
 
     // A relay region on a port with no listener: the server starts, and
     // no client reaches it.
@@ -488,13 +1008,485 @@ fn lan_tailscale_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
         serde_json::from_str(&region).expect("the region of the test relay is JSON");
     dead["Nodes"][0]["DERPPort"] = serde_json::json!(1);
     dead["Nodes"][0]["STUNPort"] = serde_json::json!(-1);
-    let (_, dead_token) = start_tunnel_server(&dead.to_string(), PORT);
+    let (dead_server, dead_token) = start_tunnel_server(&dead.to_string(), PORT);
+    let dead_key = admit_new_client(dead_server);
     let dialing = Instant::now();
-    let late = try_dial_tunnel(&dead_token, c_int::from(PORT), SHORT_DIAL_BOUND_MS)
-        .expect_err("a dial to a server that no relay server reaches must fail");
+    let late = dial(
+        &dead_token,
+        Some(&dead_key),
+        c_int::from(PORT),
+        SHORT_DIAL_BOUND_MS,
+    )
+    .expect_err("a dial to a server that no relay server reaches must fail");
     let took = dialing.elapsed();
     assert!(
         took >= Duration::from_millis(SHORT_DIAL_BOUND_MS as u64) && took < SHORT_DIAL_LIMIT,
         "the dial must end at its bound of {SHORT_DIAL_BOUND_MS} ms; it took {took:?}: {late}"
     );
+    for handle in [server, other, dead_server] {
+        assert_eq!(server_close(handle), 0);
+    }
+}
+
+/// Each new key differs, and a private key gives one public key.
+///
+/// The test starts no engine. It reads the forms of the texts, a short
+/// buffer, and a key text that is not valid.
+#[test]
+fn tunnel_keys_are_new_and_give_one_public_key() {
+    let (key, psk) = new_keys();
+    let (second_key, second_psk) = new_keys();
+    assert!(
+        key.starts_with("privkey:") && second_key.starts_with("privkey:"),
+        "{key}"
+    );
+    assert!(
+        psk.starts_with("psk:") && second_psk.starts_with("psk:"),
+        "{psk}"
+    );
+    assert_eq!(key_bytes(&key, "privkey:").len(), 32);
+    assert_eq!(key_bytes(&psk, "psk:").len(), 32);
+    assert_ne!(key, second_key, "two calls must give two node keys");
+    assert_ne!(psk, second_psk, "two calls must give two pre-shared keys");
+
+    let public_key = key_public(&key).expect("a new key has a public key");
+    assert!(public_key.starts_with("nodekey:"), "{public_key}");
+    assert_eq!(key_public(&key).expect("a second call"), public_key);
+    assert_ne!(key_public(&second_key).expect("the other key"), public_key);
+
+    let (rc, e) = key_public("privkey:00").expect_err("a bad key text must fail");
+    assert_eq!(rc, -1);
+    assert!(e.contains("not valid"), "{e}");
+    let private_key = c_text(&key);
+    // SAFETY: the key ends with a NUL byte. Both buffers are writable
+    // and carry their true length.
+    let short = text_call(public_key.len(), |out, len, err, err_len| unsafe {
+        TailcatKeyPublic(private_key.as_ptr(), out, len, err, err_len)
+    });
+    assert_eq!(short.map_err(|(rc, _)| rc), Err(ERANGE));
+    let mut small = [0u8; 8];
+    let mut psk_out = vec![0u8; TEXT_BUFFER];
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the three buffers are writable and carry their true length.
+    let rc = unsafe {
+        TailcatNewKeys(
+            small.as_mut_ptr().cast(),
+            small.len() as c_int,
+            psk_out.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, ERANGE, "a short key buffer must fail");
+}
+
+/// A server start gives a stable token, an address, and the facts of
+/// the token. A close ends the server and its log route.
+///
+/// The test reads the token and the address twice, and it reads the
+/// facts of the token. A second server with the same keys gives the
+/// same token. A start without a region fetches the relay map from a
+/// closed local port, and it gets its own code. After the close, and
+/// with a wrong handle, each call of a server gives EBADF.
+#[test]
+fn lan_tailscale_tunnel_server_start_token_and_close() {
+    let region = start_test_relay();
+    let relay: serde_json::Value = serde_json::from_str(&region).expect("the region is JSON");
+    let (key, psk) = new_keys();
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    let args = StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    };
+    let (server, region_id) = try_server_start(&args)
+        .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    assert_eq!(i64::from(region_id), TEST_REGION_ID);
+    let token = server_token(server).expect("the token");
+    assert!(token.starts_with("tc"), "{token}");
+    assert_eq!(server_token(server).expect("a second token read"), token);
+    let address = server_addr(server).expect("the address");
+    let parsed: std::net::Ipv6Addr = address.parse().expect("the address is IPv6");
+    assert_eq!(
+        parsed.segments()[..3],
+        [0xfd7a, 0x115c, 0xa1e0],
+        "{address}"
+    );
+    assert_eq!(server_addr(server).expect("a second address read"), address);
+
+    let info = token_info(&token).expect("the token facts");
+    assert_eq!(
+        info["node_key"],
+        key_public(&key).expect("the public key").as_str()
+    );
+    assert_eq!(info["address"], address.as_str());
+    assert_eq!(info["insecure_for_tests"], false);
+    assert_eq!(info["relays"][0]["host"], "127.0.0.1");
+    assert_eq!(info["relays"][0]["port"], relay["Nodes"][0]["DERPPort"]);
+    assert_eq!(
+        info["relays"][0]["stun_port"],
+        relay["Nodes"][0]["STUNPort"]
+    );
+    assert!(
+        !info.to_string().contains(psk.trim_start_matches("psk:")),
+        "{info}"
+    );
+    assert_eq!(token_info(&token).expect("a second read"), info);
+    let (rc, e) = token_info("tcnot-a-token").expect_err("a bad token must fail");
+    assert_eq!(rc, -1);
+    assert!(e.contains("the token"), "{e}");
+
+    let (again, _) = try_server_start(&StartArgs {
+        log_fd: None,
+        ..args
+    })
+    .unwrap_or_else(|(rc, e)| panic!("a second server must start: code {rc}: {e}"));
+    assert_ne!(again, server, "each server has its own handle");
+    assert_eq!(
+        server_token(again).expect("the token of the second server"),
+        token
+    );
+
+    // A start without a region reads the relay map. The saved number
+    // of the region picks the same region, so the token stays.
+    let map_url = serve_relay_map(&region);
+    let (mapped, mapped_id) = try_server_start(&StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region_id: TEST_REGION_ID as c_int,
+        map_url: Some(&map_url),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("a start from the relay map must work: code {rc}: {e}"));
+    assert_eq!(i64::from(mapped_id), TEST_REGION_ID);
+    assert_eq!(
+        server_token(mapped).expect("the token of the mapped server"),
+        token
+    );
+    let (rc, e) = try_server_start(&StartArgs {
+        region_id: TEST_REGION_ID as c_int + 1,
+        map_url: Some(&map_url),
+        ..StartArgs::default()
+    })
+    .expect_err("a region outside the map must fail");
+    assert_eq!(rc, -1, "{e}");
+    assert_eq!(server_close(mapped), 0);
+
+    let started = Instant::now();
+    let map_url = closed_map_url();
+    let (rc, e) = try_server_start(&StartArgs {
+        map_url: Some(&map_url),
+        ..StartArgs::default()
+    })
+    .expect_err("a start whose relay map does not come must fail");
+    assert_eq!(rc, MAP_FAILED, "{e}");
+    assert!(
+        started.elapsed() < CLOSE_WAIT,
+        "the failed fetch took {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(server_close(server), 0);
+    let route = lines
+        .join()
+        .expect("the reader of the route must not panic");
+    assert!(route.iter().all(|line| !line.contains('\0')), "{route:?}");
+    assert_eq!(server_close(server), EBADF, "a second close");
+    assert_eq!(server_close(again), 0);
+    for handle in WRONG_HANDLES.into_iter().chain([server]) {
+        assert_eq!(server_token(handle).map_err(|(rc, _)| rc), Err(EBADF));
+        assert_eq!(server_addr(handle).map_err(|(rc, _)| rc), Err(EBADF));
+        assert_eq!(server_close(handle), EBADF);
+    }
+}
+
+/// The allow list admits a client, an accept names it, and a drop ends
+/// its tunnel. The status and the path name the live client.
+///
+/// A client outside the allow list dials until its bound. After the
+/// allow, the dial reaches the listener of the server. The accept
+/// gives the public key of the client. The bytes pass both ways. A
+/// dial to another port fails. A new allow list keeps a connected
+/// client. The status has one row of the client. The path of the
+/// client names a direct address or a relay. A drop ends the
+/// tunnel, and a second drop finds no client. After the close, and
+/// with a wrong handle, each call gives EBADF.
+#[test]
+fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
+    let region = start_test_relay();
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    let (server, _) = try_server_start(&StartArgs {
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    assert_eq!(
+        accept_tunnel(server).map(|(fd, _)| fd),
+        Err(format!("code {EBADF}: ")),
+        "an accept without a listener"
+    );
+    server_listen(server, c_int::from(OTHER_PORT)).expect("the listener must open");
+    assert_eq!(
+        server_listen(server, c_int::from(OTHER_PORT)).map_err(|(rc, _)| rc),
+        Err(EBUSY),
+        "a second listener"
+    );
+    let token = server_token(server).expect("the token");
+    let (key, _) = new_keys();
+    let public_key = key_public(&key).expect("the public key");
+    let dial = |port: u16, bound_ms: c_int| {
+        try_dial(&DialArgs {
+            token: &token,
+            key: Some(&key),
+            port: c_int::from(port),
+            bound_ms,
+            log_server: server,
+        })
+    };
+
+    let dialing = Instant::now();
+    dial(OTHER_PORT, REFUSED_DIAL_BOUND_MS)
+        .expect_err("a client outside the allow list must not reach the server");
+    assert!(dialing.elapsed() >= Duration::from_millis(REFUSED_DIAL_BOUND_MS as u64));
+
+    allow_keys(server, &[&public_key]);
+    dial(PORT, TUNNEL_DIAL_BOUND_MS).expect_err("a port without a listener must refuse");
+    let accepted = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) =
+        dial(OTHER_PORT, TUNNEL_DIAL_BOUND_MS).expect("an admitted client must reach the server");
+    assert!(
+        wait_until(ACCEPT_WAIT, || accepted.is_finished()),
+        "the accept must return"
+    );
+    let (peer, accepted_key) = accepted
+        .join()
+        .expect("the accept thread")
+        .expect("the accept");
+    assert_eq!(accepted_key, public_key, "the accept names the client");
+    assert!(
+        echo_round(conn, peer, b"out"),
+        "the bytes must pass from the client"
+    );
+    assert!(
+        echo_round(peer, conn, b"back"),
+        "the bytes must pass to the client"
+    );
+
+    allow_keys(server, &[]);
+    assert!(
+        echo_round(conn, peer, b"stays"),
+        "a new allow list keeps a connected client"
+    );
+
+    for _ in 0..2 {
+        let rows = server_status(server).expect("the status");
+        let rows = rows.as_array().expect("the status is a list");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["key"], public_key.as_str());
+        assert!(
+            rows[0]["addr"] != "" || rows[0]["relay"] == "test",
+            "{rows:?}"
+        );
+        let path = client_path(client).expect("the path");
+        assert!(path["endpoint"] != "" || path["relay"] != "", "{path}");
+        assert!(
+            path["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0),
+            "{path}"
+        );
+    }
+
+    assert_eq!(
+        server_drop(server, &public_key),
+        Ok(true),
+        "the drop of a connected client"
+    );
+    assert_eq!(server_drop(server, &public_key), Ok(false), "a second drop");
+    let (rc, e) = server_drop(server, "nodekey:00").expect_err("a bad key must fail");
+    assert_eq!(rc, -1, "{e}");
+    for list in ["[", "[\"nodekey:00\"]"] {
+        let (rc, e) = server_allow(server, list).expect_err("a bad list must fail");
+        assert_eq!(rc, -1, "{list}: {e}");
+    }
+    let dropped = dial(OTHER_PORT, REFUSED_DIAL_BOUND_MS);
+    assert!(
+        dropped.is_err(),
+        "a dropped client outside the list must not return"
+    );
+
+    assert_eq!(client_close(client), 0);
+    assert_eq!(client_close(client), EBADF, "a second close");
+    close_fd(conn);
+    close_fd(peer);
+    let blocked = std::thread::spawn(move || accept_tunnel(server));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server_close(server), 0);
+    assert!(
+        wait_until(ACCEPT_WAIT, || blocked.is_finished()),
+        "the close must end a blocked accept"
+    );
+    assert!(blocked.join().expect("the accept thread").is_err());
+    let route = lines
+        .join()
+        .expect("the reader of the route must not panic");
+    assert!(
+        !route.is_empty(),
+        "the server and its client must log through the route"
+    );
+    for handle in WRONG_HANDLES.into_iter().chain([server]) {
+        assert_eq!(server_allow(handle, "[]").map_err(|(rc, _)| rc), Err(EBADF));
+        assert_eq!(
+            server_drop(handle, &public_key).map_err(|(rc, _)| rc),
+            Err(EBADF)
+        );
+        assert_eq!(
+            server_listen(handle, c_int::from(OTHER_PORT)).map_err(|(rc, _)| rc),
+            Err(EBADF)
+        );
+        assert_eq!(server_status(handle).map_err(|(rc, _)| rc), Err(EBADF));
+        assert_eq!(accept_tunnel(handle), Err(format!("code {EBADF}: ")));
+    }
+    for handle in WRONG_HANDLES.into_iter().chain([client]) {
+        assert_eq!(client_path(handle).map_err(|(rc, _)| rc), Err(EBADF));
+        assert_eq!(client_close(handle), EBADF);
+    }
+}
+
+/// No log line holds a key, with the debug variable of the address
+/// lines set.
+///
+/// The library writes the address of a server to the standard Go
+/// logger when `TS_DEBUG_ADDR` is set. Those lines hold the pre-shared
+/// key. The variable takes effect when the archive loads. The test
+/// therefore runs itself again as a child process with the variable
+/// set. The
+/// parent makes the keys and gives them to the child.
+///
+/// The child starts a server with a log route, reads its token, and
+/// dials it with an admitted client. It prints each line of the route.
+/// The bridge must drop the address lines: the child asserts that it
+/// dropped three lines or more. The parent then reads the whole output
+/// of the child. No line may hold a key in its hex form or its base64
+/// form. No line may hold the text of an address line.
+///
+/// A build without the route of the standard logger fails here. The
+/// address lines then reach the error output of the child.
+#[test]
+fn lan_tailscale_tunnel_debug_lines_hold_no_key() {
+    if std::env::var_os(CHILD_VAR).is_some() {
+        debug_lines_child();
+        return;
+    }
+    let (key, psk) = new_keys();
+    let (client, _) = new_keys();
+    let exe = std::env::current_exe().expect("the test binary must have a path");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "lan_tailscale_tunnel_debug_lines_hold_no_key",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(CHILD_VAR, "1")
+        .env(DEBUG_ADDR_VAR, "1")
+        .env(CHILD_KEY_VAR, &key)
+        .env(CHILD_PSK_VAR, &psk)
+        .env(CHILD_CLIENT_VAR, &client)
+        .output()
+        .expect("the child run must start");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the child run failed: {}\n{text}",
+        output.status
+    );
+    assert!(
+        text.contains("route line: "),
+        "the child must print the route: {text}"
+    );
+    assert!(
+        !text.contains("tailcat address"),
+        "an address line passed: {text}"
+    );
+    let mut forms = Vec::new();
+    for secret in [
+        key_bytes(&psk, "psk:"),
+        key_bytes(&key, "privkey:"),
+        key_bytes(&client, "privkey:"),
+    ] {
+        let hex = hex_of(&secret);
+        forms.push(hex.to_uppercase());
+        forms.push(hex);
+        forms.push(base64_of(&secret, BASE64_STD));
+        forms.push(base64_of(&secret, BASE64_URL));
+    }
+    for form in &forms {
+        assert!(
+            !text.contains(form.as_str()),
+            "a line holds the key form {form}: {text}"
+        );
+    }
+}
+
+/// The body of the child run of the debug line test.
+fn debug_lines_child() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("the child needs {name}"));
+    let (key, psk, client) = (
+        var(CHILD_KEY_VAR),
+        var(CHILD_PSK_VAR),
+        var(CHILD_CLIENT_VAR),
+    );
+    let region = start_test_relay();
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    let (server, _) = try_server_start(&StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    server_listen(server, c_int::from(PORT)).expect("the listener must open");
+    let token = server_token(server).expect("the token");
+    allow_keys(server, &[&key_public(&client).expect("the client key")]);
+    let accepted = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, handle) = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&client),
+        port: c_int::from(PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: server,
+    })
+    .expect("the client must reach the server");
+    let (peer, _) = accepted
+        .join()
+        .expect("the accept thread")
+        .expect("the accept");
+    assert!(echo_round(conn, peer, b"debug"), "the bytes must pass");
+    let dropped = dropped_log_lines();
+    assert!(
+        dropped >= 3,
+        "the bridge must drop the address lines; it dropped {dropped}"
+    );
+    assert_eq!(client_close(handle), 0);
+    assert_eq!(server_close(server), 0);
+    for line in lines
+        .join()
+        .expect("the reader of the route must not panic")
+    {
+        println!("route line: {line}");
+    }
+    close_fd(conn);
+    close_fd(peer);
 }

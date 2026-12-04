@@ -18,10 +18,14 @@ package main
 import "C"
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 
 	"tailscale.com/envknob"
 	"tailscale.com/types/logger"
@@ -116,10 +120,7 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 			s.s.UserLogf = logger.Discard
 			return
 		}
-		write := func(format string, args ...any) {
-			line := strings.TrimRight(fmt.Sprintf(format, args...), "\r\n")
-			io.WriteString(f, line+"\n")
-		}
+		write := fileLogf(f)
 		s.s.Logf = write
 		s.s.UserLogf = write
 	}
@@ -132,4 +133,208 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 		return C.EBADF
 	}
 	return 0
+}
+
+// fileLogf gives a logger that writes each line to f.
+//
+// The logger writes each line with one call. Two goroutines then
+// cannot mix the text and the line end of one line. Each line passes
+// cleanLogLine first.
+func fileLogf(f *os.File) logger.Logf {
+	return func(format string, args ...any) {
+		io.WriteString(f, cleanLogLine(fmt.Sprintf(format, args...))+"\n")
+	}
+}
+
+// cleanLogLine removes the line end of one log line, and it escapes
+// each NUL byte.
+//
+// The logger of the Tailscale library marks a structured line with
+// the text "[v", a NUL byte, and "JSON]". The log service of
+// Tailscale reads that mark. A log file of the host program must hold
+// no NUL byte. A text tool reads a file with such a byte as binary
+// data. The function therefore writes each NUL byte as the four characters
+// "\x00".
+func cleanLogLine(line string) string {
+	line = strings.TrimRight(line, "\r\n")
+	return strings.ReplaceAll(line, "\x00", `\x00`)
+}
+
+// logSecrets holds each secret that no log line of the tunnel may
+// hold. A secret is a key, a pre-shared key, or a token.
+//
+// An owner adds its secrets at its start and removes them at its
+// close. Two owners can share one secret, so the set counts the
+// owners of each secret.
+var logSecrets struct {
+	mu sync.Mutex
+	m  map[string]*logSecret
+}
+
+// logSecret is one secret of logSecrets.
+type logSecret struct {
+	owners int
+	// forms holds the text forms of the secret that a log line can
+	// carry. They are the raw bytes, both hex forms, and two base64
+	// forms. A base64 form without padding also covers the padded
+	// form.
+	forms []string
+}
+
+// addLogSecrets puts each secret into the set. An empty secret stays
+// out.
+func addLogSecrets(secrets ...[]byte) {
+	logSecrets.mu.Lock()
+	defer logSecrets.mu.Unlock()
+	if logSecrets.m == nil {
+		logSecrets.m = map[string]*logSecret{}
+	}
+	for _, secret := range secrets {
+		if len(secret) == 0 {
+			continue
+		}
+		raw := string(secret)
+		if entry, ok := logSecrets.m[raw]; ok {
+			entry.owners++
+			continue
+		}
+		low := hex.EncodeToString(secret)
+		logSecrets.m[raw] = &logSecret{owners: 1, forms: []string{
+			raw,
+			low,
+			strings.ToUpper(low),
+			base64.RawStdEncoding.EncodeToString(secret),
+			base64.RawURLEncoding.EncodeToString(secret),
+		}}
+	}
+}
+
+// removeLogSecrets takes one owner from each secret. A secret without
+// an owner leaves the set.
+func removeLogSecrets(secrets ...[]byte) {
+	logSecrets.mu.Lock()
+	defer logSecrets.mu.Unlock()
+	for _, secret := range secrets {
+		entry, ok := logSecrets.m[string(secret)]
+		if !ok {
+			continue
+		}
+		entry.owners--
+		if entry.owners <= 0 {
+			delete(logSecrets.m, string(secret))
+		}
+	}
+}
+
+// holdsLogSecret reports whether the text holds a secret of the set.
+//
+// The function reads each text form of each secret. It also reads the
+// content of each quoted text of the line, because a %q verb writes
+// bytes with escapes.
+func holdsLogSecret(text string) bool {
+	logSecrets.mu.Lock()
+	defer logSecrets.mu.Unlock()
+	if len(logSecrets.m) == 0 {
+		return false
+	}
+	quoted := quotedTexts(text)
+	for raw, entry := range logSecrets.m {
+		for _, form := range entry.forms {
+			if strings.Contains(text, form) {
+				return true
+			}
+		}
+		for _, q := range quoted {
+			if strings.Contains(q, raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// quotedTexts gives the content of each Go quoted text in the line.
+//
+// A quote mark that starts no valid quoted text is skipped.
+func quotedTexts(line string) []string {
+	var texts []string
+	for i := 0; i < len(line); i++ {
+		if line[i] != '"' && line[i] != '`' {
+			continue
+		}
+		prefix, err := strconv.QuotedPrefix(line[i:])
+		if err != nil {
+			continue
+		}
+		if text, err := strconv.Unquote(prefix); err == nil {
+			texts = append(texts, text)
+		}
+		i += len(prefix) - 1
+	}
+	return texts
+}
+
+// keptLogLine gives the clean form of one line of the tunnel. It gives
+// false for a line that holds a secret: the bridge drops that line.
+func keptLogLine(text string) (string, bool) {
+	if holdsLogSecret(text) {
+		noteDroppedLogLine()
+		return "", false
+	}
+	return cleanLogLine(text), true
+}
+
+// logRoute is the log file of one tunnel server.
+//
+// A nil route discards each line. The route takes no line after its
+// close.
+type logRoute struct {
+	mu sync.Mutex
+	f  *os.File
+}
+
+// newLogRoute makes a route on the file descriptor fd. A descriptor
+// below zero gives a nil route. The Go runtime owns the descriptor
+// after the call.
+func newLogRoute(fd C.int) *logRoute {
+	if fd < 0 {
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), "tunnel-log")
+	if f == nil {
+		return nil
+	}
+	return &logRoute{f: f}
+}
+
+// write writes one line, unless it holds a secret.
+func (r *logRoute) write(text string) {
+	line, ok := keptLogLine(text)
+	if !ok || r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f != nil {
+		io.WriteString(r.f, line+"\n")
+	}
+}
+
+// logf gives the route as a logger.
+func (r *logRoute) logf(format string, args ...any) {
+	r.write(fmt.Sprintf(format, args...))
+}
+
+// close closes the file of the route. The reader of the other pipe
+// end then sees the end of file.
+func (r *logRoute) close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f != nil {
+		r.f.Close()
+		r.f = nil
+	}
 }

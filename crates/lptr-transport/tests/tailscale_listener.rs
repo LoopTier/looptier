@@ -1468,6 +1468,50 @@ fn a_close_under_an_accept_loop_leaves_no_listener() {
 }
 
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`
+// reads `n` bytes at `text`, and it writes to a duplicate of `fd`.
+unsafe extern "C" {
+    fn TsnetTestLogLine(
+        fd: std::os::raw::c_int,
+        text: *const std::os::raw::c_char,
+        n: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+}
+
+/// A log line of a node holds no NUL byte.
+///
+/// The logger of the Tailscale library marks a structured line with a
+/// NUL byte. The log route of a node writes that byte as the text
+/// `\x00`, and it keeps the rest of the line. A second line takes its
+/// own line end.
+///
+/// Falsification: let the route write the line unchanged. The read of
+/// the pipe then holds a NUL byte.
+#[test]
+fn a_log_line_of_a_node_holds_no_nul_byte() {
+    let (read, write) = pipe_pair();
+    for line in [&b"[v\0JSON]1{\"Hostinfo\":{}}"[..], b"plain\r\n"] {
+        // SAFETY: the pointer names `line.len()` readable bytes, and the
+        // descriptor is the open write end of the pipe.
+        let rc = unsafe { TsnetTestLogLine(write, line.as_ptr().cast(), line.len() as i32) };
+        assert_eq!(rc, 0, "the line must pass the route");
+    }
+    close_fd(write);
+    let mut text = Vec::new();
+    // SAFETY: the read end is open, and this test owns it.
+    let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(read) };
+    std::io::Read::read_to_end(&mut file, &mut text).expect("the pipe must read");
+    assert!(
+        !text.contains(&0),
+        "the route must write no NUL byte: {text:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&text),
+        "[v\\x00JSON]1{\"Hostinfo\":{}}\nplain\n",
+        "the route must keep the rest of each line"
+    );
+}
+
+// SAFETY: the export of the overlay file `go/looptier_testhooks.go`
 // takes no argument, and it reads a peer set of its own.
 unsafe extern "C" {
     fn TsnetTestPeerRekey() -> std::os::raw::c_int;

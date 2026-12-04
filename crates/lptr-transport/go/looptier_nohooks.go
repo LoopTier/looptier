@@ -46,6 +46,9 @@ func noteUpCode(_ C.int) {}
 // noteLogFileCreated does nothing without the test hooks.
 func noteLogFileCreated() {}
 
+// noteDroppedLogLine does nothing outside the test build.
+func noteDroppedLogLine() {}
+
 // noteLogFileClosed does nothing without the test hooks.
 func noteLogFileClosed() {}
 
