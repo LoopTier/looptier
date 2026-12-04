@@ -1131,10 +1131,13 @@ impl Units {
         };
         std::fs::write(folder.join("lptr-holder.service"), service.text())
             .expect("the unit writes");
+        // The Service of the bench listens in this test process, so this
+        // process is the main process of the unit.
         let show = format!(
             "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
-             MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+             MainPID={}\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
              ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+            std::process::id(),
             lptr().display(),
             lptr().display()
         );

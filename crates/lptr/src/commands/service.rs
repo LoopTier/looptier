@@ -156,8 +156,9 @@ impl UpgradeReason {
 /// command with exit 0 and no change:
 ///
 /// 1. No unit file or plist exists.
-/// 2. A Service answers, and the manager runs no main process. No second
-///    Service starts.
+/// 2. A Service answers, and its process is not the main process of the
+///    unit. No second Service starts. The kernel names the process of the
+///    answer, so a main process of the manager alone is no proof.
 /// 3. The unit path names another file than the running program.
 /// 4. The Service, the holder, and the unit text are of this build. No
 ///    holder counts as current.
@@ -176,8 +177,9 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
-    let info = service_manager::probe_service(data_dir);
-    let before = info.as_ref().and_then(|info| info.build.clone());
+    let answer = service_manager::probe_service_process(data_dir);
+    let info = answer.as_ref().map(|(info, _)| info);
+    let before = info.and_then(|info| info.build.clone());
     let unchanged = |reason: UpgradeReason, line: String| {
         if json {
             let sessions = service_manager::terminal_session_count(data_dir).unwrap_or(0);
@@ -197,7 +199,12 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(status) => status,
         Err(error) => return report_error(cat, &error),
     };
-    if info.is_some() && status.pid.is_none() {
+    // The step counts sessions and changes units only for the Service
+    // of the manager.
+    if answer
+        .as_ref()
+        .is_some_and(|(_, pid)| !is_main_process(*pid, status.pid))
+    {
         return unchanged(
             UpgradeReason::OutsideManager,
             cat.get("msg-service-upgrade-outside-manager"),
@@ -221,7 +228,6 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Err(error) => return report_error(cat, &error),
     };
     let holder_current = info
-        .as_ref()
         .and_then(|info| info.holder_build.as_deref())
         .is_none_or(|holder| holder == lptr_build::BUILD);
     let text_current =
@@ -272,6 +278,12 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         );
     }
     0
+}
+
+/// True when the process that answered IPC is the main process of the
+/// unit. Both IDs must be known and equal.
+fn is_main_process(answered: Option<u32>, main: Option<u32>) -> bool {
+    matches!((answered, main), (Some(answered), Some(main)) if answered == main)
 }
 
 /// True when `path` names the file of the running program: both files

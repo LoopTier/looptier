@@ -938,6 +938,31 @@ pub fn probe_service(data_dir: &Path) -> Option<ServiceInfoResult> {
     answer
 }
 
+/// One `service_info` probe of the Service of `data_dir`, with the
+/// process ID of the Service that answered.
+///
+/// `None` means no Service answered within [`PROBE_TIMEOUT`]. The process
+/// ID comes from the kernel credentials of the connection, not from the
+/// answer. A Service of an older build thus gives it too. The ID is
+/// `None` when the kernel names no process.
+pub fn probe_service_process(data_dir: &Path) -> Option<(ServiceInfoResult, Option<u32>)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let answer = runtime.block_on(async {
+        let call = crate::client::call_simple_with_peer(data_dir, lptr_ipc::CMD_SERVICE_INFO);
+        match tokio::time::timeout(PROBE_TIMEOUT, call).await {
+            Ok(Ok((Some(body), pid))) => lptr_ipc::decode_body::<ServiceInfoResult>(&body)
+                .ok()
+                .map(|info| (info, pid)),
+            _ => None,
+        }
+    });
+    runtime.shutdown_background();
+    answer
+}
+
 /// One `service_info` read with no bound of its own. The caller bounds it.
 async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     match crate::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO).await {

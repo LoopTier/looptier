@@ -3364,10 +3364,20 @@ impl UpgradeBench {
 }
 
 /// The `systemctl show` answer of a running unit that names `binary`.
+///
+/// The main process is this test process. The socket of a
+/// [`SilentService`] and of an in-process Service listens in it, so
+/// their answers come from the main process of the unit.
 fn running_show(binary: &Path) -> String {
+    running_show_with_pid(binary, std::process::id())
+}
+
+/// The `systemctl show` answer of a running unit that names `binary`,
+/// with the main process `pid`.
+fn running_show_with_pid(binary: &Path, pid: u32) -> String {
     format!(
         "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
-         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         MainPID={pid}\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
          ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
         binary.display(),
         binary.display()
@@ -4277,6 +4287,47 @@ fn upgrade_beside_a_hand_run_service_starts_nothing() {
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
     assert_eq!(json["reason"], "outside_manager", "the first check wins");
     assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+}
+
+/// The manager runs a Service of the old unit form for another data
+/// directory. A Service that a person started by hand answers on the
+/// socket of this data directory, with zero sessions. Its process is not
+/// the main process of the unit, so the step reads a Service outside the
+/// manager. It counts no session, changes no unit, and exits 0.
+///
+/// The main process of the unit is a live process, so a running main
+/// process alone is no proof.
+///
+/// Wrong product: a step that takes each answer as the answer of the
+/// managed Service. It counts zero sessions, stops `lptr.service`, and
+/// the record assertion goes RED.
+#[test]
+fn upgrade_beside_a_service_of_another_folder_changes_nothing() {
+    let case = Case::new();
+    let other = TempDir::new().unwrap();
+    case.write_unit_for(&lptr_bin(), other.path());
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer("0.1.0+aaaaaaaaa", None));
+    let mut main = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("the main process starts");
+    let tools = FakeTools::builder()
+        .show(&running_show_with_pid(&lptr_bin(), main.id()))
+        .write();
+    let before = unit_texts(&case);
+
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    let records = tools.records();
+    let _ = main.kill();
+    let _ = main.wait();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "a service runs outside the service manager; no second service starts, and nothing changed\n"
+    );
+    assert!(!changes_a_unit(&records), "{records:?}");
+    assert_eq!(unit_texts(&case), before, "no write");
 }
 
 /// A unit path that names another file than the running program changes

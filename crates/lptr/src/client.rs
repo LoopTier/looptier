@@ -354,6 +354,38 @@ pub async fn call_with_params(
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
+    bounded_exchange(stream, cmd, params).await
+}
+
+/// Send a command with no parameters. Return the final result body and
+/// the process ID of the Service that answered.
+///
+/// The process ID comes from the kernel credentials of the connection,
+/// so a Service of any build gives it. The kernel keeps the credentials
+/// of the process that called `listen` on the socket. The ID is `None`
+/// when the kernel names no process. The reply deadline is the one of
+/// [`call_with_params`].
+pub async fn call_simple_with_peer(
+    data_dir: &Path,
+    cmd: &str,
+) -> Result<(Option<Vec<u8>>, Option<u32>), ClientError> {
+    let stream = connect(data_dir).await?;
+    let pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
+    let body = bounded_exchange(stream, cmd, &[]).await?;
+    Ok((body, pid))
+}
+
+/// Run one request/reply exchange under the reply deadline of `cmd`
+/// ([`first_reply_deadline`]).
+async fn bounded_exchange(
+    stream: UnixStream,
+    cmd: &str,
+    params: &[u8],
+) -> Result<Option<Vec<u8>>, ClientError> {
     let secs = first_reply_deadline(cmd).unwrap_or(CLIENT_REPLY_TIMEOUT_SECS);
     let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
