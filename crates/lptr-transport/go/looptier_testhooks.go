@@ -33,7 +33,9 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
 	"tailscale.com/version"
 )
 
@@ -1547,4 +1549,26 @@ func TsnetTestVersion(longOut *C.char, longLen C.int, shortOut *C.char, shortLen
 		}
 	}
 	return 0
+}
+
+// TsnetTestPeerRekey gives one peer a new node key in a peer set.
+//
+// The set of a peer watch takes a node, and then the same node ID with
+// a new node key. That is the input of a peer that logged in again.
+// The set must then hold the new key only.
+//
+// It returns the count of keys of the set, or -1 when the set lacks
+// the new key.
+//
+//export TsnetTestPeerRekey
+func TsnetTestPeerRekey() C.int {
+	set := newPeerSet()
+	first := &tailcfg.Node{ID: 7, Key: key.NewNode().Public()}
+	second := &tailcfg.Node{ID: 7, Key: key.NewNode().Public()}
+	set.change(first)
+	set.change(second)
+	if _, ok := set.byKey[second.Key.String()]; !ok {
+		return -1
+	}
+	return C.int(len(set.byKey))
 }

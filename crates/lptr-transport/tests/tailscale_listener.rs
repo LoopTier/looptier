@@ -1466,3 +1466,25 @@ fn a_close_under_an_accept_loop_leaves_no_listener() {
         "the close must leave no listener record behind"
     );
 }
+
+// SAFETY: the export of the overlay file `go/looptier_testhooks.go`
+// takes no argument, and it reads a peer set of its own.
+unsafe extern "C" {
+    fn TsnetTestPeerRekey() -> std::os::raw::c_int;
+}
+
+/// A peer with a new node key keeps one entry in the set of a peer
+/// watch.
+///
+/// The set takes a node, and then the same node ID with a new node
+/// key. That is the input of a peer that logged in again. The set
+/// must hold the new key, and no entry of the old key.
+///
+/// Falsification: let the set keep the entry of the old key. The set
+/// then holds two keys.
+#[test]
+fn a_peer_with_a_new_node_key_keeps_one_entry() {
+    // SAFETY: the call takes no argument.
+    let count = unsafe { TsnetTestPeerRekey() };
+    assert_eq!(count, 1, "the set must hold the new key alone");
+}
