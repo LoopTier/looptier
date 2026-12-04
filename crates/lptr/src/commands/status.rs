@@ -335,4 +335,21 @@ mod tests {
         );
         assert!(!terminal.contains("added"), "no kind word on a terminal");
     }
+
+    /// A build text passes. A text outside the holder rule reads as no
+    /// text.
+    ///
+    /// Falsification: let `checked_build` pass every text. The control
+    /// byte then reaches the answer, and the assertion goes RED.
+    #[test]
+    fn a_bad_build_text_reads_as_no_text() {
+        assert_eq!(
+            checked_build(Some("0.1.0+012345678.dirty")),
+            Some("0.1.0+012345678.dirty")
+        );
+        for bad in ["0.1.0 +012345678", "/usr/bin/lptr", "0.1.0\x1b[2J", ""] {
+            assert_eq!(checked_build(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(checked_build(None), None);
+    }
 }
