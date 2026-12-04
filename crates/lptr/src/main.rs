@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 /// LoopTier: device connection and remote control.
+///
+/// `--version` prints the build text of this build.
 #[derive(Parser)]
-#[command(name = "lptr", version)]
+#[command(name = "lptr", version = lptr_build::BUILD)]
 struct Cli {
     /// Override the data directory (for testing).
     #[arg(long, env = "LPTR_DATA_DIR", global = true)]

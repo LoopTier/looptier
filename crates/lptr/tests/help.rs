@@ -29,6 +29,36 @@ fn help_of(data_dir: &std::path::Path, row: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// `--version` prints `lptr <build text>` and one newline, and exits 0.
+/// The text equals the constant of the build crate. The command needs
+/// no Service: the data directory stays empty.
+///
+/// Falsification: let clap print the package version in `main.rs`. The
+/// equality assertion goes RED.
+#[test]
+fn version_prints_the_build_text() {
+    let tmp = TempDir::new().expect("a data directory");
+    let output = lptr_cmd(tmp.path())
+        .arg("--version")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("the version must run");
+    assert_eq!(output.status.code(), Some(0), "the version exits 0");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    assert_eq!(stdout, format!("lptr {}\n", lptr_build::BUILD));
+    let parts = lptr_build::parse(lptr_build::BUILD).expect("the text parses");
+    assert_eq!(parts.version, env!("CARGO_PKG_VERSION"));
+    assert_ne!(
+        lptr_build::BUILD,
+        env!("CARGO_PKG_VERSION"),
+        "the text holds more than the version"
+    );
+    let entries = std::fs::read_dir(tmp.path())
+        .expect("the data directory reads")
+        .count();
+    assert_eq!(entries, 0, "no Service and no file start");
+}
+
 /// The help of each row shows the optional Point and its flags.
 ///
 /// Every connect row shows `[<point>]` and `--network <name>`. `point

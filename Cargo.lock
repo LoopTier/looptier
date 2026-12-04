@@ -3194,6 +3194,7 @@ dependencies = [
  "libc",
  "libproc",
  "lptr",
+ "lptr-build",
  "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
