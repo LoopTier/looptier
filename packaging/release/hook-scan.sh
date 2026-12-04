@@ -11,7 +11,8 @@
 # Exit codes:
 #   0  the binary holds no hook name
 #   1  the binary holds a hook name; stderr names each one
-#   2  a usage error, or the script cannot read the binary
+#   2  a usage error, the script cannot read the binary, or the list
+#      of names failed or is empty
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -48,17 +49,78 @@ LPTR_TEST_SLOW_CLOSE_SECS
 # easytier-test-hooks of lptr-transport
 LPTR_TEST_EASYTIER_SEED_PORT
 LPTR_TEST_EASYTIER_DISABLE_P2P
-# tsnet-test-hooks of lptr-transport: the Go build tag looptier_testhooks
+# the test modules of lptr-cap-agent and lptr-daemon
+LPTR_TEST_WARM
+LPTR_TEST_GIT_VARIABLES_ROOT
+LPTR_TEST_IN_NETNS
+# tsnet-test-hooks of lptr-transport: the Go build tag looptier_testhooks.
+# The variable and each export of looptier_testhooks.go.
 LOOPTIER_TSNET_TEST_START_DELAY_MS
 TsnetAcceptHoldArm
+TsnetAcceptHoldWait
+TsnetAcceptHoldRelease
+TsnetDialHoldArm
+TsnetDialHoldWait
+TsnetDialHoldRelease
+TsnetDrainRecheckHoldArm
+TsnetDrainRecheckHoldWait
+TsnetDrainRecheckHoldRelease
+TsnetDeferredCloseHoldArm
+TsnetDeferredCloseHoldWait
+TsnetDeferredCloseHoldRelease
+TsnetDeferredLogCloseHoldArm
+TsnetDeferredLogCloseHoldWait
+TsnetDeferredLogCloseHoldRelease
+TsnetFailNextDeferredClose
+TsnetPendingCloseTransfers
+TsnetDeferredServerCloses
+TsnetServerCloseStarts
+TsnetForwardHoldArm
+TsnetForwardHoldWait
+TsnetForwardHoldRelease
 TsnetListenTestRecord
+TsnetSendTestConn
+TsnetSendShortTestConn
+TsnetSendRightsTestConn
+TsnetListenProbeRecord
+TsnetListenProbeOpenParts
+TsnetTrackedListenerCount
+TsnetTestConnCleanups
+TsnetTestConnCopyExits
+TsnetTestConnCleanupTotal
+TsnetTestConnCopyExitTotal
+TsnetTrackedConnCount
+TsnetConnCleanupHoldArm
+TsnetConnCleanupHoldWait
+TsnetConnCleanupHoldRelease
+TsnetTestTrackedConn
+TsnetTestReuseConnNumber
+TsnetTestDialConn
+TsnetTestReuseDialConn
+TsnetLastUpCode
+TsnetLogFilesCreated
+TsnetLogFileCloses
+TsnetTrackedPhase
 NAMES
 }
 
-# Each name becomes one `-e` argument of grep. A name holds no space, so
-# the split of the list is safe. The binary path stays in `binary`.
+# The list must come from a command that passes, and it must hold one
+# name or more. With no `-e` argument, grep would take the binary path
+# as its pattern and read stdin. An empty search would then pass.
+if ! names=$(hook_names); then
+    echo "hook-scan: the list of test hook names failed" >&2
+    exit 2
+fi
+if [ -z "$names" ]; then
+    echo "hook-scan: the list of test hook names is empty" >&2
+    exit 2
+fi
+
+# Each name becomes one `-e` argument of grep. A name holds no space and
+# no glob character, so the split of the list is safe. The binary path
+# stays in `binary`.
 set --
-for name in $(hook_names); do
+for name in $names; do
     set -- "$@" -e "$name"
 done
 count=$(($# / 2))
