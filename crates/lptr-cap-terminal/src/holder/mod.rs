@@ -1828,11 +1828,12 @@ pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 /// of its own, with close-on-exec.
 ///
 /// A test build reads it. The value is a descriptor number of 3 or more.
-/// At the start of the load, before the take of the state pipe, the new
-/// image opens `/dev/null` at that number with close-on-exec. A test thus
-/// meets a descriptor of the new image at a known number, with or without
-/// the Go runtime of the embedded overlay. The image opens nothing when
-/// the number is open already. A release build never reads it.
+/// The new image opens `/dev/null` at that number with close-on-exec. It
+/// does this at the start of the load, before the take of the state pipe.
+/// A test thus meets a descriptor of the new image at a known number. The
+/// Go runtime of the embedded overlay can be there or not. The image opens
+/// nothing when the number is open already. A release build never reads
+/// it.
 #[cfg(feature = "test-util")]
 pub const CLOEXEC_FD_VAR: &str = "LPTR_TEST_HOLDER_CLOEXEC_FD";
 
