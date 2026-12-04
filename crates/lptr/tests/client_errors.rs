@@ -492,6 +492,52 @@ fn a_stream_read_prints_one_notice() {
     }
 }
 
+/// A real Service of another build gives one notice. The Service takes
+/// its build text from `LPTR_TEST_SERVICE_BUILD`. `status` and
+/// `network local --json` each exit 0. Stdout holds the result alone, and
+/// stderr holds one notice line with both builds. An empty variable sends
+/// no build text, and the notice names `unknown`.
+///
+/// Wrong product: a Service that ignores the variable. Its `final` then
+/// names this build, no notice comes, and the count assertion goes RED.
+#[test]
+fn lan_a_service_of_another_build_prints_one_notice() {
+    for (value, shown) in [("0.1.0+aaaaaaaaa", "0.1.0+aaaaaaaaa"), ("", "unknown")] {
+        let tmp = TempDir::new().unwrap();
+        let _svc = ServiceProcess::builder(tmp.path())
+            .without_local_discovery()
+            .env("LPTR_TEST_SERVICE_BUILD", value)
+            .start();
+        for args in [&["status"][..], &["network", "local", "--json"][..]] {
+            let output = lptr_cmd(tmp.path())
+                .env("LC_ALL", "en_US.UTF-8")
+                .args(args)
+                .timeout(std::time::Duration::from_secs(20))
+                .output()
+                .expect("lptr runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+            assert!(
+                !stdout.contains("lptr service upgrade"),
+                "{args:?}: no notice on stdout: {stdout}"
+            );
+            let lines = notice_lines(&stderr);
+            assert_eq!(lines.len(), 1, "{args:?}: one notice line: {stderr}");
+            assert!(
+                lines[0].contains(&format!("build {shown}")),
+                "{args:?}: {stderr}"
+            );
+            assert!(lines[0].contains(lptr_build::BUILD), "{args:?}: {stderr}");
+            if args.contains(&"--json") {
+                let json: serde_json::Value =
+                    serde_json::from_str(&stdout).expect("stdout is JSON alone");
+                assert!(json["state"].is_string(), "{stdout}");
+            }
+        }
+    }
+}
+
 /// A Service of the own build gives no notice.
 ///
 /// Wrong product: a client that prints the notice for each `final`. The

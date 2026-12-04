@@ -1231,8 +1231,10 @@ enum SilentMode {
     Hold,
     /// Close the connection at once.
     Close,
-    /// Read one request, write these bytes, and hold the connection.
-    Answer(Vec<u8>),
+    /// Read one request of connection `n`, write the frame `n` of the
+    /// list, and hold the connection. The last frame answers each later
+    /// connection.
+    Answer(Vec<Vec<u8>>),
 }
 
 #[allow(dead_code)]
@@ -1250,7 +1252,15 @@ impl SilentService {
     /// Bind the socket of `data_dir`, read one request of each
     /// connection, and answer with the frame `frame`.
     pub fn answering(data_dir: &Path, frame: Vec<u8>) -> Self {
-        Self::start(data_dir, SilentMode::Answer(frame))
+        Self::start(data_dir, SilentMode::Answer(vec![frame]))
+    }
+
+    /// Bind the socket of `data_dir` and read one request of each
+    /// connection. Connection `n` gets the frame `n` of `frames`, in the
+    /// order of the accepts. The last frame answers each later connection.
+    pub fn answering_each(data_dir: &Path, frames: Vec<Vec<u8>>) -> Self {
+        assert!(!frames.is_empty(), "one frame at least");
+        Self::start(data_dir, SilentMode::Answer(frames))
     }
 
     fn start(data_dir: &Path, mode: SilentMode) -> Self {
@@ -1263,6 +1273,7 @@ impl SilentService {
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
             let mut held = Vec::new();
+            let mut accepted = 0usize;
             while !flag.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1271,7 +1282,9 @@ impl SilentService {
                 match &mode {
                     SilentMode::Hold => held.push(stream),
                     SilentMode::Close => drop(stream),
-                    SilentMode::Answer(frame) => {
+                    SilentMode::Answer(frames) => {
+                        let frame = &frames[accepted.min(frames.len() - 1)];
+                        accepted += 1;
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                         let mut length = [0u8; 4];

@@ -4134,6 +4134,37 @@ fn upgrade_answer_with(
     .expect("the final must encode")
 }
 
+/// An answer of [`upgrade_answer`] with one terminal session row and the
+/// holder state `running`.
+fn upgrade_answer_with_a_session(build: &str) -> Vec<u8> {
+    let body = serde_json::json!({
+        "state": "running",
+        "version": "0.1.0",
+        "uptime_seconds": 1,
+        "build": build,
+        "running": true,
+        "restarted": false,
+        "processes": [{
+            "id": "0000000a",
+            "kind": "terminal",
+            "controller_short_id": "aaaaaaaa",
+            "controller_name": "desk",
+            "started": "2026-01-01T00:00:00Z",
+            "state": "running",
+            "command": "/bin/sh",
+            "cwd": "/",
+        }],
+        "holder_state": "running",
+    });
+    lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: true,
+        result: Some(lptr_ipc::encode_body(&body).expect("the body must encode")),
+        error: None,
+        build: Some(build.into()),
+    })
+    .expect("the final must encode")
+}
+
 /// Report whether a record of the fake tools changes a unit.
 fn changes_a_unit(records: &[String]) -> bool {
     records.iter().any(|line| {
@@ -4496,6 +4527,163 @@ fn upgrade_reads_each_part_of_the_current_check() {
     );
 }
 
+/// The JSON form of a done step names both builds and the count of the
+/// sessions after the step.
+///
+/// The Service answers in order. The first two answers name an older
+/// build and no session. They come before the reinstall. The answers
+/// after the restart name this build and one terminal session. The JSON
+/// object then names the action `upgraded`, the older build before, this
+/// build after, and one session.
+///
+/// Wrong product: a step that counts the sessions before the reinstall.
+/// The count then reads 0, and the JSON assertion goes RED.
+#[test]
+fn upgrade_json_names_both_builds_and_the_count_after_the_step() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let older = "0.1.0+aaaaaaaaa";
+    let _service = SilentService::answering_each(
+        case.data_dir(),
+        vec![
+            upgrade_answer(older, None),
+            upgrade_answer(older, None),
+            upgrade_answer_with_a_session(lptr_build::BUILD),
+        ],
+    );
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let parts = lptr_build::parse(lptr_build::BUILD).expect("the own build parses");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "action": "upgraded",
+            "reason": "upgraded",
+            "before": {"version": "0.1.0", "commit": "aaaaaaaaa", "dirty": false},
+            "after": {
+                "version": parts.version,
+                "commit": parts.commit,
+                "dirty": parts.dirty,
+            },
+            "sessions": 1,
+        })
+    );
+    assert!(
+        tools.records().contains(&systemctl("restart lptr.service")),
+        "{:?}",
+        tools.records()
+    );
+}
+
+/// The unit path stays under the step. The unit names a link to the
+/// running program, so the identity check passes. The reinstall writes
+/// the path of the link, not the path of the running program.
+///
+/// Wrong product: a reinstall with the path of the running program. The
+/// unit then names that path, and the text assertion goes RED.
+#[test]
+fn upgrade_keeps_the_unit_path_of_a_link() {
+    let case = Case::new();
+    let links = TempDir::new().unwrap();
+    let link = links.path().join("lptr");
+    std::os::unix::fs::symlink(lptr_bin(), &link).unwrap();
+    case.write_units(&link);
+    fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer("0.1.0+aaaaaaaaa", None));
+    let tools = FakeTools::builder().show(&running_show(&link)).write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let expected = UnitFile {
+        binary: link.clone(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(
+        fs::read_to_string(case.unit_path()).unwrap(),
+        expected.text(),
+        "the unit names the link"
+    );
+}
+
+/// A Service that answers while no unit exists takes the first check. The
+/// step says that no Service is installed, changes nothing, and exits 0.
+///
+/// Wrong product: a step that runs the check of a Service outside the
+/// manager first. It then prints that line, and the line assertion goes
+/// RED.
+#[test]
+fn upgrade_with_no_unit_and_a_service_changes_nothing() {
+    let case = Case::new();
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, None));
+    let tools = FakeTools::builder().write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "no service is installed; nothing changed\n");
+    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+    assert!(!case.unit_path().exists(), "no write");
+}
+
+/// A holder step that fails for another cause than the state check exits
+/// 1. The answer of `holder_restart` is an error of another code. The
+/// step prints the error line, and stdout stays empty, also with
+/// `--json`.
+///
+/// Wrong product: a step that exits 1 only for a failed state check. It
+/// then prints the result and exits 0, and the exit code assertion goes
+/// RED.
+#[test]
+fn upgrade_with_a_failed_holder_step_exits_1() {
+    let failed = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: false,
+        result: None,
+        error: Some(lptr_ipc::IpcError::simple(
+            "invalid_params",
+            "error-invalid-params",
+        )),
+        build: Some(lptr_build::BUILD.into()),
+    })
+    .expect("the final must encode");
+    for args in [&[][..], &["--json"][..]] {
+        let case = Case::new();
+        case.write_units(&lptr_bin());
+        fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+        let answer = upgrade_answer(lptr_build::BUILD, None);
+        let _service = SilentService::answering_each(
+            case.data_dir(),
+            vec![answer.clone(), answer.clone(), answer, failed.clone()],
+        );
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert!(stderr.starts_with("error:"), "{args:?}: {stderr}");
+    }
+}
+
+/// `service upgrade` has no `--force` option. The parser refuses it with
+/// exit code 2 and names the option.
+///
+/// Wrong product: a parser that takes `--force` for the step. It then
+/// runs the step, and the exit code assertion goes RED.
+#[test]
+fn upgrade_takes_no_force_option() {
+    let case = Case::new();
+    let tools = FakeTools::builder().write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--force"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(tools.records().is_empty(), "no manager call");
+}
+
 /// A unit path that names another file than the running program changes
 /// nothing. The step prints that path and exits 0.
 ///
@@ -4571,8 +4759,11 @@ fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
     let socket_unit = case.unit_file("lptr-holder.socket");
     let changed = format!("{}# changed\n", fs::read_to_string(&socket_unit).unwrap());
     fs::write(&socket_unit, &changed).unwrap();
-    // An older unit text of the Service makes the step run the reinstall.
+    // Older texts of the Service unit and of the holder service unit make
+    // the step run the reinstall.
     fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let holder_unit = case.unit_file("lptr-holder.service");
+    fs::write(&holder_unit, "[Unit]\nDescription=old holder\n").unwrap();
     let _service =
         SilentService::answering(case.data_dir(), upgrade_answer("0.1.0+aaaaaaaaa", None));
     let tools = FakeTools::builder()
@@ -4604,6 +4795,15 @@ fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
     assert_eq!(
         fs::read_to_string(case.unit_path()).unwrap(),
         expected.text()
+    );
+    let holder_expected = HolderServiceUnit {
+        binary: lptr_bin(),
+        data_dir: std::path::absolute(case.data_dir()).unwrap(),
+    };
+    assert_eq!(
+        fs::read_to_string(&holder_unit).unwrap(),
+        holder_expected.text(),
+        "the step writes the holder service unit"
     );
     let records = tools.records();
     assert!(

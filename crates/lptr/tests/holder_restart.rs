@@ -1151,6 +1151,12 @@ impl Units {
     /// Run `service upgrade` on the data directory of the bench, with the
     /// fake tools first on `PATH`.
     async fn upgrade(&self, bench: &Bench) -> Output {
+        self.upgrade_with(bench, &[]).await
+    }
+
+    /// Run `service upgrade` with `args` on the data directory of the
+    /// bench, with the fake tools first on `PATH`.
+    async fn upgrade_with(&self, bench: &Bench, args: &[&str]) -> Output {
         let mut command = Fixture::command(bench.dir(), "C");
         command
             .env("LPTR_CONFIG_DIR", bench.config.path())
@@ -1159,7 +1165,8 @@ impl Units {
             .env("HOME", self.config.path())
             .env("PATH", self.tools.path_env(false))
             .env_remove("LPTR_POINT")
-            .args(["service", "upgrade"]);
+            .args(["service", "upgrade"])
+            .args(args);
         wait_for_output(Guard::new(
             command.spawn().expect("the lptr binary must start"),
         ))
@@ -1208,8 +1215,24 @@ async fn upgrade_keeps_the_holder_when_the_check_fails() {
         "{}",
         refused.stderr
     );
+    assert_eq!(
+        refused
+            .stderr
+            .lines()
+            .filter(|line| line.starts_with("warning:"))
+            .count(),
+        1,
+        "exactly one warning line: {}",
+        refused.stderr
+    );
     assert_eq!(bench.holder_pid(), holder, "the old holder runs");
     assert_eq!(bench.sessions().await, sessions, "the session stays");
+
+    // The JSON form of a failed step prints no JSON on stdout.
+    let refused = units.upgrade_with(&bench, &["--json"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(refused.stdout.is_empty(), "no JSON: {:?}", refused.stdout);
+    assert_eq!(bench.holder_pid(), holder, "the old holder runs");
 }
 
 /// `service upgrade` moves a newer holder to this older build when the
