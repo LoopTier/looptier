@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lptr",
+    "crates/lptr-build",
     "crates/lptr-cap-agent",
     "crates/lptr-cap-clipboard",
     "crates/lptr-cap-files",
@@ -19,6 +20,7 @@ members = [
 exclude = ["vendor/zeroconf", "vendor/easytier-core"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"

@@ -3228,6 +3228,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lptr-build"
+version = "0.1.0"
+dependencies = [
+ "lptr-cap-terminal",
+]
+
+[[package]]
 name = "lptr-cap-agent"
 version = "0.1.0"
 dependencies = [

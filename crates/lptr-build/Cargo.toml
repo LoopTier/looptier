@@ -1,0 +1,15 @@
+[package]
+name = "lptr-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier build text: the package version, the commit, and the changed-tree mark of one build."
+build = "build.rs"
+
+[lints]
+workspace = true
+
+# The tests check each build text against the rule of the session holder.
+[dev-dependencies]
+lptr-cap-terminal = { path = "../lptr-cap-terminal" }
