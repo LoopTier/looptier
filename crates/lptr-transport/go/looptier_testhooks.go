@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/tsnet"
+	"tailscale.com/version"
 )
 
 // testStartDelayEnv names the start delay knob.
@@ -1504,4 +1505,46 @@ func TsnetTrackedPhase(sd C.int) C.int {
 		return -1
 	}
 	return C.int(t.phase)
+}
+
+// TsnetTestVersion writes the long and the short version of the node.
+//
+// The values come from the package tailscale.com/version. Each one is
+// the link-time stamp of the build script, if the link set it. The
+// long text goes into longOut, a buffer of longLen bytes. The short
+// text goes into shortOut, a buffer of shortLen bytes. Each text ends
+// with a NUL byte. unstableOut gets 1 when the node calls its build
+// unstable, else 0. The health warning of an unstable build reads the
+// same value.
+//
+// It returns 0, or ERANGE when a buffer is too short for its text.
+//
+// The text of the short stamp is also a part of the long stamp and of
+// the version file of the module. A byte search of the archive
+// therefore cannot find the short stamp. A test reads both values here.
+//
+//export TsnetTestVersion
+func TsnetTestVersion(longOut *C.char, longLen C.int, shortOut *C.char, shortLen C.int, unstableOut *C.int) C.int {
+	for _, out := range []struct {
+		buf  *C.char
+		n    C.int
+		text string
+	}{
+		{longOut, longLen, version.Long()},
+		{shortOut, shortLen, version.Short()},
+	} {
+		if out.buf == nil || out.n <= 0 || len(out.text) >= int(out.n) {
+			return C.ERANGE
+		}
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(out.buf)), int(out.n))
+		copy(buf, out.text)
+		buf[len(out.text)] = 0
+	}
+	if unstableOut != nil {
+		*unstableOut = 0
+		if version.IsUnstableBuild() {
+			*unstableOut = 1
+		}
+	}
+	return 0
 }

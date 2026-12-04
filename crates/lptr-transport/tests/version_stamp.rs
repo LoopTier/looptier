@@ -102,13 +102,76 @@ fn crate_go_mod_names_the_release() {
     assert_eq!(stable_release(RELEASE), Ok(()));
 }
 
+/// The long stamp, the short stamp, and the unstable flag that the node
+/// reports.
+///
+/// The values come from a test export of the archive. The health
+/// warning of an unstable build reads the short stamp.
+#[cfg(all(feature = "net-tailscale", feature = "tsnet-test-hooks"))]
+fn node_version() -> (String, String, bool) {
+    use std::ffi::CStr;
+    use std::os::raw::{c_char, c_int};
+
+    // The archive of the crate holds the export below.
+    use lptr_transport as _;
+
+    // SAFETY: this function is an export of the overlay file
+    // `go/looptier_testhooks.go`. It writes at most the given length into
+    // each buffer, and one integer through the last pointer.
+    unsafe extern "C" {
+        fn TsnetTestVersion(
+            long_out: *mut c_char,
+            long_len: c_int,
+            short_out: *mut c_char,
+            short_len: c_int,
+            unstable_out: *mut c_int,
+        ) -> c_int;
+    }
+
+    const TEXT: usize = 256;
+    let mut long = [0 as c_char; TEXT];
+    let mut short = [0 as c_char; TEXT];
+    let mut unstable: c_int = -1;
+    // SAFETY: both buffers hold TEXT bytes and live past the call. The
+    // integer lives past the call.
+    let rc = unsafe {
+        TsnetTestVersion(
+            long.as_mut_ptr(),
+            TEXT as c_int,
+            short.as_mut_ptr(),
+            TEXT as c_int,
+            &mut unstable,
+        )
+    };
+    assert_eq!(rc, 0, "the export must write both versions");
+    let text = |buf: &[c_char; TEXT]| {
+        // SAFETY: the export wrote a NUL byte into each buffer.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert!(
+        unstable == 0 || unstable == 1,
+        "the export must write the flag: {unstable}"
+    );
+    (text(&long), text(&short), unstable == 1)
+}
+
 /// The archive that the build script made holds the stamp of the
 /// release.
 ///
 /// The Go linker ignores `-X` for an unknown symbol without an error.
 /// This test therefore reads the stamp in the archive itself. The long
 /// stamp is the release with the suffix `-looptier`.
-#[cfg(feature = "net-tailscale")]
+///
+/// The text of the short stamp is also a part of the long stamp, so a
+/// byte search cannot find it. The test therefore reads both stamps from
+/// the node through a test export. The node must report the long stamp,
+/// the short stamp of the release, and a stable build.
+///
+/// Falsification: let `stamp_ldflags` give the short stamp `1.107.0`.
+/// The long stamp stays right, and the short stamp assertion goes RED.
+#[cfg(all(feature = "net-tailscale", feature = "tsnet-test-hooks"))]
 #[test]
 fn the_archive_stamp_names_the_release() {
     let version = tailscale_version(&crate_go_mod())
@@ -134,6 +197,11 @@ fn the_archive_stamp_names_the_release() {
         "the archive {} must hold the long stamp `{needle}` once",
         archive.display()
     );
+
+    let (long, short, unstable) = node_version();
+    assert_eq!(long, needle, "the node reports the long stamp");
+    assert_eq!(short, RELEASE, "the node reports the short stamp");
+    assert!(!unstable, "the node calls its build stable");
 }
 
 #[test]
