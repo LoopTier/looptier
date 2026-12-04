@@ -496,10 +496,15 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     // The number of the inbound connection above is out of reach. The
     // node opens and closes its own descriptors between the accept
     // and any later step. One of them takes that number.
+    // A failed attempt makes one connection, or two when the reuse step
+    // forwarded its own. The counts of the end add one cleanup and two
+    // copy exits for each of them.
     let mut attempts = 0;
+    let mut retried_conns = 0;
     let (first, first_fd, reused) = loop {
         attempts += 1;
         let base = tracked_conns();
+        let (try_cleanups, try_exits) = (conn_cleanup_total(), conn_copy_exit_total());
         let first = open_test_conn(ld).expect("the first connection must take the live listener");
         let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
         if let Some(reused) = reuse_test_conn_number(ld) {
@@ -510,9 +515,11 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
             "a second connection must take the number that the accept freed, \
              in {REUSE_ATTEMPTS} attempts"
         );
-        // A failed reuse can leave its connection in the queue of the
-        // listener. The accept below then returns at once.
+        // A forwarded connection of a failed reuse waits in the queue of
+        // the listener. The accept below then returns at once.
+        let mut made = 1;
         if record_waits(ld) {
+            made += 1;
             let stale =
                 accept_test_conn(ld).expect("the accept must deliver the queued connection");
             close_fd(stale);
@@ -523,6 +530,15 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
             wait_until(DRAIN_WAIT, || tracked_conns() == base),
             "the records of a failed attempt must leave the table"
         );
+        // The cleanup count moves after the record leaves the table.
+        assert!(
+            wait_until(DRAIN_WAIT, || {
+                conn_cleanup_total() - try_cleanups == made
+                    && conn_copy_exit_total() - try_exits == 2 * made
+            }),
+            "each connection of a failed attempt must clean up one time and end both copy goroutines"
+        );
+        retried_conns += made;
     };
     assert_ne!(
         first.id, reused.id,
@@ -611,12 +627,12 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     );
     assert_eq!(
         final_cleanups,
-        cleanups + 4,
+        cleanups + 4 + retried_conns,
         "each of the four connections must clean up one time"
     );
     assert_eq!(
         final_exits,
-        exits + 8,
+        exits + 8 + 2 * retried_conns,
         "each of the four connections must end both copy goroutines"
     );
 }
