@@ -319,14 +319,28 @@ fn print_status(
                     ServiceProbe::Running(info) => super::status::service_build(info),
                     _ => unknown.as_str(),
                 };
-                println!(
-                    "{}",
-                    cat.service_binary_line(
-                        &binary.path.to_string_lossy(),
-                        binary.version_on_disk.as_deref().unwrap_or(&unknown),
-                        running,
-                    )
-                );
+                let path = binary.path.to_string_lossy();
+                if binary.missing {
+                    println!(
+                        "{}",
+                        cat.get2(
+                            "service-binary-missing-line",
+                            "path",
+                            &path,
+                            "running",
+                            running
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        cat.service_binary_line(
+                            &path,
+                            binary.version_on_disk.as_deref().unwrap_or(&unknown),
+                            running,
+                        )
+                    );
+                }
             }
         }
         Err(error) => println!("{}", cat.service_manager_unknown(&error_text(cat, error))),
@@ -475,8 +489,8 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
 }
 
 /// The `binary` object of the status JSON. It holds the path, the text on
-/// disk, and the keys of [`build_json`] for that text. With no binary,
-/// every key is `null`.
+/// disk, and the keys of [`build_json`] for that text. It also holds the
+/// missing mark. With no binary, every key is `null`.
 fn binary_json(binary: Option<&service_manager::BinaryInfo>) -> serde_json::Value {
     let on_disk = binary.and_then(|binary| binary.version_on_disk.as_deref());
     let build = build_json(on_disk);
@@ -486,6 +500,7 @@ fn binary_json(binary: Option<&service_manager::BinaryInfo>) -> serde_json::Valu
         "version": build["version"],
         "commit": build["commit"],
         "dirty": build["dirty"],
+        "missing": binary.map(|binary| binary.missing),
     })
 }
 

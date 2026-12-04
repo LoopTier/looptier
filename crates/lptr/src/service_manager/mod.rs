@@ -502,15 +502,25 @@ pub struct BinaryInfo {
     /// The build text that `<path> --version` prints, without the name.
     /// An older build prints its package version alone.
     pub version_on_disk: Option<String>,
+    /// True when the path names no file. A link whose target is gone
+    /// names no file too. The manager then cannot start the Service.
+    pub missing: bool,
 }
 
 impl BinaryInfo {
-    /// Read the binary at `path`: the build text that it prints.
+    /// Read the binary at `path`: whether a file has that path, and the
+    /// build text that it prints. A missing file gets no `--version` call.
     pub fn read(runner: &ToolRunner, path: PathBuf) -> Self {
-        let version_on_disk = version_on_disk(runner, &path);
+        let missing = std::fs::metadata(&path).is_err();
+        let version_on_disk = if missing {
+            None
+        } else {
+            version_on_disk(runner, &path)
+        };
         Self {
             path,
             version_on_disk,
+            missing,
         }
     }
 }
@@ -715,12 +725,111 @@ pub(crate) fn custom_data_dir(data_dir: &Path) -> Option<PathBuf> {
     (default.as_deref() != Some(data_dir)).then(|| data_dir.to_path_buf())
 }
 
-/// The absolute path of the running binary.
+/// The path of the running binary that a unit names: its stable path.
+///
+/// The start word is the first argument word of this process, and the
+/// search list is `PATH`. [`stable_path`] holds the rule. A path that
+/// names another file gives the resolved path of the running binary.
 pub fn current_binary() -> Result<PathBuf, ManagerError> {
-    std::env::current_exe().map_err(|source| ManagerError::Io {
+    let running = std::env::current_exe().map_err(|source| ManagerError::Io {
         operation: IoOperation::BinaryPath,
         source,
+    })?;
+    let Some(start_word) = std::env::args_os().next() else {
+        return Ok(running);
+    };
+    // With no working directory, a relative start word names no file
+    // under the root. The identity check then gives the resolved path.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let path_var = std::env::var_os("PATH");
+    Ok(stable_path(
+        &start_word,
+        path_var.as_deref(),
+        &cwd,
+        &running,
+    ))
+}
+
+/// The stable path of the running program: the path by which a person
+/// started it.
+///
+/// A `start_word` with no `/` is searched in `path_var`. The first folder
+/// that holds an executable file of that name wins. A relative path joins
+/// `cwd`. The result is absolute and holds no `.` and no `..` part. The
+/// call resolves no symbolic link, so a link path stays a link path.
+///
+/// The result counts only when it names `running`: the device number and
+/// the file number of both files are equal. Else, and when no file has
+/// that path, the answer is `running`, the resolved path of the program.
+pub fn stable_path(
+    start_word: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    running: &Path,
+) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let word = Path::new(start_word);
+    let candidate = if start_word.as_bytes().contains(&b'/') {
+        Some(word.to_path_buf())
+    } else {
+        path_var.and_then(|path_var| search_path(word, path_var, cwd))
+    };
+    let Some(candidate) = candidate else {
+        return running.to_path_buf();
+    };
+    let stable = lexical_absolute(&candidate, cwd);
+    let same_file = match (std::fs::metadata(&stable), std::fs::metadata(running)) {
+        (Ok(stable), Ok(running)) => stable.dev() == running.dev() && stable.ino() == running.ino(),
+        _ => false,
+    };
+    if same_file {
+        stable
+    } else {
+        running.to_path_buf()
+    }
+}
+
+/// The first executable file `<folder>/<name>` of a search list.
+///
+/// An empty folder of the list is the working directory, as in a shell.
+fn search_path(name: &Path, path_var: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(path_var).find_map(|folder| {
+        let folder = if folder.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else {
+            folder
+        };
+        let path = folder.join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
     })
+}
+
+/// `path` joined to `cwd` when it is relative. Each `.` part goes, and
+/// each `..` part takes away the part before it. No link is resolved.
+fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The version that `<binary> --version` prints, without the program
@@ -897,6 +1006,137 @@ pub fn default_data_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The folders of the stable path cases.
+    ///
+    /// `real/lptr` is the program. `bin/lptr` is a link to it. `other/lptr`
+    /// is a second file with the same name.
+    struct LinkTree {
+        root: tempfile::TempDir,
+    }
+
+    impl LinkTree {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::TempDir::new().expect("a folder");
+            for folder in ["real", "bin", "other"] {
+                std::fs::create_dir(root.path().join(folder)).expect("a folder");
+            }
+            for file in ["real/lptr", "other/lptr"] {
+                let path = root.path().join(file);
+                std::fs::write(&path, format!("#!/bin/sh\n# {file}\n")).expect("a file");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("an executable file");
+            }
+            std::os::unix::fs::symlink("../real/lptr", root.path().join("bin/lptr"))
+                .expect("a link");
+            Self { root }
+        }
+
+        /// The root folder, with its links resolved.
+        fn root(&self) -> PathBuf {
+            std::fs::canonicalize(self.root.path()).expect("the root resolves")
+        }
+
+        /// The resolved path of the running program.
+        fn running(&self) -> PathBuf {
+            self.root().join("real/lptr")
+        }
+
+        /// The stable path of a start word, with no search list.
+        fn stable(&self, word: &str) -> PathBuf {
+            stable_path(
+                std::ffi::OsStr::new(word),
+                None,
+                &self.root(),
+                &self.running(),
+            )
+        }
+    }
+
+    /// A start word that names the link gives the link path, not its
+    /// target.
+    ///
+    /// Falsification: resolve the links of the result in `stable_path`.
+    /// The answer is then the target, and the assertion goes RED.
+    #[test]
+    fn a_link_gives_the_link_path() {
+        let tree = LinkTree::new();
+        let link = tree.root().join("bin/lptr");
+        assert_eq!(tree.stable(&link.to_string_lossy()), link);
+    }
+
+    /// A bare name is found in the search list. The first folder with an
+    /// executable file of that name wins, and the link stays a link.
+    ///
+    /// Falsification: let `search_path` take the last folder of the list.
+    /// The answer is then the second file, the identity check gives the
+    /// resolved path, and the assertion goes RED.
+    #[test]
+    fn a_bare_name_is_found_in_path() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let path_var =
+            std::env::join_paths([root.join("none"), root.join("bin"), root.join("other")])
+                .expect("a search list");
+        let stable = stable_path(
+            std::ffi::OsStr::new("lptr"),
+            Some(path_var.as_os_str()),
+            Path::new("/"),
+            &tree.running(),
+        );
+        assert_eq!(stable, root.join("bin/lptr"));
+    }
+
+    /// A relative path with `.` and `..` parts joins the working
+    /// directory. The result is absolute and holds neither part.
+    ///
+    /// Falsification: return the joined path in `lexical_absolute` with
+    /// its parts unchanged. The equality assertion goes RED.
+    #[test]
+    fn a_relative_path_becomes_absolute() {
+        let tree = LinkTree::new();
+        let stable = tree.stable("./bin/../bin/lptr");
+        assert_eq!(stable, tree.root().join("bin/lptr"));
+        assert!(stable.is_absolute());
+        assert!(
+            !stable.components().any(|part| matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "{}",
+            stable.display()
+        );
+    }
+
+    /// A start word that names another file, or no file, gives the
+    /// resolved path of the running program.
+    ///
+    /// Falsification: drop the identity check in `stable_path`. The
+    /// second file then wins, and the first assertion goes RED.
+    #[test]
+    fn another_file_gives_the_resolved_path() {
+        let tree = LinkTree::new();
+        let other = tree.root().join("other/lptr");
+        assert_eq!(tree.stable(&other.to_string_lossy()), tree.running());
+        let none = tree.root().join("none/lptr");
+        assert_eq!(tree.stable(&none.to_string_lossy()), tree.running());
+        assert_eq!(tree.stable("lptr"), tree.running(), "no search list");
+    }
+
+    /// The `.` and `..` parts of an absolute start word go. A `..` part
+    /// takes away the part before it, with no link resolved.
+    #[test]
+    fn dot_parts_are_removed() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let word = format!("{}/./other/../bin/./lptr", root.display());
+        assert_eq!(tree.stable(&word), root.join("bin/lptr"));
+        assert_eq!(
+            lexical_absolute(Path::new("../a/./b/.."), Path::new("/x/y")),
+            PathBuf::from("/x/a")
+        );
+    }
 
     /// A paused-time runtime for the probe loop.
     fn paused_runtime() -> tokio::runtime::Runtime {

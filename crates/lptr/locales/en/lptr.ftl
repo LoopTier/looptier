@@ -717,6 +717,7 @@ service-manager-restarts = restarts { $count }
 service-manager-last-exit = last exit { $code }
 service-manager-last-signal = last exit signal { $signal }
 service-binary-line = binary: { $path }, version on disk { $disk }, running { $running }
+service-binary-missing-line = binary: { $path } is missing, running { $running }
 service-value-unknown = unknown
 service-holder-line = holder: { $build }
 service-manual-setup = { $reason }; the unit file text follows for a manual setup

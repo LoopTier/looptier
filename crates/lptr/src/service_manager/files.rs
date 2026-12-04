@@ -644,4 +644,76 @@ mod tests {
             assert!(!text.contains("StandardOutPath"));
         }
     }
+
+    /// Make a link to a program in a new folder. Answer the folder, the
+    /// link path, and the resolved path of the program.
+    fn linked_program() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let root = fs::canonicalize(dir.path()).expect("the folder resolves");
+        fs::create_dir(root.join("Cellar")).expect("a folder");
+        fs::create_dir(root.join("bin")).expect("a folder");
+        let program = root.join("Cellar/lptr");
+        fs::write(&program, "#!/bin/sh\n").expect("a program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("an executable program");
+        let link = root.join("bin/lptr");
+        std::os::unix::fs::symlink(&program, &link).expect("a link");
+        (dir, link, program)
+    }
+
+    /// The plist names the stable path: the link by which the program
+    /// started, not the program behind it.
+    ///
+    /// Falsification: let `stable_path` resolve the links of its result.
+    /// The plist then names the program, and the assertion goes RED.
+    #[test]
+    fn plist_names_the_stable_path() {
+        let (_dir, link, program) = linked_program();
+        let binary = super::super::stable_path(link.as_os_str(), None, Path::new("/"), &program);
+        let text = Plist {
+            binary,
+            data_dir: None,
+        }
+        .text();
+        let expected = format!(
+            "  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n",
+            link.display()
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert!(
+            !text.contains(&program.display().to_string()),
+            "the plist names no resolved path: {text}"
+        );
+    }
+
+    /// Both Linux units name the stable path in `ExecStart=`.
+    ///
+    /// Falsification: let `stable_path` resolve the links of its result.
+    /// Both units then name the program, and the assertions go RED.
+    #[test]
+    fn both_units_name_the_stable_path() {
+        let (_dir, link, program) = linked_program();
+        let binary = super::super::stable_path(link.as_os_str(), None, Path::new("/"), &program);
+        let service = UnitFile {
+            binary: binary.clone(),
+            data_dir: None,
+        }
+        .text();
+        assert!(
+            service.contains(&format!("ExecStart={} service run\n", link.display())),
+            "{service}"
+        );
+        let holder = HolderServiceUnit {
+            binary,
+            data_dir: PathBuf::from("/srv/lptr-data"),
+        }
+        .text();
+        assert!(
+            holder.contains(&format!(
+                "ExecStart={} --data-dir /srv/lptr-data holder run\n",
+                link.display()
+            )),
+            "{holder}"
+        );
+    }
 }

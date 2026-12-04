@@ -711,7 +711,14 @@ fn status_shows_manager_and_binary_lines() {
     );
     assert_eq!(
         keys(&json["binary"]),
-        ["commit", "dirty", "path", "version", "version_on_disk"]
+        [
+            "commit",
+            "dirty",
+            "missing",
+            "path",
+            "version",
+            "version_on_disk"
+        ]
     );
     assert_eq!(json["service"]["state"], "running");
     assert_eq!(json["service"]["version"], lptr_build::VERSION);
@@ -783,6 +790,7 @@ fn status_shows_manager_and_binary_lines() {
             "version": null,
             "commit": null,
             "dirty": null,
+            "missing": null,
         })
     );
 

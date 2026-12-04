@@ -708,6 +708,7 @@ fn runtime_dir_unset_names_the_variable() {
             "version": null,
             "commit": null,
             "dirty": null,
+            "missing": null,
         })
     );
 }
@@ -963,7 +964,76 @@ fn status_reads_the_version_from_the_unit_binary() {
     assert_eq!(json["binary"]["version_on_disk"], "9.9.9");
     assert_eq!(json["binary"]["version"], "9.9.9");
     assert_eq!(json["binary"]["commit"], serde_json::Value::Null);
+    assert_eq!(json["binary"]["missing"], false);
     assert_eq!(json["service"]["version"], lptr_build::VERSION);
+}
+
+/// A unit path that names no file gives the missing word on the
+/// `binary:` line, and `binary.missing: true` in the JSON. The exit code
+/// stays the code of the Service state: 0 with a running Service, 3
+/// with none.
+///
+/// Falsification: let `BinaryInfo::read` set `missing` to false. The
+/// line then names an unknown version on disk, and the line assertion
+/// goes RED.
+#[test]
+fn status_names_a_missing_binary() {
+    let case = Case::new();
+    let svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let bin_dir = TempDir::new().unwrap();
+    let gone = bin_dir.path().join("lptr");
+    case.write_unit(&gone);
+    let show = format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        gone.display(),
+        gone.display()
+    );
+    let tools = FakeTools::builder().show(&show).write();
+    let line = format!(
+        "binary: {} is missing, running {}",
+        gone.display(),
+        lptr_build::BUILD
+    );
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert_eq!(stdout.lines().nth(2), Some(line.as_str()), "{stdout}");
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["binary"]["missing"], true);
+    assert_eq!(json["binary"]["path"], gone.display().to_string());
+    assert_eq!(json["binary"]["version_on_disk"], serde_json::Value::Null);
+
+    drop(svc);
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "no Service runs: {stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "binary: {} is missing, running unknown",
+            gone.display()
+        )),
+        "{stdout}"
+    );
 }
 
 /// A binary that does not answer `--version` does not hold `service

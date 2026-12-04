@@ -3473,6 +3473,12 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
     let _lock_file = ipc_server::acquire_lock(data_dir).map_err(CliError::Daemon)?;
 
     let daemon = Daemon::start(data_dir.to_path_buf()).map_err(CliError::Daemon)?;
+    // The holder runs from the stable path of this program. A unit that
+    // names a link thus moves the holder to the build behind the link.
+    // This holds also after an upgrade removed the earlier build.
+    if let Ok(binary) = lptr::service_manager::current_binary() {
+        daemon.terminal().set_holder_exe(binary);
+    }
 
     let device_id = daemon.identity().device_id().clone();
     let short_id = ShortId::new(device_id.short());
