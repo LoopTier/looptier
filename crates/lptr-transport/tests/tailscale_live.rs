@@ -66,6 +66,11 @@ const BYTES_WAIT: Duration = Duration::from_secs(15);
 /// The wait for the records of the overlay to drain.
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
 
+/// The count of tries of the accept and reuse pair on the live listener.
+///
+/// A thread of a live node can take the free number of one try.
+const REUSE_ATTEMPTS: usize = 5;
+
 /// The wait for one node close to return.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
@@ -319,6 +324,20 @@ fn close_fd(fd: i32) {
     unsafe { libc::close(fd) };
 }
 
+/// Tell whether a connection record waits on the listener `ld`.
+///
+/// The call does not block.
+fn record_waits(ld: i32) -> bool {
+    let mut poll = libc::pollfd {
+        fd: ld,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the pointer names one live value, and the count is one.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready == 1 && poll.revents & libc::POLLIN != 0
+}
+
 /// A live dial and a live accept each take one record of the overlay.
 ///
 /// Two nodes join one control server. One node listens, and the other
@@ -468,16 +487,43 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     // The accept of a record frees the descriptor number of its
     // connection. A later connection can then take that number. The
     // two connections below force that case on the live listener
-    // record. They stand back to back with the accept, so no
-    // descriptor of the node takes the free number between them.
+    // record. They stand back to back with the accept.
+    //
+    // Two live nodes run in this process. A thread of a node can take
+    // the free number between the accept and the reuse. The test then
+    // ends that attempt and tries the pair again, with a bound.
     //
     // The number of the inbound connection above is out of reach. The
     // node opens and closes its own descriptors between the accept
     // and any later step. One of them takes that number.
-    let first = open_test_conn(ld).expect("the first connection must take the live listener");
-    let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
-    let reused = reuse_test_conn_number(ld)
-        .expect("a second connection must take the number that the accept freed");
+    let mut attempts = 0;
+    let (first, first_fd, reused) = loop {
+        attempts += 1;
+        let base = tracked_conns();
+        let first = open_test_conn(ld).expect("the first connection must take the live listener");
+        let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
+        if let Some(reused) = reuse_test_conn_number(ld) {
+            break (first, first_fd, reused);
+        }
+        assert!(
+            attempts < REUSE_ATTEMPTS,
+            "a second connection must take the number that the accept freed, \
+             in {REUSE_ATTEMPTS} attempts"
+        );
+        // A failed reuse can leave its connection in the queue of the
+        // listener. The accept below then returns at once.
+        if record_waits(ld) {
+            let stale =
+                accept_test_conn(ld).expect("the accept must deliver the queued connection");
+            close_fd(stale);
+        }
+        close_fd(first_fd);
+        close_fd(first.peer_fd);
+        assert!(
+            wait_until(DRAIN_WAIT, || tracked_conns() == base),
+            "the records of a failed attempt must leave the table"
+        );
+    };
     assert_ne!(
         first.id, reused.id,
         "the two connections must carry two records"

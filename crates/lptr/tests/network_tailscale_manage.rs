@@ -901,18 +901,22 @@ fn watch_row(
 /// message. The Target then takes a new host name, and that change
 /// gives such a message. Last, the third Service removes its profile.
 /// The fixture keeps a node that logged out in the map of its peers.
-/// The test therefore deletes the node on the fixture.
+/// The test therefore waits for the offline row first, and then it
+/// deletes the node on the fixture.
 ///
 /// The watch prints one `added` row of `node-c`. Before the leave, it
 /// prints one `updated` row with the path `direct` or `relay test`.
-/// After the delete, it prints one `removed` row. Each row
+/// After the remove, it prints an `updated` row with the presence
+/// `offline`. After the delete, it prints one `removed` row. Each row
 /// carries the six keys of the peer row. The Controller stays in the
 /// tailnet, so the watch prints no `removed` row of it. `network peers`
 /// still lists it at the end.
 ///
 /// Falsification: let the goroutine of `TsnetWatchPeers` skip the
 /// removed peers of a message. The node runs, so no state line removes
-/// the peer, and the wait for the `removed` row goes RED.
+/// the peer, and the wait for the `removed` row goes RED. A second
+/// falsification: let the peer set of the goroutine read each changed
+/// peer as online. The wait for the offline row goes RED.
 #[test]
 fn lan_the_watch_reports_a_join_a_path_change_and_a_leave() {
     let linked = LinkedNodes::start();
@@ -977,6 +981,11 @@ fn lan_the_watch_reports_a_join_a_path_change_and_a_leave() {
 
     let remove = run(third.path(), &["network", "remove", "t"]);
     assert!(remove.status.success(), "the remove: {}", texts(&remove).1);
+    let offline = watch_row(&mut watch, &|value| {
+        is_row(value, "updated", &address) && value["row"]["presence"] == "offline"
+    });
+    assert_eq!(row_keys(&offline), ROW_KEYS, "the offline row: {offline}");
+    assert_eq!(offline["row"]["name"], "node-c", "{offline}");
     let node = linked
         .fixture
         .node_json("node-c")
