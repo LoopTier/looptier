@@ -789,8 +789,11 @@ impl StartFacts {
 /// The holder path of a Service whose first argument word is
 /// `start_word`.
 ///
-/// An absolute start word that is UTF-8 text is the answer, with its `.`
-/// and `..` parts removed. The call runs no identity check. A link can
+/// An absolute start word that is UTF-8 text is the answer, with no
+/// change. A `..` part after a folder link names the parent of the link
+/// target, so a lexical clean could name another file than the unit. The
+/// install already writes a clean path into the unit. The call runs no
+/// identity check. A link can
 /// move to a new build while the Service starts. The check would then
 /// give the resolved path of the old build. A later removal of that build
 /// would break the holder. The unit names the link, so the holder
@@ -804,7 +807,7 @@ pub fn holder_path(
 ) -> PathBuf {
     let word = Path::new(start_word);
     if word.is_absolute() && start_word.to_str().is_some() {
-        return lexical_absolute(word, cwd);
+        return word.to_path_buf();
     }
     stable_path(start_word, path_var, cwd, running)
 }
@@ -1221,12 +1224,41 @@ mod tests {
             |word: &str| holder_path(std::ffi::OsStr::new(word), None, &root, &tree.running());
         assert_eq!(holder(&link.to_string_lossy()), link);
         let word = format!("{}/./bin/../bin/lptr", root.display());
-        assert_eq!(holder(&word), link, "the parts go");
+        assert_eq!(holder(&word), PathBuf::from(&word), "the word stays");
         assert_eq!(holder("bin/lptr"), tree.running(), "a relative word");
         assert_eq!(
             tree.stable(&link.to_string_lossy()),
             tree.running(),
             "the install keeps the check"
+        );
+    }
+
+    /// A `..` part after a folder link keeps its place in the holder
+    /// path. The kernel resolves the link first, so the holder gets the
+    /// same file as the unit.
+    ///
+    /// Falsification: remove the `.` and `..` parts of the word in
+    /// `holder_path`. The answer is then `<root>/srv/lptr`, which names no
+    /// file, and the first assertion goes RED.
+    #[test]
+    fn a_dot_dot_after_a_folder_link_keeps_the_unit_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = LinkTree::new();
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("opt/build/sub")).expect("the build folders");
+        std::fs::create_dir(root.join("srv")).expect("the link folder");
+        std::fs::copy(tree.running(), root.join("opt/build/lptr")).expect("the build file");
+        std::os::unix::fs::symlink(root.join("opt/build/sub"), root.join("srv/link"))
+            .expect("a folder link");
+        let word = format!("{}/srv/link/../lptr", root.display());
+        let holder = holder_path(std::ffi::OsStr::new(&word), None, &root, &tree.running());
+        assert_eq!(holder, PathBuf::from(&word));
+        let unit_file = std::fs::metadata(&word).expect("the unit file");
+        let holder_file = std::fs::metadata(&holder).expect("the holder file");
+        assert_eq!(
+            (holder_file.dev(), holder_file.ino()),
+            (unit_file.dev(), unit_file.ino()),
+            "the holder and the unit name one file"
         );
     }
 
