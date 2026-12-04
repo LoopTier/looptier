@@ -193,7 +193,7 @@ fn lan_overview_links_requests_sessions_processes() {
 /// Falsification: drop the `commit` key from `status_json`. The key
 /// assertion goes RED.
 #[test]
-fn status_json_carries_the_commit() {
+fn lan_status_json_carries_the_commit() {
     let tmp = TempDir::new().unwrap();
     write_identity(tmp.path());
     let _svc = ServiceProcess::builder(tmp.path())

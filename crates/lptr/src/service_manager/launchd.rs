@@ -447,6 +447,12 @@ impl Manager for Launchd {
         }
         let Some(fields) = self.print()? else {
             status.active_state = Some(NOT_LOADED.to_string());
+            // launchd names no program of an agent that is not loaded. The
+            // installed plist names it, so a removed binary still shows.
+            status.binary = std::fs::read_to_string(self.plist_path()?)
+                .ok()
+                .and_then(|text| super::files::plist_program(&text))
+                .map(|path| BinaryInfo::read(&self.runner, path));
             return Ok(status);
         };
         status.active_state = Some(LOADED.to_string());

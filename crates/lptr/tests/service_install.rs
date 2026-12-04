@@ -840,7 +840,7 @@ fn stop_start_uninstall_change_the_unit_state() {
 /// Falsification: drop the `restart` call of the reinstall branch in
 /// `Systemd::install`. The restart record assertion goes RED.
 #[test]
-fn reinstall_rewrites_and_restarts() {
+fn lan_reinstall_rewrites_and_restarts() {
     let case = Case::new();
     let bin_dir = TempDir::new().unwrap();
     let new_bin = bin_dir.path().join("lptr");
@@ -914,7 +914,7 @@ fn reinstall_rewrites_and_restarts() {
 /// Falsification: fill `version_on_disk` with the compiled version in
 /// `Systemd::status`. The binary line assertion goes RED.
 #[test]
-fn status_reads_the_version_from_the_unit_binary() {
+fn lan_status_reads_the_version_from_the_unit_binary() {
     let case = Case::new();
     let _svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
@@ -971,13 +971,13 @@ fn status_reads_the_version_from_the_unit_binary() {
 /// A unit path that names no file gives the missing word on the
 /// `binary:` line, and `binary.missing: true` in the JSON. The exit code
 /// stays the code of the Service state: 0 with a running Service, 3
-/// with none.
+/// with none, and 1 with a Service that does not answer.
 ///
 /// Falsification: let `BinaryInfo::read` set `missing` to false. The
 /// line then names an unknown version on disk, and the line assertion
 /// goes RED.
 #[test]
-fn status_names_a_missing_binary() {
+fn lan_status_names_a_missing_binary() {
     let case = Case::new();
     let svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
@@ -1034,6 +1034,32 @@ fn status_names_a_missing_binary() {
         )),
         "{stdout}"
     );
+
+    // A socket that closes each connection is a Service that does not
+    // answer. The exit code is then 1, and the binary line stays.
+    let _ = fs::remove_file(case.data_dir().join("lptr.sock"));
+    let silent = SilentService::closing(case.data_dir());
+    for args in [&["service", "status"][..], &["service", "status", "--json"]] {
+        let output = case.cmd(&tools, &lptr_bin()).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
+        if args.len() == 2 {
+            assert!(stderr.contains("service: not responding"), "{stderr}");
+            assert!(
+                stdout.contains(&format!(
+                    "binary: {} is missing, running unknown",
+                    gone.display()
+                )),
+                "{stdout}"
+            );
+        } else {
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["service"]["state"], "not_responding");
+            assert_eq!(json["binary"]["missing"], true);
+        }
+    }
+    drop(silent);
 }
 
 /// A binary that does not answer `--version` does not hold `service
@@ -1051,7 +1077,7 @@ fn status_names_a_missing_binary() {
 /// the kill. The direct call then leaves the probe unreaped, and the
 /// process assertion goes RED.
 #[test]
-fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
+fn lan_status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     let case = Case::new();
     let _svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
@@ -1153,7 +1179,7 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
 /// time assertion goes RED. In `stop_and_reap`, send no kill. The
 /// process assertion of the waiting fake goes RED.
 #[test]
-fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
+fn lan_status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
     let case = Case::new();
     let _svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
@@ -3264,9 +3290,13 @@ impl UpgradeBench {
     /// Run `service status` with `args` after `status`. The fake tools
     /// report a running unit that names the `lptr` binary of this build.
     async fn status(&self, args: &[&str]) -> (Option<i32>, String, String) {
-        let tools = FakeTools::builder()
-            .show(&running_show(&lptr_bin()))
-            .write();
+        self.status_with(&lptr_bin(), args).await
+    }
+
+    /// Run `service status` with `args` after `status`. The fake tools
+    /// report a running unit that names `binary`.
+    async fn status_with(&self, binary: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        let tools = FakeTools::builder().show(&running_show(binary)).write();
         let mut cmd = self.case.cmd_in(&tools, &self.dir());
         cmd.args(["service", "status"]).args(args);
         let output = tokio::task::spawn_blocking(move || cmd.output().unwrap())
@@ -3395,37 +3425,369 @@ async fn status_names_three_builds() {
 
 /// `service status --json` gives the keys `version`, `commit`, and
 /// `dirty` for each of the three builds. `version` of the Service keeps
-/// the package version. The holder text `build-a` has no form of a
-/// build text, so its three keys are `null`.
+/// the package version. `version_on_disk` keeps the package version of
+/// the binary at the unit path.
 ///
-/// Falsification: drop `commit` from `build_json`. Each commit
-/// assertion goes RED.
+/// The holder runs `<version>+aaaaaaaaa.dirty`. The binary at the unit
+/// path prints `<version>+bbbbbbbbb.dirty`. Each part thus has a value
+/// that no other part has.
+///
+/// Falsification: build the holder keys from no text in
+/// `print_status_json`. The holder assertion goes RED. Let `build_json`
+/// set `dirty` to false. The binary and holder assertions go RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_json_splits_version_and_commit() {
-    let bench = UpgradeBench::installed_with_a_session("build-a").await;
-    bench.wait_holder_build(Some("build-a")).await;
+    let version = lptr_build::VERSION;
+    let holder = format!("{version}+aaaaaaaaa.dirty");
+    let bench = UpgradeBench::installed_with_a_session(&holder).await;
+    bench.wait_holder_build(Some(&holder)).await;
     let own = lptr_build::parse(lptr_build::BUILD).expect("the own text parses");
+    let disk = bench.scripts.path().join("lptr-on-disk");
+    fs::write(
+        &disk,
+        format!("#!/bin/sh\necho 'lptr {version}+bbbbbbbbb.dirty'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&disk, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let (code, stdout, stderr) = bench.status(&["--json"]).await;
+    let (code, stdout, stderr) = bench.status_with(&disk, &["--json"]).await;
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    for part in ["service", "binary", "holder"] {
-        for key in ["version", "commit", "dirty"] {
-            assert!(json[part].get(key).is_some(), "{part}.{key} exists: {json}");
-        }
-    }
-    assert_eq!(json["service"]["version"], lptr_build::VERSION);
+    assert_eq!(json["service"]["version"], version);
     assert_eq!(json["service"]["commit"].as_str(), own.commit);
     assert_eq!(json["service"]["dirty"], own.dirty);
-    assert_eq!(json["binary"]["version_on_disk"], lptr_build::BUILD);
-    assert_eq!(json["binary"]["version"], lptr_build::VERSION);
-    assert_eq!(json["binary"]["commit"].as_str(), own.commit);
-    assert_eq!(json["binary"]["dirty"], own.dirty);
+    assert_eq!(json["binary"]["path"], disk.display().to_string());
+    assert_eq!(json["binary"]["version_on_disk"], version);
+    assert_eq!(json["binary"]["version"], version);
+    assert_eq!(json["binary"]["commit"], "bbbbbbbbb");
+    assert_eq!(json["binary"]["dirty"], true);
     assert_eq!(
         json["holder"],
-        serde_json::json!({ "version": null, "commit": null, "dirty": null }),
-        "a test holder text has no parts"
+        serde_json::json!({ "version": version, "commit": "aaaaaaaaa", "dirty": true }),
+        "the holder keys"
     );
+}
+
+/// A holder of a test: `lptr holder` in the foreground, as a child of
+/// the test.
+///
+/// The drop sends SIGTERM and reaps the child. SIGKILL follows after
+/// five seconds. The guard then ends every other holder of the folder.
+struct TestHolder {
+    child: std::process::Child,
+    _guard: common::holders::HolderGuard,
+}
+
+impl Drop for TestHolder {
+    fn drop(&mut self) {
+        let pid = i32::try_from(self.child.id()).unwrap_or(0);
+        common::holders::send_signal(pid, libc::SIGTERM);
+        let child = &mut self.child;
+        let ended = common::holders::wait_until(Duration::from_secs(5), || {
+            matches!(child.try_wait(), Ok(Some(_)))
+        });
+        if !ended {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+/// Start `lptr holder` for `data_dir` from `binary`, and wait for its
+/// socket. `build` sets the build text of the holder.
+fn start_holder(binary: &Path, data_dir: &Path, build: &str) -> TestHolder {
+    let child = std::process::Command::new(binary)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("holder")
+        .env("LPTR_TEST_HOLDER_BUILD", build)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the holder must start");
+    let holder = TestHolder {
+        child,
+        _guard: common::holders::HolderGuard {
+            data_dir: data_dir.to_path_buf(),
+        },
+    };
+    let ready = common::holders::wait_until(Duration::from_secs(20), || {
+        lptr_cap_terminal::holder::socket::socket_path(data_dir).exists()
+            && common::holders::holder_pids(data_dir).len() == 1
+    });
+    assert!(ready, "the holder must bind its socket");
+    holder
+}
+
+/// The arguments of one process, as the process table gives them.
+fn process_args(pid: i32) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The holder build of the first `service_info` answer of the Service of
+/// `data_dir`.
+fn first_holder_build(data_dir: &Path) -> Option<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let body = lptr::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO)
+            .await
+            .expect("the Service answers")
+            .expect("the answer holds a body");
+        let info: lptr_ipc::ServiceInfoResult =
+            lptr_ipc::decode_body(&body).expect("the answer decodes");
+        info.holder_build
+    })
+}
+
+/// A new Service over a running holder names the holder build in its
+/// first answer. A second Service after the end of the first does too.
+/// Neither Service started a feed before that answer.
+///
+/// Falsification: let `service_info` skip the mirror refresh. The first
+/// answer then names no holder build, and the first assertion goes RED.
+#[test]
+fn lan_a_new_service_names_the_running_holder() {
+    let case = Case::new();
+    let build = format!("{}+aaaaaaaaa.dirty", lptr_build::VERSION);
+    let _holder = start_holder(&lptr_bin(), case.data_dir(), &build);
+    let holder = common::holders::holder_pids(case.data_dir());
+
+    let first = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    assert_eq!(first_holder_build(case.data_dir()), Some(build.clone()));
+    drop(first);
+    assert_eq!(
+        common::holders::holder_pids(case.data_dir()),
+        holder,
+        "the holder outlives the Service"
+    );
+
+    let _second = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        stdout.lines().nth(3),
+        Some(format!("holder: {build}").as_str()),
+        "the first status of the second Service: {stdout}"
+    );
+}
+
+/// A holder that takes the connection and sends no `hello` holds the
+/// answer of `service_info` for the refresh bound alone. The status then
+/// answers within the probe bound of 2 s. It names no holder build.
+///
+/// Falsification: drop the bound of the refresh. The answer then waits
+/// for the `hello` bound of 5 s. The probe gives up, and the exit code
+/// assertion goes RED.
+#[test]
+fn lan_service_info_answers_in_time_with_a_silent_holder() {
+    use lptr_cap_terminal::holder::socket::{lock_path, socket_path};
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let lock = fs::File::create(lock_path(case.data_dir())).unwrap();
+    lock.try_lock().expect("the test holds the holder lock");
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(case.data_dir())).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Hold each connection for 8 s and send nothing. The answer is
+    // whether the Service connected.
+    let held = std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut streams = Vec::new();
+        while Instant::now() < end {
+            match listener.accept() {
+                Ok((stream, _)) => streams.push(stream),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        !streams.is_empty()
+    });
+
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Exit 0 means that the Service answered within the probe bound.
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout.lines().nth(3), Some("holder: unknown"), "{stdout}");
+    assert!(
+        held.join().expect("the socket thread ends"),
+        "the Service connected to the silent holder"
+    );
+}
+
+/// An install through a link writes the link path into both Linux units.
+///
+/// Falsification: let `current_binary` ignore the start word. Both
+/// units then name the resolved path, and the first assertion goes RED.
+#[test]
+fn lan_install_through_a_link_names_the_link() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let links = TempDir::new().unwrap();
+    let link = fs::canonicalize(links.path()).unwrap().join("lptr");
+    std::os::unix::fs::symlink(lptr_bin(), &link).unwrap();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &link)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    let service = UnitFile {
+        binary: link.clone(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(
+        fs::read_to_string(case.unit_path()).unwrap(),
+        service.text()
+    );
+    let holder = HolderServiceUnit {
+        binary: link.clone(),
+        data_dir: std::path::absolute(case.data_dir()).unwrap(),
+    };
+    assert_eq!(
+        fs::read_to_string(case.unit_file("lptr-holder.service")).unwrap(),
+        holder.text()
+    );
+}
+
+/// A Service that starts through a link gives the link path to the
+/// holder. A restart of the holder then runs the image at the link path.
+///
+/// The holder starts from the resolved path first. After the restart the
+/// same process runs with the link path as its first argument word.
+///
+/// Falsification: let `service_binary` give the resolved path. The
+/// holder then runs from that path, and the argument assertion goes
+/// RED.
+#[test]
+fn lan_a_service_started_through_a_link_moves_the_holder_to_the_link() {
+    let case = Case::new();
+    let links = TempDir::new().unwrap();
+    let link = fs::canonicalize(links.path()).unwrap().join("lptr");
+    std::os::unix::fs::symlink(lptr_bin(), &link).unwrap();
+    let _holder = start_holder(&lptr_bin(), case.data_dir(), lptr_build::BUILD);
+    let pids = common::holders::holder_pids(case.data_dir());
+    let pid = pids[0];
+    let before = process_args(pid);
+    assert!(
+        before.starts_with(&format!("{} ", lptr_bin().display())),
+        "the holder starts from the resolved path: {before}"
+    );
+
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .program(&link)
+        .without_local_discovery()
+        .start();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result: lptr_ipc::HolderRestartResult = runtime.block_on(async {
+        let params = lptr_ipc::encode_body(&lptr_ipc::HolderRestartParams::default())
+            .expect("the params encode");
+        let body =
+            lptr::client::call_with_params(case.data_dir(), lptr_ipc::CMD_HOLDER_RESTART, &params)
+                .await
+                .expect("the restart answers")
+                .expect("the answer holds a body");
+        lptr_ipc::decode_body(&body).expect("the answer decodes")
+    });
+    assert!(result.running && result.restarted, "{result:?}");
+    assert_eq!(
+        common::holders::holder_pids(case.data_dir()),
+        pids,
+        "the holder moves in place"
+    );
+    let after = process_args(pid);
+    assert!(
+        after.starts_with(&format!("{} --data-dir ", link.display())),
+        "the holder runs from the link path: {after}"
+    );
+}
+
+/// A LaunchAgent that is installed and not loaded still names its
+/// binary. The status reads the program path from the plist, and a
+/// removed binary reads as missing.
+///
+/// Falsification: leave the binary of an agent that is not loaded
+/// empty in `Launchd::status`. The binary line then goes, and the line
+/// assertion goes RED.
+#[test]
+fn an_unloaded_agent_names_a_missing_binary() {
+    let case = LaunchdCase::new();
+    let bin_dir = TempDir::new().unwrap();
+    let gone = bin_dir.path().join("lptr");
+    let plist = case.plist_path();
+    fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    let text = Plist {
+        binary: gone.clone(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    }
+    .text();
+    fs::write(&plist, text).unwrap();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &gone)
+        .write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "no Service runs: {stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "binary: {} is missing, running unknown\n",
+            gone.display()
+        )),
+        "{stdout}"
+    );
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["manager"]["active_state"], "not loaded");
+    assert_eq!(json["binary"]["path"], gone.display().to_string());
+    assert_eq!(json["binary"]["missing"], true);
 }
 
 /// The lines of an output that name a move of the session holder.

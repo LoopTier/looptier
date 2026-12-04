@@ -610,8 +610,11 @@ const NO_BONJOUR_PROFILE: &str = "(version 1)(allow default)\
 /// replaces itself with the Service, so the process keeps one
 /// identifier. Linux needs no wrapper here: the environment of the
 /// child holds the invalid bus address.
-fn service_command(discovery: LocalDiscovery) -> std::process::Command {
-    let bin = assert_cmd::cargo::cargo_bin("lptr");
+fn service_command(
+    discovery: LocalDiscovery,
+    program: Option<&std::path::Path>,
+) -> std::process::Command {
+    let bin = program.map_or_else(|| assert_cmd::cargo::cargo_bin("lptr"), Path::to_path_buf);
     match discovery {
         LocalDiscovery::Platform => std::process::Command::new(bin),
         LocalDiscovery::Blocked => {
@@ -643,6 +646,9 @@ pub const TAILSCALE_PANIC_VARIABLE: &str = "TS_PANIC_IF_HIT_MAIN_CONTROL";
 #[allow(dead_code)]
 pub struct ServiceProcessBuilder {
     data_dir: std::path::PathBuf,
+    /// The path that starts the service, such as a link to the `lptr`
+    /// binary of cargo. `None` means that binary itself.
+    program: Option<std::path::PathBuf>,
     env_vars: Vec<(String, String)>,
     discovery: LocalDiscovery,
     args: Vec<String>,
@@ -677,6 +683,13 @@ impl ServiceProcessBuilder {
     /// itself to none. A case with one overlay keeps one path.
     pub fn without_local_discovery(mut self) -> Self {
         self.discovery = LocalDiscovery::Blocked;
+        self
+    }
+
+    /// Start the service through `program`, such as a link to the
+    /// `lptr` binary. The path is the first argument word of the process.
+    pub fn program(mut self, program: &std::path::Path) -> Self {
+        self.program = Some(program.to_path_buf());
         self
     }
 
@@ -717,6 +730,7 @@ impl ServiceProcess {
     pub fn builder(data_dir: &std::path::Path) -> ServiceProcessBuilder {
         ServiceProcessBuilder {
             data_dir: data_dir.to_path_buf(),
+            program: None,
             env_vars: Vec::new(),
             discovery: LocalDiscovery::Platform,
             args: Vec::new(),
@@ -740,7 +754,7 @@ impl ServiceProcess {
     /// Internal constructor of the builder.
     fn start_inner(builder: &ServiceProcessBuilder) -> Self {
         let discovery = builder.discovery;
-        let mut cmd = service_command(discovery);
+        let mut cmd = service_command(discovery, builder.program.as_deref());
         with_test_history(&mut cmd);
         cmd.env("LPTR_DATA_DIR", &builder.data_dir)
             .args(["service", "run"])

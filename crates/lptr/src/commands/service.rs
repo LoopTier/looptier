@@ -488,15 +488,22 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
     );
 }
 
-/// The `binary` object of the status JSON. It holds the path, the text on
-/// disk, and the keys of [`build_json`] for that text. It also holds the
-/// missing mark. With no binary, every key is `null`.
+/// The `binary` object of the status JSON. It holds the path, the
+/// package version on disk, and the keys of [`build_json`] for the build
+/// text on disk. It also holds the missing mark. With no binary, every
+/// key is `null`.
+///
+/// `version_on_disk` keeps its meaning: the package version. A text on
+/// disk that is no build text stays as the binary printed it, as before
+/// the build text.
 fn binary_json(binary: Option<&service_manager::BinaryInfo>) -> serde_json::Value {
     let on_disk = binary.and_then(|binary| binary.version_on_disk.as_deref());
     let build = build_json(on_disk);
+    let version_on_disk =
+        on_disk.map(|text| lptr_build::parse(text).map_or(text, |parts| parts.version));
     serde_json::json!({
         "path": binary.map(|binary| binary.path.to_string_lossy()),
-        "version_on_disk": on_disk,
+        "version_on_disk": version_on_disk,
         "version": build["version"],
         "commit": build["commit"],
         "dirty": build["dirty"],

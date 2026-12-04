@@ -259,6 +259,21 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The program path of a plist text: the first `<string>` of the
+/// `ProgramArguments` array, with the escape of [`Plist::text`] undone.
+///
+/// `None` means that the text holds no such entry.
+pub fn plist_program(text: &str) -> Option<PathBuf> {
+    let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (value, _) = rest.split_once("</string>")?;
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    Some(PathBuf::from(value))
+}
+
 /// The LaunchAgents folder of the user: `~/Library/LaunchAgents/`.
 pub fn launch_agents_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -684,6 +699,24 @@ mod tests {
             !text.contains(&program.display().to_string()),
             "the plist names no resolved path: {text}"
         );
+    }
+
+    /// The program path of a plist reads back as it went in, also with
+    /// the three escaped bytes. A text with no `ProgramArguments` gives
+    /// no path.
+    ///
+    /// Falsification: undo `&amp;` first in `plist_program`. The text
+    /// `&amp;lt;` then reads as `<`, and the first assertion goes RED.
+    #[test]
+    fn the_plist_program_reads_back() {
+        let binary = PathBuf::from("/opt/a&lt; <b> & c/lptr");
+        let text = Plist {
+            binary: binary.clone(),
+            data_dir: Some(PathBuf::from("/srv/data")),
+        }
+        .text();
+        assert_eq!(plist_program(&text), Some(binary));
+        assert_eq!(plist_program("<plist><dict></dict></plist>"), None);
     }
 
     /// Both Linux units name the stable path in `ExecStart=`.

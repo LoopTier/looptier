@@ -6635,9 +6635,10 @@ mod tests {
     /// both fields through one encode and decode, and an old reader
     /// still decodes it.
     ///
-    /// Falsification: remove `#[serde(default)]` from
-    /// `ServiceInfoResult::holder_build`. The decode of the old form
-    /// fails with a missing field error.
+    /// Falsification: make `ServiceInfoResult::holder_build` a `String`.
+    /// The decode of the old form then fails with a missing field error.
+    /// The removal of `#[serde(default)]` alone changes nothing: serde
+    /// reads an absent `Option` field as `None`.
     #[test]
     fn service_info_result_decodes_without_the_builds() {
         let old = OldServiceInfoResult {

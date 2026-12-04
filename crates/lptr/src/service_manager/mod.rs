@@ -510,8 +510,13 @@ pub struct BinaryInfo {
 impl BinaryInfo {
     /// Read the binary at `path`: whether a file has that path, and the
     /// build text that it prints. A missing file gets no `--version` call.
+    ///
+    /// Only a path that names no file is missing. Another error of the
+    /// read, such as a folder without the search right, is no proof of a
+    /// missing file. The `--version` call then runs and finds no text.
     pub fn read(runner: &ToolRunner, path: PathBuf) -> Self {
-        let missing = std::fs::metadata(&path).is_err();
+        let missing = std::fs::metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         let version_on_disk = if missing {
             None
         } else {
@@ -731,23 +736,77 @@ pub(crate) fn custom_data_dir(data_dir: &Path) -> Option<PathBuf> {
 /// search list is `PATH`. [`stable_path`] holds the rule. A path that
 /// names another file gives the resolved path of the running binary.
 pub fn current_binary() -> Result<PathBuf, ManagerError> {
-    let running = std::env::current_exe().map_err(|source| ManagerError::Io {
-        operation: IoOperation::BinaryPath,
-        source,
-    })?;
-    let Some(start_word) = std::env::args_os().next() else {
-        return Ok(running);
-    };
-    // With no working directory, a relative start word names no file
-    // under the root. The identity check then gives the resolved path.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let path_var = std::env::var_os("PATH");
-    Ok(stable_path(
-        &start_word,
-        path_var.as_deref(),
-        &cwd,
-        &running,
-    ))
+    let facts = StartFacts::read()?;
+    Ok(match &facts.start_word {
+        Some(word) => stable_path(word, facts.path_var.as_deref(), &facts.cwd, &facts.running),
+        None => facts.running,
+    })
+}
+
+/// The path of the holder binary of a Service that starts now.
+///
+/// [`holder_path`] holds the rule. It reads the same facts of the
+/// process as [`current_binary`].
+pub fn service_binary() -> Result<PathBuf, ManagerError> {
+    let facts = StartFacts::read()?;
+    Ok(match &facts.start_word {
+        Some(word) => holder_path(word, facts.path_var.as_deref(), &facts.cwd, &facts.running),
+        None => facts.running,
+    })
+}
+
+/// The facts of this process that give its stable path.
+struct StartFacts {
+    /// The first argument word, when the process has one.
+    start_word: Option<std::ffi::OsString>,
+    /// The search list `PATH`.
+    path_var: Option<std::ffi::OsString>,
+    /// The working directory.
+    cwd: PathBuf,
+    /// The resolved path of the running binary.
+    running: PathBuf,
+}
+
+impl StartFacts {
+    /// Read the facts of this process.
+    fn read() -> Result<Self, ManagerError> {
+        let running = std::env::current_exe().map_err(|source| ManagerError::Io {
+            operation: IoOperation::BinaryPath,
+            source,
+        })?;
+        // With no working directory, a relative start word names no file
+        // under the root. The identity check then gives the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Ok(Self {
+            start_word: std::env::args_os().next(),
+            path_var: std::env::var_os("PATH"),
+            cwd,
+            running,
+        })
+    }
+}
+
+/// The holder path of a Service whose first argument word is
+/// `start_word`.
+///
+/// An absolute start word that is UTF-8 text is the answer, with its `.`
+/// and `..` parts removed. The call runs no identity check. A link can
+/// move to a new build while the Service starts. The check would then
+/// give the resolved path of the old build. A later removal of that build
+/// would break the holder. The unit names the link, so the holder
+/// follows the link. Every other start word gets the rule of
+/// [`stable_path`].
+pub fn holder_path(
+    start_word: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    running: &Path,
+) -> PathBuf {
+    let word = Path::new(start_word);
+    if word.is_absolute() && start_word.to_str().is_some() {
+        return lexical_absolute(word, cwd);
+    }
+    stable_path(start_word, path_var, cwd, running)
 }
 
 /// The stable path of the running program: the path by which a person
@@ -761,6 +820,8 @@ pub fn current_binary() -> Result<PathBuf, ManagerError> {
 /// The result counts only when it names `running`: the device number and
 /// the file number of both files are equal. Else, and when no file has
 /// that path, the answer is `running`, the resolved path of the program.
+/// A result that is not UTF-8 text gets `running` too. A unit file and a
+/// plist hold text, so such a path would change its bytes there.
 pub fn stable_path(
     start_word: &std::ffi::OsStr,
     path_var: Option<&std::ffi::OsStr>,
@@ -780,6 +841,9 @@ pub fn stable_path(
         return running.to_path_buf();
     };
     let stable = lexical_absolute(&candidate, cwd);
+    if stable.to_str().is_none() {
+        return running.to_path_buf();
+    }
     let same_file = match (std::fs::metadata(&stable), std::fs::metadata(running)) {
         (Ok(stable), Ok(running)) => stable.dev() == running.dev() && stable.ino() == running.ino(),
         _ => false,
@@ -1136,6 +1200,82 @@ mod tests {
             lexical_absolute(Path::new("../a/./b/.."), Path::new("/x/y")),
             PathBuf::from("/x/a")
         );
+    }
+
+    /// A Service with an absolute start word takes that path as the
+    /// holder path. This holds also when the link names another file now. The
+    /// install keeps the identity check, and so does a start word that is
+    /// not absolute.
+    ///
+    /// Falsification: let `holder_path` give the answer of `stable_path`
+    /// for each start word. The moved link then gives the resolved path,
+    /// and the first assertion goes RED.
+    #[test]
+    fn a_service_takes_its_absolute_start_word() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let link = root.join("bin/lptr");
+        std::fs::remove_file(&link).expect("the link goes");
+        std::os::unix::fs::symlink("../other/lptr", &link).expect("the link moves");
+        let holder =
+            |word: &str| holder_path(std::ffi::OsStr::new(word), None, &root, &tree.running());
+        assert_eq!(holder(&link.to_string_lossy()), link);
+        let word = format!("{}/./bin/../bin/lptr", root.display());
+        assert_eq!(holder(&word), link, "the parts go");
+        assert_eq!(holder("bin/lptr"), tree.running(), "a relative word");
+        assert_eq!(
+            tree.stable(&link.to_string_lossy()),
+            tree.running(),
+            "the install keeps the check"
+        );
+    }
+
+    /// A link path that is not UTF-8 text gives the resolved path. A unit
+    /// file holds text, so it cannot hold that path unchanged.
+    ///
+    /// Falsification: drop the text check in `stable_path`. The link path
+    /// then wins, and the first assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_that_is_not_text_gives_the_resolved_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let folder = root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        std::fs::create_dir(&folder).expect("a folder with a byte name");
+        let link = folder.join("lptr");
+        std::os::unix::fs::symlink(tree.running(), &link).expect("a link");
+        assert_eq!(
+            stable_path(link.as_os_str(), None, &root, &tree.running()),
+            tree.running()
+        );
+        assert_eq!(
+            holder_path(link.as_os_str(), None, &root, &tree.running()),
+            tree.running(),
+            "the Service gets the same fallback"
+        );
+    }
+
+    /// Only a path that names no file reads as missing. A read error of
+    /// another kind is no missing file.
+    ///
+    /// Falsification: let every read error mark the file as missing. The
+    /// file behind the closed folder then reads as missing, and the first
+    /// assertion goes RED.
+    #[test]
+    fn only_an_absent_file_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = LinkTree::new();
+        let closed = tree.root().join("real");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+            .expect("the folder closes");
+        let behind = BinaryInfo::read(&ToolRunner, tree.running());
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
+            .expect("the folder opens");
+        assert!(!behind.missing, "a closed folder is no proof");
+        assert_eq!(behind.version_on_disk, None);
+        let absent = BinaryInfo::read(&ToolRunner, tree.root().join("none/lptr"));
+        assert!(absent.missing, "no file has the path");
     }
 
     /// A paused-time runtime for the probe loop.

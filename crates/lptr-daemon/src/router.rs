@@ -30,7 +30,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
     }
     match cmd {
         CMD_STATUS => handle_status(daemon).await,
-        CMD_SERVICE_INFO => handle_service_info(daemon),
+        CMD_SERVICE_INFO => handle_service_info(daemon).await,
         CMD_SELF => handle_self(daemon),
         CMD_DISCOVER => handle_discover(daemon, params).await,
         CMD_PING => handle_ping(daemon, params).await,
@@ -127,8 +127,25 @@ async fn handle_status(daemon: &Daemon) -> ServerMsg {
     }
 }
 
+/// The bound of the mirror refresh before a `service_info` answer.
+///
+/// The probe of `service status` waits 2 s for the answer. A holder that
+/// does not answer in this bound thus leaves the answer in time.
+pub const SERVICE_INFO_REFRESH_BOUND: Duration = Duration::from_millis(500);
+
 /// Handle the `service_info` command.
-fn handle_service_info(daemon: &Daemon) -> ServerMsg {
+///
+/// The answer names the build of the running holder. After a restart of
+/// the Service, no feed runs yet. The handler thus brings the mirror up
+/// to date first, as `status` does. The refresh has the bound
+/// [`SERVICE_INFO_REFRESH_BOUND`]. The answer then names the build that
+/// the mirror holds. The refresh never starts a holder.
+async fn handle_service_info(daemon: &Daemon) -> ServerMsg {
+    let _ = tokio::time::timeout(
+        SERVICE_INFO_REFRESH_BOUND,
+        daemon.terminal().refresh_mirror(),
+    )
+    .await;
     let result = daemon.service_info_result();
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),

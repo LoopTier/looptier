@@ -645,7 +645,7 @@ fn an_uncertain_session_count_refuses_without_force() {
 /// `restarts 3` assertion goes RED. Let `parse_last_exit` read the code
 /// 0 as an exit. The manager line of the running unit goes RED.
 #[test]
-fn status_shows_manager_and_binary_lines() {
+fn lan_status_shows_manager_and_binary_lines() {
     let data = TempDir::new().unwrap();
     let svc = ServiceProcess::builder(data.path())
         .without_local_discovery()
@@ -739,7 +739,9 @@ fn status_shows_manager_and_binary_lines() {
         json["binary"]["path"],
         lptr_bin().to_string_lossy().as_ref()
     );
-    assert_eq!(json["binary"]["version_on_disk"], version);
+    // `version_on_disk` keeps the package version. The build text has
+    // its own keys.
+    assert_eq!(json["binary"]["version_on_disk"], lptr_build::VERSION);
 
     // The second setting: no unit file; the manager does not know the
     // unit.
