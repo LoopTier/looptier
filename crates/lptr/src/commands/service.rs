@@ -337,8 +337,8 @@ fn print_upgrade_json(
     let value = serde_json::json!({
         "action": action,
         "reason": reason.word(),
-        "before": build_json(before),
-        "after": build_json(after),
+        "before": upgrade_build_json(before),
+        "after": upgrade_build_json(after),
         "sessions": sessions,
     });
     println!("{value}");
@@ -623,6 +623,22 @@ fn build_json(build: Option<&str>) -> serde_json::Value {
         "commit": parts.and_then(|parts| parts.commit),
         "dirty": parts.map(|parts| parts.dirty),
     })
+}
+
+/// The JSON value of one build of `service upgrade`.
+///
+/// A build text gives the keys of [`build_json`]. A build with no value
+/// is `null`, not an object of `null` keys. That is no Service, or a text
+/// that is not a build text.
+fn upgrade_build_json(build: Option<&str>) -> serde_json::Value {
+    if super::status::checked_build(build)
+        .and_then(lptr_build::parse)
+        .is_some()
+    {
+        build_json(build)
+    } else {
+        serde_json::Value::Null
+    }
 }
 
 /// The comma-separated fields of the manager line.

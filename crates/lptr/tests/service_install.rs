@@ -4257,10 +4257,8 @@ fn upgrade_with_no_unit_changes_nothing() {
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
     assert_eq!(json["action"], "none");
     assert_eq!(json["reason"], "not_installed");
-    assert_eq!(
-        json["before"],
-        serde_json::json!({"version": null, "commit": null, "dirty": null})
-    );
+    assert_eq!(json["before"], serde_json::Value::Null, "no build is null");
+    assert_eq!(json["after"], serde_json::Value::Null, "no build is null");
     assert_eq!(json["sessions"], 0);
 }
 
