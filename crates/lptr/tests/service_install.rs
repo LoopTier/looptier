@@ -4330,6 +4330,59 @@ fn upgrade_beside_a_service_of_another_folder_changes_nothing() {
     assert_eq!(unit_texts(&case), before, "no write");
 }
 
+/// An unknown session count is not zero.
+///
+/// Before the step, the Service, the holder, and the units are current,
+/// and the list reads `needs_restart`. The `--json` run refuses with the
+/// line of `sessions_unknown` and exits 1. Stdout holds no JSON, and no
+/// unit changes. After the step, the Service unit holds an older text, so
+/// the step runs the reinstall and the holder step. The list after the
+/// step reads `needs_restart`. Each run then prints the error line and
+/// exits 1, and stdout stays empty.
+///
+/// Wrong product: a step that counts an unknown list as zero sessions.
+/// It prints the result and exits 0, and the exit code assertion goes
+/// RED.
+#[test]
+fn upgrade_with_an_unknown_count_exits_1() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let _service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
+    );
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stdout, "", "no JSON before the step");
+    assert!(
+        stderr.contains("the session count is not known"),
+        "{stderr}"
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+
+    for args in [&[][..], &["--json"][..]] {
+        fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result after the step");
+        assert!(
+            stderr.contains("the session count is not known"),
+            "{stderr}"
+        );
+        assert!(
+            tools.records().contains(&systemctl("restart lptr.service")),
+            "the step ran: {:?}",
+            tools.records()
+        );
+    }
+}
+
 /// A unit path that names another file than the running program changes
 /// nothing. The step prints that path and exits 0.
 ///

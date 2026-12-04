@@ -168,6 +168,10 @@ impl UpgradeReason {
 /// A check of the new binary that refuses the saved state keeps the old
 /// holder with every session. The command then exits 1, as it does for
 /// each other end where the holder did not move.
+///
+/// An unknown session count is not zero. Before the step it refuses with
+/// `sessions_unknown`. After the step it prints the error line and exits
+/// 1, with no JSON on stdout.
 pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -182,7 +186,11 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let before = info.and_then(|info| info.build.clone());
     let unchanged = |reason: UpgradeReason, line: String| {
         if json {
-            let sessions = service_manager::terminal_session_count(data_dir).unwrap_or(0);
+            // An unknown count is not zero. Before the step it refuses.
+            let sessions = match service_manager::terminal_session_count(data_dir) {
+                Ok(sessions) => sessions,
+                Err(error) => return report_error(cat, &error),
+            };
             print_upgrade_json(reason, before.as_deref(), before.as_deref(), sessions);
         } else {
             println!("{line}");
@@ -249,8 +257,12 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         }
     }
     // The count of the Service names each session that lives after the
-    // step. A Service that gives no count counts zero.
-    let sessions = service_manager::terminal_session_count(data_dir).unwrap_or(0);
+    // step. An unknown count is not zero: the error line goes to stderr,
+    // and stdout holds no JSON.
+    let sessions = match service_manager::terminal_session_count(data_dir) {
+        Ok(sessions) => sessions,
+        Err(error) => return report_error(cat, &error),
+    };
     if json {
         print_upgrade_json(
             UpgradeReason::Upgraded,
