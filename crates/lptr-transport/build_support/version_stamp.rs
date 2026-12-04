@@ -8,6 +8,12 @@
 //! The build script includes this file. The integration test
 //! `tests/version_stamp.rs` includes it too, so the parse rules have a
 //! test of their own.
+//!
+//! The stamp must name a stable release. Tailscale calls a build with an
+//! odd minor number unstable (`version.IsUnstableBuild`). Such a node
+//! adds a health warning about an unstable version, and the peer watch
+//! gives each health text to the Service. [`stable_release`] tells a
+//! stable release from such a version.
 
 /// The module path of the Tailscale requirement in a go.mod file.
 const TAILSCALE_MODULE: &str = "tailscale.com";
@@ -70,4 +76,50 @@ pub fn stamp_ldflags(version: &str) -> String {
         "-X {TAILSCALE_MODULE}/version.longStamp={version}-looptier \
          -X {TAILSCALE_MODULE}/version.shortStamp={version}"
     )
+}
+
+/// Why a Tailscale version is no stable release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotARelease {
+    /// The version is not three decimal numbers, such as `1.106.3`.
+    Malformed,
+    /// The version has a pre-release part or a build part after the
+    /// patch number, such as `1.107.0-pre`.
+    PreRelease,
+    /// The minor number is odd. Tailscale marks such a build unstable.
+    OddMinor,
+}
+
+/// Check that a version without the leading `v` is a stable release.
+///
+/// A stable release is `MAJOR.MINOR.PATCH` with decimal numbers and an
+/// even minor number. The pre-release check comes before the minor
+/// check, so `1.107.0-pre` gives [`NotARelease::PreRelease`].
+pub fn stable_release(version: &str) -> Result<(), NotARelease> {
+    let (core, suffix) = match version.find(['-', '+']) {
+        Some(at) => (&version[..at], true),
+        None => (version, false),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let [_, minor, _] = parts.as_slice() else {
+        return Err(NotARelease::Malformed);
+    };
+    if !parts.iter().all(|part| is_number(part)) {
+        return Err(NotARelease::Malformed);
+    }
+    if suffix {
+        return Err(NotARelease::PreRelease);
+    }
+    // A minor number of many digits can overflow an integer. The last
+    // digit alone gives the parity. The code of `0` is even, so the
+    // byte has the parity of its digit.
+    if minor.bytes().last().is_some_and(|digit| digit % 2 == 1) {
+        return Err(NotARelease::OddMinor);
+    }
+    Ok(())
+}
+
+/// Tell whether a text is a decimal number of one or more digits.
+fn is_number(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
 }

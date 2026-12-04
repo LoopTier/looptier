@@ -32,3 +32,15 @@ would hide an upstream change.
 
 To add a function, write a new file in `crates/lptr-transport/go/`, mark
 the function with `//export`, and bind the export name from Rust.
+
+### The Go module files
+
+The crate owns the module requirements of the archive. Its `go.mod` and
+`go.sum` sit in `crates/lptr-transport/go/`. They name the Tailscale
+release, the Go version, and every other module of the build. The build
+script copies them over the module files of the submodule. These two
+names are the only overlay files that replace a submodule file.
+
+A move of the submodule therefore does not move the Tailscale release.
+To move the release, change the crate `go.mod`, then run `go mod tidy`
+in a staged copy of the package and copy both files back.

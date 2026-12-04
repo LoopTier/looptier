@@ -4,19 +4,25 @@
 // of an embedded node.
 //
 // `network peers --watch` follows the peers of a node. The node reports
-// every change of its state, its network map, and its health on the IPN
-// bus. The host program gives this package the write end of a pipe. A
-// goroutine watches the bus. It keeps the state, the peers, and the
-// health of the messages, in the order of the messages. For each
-// message with one of the three it writes one frame to the pipe. A
-// frame holds the state after that message, in the form of the status
-// JSON. The host builds its update from the frame alone. It never reads
-// the node after a message.
+// every change of its state, its peers, its own node, and its health on
+// the IPN bus. The host program gives this package the write end of a
+// pipe. A goroutine watches the bus. It keeps the state, the peers, and
+// the health of the messages, in the order of the messages. For each
+// message with one of them it writes one frame to the pipe. A frame
+// holds the state after that message, in the form of the status JSON.
+// The host builds its update from the frame alone. It never reads the
+// node after a message.
 //
-// The bus carries no path event. The goroutine therefore reads the
-// status of the node once per frame. It copies the path fields of each
-// peer into the frame. A change of a path with no message waits
-// for the next message.
+// The first message carries the status of the node with its peers. The
+// later messages carry the changed peers as full nodes, the IDs of the
+// removed peers, and the own node. The watch asks for no narrow peer
+// patch. The node then sends each patch as a full node of a changed
+// peer, so one rule covers each change.
+//
+// The messages that the watch reads carry no path. The goroutine
+// therefore reads the status of the node once per frame. It copies the
+// path fields of each peer into the frame. A change of a path with no
+// message waits for the next message.
 //
 // The goroutine owns the write end and closes it at its end. The close
 // path of the node cancels every bus watch of the node before it closes
@@ -33,6 +39,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"sort"
 	"sync"
@@ -41,8 +48,9 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
-	"tailscale.com/types/netmap"
+	"tailscale.com/tailcfg"
 )
 
 // peerWatches holds the cancel of each bus watch, by node handle.
@@ -92,7 +100,7 @@ func endPeerWatches(sd C.int) {
 type peerFrame struct {
 	// BackendState is the name of the backend state.
 	BackendState string
-	// Peer holds the peers of the network map, by node key.
+	// Peer holds the peers of the node, by node key.
 	Peer map[string]peerFrameEntry
 	// Health holds the text of each health warning.
 	Health []string
@@ -101,7 +109,7 @@ type peerFrame struct {
 // peerFrameEntry is one peer of a frame, with the fields of the status.
 //
 // The last four fields carry the path of the peer. They come from the
-// status read of the frame, not from the network map.
+// status read of the frame, not from the bus message.
 type peerFrameEntry struct {
 	HostName     string
 	DNSName      string
@@ -154,28 +162,92 @@ func withPaths(ctx context.Context, lc *local.Client, base map[string]peerFrameE
 	return peers
 }
 
-// peersOf maps the peers of a network map as the status maps them.
+// peerSet is the set of peers that the bus messages gave so far.
 //
-// The status lists each single Tailscale address of a peer, in the
-// order of the node. The host name comes from the host info.
-func peersOf(nm *netmap.NetworkMap) map[string]peerFrameEntry {
-	peers := make(map[string]peerFrameEntry, len(nm.Peers))
-	for _, p := range nm.Peers {
-		ips := make([]string, 0, p.Addresses().Len())
-		for i := range p.Addresses().Len() {
-			addr := p.Addresses().At(i)
-			if addr.IsSingleIP() && tsaddr.IsTailscaleIP(addr.Addr()) {
-				ips = append(ips, addr.Addr().String())
-			}
+// The node names a removed peer by its node ID, and a frame lists a
+// peer by its node key. The set therefore keeps the key of each ID.
+type peerSet struct {
+	byKey map[string]peerFrameEntry
+	keyOf map[tailcfg.NodeID]string
+}
+
+// newPeerSet returns an empty set.
+func newPeerSet() peerSet {
+	return peerSet{byKey: map[string]peerFrameEntry{}, keyOf: map[tailcfg.NodeID]string{}}
+}
+
+// seed replaces the set with the peers of the first status.
+func (ps *peerSet) seed(st *ipnstate.Status) {
+	*ps = newPeerSet()
+	for nodeKey, p := range st.Peer {
+		if p == nil {
+			continue
 		}
-		peers[p.Key().String()] = peerFrameEntry{
-			HostName:     p.Hostinfo().Hostname(),
-			DNSName:      p.Name(),
-			TailscaleIPs: ips,
-			Online:       p.Online().Get(),
+		ps.put(p.NodeID, nodeKey.String(), peerFrameEntry{
+			HostName:     p.HostName,
+			DNSName:      p.DNSName,
+			TailscaleIPs: tailscaleIPs(p.TailscaleIPs),
+			Online:       p.Online,
+		})
+	}
+}
+
+// change adds a new peer, or replaces a peer with its new full node.
+//
+// The host name comes from the host info, as the status maps it.
+func (ps *peerSet) change(n *tailcfg.Node) {
+	if n == nil {
+		return
+	}
+	addrs := make([]netip.Addr, 0, len(n.Addresses))
+	for _, prefix := range n.Addresses {
+		if prefix.IsSingleIP() {
+			addrs = append(addrs, prefix.Addr())
 		}
 	}
-	return peers
+	// A node without host info has no host name. The accessor of an
+	// empty view would panic.
+	host := ""
+	if n.Hostinfo.Valid() {
+		host = n.Hostinfo.Hostname()
+	}
+	ps.put(n.ID, n.Key.String(), peerFrameEntry{
+		HostName:     host,
+		DNSName:      n.Name,
+		TailscaleIPs: tailscaleIPs(addrs),
+		Online:       n.Online != nil && *n.Online,
+	})
+}
+
+// put stores one peer under its ID and its key.
+//
+// A peer with a new node key drops the entry of its old key.
+func (ps *peerSet) put(id tailcfg.NodeID, key string, entry peerFrameEntry) {
+	if old, ok := ps.keyOf[id]; ok && old != key {
+		delete(ps.byKey, old)
+	}
+	ps.keyOf[id] = key
+	ps.byKey[key] = entry
+}
+
+// remove drops the peer of one node ID. An unknown ID changes nothing.
+func (ps *peerSet) remove(id tailcfg.NodeID) {
+	if key, ok := ps.keyOf[id]; ok {
+		delete(ps.byKey, key)
+		delete(ps.keyOf, id)
+	}
+}
+
+// tailscaleIPs lists each Tailscale address of a peer as text, in the
+// order of the node.
+func tailscaleIPs(addrs []netip.Addr) []string {
+	ips := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if tsaddr.IsTailscaleIP(addr) {
+			ips = append(ips, addr.String())
+		}
+	}
+	return ips
 }
 
 // healthOf lists the text of each warning of a health state, sorted.
@@ -221,7 +293,8 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		return s.recErr(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	opts := ipn.NotifyInitialState | ipn.NotifyInitialNetMap | ipn.NotifyInitialHealthState
+	opts := ipn.NotifyInitialState | ipn.NotifyInitialStatus | ipn.NotifyPeerChanges |
+		ipn.NotifyInitialHealthState
 	watcher, err := lc.WatchIPNBus(ctx, opts)
 	if err != nil {
 		cancel()
@@ -239,26 +312,34 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		defer watcher.Close()
 		defer out.Close()
 		frame := peerFrame{BackendState: ipn.NoState.String()}
-		// The peers of the last network map, without a path.
-		var mapped map[string]peerFrameEntry
+		// The peers of the messages so far, without a path.
+		mapped := newPeerSet()
 		for {
 			notify, err := watcher.Next()
 			if err != nil {
 				return
 			}
-			if notify.State == nil && notify.NetMap == nil && notify.Health == nil {
+			peers := notify.InitialStatus != nil || len(notify.PeersChanged) > 0 ||
+				len(notify.PeersRemoved) > 0 || notify.SelfChange != nil
+			if notify.State == nil && notify.Health == nil && !peers {
 				continue
 			}
 			if notify.State != nil {
 				frame.BackendState = notify.State.String()
 			}
-			if notify.NetMap != nil {
-				mapped = peersOf(notify.NetMap)
+			if notify.InitialStatus != nil {
+				mapped.seed(notify.InitialStatus)
+			}
+			for _, n := range notify.PeersChanged {
+				mapped.change(n)
+			}
+			for _, id := range notify.PeersRemoved {
+				mapped.remove(id)
 			}
 			if notify.Health != nil {
 				frame.Health = healthOf(notify.Health)
 			}
-			frame.Peer = withPaths(ctx, lc, mapped)
+			frame.Peer = withPaths(ctx, lc, mapped.byKey)
 			if err := writeFrame(out, &frame); err != nil {
 				return
 			}

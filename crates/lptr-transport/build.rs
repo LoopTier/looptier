@@ -18,6 +18,14 @@
 //! then hide an upstream change without a build error. Add a new file
 //! name instead.
 //!
+//! # The Go module files
+//!
+//! This crate owns the module requirements of the archive. The overlay
+//! holds a `go.mod` and a `go.sum`, and exactly these two files replace
+//! the files of the submodule. They name the Tailscale release and the
+//! Go version of the build. The copy refuses every other name of the
+//! submodule (`build_support/overlay.rs`).
+//!
 //! # The test hooks
 //!
 //! The overlay holds the knobs, the observers, and the counters of
@@ -39,14 +47,18 @@
 //!
 //! The archive build carries no module build info, so the node would
 //! report a version that ends in `-ERR-BuildInfo`. The script reads the
-//! version of the `tailscale.com` requirement from the go.mod file of
-//! the submodule. It passes that version to the Go linker as the two
-//! version stamps. A go.mod file without the requirement gives a build
+//! version of the `tailscale.com` requirement from the copied go.mod
+//! file, which is the go.mod file of this crate. It passes that version
+//! to the Go linker as the two version stamps. A go.mod file without the requirement gives a build
 //! without a stamp and one cargo warning.
 
 #[cfg(feature = "net-tailscale")]
 #[path = "build_support/version_stamp.rs"]
 mod version_stamp;
+
+#[cfg(feature = "net-tailscale")]
+#[path = "build_support/overlay.rs"]
+mod overlay;
 
 fn main() {
     // The cfg flag rides the test hook feature. The flag stands for
@@ -97,12 +109,15 @@ fn build_libtailscale() {
     copy_dir_recursive(&libtailscale_dir, &local_src);
 
     // Add the overlay files of this crate. They join the same Go
-    // package as the submodule source.
+    // package as the submodule source. The module files of this crate
+    // replace the module files of the submodule.
     let overlay_dir = manifest_dir.join("go");
-    copy_overlay(&overlay_dir, &local_src);
+    if let Err(e) = overlay::copy_overlay(&overlay_dir, &local_src) {
+        panic!("{e}");
+    }
 
-    // Read the Go version from go.mod so a submodule bump keeps
-    // working. Prefer a `toolchain` directive; fall back to `go`.
+    // Read the Go version from the copied go.mod, the file of this
+    // crate. Prefer a `toolchain` directive; fall back to `go`.
     let toolchain_version = read_go_version(&local_src.join("go.mod"));
 
     println!("cargo::rerun-if-changed={}", libtailscale_dir.display());
@@ -131,6 +146,12 @@ fn build_libtailscale() {
     let go_mod = std::fs::read_to_string(&go_mod_path).unwrap_or_default();
     match version_stamp::tailscale_version(&go_mod) {
         Some(ver) => {
+            if let Err(why) = version_stamp::stable_release(ver) {
+                println!(
+                    "cargo::warning=the tailscale.com requirement {ver} is no stable \
+                     release ({why:?}); the node reports an unstable build"
+                );
+            }
             cmd.arg(format!("-ldflags={}", version_stamp::stamp_ldflags(ver)));
         }
         None => println!(
@@ -217,34 +238,6 @@ fn which_go() -> Option<String> {
         return Some(candidate.to_string());
     }
     None
-}
-
-/// Copy the overlay files of this crate into the staged Go package.
-///
-/// The function fails the build when an overlay file would replace a
-/// file of the submodule. A silent replacement would hide an upstream
-/// change.
-#[cfg(feature = "net-tailscale")]
-fn copy_overlay(src: &std::path::Path, dst: &std::path::Path) {
-    let entries = std::fs::read_dir(src)
-        .unwrap_or_else(|e| panic!("read overlay dir {}: {e}", src.display()));
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|e| panic!("read overlay entry: {e}"));
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let dest = dst.join(entry.file_name());
-        if dest.exists() {
-            panic!(
-                "the overlay file {} would replace a file of the libtailscale submodule. \
-                 Give the overlay file another name.",
-                dest.display()
-            );
-        }
-        std::fs::copy(&path, &dest)
-            .unwrap_or_else(|e| panic!("copy {} to {}: {e}", path.display(), dest.display()));
-    }
 }
 
 #[cfg(feature = "net-tailscale")]
