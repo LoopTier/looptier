@@ -4632,7 +4632,8 @@ fn upgrade_with_no_unit_and_a_service_changes_nothing() {
 /// A holder step that fails for another cause than the state check
 /// gives exit code 1. The answer of `holder_restart` is an error of
 /// another code. The step prints the error line, and stdout stays empty,
-/// also with `--json`.
+/// also with `--json`. The count after the holder step would answer, so
+/// only the failed holder step gives the exit code.
 ///
 /// Wrong product: a step that exits 1 only for a failed state check. It
 /// then prints the result and exits 0, and the exit code assertion goes
@@ -4656,7 +4657,13 @@ fn upgrade_with_a_failed_holder_step_exits_1() {
         let answer = upgrade_answer(lptr_build::BUILD, None);
         let _service = SilentService::answering_each(
             case.data_dir(),
-            vec![answer.clone(), answer.clone(), answer, failed.clone()],
+            vec![
+                answer.clone(),
+                answer.clone(),
+                answer.clone(),
+                failed.clone(),
+                answer,
+            ],
         );
         let tools = FakeTools::builder()
             .show(&running_show(&lptr_bin()))
