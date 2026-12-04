@@ -66,7 +66,7 @@ const BYTES_WAIT: Duration = Duration::from_secs(15);
 /// The wait for the records of the overlay to drain.
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
 
-/// The count of tries of the accept and reuse pair on the live listener.
+/// The count of tries of the accept and reuse steps on the live listener.
 ///
 /// A thread of a live node can take the free number of one try.
 const REUSE_ATTEMPTS: usize = 5;
@@ -491,7 +491,7 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     //
     // Two live nodes run in this process. A thread of a node can take
     // the free number between the accept and the reuse. The test then
-    // ends that attempt and tries the pair again, with a bound.
+    // ends that attempt and tries both steps again, with a bound.
     //
     // The number of the inbound connection above is out of reach. The
     // node opens and closes its own descriptors between the accept
