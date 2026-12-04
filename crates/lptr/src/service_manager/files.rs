@@ -219,7 +219,7 @@ impl Plist {
     /// `StandardErrorPath`.
     pub fn text(&self) -> String {
         let mut text = String::new();
-        text.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        text.push_str(PLIST_HEADER);
         text.push_str(
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
@@ -252,6 +252,9 @@ impl Plist {
     }
 }
 
+/// The first line of each plist that [`Plist::text`] writes.
+const PLIST_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+
 /// Escape the three characters that XML text cannot hold.
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -262,16 +265,41 @@ fn xml_escape(text: &str) -> String {
 /// The program path of a plist text: the first `<string>` of the
 /// `ProgramArguments` array, with the escape of [`Plist::text`] undone.
 ///
-/// `None` means that the text holds no such entry.
+/// The reader knows only the form that [`Plist::text`] writes. `None`
+/// means that the text holds no such entry, or that the text is not of
+/// that form. A text that does not start with the XML header of that
+/// form gives `None`, and so does a binary plist. A value with an XML
+/// part that the form never writes gives `None` too: a character
+/// reference, another entity, a comment, or a `CDATA` part. The reader
+/// then names no path, and no status reads the wrong file.
 pub fn plist_program(text: &str) -> Option<PathBuf> {
-    let (_, rest) = text.split_once("<key>ProgramArguments</key>")?;
+    let body = text.strip_prefix(PLIST_HEADER)?;
+    let (_, rest) = body.split_once("<key>ProgramArguments</key>")?;
     let (_, rest) = rest.split_once("<string>")?;
     let (value, _) = rest.split_once("</string>")?;
-    let value = value
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    Some(PathBuf::from(value))
+    xml_unescape(value).map(PathBuf::from)
+}
+
+/// Undo [`xml_escape`]. `None` when `text` holds a `<`, or a `&` that
+/// does not start one of the three escapes.
+fn xml_unescape(text: &str) -> Option<String> {
+    if text.contains('<') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (byte, len) = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>')]
+            .iter()
+            .find(|(escape, _)| rest.starts_with(escape))
+            .map(|(escape, byte)| (*byte, escape.len()))?;
+        out.push(byte);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// The LaunchAgents folder of the user: `~/Library/LaunchAgents/`.
@@ -717,6 +745,58 @@ mod tests {
         .text();
         assert_eq!(plist_program(&text), Some(binary));
         assert_eq!(plist_program("<plist><dict></dict></plist>"), None);
+    }
+
+    /// A value with a character reference gives no path. The reader
+    /// knows only the three escapes that the install writes.
+    ///
+    /// Falsification: keep a `&` that starts no known escape in
+    /// `xml_unescape`. The reader then gives `/tmp/a&#38;b/lptr`, a path
+    /// that the plist does not name, and the first assertion goes RED.
+    #[test]
+    fn a_character_reference_gives_no_path() {
+        let text = Plist {
+            binary: PathBuf::from("/tmp/a&b/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace("&amp;", "&#38;");
+        assert!(text.contains("<string>/tmp/a&#38;b/lptr</string>"), "{text}");
+        assert_eq!(plist_program(&text), None);
+        let cdata = Plist {
+            binary: PathBuf::from("/tmp/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace("<string>/tmp/lptr", "<string><![CDATA[/tmp/x]]>");
+        assert_eq!(plist_program(&cdata), None, "a CDATA part");
+    }
+
+    /// A binary plist gives no path, also when one of its strings holds
+    /// the XML words of a program entry.
+    ///
+    /// Falsification: drop the header check in `plist_program`. The
+    /// reader then finds the entry inside the string of the binary
+    /// plist, and the assertion goes RED.
+    #[test]
+    fn a_binary_plist_gives_no_path() {
+        let value = b"<key>ProgramArguments</key><array><string>/tmp/evil</string></array>";
+        // One string object at offset 8, a one-byte offset table, and the
+        // trailer of 32 bytes.
+        let mut bytes = b"bplist00".to_vec();
+        bytes.push(0x5f);
+        bytes.push(0x10);
+        bytes.push(u8::try_from(value.len()).expect("a short value"));
+        bytes.extend_from_slice(value);
+        let table = u64::try_from(bytes.len()).expect("a small offset");
+        bytes.push(8);
+        bytes.extend_from_slice(&[0; 6]);
+        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&1_u64.to_be_bytes());
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
+        bytes.extend_from_slice(&table.to_be_bytes());
+        let text = String::from_utf8(bytes).expect("the bytes are text");
+        assert_eq!(plist_program(&text), None);
     }
 
     /// Both Linux units name the stable path in `ExecStart=`.
