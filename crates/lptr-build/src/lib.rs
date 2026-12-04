@@ -306,6 +306,7 @@ mod tests {
 #[cfg(test)]
 mod script_tests {
     use super::build_script::script_lines;
+    use std::ffi::OsString;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -340,7 +341,30 @@ mod script_tests {
         /// Run one `git` call in the tree. The call takes no hook and no
         /// signature of the user config. Answer its trimmed stdout.
         fn git(&self, args: &[&str]) -> String {
+            self.git_from(args, std::env::vars_os())
+        }
+
+        /// Run one `git` call in the tree with a clean git environment.
+        ///
+        /// The child gets each variable of `inherited` except the
+        /// variables whose name starts with `GIT_`. A test can run under a
+        /// git hook, and a hook sets `GIT_INDEX_FILE` or `GIT_DIR`. With
+        /// these, an `add` would write the index of another tree. The
+        /// child reads no global and no system configuration either.
+        fn git_from(
+            &self,
+            args: &[&str],
+            inherited: impl IntoIterator<Item = (OsString, OsString)>,
+        ) -> String {
             let output = Command::new("git")
+                .env_clear()
+                .envs(
+                    inherited
+                        .into_iter()
+                        .filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"GIT_")),
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("-C")
                 .arg(self.root())
                 .args([
@@ -404,6 +428,27 @@ mod script_tests {
             .iter()
             .filter(|line| line.starts_with("cargo::warning="))
             .collect()
+    }
+
+    /// A `GIT_INDEX_FILE` of the test process does not reach a git call
+    /// of the fixture. The `add` writes the index of the fixture tree,
+    /// and the other index file stays absent.
+    ///
+    /// Falsification: let `git_from` keep the `GIT_` variables. The `add`
+    /// then writes the other index file, and the first assertion goes RED.
+    #[test]
+    fn the_fixture_takes_no_git_variable() {
+        let tree = GitTree::new();
+        let other = tempfile::TempDir::new().expect("a folder");
+        let other_index = other.path().join("index");
+        std::fs::write(tree.root().join("b.txt"), "two\n").expect("a file");
+        let inherited = std::env::vars_os().chain([(
+            OsString::from("GIT_INDEX_FILE"),
+            other_index.clone().into_os_string(),
+        )]);
+        tree.git_from(&["add", "b.txt"], inherited);
+        assert!(!other_index.exists(), "the other index stays absent");
+        assert_eq!(tree.git(&["ls-files", "b.txt"]), "b.txt");
     }
 
     /// A clean tree gives the commit of `HEAD` and no mark. The triggers
