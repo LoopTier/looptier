@@ -268,9 +268,10 @@ fn xml_escape(text: &str) -> String {
 /// The reader knows only the form that [`Plist::text`] writes. `None`
 /// means that the text holds no such entry, or that the text is not of
 /// that form. A text that does not start with the XML header of that
-/// form gives `None`, and so does a binary plist. A value with an XML
-/// part that the form never writes gives `None` too: a character
-/// reference, another entity, a comment, or a `CDATA` part. The reader
+/// form gives `None`, and so does a binary plist. A value can hold an XML
+/// part that the form never writes: a character reference, another
+/// entity, a comment, or a `CDATA` part. Such a value gives `None` too.
+/// The reader
 /// then names no path, and no status reads the wrong file.
 pub fn plist_program(text: &str) -> Option<PathBuf> {
     let body = text.strip_prefix(PLIST_HEADER)?;
@@ -761,7 +762,10 @@ mod tests {
         }
         .text()
         .replace("&amp;", "&#38;");
-        assert!(text.contains("<string>/tmp/a&#38;b/lptr</string>"), "{text}");
+        assert!(
+            text.contains("<string>/tmp/a&#38;b/lptr</string>"),
+            "{text}"
+        );
         assert_eq!(plist_program(&text), None);
         let cdata = Plist {
             binary: PathBuf::from("/tmp/lptr"),

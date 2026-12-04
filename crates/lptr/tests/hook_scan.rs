@@ -21,8 +21,8 @@ fn script() -> PathBuf {
     workspace().join("packaging/release/hook-scan.sh")
 }
 
-/// The names of the list of the script: each line between the two
-/// `NAMES` marks that is not empty and not a comment.
+/// The names of the list of the script. Each line between the two
+/// `NAMES` marks is a name, unless it is empty or a comment.
 fn listed_names(text: &str) -> BTreeSet<String> {
     let (_, rest) = text.split_once("<<'NAMES'\n").expect("the list starts");
     let (list, _) = rest.split_once("\nNAMES\n").expect("the list ends");
@@ -66,7 +66,7 @@ fn rust_files(folder: &Path, out: &mut Vec<PathBuf>) {
 ///   with the build tag `looptier_testhooks`.
 /// - Each `LPTR_TEST_` variable of a `src` folder of a crate. A test
 ///   feature reads its variables there. A name of a test module is in
-///   the list too: no release build holds it, so the scan cannot fail
+///   the list too. No release build holds it, so the scan cannot fail
 ///   on it.
 fn source_names() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -192,8 +192,8 @@ fn script_copy(dir: &Path, name: &str, change: impl Fn(&str) -> String) -> PathB
 }
 
 /// An empty list and a failed list command give exit 2 before the
-/// search. The file holds a hook name, and the stdin is empty, so a
-/// search with no pattern would pass with exit 0.
+/// search. The file holds a hook name, and the stdin is empty. A search
+/// with no pattern would thus pass with exit 0.
 ///
 /// Wrong product: a scan with no check of the list. The empty list then
 /// gives exit 0, and the first assertion goes RED.
@@ -210,12 +210,18 @@ fn the_scan_refuses_an_empty_or_failed_list() {
     });
     let (code, stderr) = code_and_stderr(&scan(&empty, &binary));
     assert_eq!(code, Some(2), "an empty list: {stderr}");
-    assert!(stderr.contains("the list of test hook names is empty"), "{stderr}");
+    assert!(
+        stderr.contains("the list of test hook names is empty"),
+        "{stderr}"
+    );
 
     let failed = script_copy(dir.path(), "failed.sh", |text| {
         text.replace("hook_names() {\n", "hook_names() {\n    return 3\n")
     });
     let (code, stderr) = code_and_stderr(&scan(&failed, &binary));
     assert_eq!(code, Some(2), "a failed list: {stderr}");
-    assert!(stderr.contains("the list of test hook names failed"), "{stderr}");
+    assert!(
+        stderr.contains("the list of test hook names failed"),
+        "{stderr}"
+    );
 }
