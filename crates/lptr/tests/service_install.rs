@@ -3584,8 +3584,9 @@ fn lan_a_new_service_names_the_running_holder() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{stdout}");
+    // The case installs no unit, so the status prints no binary line.
     assert_eq!(
-        stdout.lines().nth(3),
+        stdout.lines().find(|line| line.starts_with("holder: ")),
         Some(format!("holder: {build}").as_str()),
         "the first status of the second Service: {stdout}"
     );
@@ -3635,7 +3636,11 @@ fn lan_service_info_answers_in_time_with_a_silent_holder() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Exit 0 means that the Service answered within the probe bound.
     assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
-    assert_eq!(stdout.lines().nth(3), Some("holder: unknown"), "{stdout}");
+    assert_eq!(
+        stdout.lines().find(|line| line.starts_with("holder: ")),
+        Some("holder: unknown"),
+        "{stdout}"
+    );
     assert!(
         held.join().expect("the socket thread ends"),
         "the Service connected to the silent holder"
