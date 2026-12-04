@@ -1468,7 +1468,7 @@ fn a_close_under_an_accept_loop_leaves_no_listener() {
 }
 
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`
-// reads `n` bytes at `text`, and it writes to a duplicate of `fd`.
+// reads `n` bytes at `text`. It writes to a duplicate of `fd`.
 unsafe extern "C" {
     fn TsnetTestLogLine(
         fd: std::os::raw::c_int,
@@ -1481,7 +1481,7 @@ unsafe extern "C" {
 ///
 /// The logger of the Tailscale library marks a structured line with a
 /// NUL byte. The log route of a node writes that byte as the text
-/// `\x00`, and it keeps the rest of the line. A second line takes its
+/// `\x00`. It keeps the rest of the line. A second line takes its
 /// own line end.
 ///
 /// Falsification: let the route write the line unchanged. The read of
