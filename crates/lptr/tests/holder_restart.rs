@@ -1099,7 +1099,7 @@ async fn a_downgrade_fails_the_check() {
 
 /// A unit folder of the manager and the fake manager tools, beside a
 /// bench. The units name the `lptr` binary of this build and the data
-/// directory of the bench, as an install of the holder units left them.
+/// directory of the bench. An install of the holder units leaves them so.
 struct Units {
     config: TempDir,
     runtime: TempDir,

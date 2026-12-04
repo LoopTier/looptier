@@ -962,7 +962,7 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 /// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
 /// an IPC error, or a decode error therefore gives
 /// [`ManagerError::SessionsUnknown`]. So does a list whose holder state
-/// reads `needs_restart`: that holder failed its `hello`, so the mirror
+/// reads `needs_restart`. That holder failed its `hello`, so the mirror
 /// cannot list its sessions.
 pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
     answered_session_count(data_dir).map(|count| count.unwrap_or(0))

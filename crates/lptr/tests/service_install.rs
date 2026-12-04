@@ -4081,7 +4081,7 @@ async fn install_of_the_same_build_prints_no_restart_line() {
 
 /// One CBOR body that decodes as a `service_info` result, as a
 /// `holder_restart` result, and as a `process_list` result. A socket of
-/// [`SilentService::answering`] gives one frame to each request, so the
+/// [`SilentService::answering`] gives one frame to each request. Thus the
 /// steps of `service upgrade` read their answers from this one body.
 fn upgrade_answer(build: &str, holder_state: Option<&str>) -> Vec<u8> {
     let mut body = serde_json::json!({
@@ -4370,9 +4370,9 @@ fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
     );
 }
 
-/// The forced install of a changed socket unit under a running holder
-/// stops `lptr-holder.socket` first, then `lptr-holder.service`, and then
-/// starts `lptr-holder.socket`. No connect can start a holder in the gap.
+/// Take a forced install of a changed socket unit under a running holder.
+/// It stops `lptr-holder.socket` first, then `lptr-holder.service`. Then
+/// it starts `lptr-holder.socket`. No connect can start a holder in the gap.
 ///
 /// No Service answers, so the install fails after its wait. The calls
 /// before the wait are the subject.

@@ -6661,7 +6661,7 @@ mod tests {
         processes: Vec<ProcessInfo>,
     }
 
-    /// A `final` of an earlier Service decodes with no build, and a new
+    /// A `final` of an earlier Service decodes with no build. A new
     /// `final` keeps its build through one encode and decode. A reader of
     /// an earlier build still decodes the new `final`. The same holds for
     /// the holder state of the `process_list` result.

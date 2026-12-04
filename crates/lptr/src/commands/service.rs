@@ -288,8 +288,9 @@ fn names_running_program(path: &Path) -> bool {
     }
 }
 
-/// Print the JSON result of `service upgrade`: the action, the reason,
-/// the two builds, and the count of the sessions after the step.
+/// Print the JSON result of `service upgrade`. The result holds the
+/// action, the reason, the two builds, and the session count after the
+/// step.
 fn print_upgrade_json(
     reason: UpgradeReason,
     before: Option<&str>,
