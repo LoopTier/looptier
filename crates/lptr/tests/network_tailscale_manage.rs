@@ -12,6 +12,7 @@ mod common;
 
 use common::headscale::{
     HeadscaleFixture, LinkedNodes, join_one, joined_address, linked_service, node_expiry_secs,
+    node_id,
 };
 use common::watch::WatchChild;
 use common::{ServiceProcess, address_hint, lptr_cmd, profile_id_of};
@@ -857,6 +858,172 @@ fn lan_tailscale_peers_watch_sees_down_and_up() {
     assert!(
         row.contains_key("path") && row.contains_key("relay"),
         "the row carries the path keys: {added}"
+    );
+}
+
+/// The keys of one peer row, sorted: the keys of the `network peers
+/// --json` row.
+const ROW_KEYS: [&str; 6] = ["address", "latency_ms", "name", "path", "presence", "relay"];
+
+/// The bound of the wait for one row of a peers watch.
+const ROW_WAIT: Duration = Duration::from_secs(90);
+
+/// The sorted keys of the row of one watch line.
+fn row_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value["row"]
+        .as_object()
+        .map(|row| row.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// Read a peers watch until one line meets `want`, inside [`ROW_WAIT`],
+/// and return that line as JSON.
+fn watch_row(
+    watch: &mut WatchChild,
+    want: &dyn Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let (_, line) = watch.until(ROW_WAIT, |line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| want(&value))
+    });
+    serde_json::from_str(&line).expect("JSON")
+}
+
+/// The peers watch reports a peer that joins, a change of its path, and
+/// its leave, on a running node.
+///
+/// Two linked Services hold a joined profile `t`. The watch runs on the
+/// Target. A third Service joins the fixture as `node-c`. It then
+/// exchanges bytes with the Target over the tailnet: it offers control
+/// of itself to the Target, and the Target pings it. The node gives no
+/// event for a path, so the watch reads the paths at its next bus
+/// message. The Target then takes a new host name, and that change
+/// gives such a message. Last, the third Service removes its profile.
+/// The fixture keeps a node that logged out in the map of its peers, so
+/// the test then deletes the node on the fixture.
+///
+/// The watch prints one `added` row of `node-c`. Before the leave, it
+/// prints one `updated` row with the path `direct` or `relay test`.
+/// After the delete, it prints one `removed` row. Each row
+/// carries the six keys of the peer row. The Controller stays in the
+/// tailnet, so the watch prints no `removed` row of it. `network peers`
+/// still lists it at the end.
+///
+/// Falsification: let the goroutine of `TsnetWatchPeers` skip the
+/// removed peers of a message. The node runs, so no state line removes
+/// the peer, and the wait for the `removed` row goes RED.
+#[test]
+fn lan_the_watch_reports_a_join_a_path_change_and_a_leave() {
+    let linked = LinkedNodes::start();
+    let stays = linked.controller_address.clone();
+    let mut watch = peers_watch(linked.target());
+
+    let third = tempfile::TempDir::new().unwrap();
+    let _third_service = linked_service(third.path());
+    let key = linked.fixture.new_key();
+    join_one(third.path(), "t", "node-c", &linked.fixture.url, &key);
+    let address = joined_address(third.path(), "t", CALL);
+
+    let added = watch_row(&mut watch, &|value| is_row(value, "added", &address));
+    assert_eq!(row_keys(&added), ROW_KEYS, "the added row: {added}");
+    assert_eq!(added["row"]["name"], "node-c", "{added}");
+
+    assert!(
+        common::wait_for_overlay_peer(third.path(), "t", &linked.target_address),
+        "the third Service lists the Target"
+    );
+    let offer = common::link::drive_grant_add_network(
+        third.path(),
+        linked.target(),
+        &linked.target_address,
+        "t",
+        common::link::Pick::True,
+    );
+    assert!(
+        offer.request.success(),
+        "the offer of the third Service: {} {}",
+        offer.request.stdout_text(),
+        offer.request.stderr_text()
+    );
+    let third_short = lptr_identity::DeviceId::parse(&common::link::self_device_id(third.path()))
+        .expect("the Device ID of the third Service must parse")
+        .short();
+    let ping = run(
+        linked.target(),
+        &["point", "ping", "--network", "t", &third_short],
+    );
+    assert!(ping.status.success(), "the ping: {}", texts(&ping).1);
+    // The node gives no event for a path. The watch reads the paths at
+    // its next bus message, and a new host name of the Target gives one.
+    let moved = run(
+        linked.target(),
+        &["network", "set", "t", "--hostname", "node-b-moved"],
+    );
+    assert!(moved.status.success(), "the set: {}", texts(&moved).1);
+    let updated = watch_row(&mut watch, &|value| {
+        is_row(value, "updated", &address) && !value["row"]["path"].is_null()
+    });
+    assert_eq!(row_keys(&updated), ROW_KEYS, "the updated row: {updated}");
+    let row = &updated["row"];
+    assert!(
+        (row["path"] == "direct" && row["relay"].is_null())
+            || (row["path"] == "relay" && row["relay"] == "test"),
+        "the path of the updated row: {updated}"
+    );
+
+    while watch.try_next(Duration::from_secs(3)).is_some() {}
+    let before_leave = watch.seen.len();
+
+    let remove = run(third.path(), &["network", "remove", "t"]);
+    assert!(remove.status.success(), "the remove: {}", texts(&remove).1);
+    let node = linked
+        .fixture
+        .node_json("node-c")
+        .expect("the fixture lists node-c");
+    linked.fixture.admin(
+        &[
+            "nodes",
+            "delete",
+            "--identifier",
+            &node_id(&node),
+            "--force",
+        ],
+        "nodes delete",
+    );
+    let removed = watch_row(&mut watch, &|value| is_row(value, "removed", &address));
+    assert_eq!(row_keys(&removed), ROW_KEYS, "the removed row: {removed}");
+
+    while watch.try_next(Duration::from_secs(3)).is_some() {}
+    let lines: Vec<serde_json::Value> = watch
+        .seen
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    for line in &lines {
+        eprintln!("watch line: {line}");
+    }
+    let count = |kind: &str, at: &str| lines.iter().filter(|v| is_row(v, kind, at)).count();
+    assert_eq!(count("added", &address), 1, "one added row: {lines:?}");
+    let with_path = watch.seen[..before_leave]
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| is_row(v, "updated", &address) && !v["row"]["path"].is_null())
+        .count();
+    assert_eq!(
+        with_path, 1,
+        "one updated row with a path before the leave: {lines:?}"
+    );
+    assert_eq!(count("removed", &address), 1, "one removed row: {lines:?}");
+    assert_eq!(
+        count("removed", &stays),
+        0,
+        "the Controller stays in the list: {lines:?}"
+    );
+    let peers = texts(&run(linked.target(), &["network", "peers", "t"])).0;
+    assert!(
+        peers.contains(&stays) && !peers.contains(&address),
+        "the peers of the Target at the end: {peers}"
     );
 }
 
