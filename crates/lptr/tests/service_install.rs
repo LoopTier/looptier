@@ -4629,10 +4629,10 @@ fn upgrade_with_no_unit_and_a_service_changes_nothing() {
     assert!(!case.unit_path().exists(), "no write");
 }
 
-/// A holder step that fails for another cause than the state check exits
-/// 1. The answer of `holder_restart` is an error of another code. The
-/// step prints the error line, and stdout stays empty, also with
-/// `--json`.
+/// A holder step that fails for another cause than the state check
+/// gives exit code 1. The answer of `holder_restart` is an error of
+/// another code. The step prints the error line, and stdout stays empty,
+/// also with `--json`.
 ///
 /// Wrong product: a step that exits 1 only for a failed state check. It
 /// then prints the result and exits 0, and the exit code assertion goes
