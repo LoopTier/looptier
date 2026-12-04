@@ -4525,6 +4525,38 @@ fn upgrade_from_another_binary_changes_nothing() {
     assert_eq!(unit_texts(&case), before, "no write");
 }
 
+/// An installed unit that the manager has not loaded gives no start path.
+/// The step then reads the path from the unit file. That path names
+/// another file than the running program, so the step prints it, changes
+/// nothing, and exits 0.
+///
+/// Wrong product: a step that reads the start path from the manager
+/// alone. It then prints `unknown` for the path, and the line assertion
+/// goes RED.
+#[test]
+fn upgrade_reads_the_path_of_a_unit_that_is_not_loaded() {
+    let case = Case::new();
+    let other = TempDir::new().unwrap();
+    let other_binary = other.path().join("my lptr");
+    fs::copy(lptr_bin(), &other_binary).unwrap();
+    case.write_units(&other_binary);
+    let tools = FakeTools::builder()
+        .show("LoadState=not-found\nUnitFileState=\nActiveState=inactive\nSubState=dead\n")
+        .write();
+    let before = unit_texts(&case);
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "the unit names {}, which is not this program; nothing changed\n",
+            other_binary.display()
+        )
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+}
+
 /// A changed socket unit text with a running holder keeps the old socket
 /// unit file under the step. The step writes the other two unit files and
 /// prints the warning that names `service install --force`. No call stops

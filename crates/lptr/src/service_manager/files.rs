@@ -161,6 +161,43 @@ impl HolderServiceUnit {
     }
 }
 
+/// The program path of a unit text: the first word of the first
+/// `ExecStart=` line, with the quote rule of [`UnitFile::text`] undone.
+///
+/// The reader knows only the form that [`UnitFile::text`] writes. A word
+/// with a `%` or a `$` that is not doubled is not of that form. It gives
+/// `None`, and so does a quote that does not close.
+pub fn unit_program(text: &str) -> Option<PathBuf> {
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))?;
+    let word = match value.strip_prefix('"') {
+        Some(rest) => {
+            let mut word = String::new();
+            let mut chars = rest.chars();
+            loop {
+                match chars.next()? {
+                    '\\' => word.push(chars.next()?),
+                    '"' => break,
+                    c => word.push(c),
+                }
+            }
+            word
+        }
+        None => value.split_whitespace().next()?.to_string(),
+    };
+    let mut path = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        // The writer doubles each `%` and each `$`.
+        if (c == '%' || c == '$') && chars.next() != Some(c) {
+            return None;
+        }
+        path.push(c);
+    }
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 /// The binary path as the first word of `ExecStart=`.
 ///
 /// systemd expands `%` specifiers and `$` variables in that line, so
@@ -778,6 +815,30 @@ mod tests {
         .text()
         .replace("<string>/tmp/lptr", "<string><![CDATA[/tmp/x]]>");
         assert_eq!(plist_program(&cdata), None, "a CDATA part");
+    }
+
+    /// The program path of a unit text undoes the quote rule of the
+    /// writer. A word that the writer cannot write gives no path.
+    ///
+    /// Falsification: keep the doubled `%` in `unit_program`. The second
+    /// path then reads `100%%`, and its assertion goes RED.
+    #[test]
+    fn the_unit_program_undoes_the_quote_rule() {
+        for binary in [
+            "/usr/local/bin/lptr",
+            "/home/a b/100%/$x/lptr",
+            "/tmp/q\"uote\\back/lptr",
+        ] {
+            let text = UnitFile {
+                binary: PathBuf::from(binary),
+                data_dir: Some(PathBuf::from("/srv/data")),
+            }
+            .text();
+            assert_eq!(unit_program(&text), Some(PathBuf::from(binary)), "{text}");
+        }
+        assert_eq!(unit_program("ExecStart=/a%b service run\n"), None);
+        assert_eq!(unit_program("ExecStart=\"/a b service run\n"), None);
+        assert_eq!(unit_program("[Service]\nType=exec\n"), None);
     }
 
     /// A plist with a comment gives no path. The comment holds a false

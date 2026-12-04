@@ -220,17 +220,24 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
             cat.get("msg-service-upgrade-outside-manager"),
         );
     }
-    let unit_binary = status.binary.as_ref().map(|binary| binary.path.clone());
-    let Some(unit_binary) = unit_binary.filter(|path| names_running_program(path)) else {
-        let path = status
-            .binary
-            .as_ref()
-            .map(|binary| binary.path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| cat.service_value_unknown());
-        return unchanged(
-            UpgradeReason::OtherBinary,
-            cat.get1("msg-service-upgrade-other-binary", "path", &path),
-        );
+    // A unit that the manager has not loaded gives no start path. The
+    // file then names it.
+    let unit_binary = match status.binary.as_ref() {
+        Some(binary) => Some(binary.path.clone()),
+        None => installed_program(manager.as_ref(), preflight.path()),
+    };
+    let unit_binary = match unit_binary {
+        Some(path) if names_running_program(&path) => path,
+        other => {
+            let path = other.map_or_else(
+                || cat.service_value_unknown(),
+                |path| path.to_string_lossy().into_owned(),
+            );
+            return unchanged(
+                UpgradeReason::OtherBinary,
+                cat.get1("msg-service-upgrade-other-binary", "path", &path),
+            );
+        }
     };
     // The reinstall keeps the unit path, so the manager writes that path.
     let manager = match service_manager::platform_manager(unit_binary, data_dir) {
@@ -298,6 +305,16 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         );
     }
     0
+}
+
+/// The start path that the unit file or the plist at `path` names.
+fn installed_program(manager: &dyn Manager, path: &Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if manager.name() == service_manager::files::LAUNCHD_LABEL {
+        service_manager::files::plist_program(&text)
+    } else {
+        service_manager::files::unit_program(&text)
+    }
 }
 
 /// True when the process that answered IPC is the main process of the
