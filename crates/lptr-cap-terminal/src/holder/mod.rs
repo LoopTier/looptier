@@ -1844,7 +1844,6 @@ pub const CLOEXEC_FD_VAR: &str = "LPTR_TEST_HOLDER_CLOEXEC_FD";
 /// a descriptor of the Go runtime does.
 #[cfg(feature = "test-util")]
 fn open_cloexec_hook() {
-    use std::os::fd::AsRawFd;
     let Some(target) = std::env::var(CLOEXEC_FD_VAR)
         .ok()
         .and_then(|value| value.parse::<RawFd>().ok())
@@ -1852,9 +1851,26 @@ fn open_cloexec_hook() {
     else {
         return;
     };
+    open_cloexec_at(target);
+}
+
+/// Open `/dev/null` at the number `target`, with close-on-exec.
+///
+/// The call opens nothing when `target` is open already. No value owns
+/// the new descriptor. It stays open until the process ends.
+#[cfg(feature = "test-util")]
+fn open_cloexec_at(target: RawFd) {
+    use std::os::fd::{AsRawFd, IntoRawFd};
     let Ok(null) = std::fs::File::open("/dev/null") else {
         return;
     };
+    if null.as_raw_fd() == target {
+        // The open itself took the lowest closed number, and that number
+        // is `target`. The standard library opens each file with
+        // close-on-exec. The file therefore stays open as it is.
+        let _ = null.into_raw_fd();
+        return;
+    }
     // SAFETY: `fcntl` takes plain numbers and touches no memory of this
     // process. `F_DUPFD_CLOEXEC` gives the lowest closed number from
     // `target` up, so it closes no descriptor of another owner. The copy
@@ -8532,5 +8548,95 @@ mod tests {
             holder.stopped_shells().is_empty(),
             "the shell of a pane with a closed watch has ended"
         );
+    }
+
+    /// The lowest closed descriptor number of this process.
+    #[cfg(feature = "test-util")]
+    fn lowest_closed_fd() -> RawFd {
+        use std::os::fd::AsRawFd;
+        let probe = std::fs::File::open("/dev/null").expect("/dev/null must open");
+        probe.as_raw_fd()
+    }
+
+    /// Whether `fd` is open with close-on-exec and names `/dev/null`.
+    #[cfg(feature = "test-util")]
+    fn names_dev_null_with_cloexec(fd: RawFd) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `fcntl` with `F_GETFD` reads the flags of a number and
+        // touches no memory of this process.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 || flags & libc::FD_CLOEXEC == 0 {
+            return false;
+        }
+        // SAFETY: the number is open (the call above read its flags), and
+        // the borrow ends before the test closes it.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let copy = std::fs::File::from(borrowed.try_clone_to_owned().expect("the copy"));
+        let (open, null) = (
+            copy.metadata().expect("the open file"),
+            std::fs::metadata("/dev/null").expect("/dev/null"),
+        );
+        (open.dev(), open.ino(), open.rdev()) == (null.dev(), null.ino(), null.rdev())
+    }
+
+    /// The descriptor hook of a resume opens `/dev/null` at its number in
+    /// each case, and it leaves no other descriptor open.
+    ///
+    /// The first case asks for the lowest closed number. The open of
+    /// `/dev/null` itself then takes that number. The second case asks for
+    /// a number above it. In the third case the number is open already,
+    /// and the hook keeps that file. After each case the lowest closed
+    /// number is the same as before it.
+    ///
+    /// Falsification: drop the branch for an open that took the number in
+    /// `open_cloexec_at`. The hook then closes its own file, and the
+    /// first assertion goes RED.
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn the_descriptor_hook_opens_its_number_also_when_it_is_the_lowest() {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: the test opened each number that it closes, and it
+        // closes each one once.
+        let close = |fd: RawFd| unsafe {
+            libc::close(fd);
+        };
+
+        let lowest = lowest_closed_fd();
+        open_cloexec_at(lowest);
+        assert!(
+            names_dev_null_with_cloexec(lowest),
+            "the hook keeps /dev/null at the lowest closed number {lowest}"
+        );
+        let next = lowest_closed_fd();
+        assert!(next > lowest, "the hook leaves no other descriptor open");
+        close(lowest);
+
+        let above = lowest_closed_fd() + 20;
+        // SAFETY: `fcntl` with `F_GETFD` touches no memory of this process.
+        assert_eq!(
+            unsafe { libc::fcntl(above, libc::F_GETFD) },
+            -1,
+            "{above} is closed"
+        );
+        let before = lowest_closed_fd();
+        open_cloexec_at(above);
+        assert!(
+            names_dev_null_with_cloexec(above),
+            "the hook opens /dev/null at the higher number {above}"
+        );
+        assert_eq!(lowest_closed_fd(), before, "the hook closes its first file");
+        close(above);
+
+        let held = tempfile::tempfile()
+            .expect("a temporary file")
+            .into_raw_fd();
+        let before = lowest_closed_fd();
+        open_cloexec_at(held);
+        assert!(
+            !names_dev_null_with_cloexec(held),
+            "the hook keeps the file that held the number {held}"
+        );
+        assert_eq!(lowest_closed_fd(), before, "the hook opens nothing");
+        close(held);
     }
 }
