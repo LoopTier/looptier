@@ -988,7 +988,10 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 /// an IPC error, or a decode error therefore gives
 /// [`ManagerError::SessionsUnknown`]. So does a list whose holder state
 /// reads `needs_restart`. That holder failed its `hello`, so the mirror
-/// cannot list its sessions.
+/// cannot list its sessions. While a holder holds the holder lock, a list
+/// with another state than `running` gives the same error. A Service of
+/// an older build sends no state. A mirror that did not reach the holder
+/// reads `absent`. Neither list counts the sessions of that holder.
 pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
     answered_session_count(data_dir).map(|count| count.unwrap_or(0))
 }
@@ -1017,6 +1020,13 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
                 if list.holder_state.as_deref() == Some(HOLDER_NEEDS_RESTART) {
                     return Err(ManagerError::SessionsUnknown);
                 }
+                // The list of a mirror that does not follow the holder is
+                // no count while a holder runs.
+                if list.holder_state.as_deref() != Some(HOLDER_RUNNING)
+                    && holder_lock_held(data_dir)
+                {
+                    return Err(ManagerError::SessionsUnknown);
+                }
                 Ok(Some(
                     list.processes
                         .iter()
@@ -1035,6 +1045,9 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
 
 /// The holder state word of a holder whose `hello` failed.
 const HOLDER_NEEDS_RESTART: &str = "needs_restart";
+
+/// The holder state word of a holder that the mirror follows.
+const HOLDER_RUNNING: &str = "running";
 
 /// The process kinds whose rows the session count takes.
 const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];

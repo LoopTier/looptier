@@ -4515,41 +4515,139 @@ fn the_old_form_move_asks_for_the_socket_unit_state() {
     );
 }
 
-/// A holder whose `hello` failed is no count of zero sessions. The list
-/// of the Service carries the holder state `needs_restart`, so the count
-/// is not known. The install of the old form without `--force` refuses
-/// with the line of `sessions_unknown` and ends no holder.
+/// A list with no holder state is no count while a holder holds the
+/// holder lock. A Service of an older build sends such a list. A list
+/// that reads `absent` is no count either: the mirror did not reach the
+/// holder. The install of the old form refuses with the line of
+/// `sessions_unknown`, stops nothing, and the holder runs on. A list that
+/// reads `running` counts its rows. With no holder lock, a list with no
+/// state counts its rows too.
 ///
-/// Falsification: let `answered_session_count` ignore the holder state.
-/// The empty list then counts zero, the install goes on, and the exit
-/// code assertion goes RED.
+/// Wrong product: a count that reads a list with no state as zero
+/// sessions. The install then goes on, and the exit code assertion goes
+/// RED.
 #[test]
-fn a_failed_hello_does_not_read_as_no_session() {
+fn a_list_with_no_holder_state_is_no_count_under_the_lock() {
     use common::holders::alive;
     let case = Case::new();
     case.write_unit(&lptr_bin());
     let stand_in = StandIn::start(case.data_dir());
-    let _service = SilentService::answering(
-        case.data_dir(),
-        upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
-    );
-    assert_eq!(
-        lptr::service_manager::answered_session_count(case.data_dir())
-            .map_err(|error| error.code()),
-        Err("sessions_unknown")
-    );
-    let tools = FakeTools::builder().write();
-    let output = case
-        .cmd(&tools, &lptr_bin())
-        .args(["service", "install"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains("the session count is not known"),
-        "{stderr}"
-    );
-    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()], "no stop");
-    assert!(alive(stand_in.pid()), "the holder runs on");
+    let count = || {
+        lptr::service_manager::answered_session_count(case.data_dir()).map_err(|error| error.code())
+    };
+    for state in [None, Some("absent")] {
+        let _service =
+            SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, state));
+        assert_eq!(count(), Err("sessions_unknown"), "{state:?}");
+        let tools = FakeTools::builder().write();
+        let output = case
+            .cmd(&tools, &lptr_bin())
+            .args(["service", "install"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{state:?}: {stderr}");
+        assert!(
+            stderr.contains("the session count is not known"),
+            "{stderr}"
+        );
+        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()], "no stop");
+        assert!(alive(stand_in.pid()), "the holder runs on");
+    }
+    {
+        let _service = SilentService::answering(
+            case.data_dir(),
+            upgrade_answer(lptr_build::BUILD, Some("running")),
+        );
+        assert_eq!(count(), Ok(Some(0)), "the state of a followed holder");
+    }
+    drop(stand_in);
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, None));
+    assert_eq!(count(), Ok(Some(0)), "no holder holds the lock");
+}
+
+/// A real Service follows a holder whose `hello` fails. Its list is no
+/// count of zero sessions.
+///
+/// The test holds the holder lock and listens on the holder socket. First
+/// it answers each `hello` with the range 5..=5, so the version check of
+/// the Service fails. The list of the Service reads `needs_restart`.
+/// Then a second Service starts, and the holder answers a frame that
+/// decodes to no `hello`. The mirror of that Service keeps its first
+/// state, `absent`. In both cases the install of the old form refuses
+/// with the line of `sessions_unknown`, stops nothing, and the holder
+/// lock stays held.
+///
+/// Wrong product: let `answered_session_count` ignore the holder state.
+/// The empty list then counts zero, the install goes on, and the exit
+/// code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_failed_hello_does_not_read_as_no_session() {
+    use lptr_cap_terminal::holder::socket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    socket::ensure_data_dir(case.data_dir()).unwrap();
+    let listener = tokio::net::UnixListener::bind(socket::socket_path(case.data_dir())).unwrap();
+    let lock = socket::take_lock(case.data_dir())
+        .unwrap()
+        .expect("no holder runs");
+    let garbage = Arc::new(AtomicBool::new(false));
+    let mode = Arc::clone(&garbage);
+    let holder = tokio::spawn(async move {
+        let _lock = lock;
+        while let Ok((mut connection, _)) = listener.accept().await {
+            let garbage = mode.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                if garbage {
+                    // A frame of three bytes that no decode reads.
+                    let _ = connection.write_all(&[0, 0, 0, 3, 0xff, 0xff, 0xff]).await;
+                } else {
+                    let range = socket::VersionRange { min: 5, max: 5 };
+                    let _ = socket::exchange_hello(&mut connection, range).await;
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    for (state, garbage_hello) in [("needs_restart", false), ("absent", true)] {
+        garbage.store(garbage_hello, Ordering::SeqCst);
+        let service = ServiceProcess::builder(case.data_dir())
+            .without_local_discovery()
+            .start();
+        let params = lptr_ipc::encode_body(&lptr_ipc::ProcessListParams { kind: None }).unwrap();
+        let body =
+            lptr::client::call_with_params(case.data_dir(), lptr_ipc::CMD_PROCESS_LIST, &params)
+                .await
+                .expect("the Service answers")
+                .expect("the answer holds a body");
+        let list: lptr_ipc::ProcessListResult = lptr_ipc::decode_body(&body).unwrap();
+        assert_eq!(list.holder_state.as_deref(), Some(state));
+        assert!(list.processes.is_empty(), "no row");
+
+        let tools = FakeTools::builder().write();
+        let mut cmd = case.cmd(&tools, &lptr_bin());
+        let output =
+            tokio::task::spawn_blocking(move || cmd.args(["service", "install"]).output().unwrap())
+                .await
+                .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{state}: {stderr}");
+        assert!(
+            stderr.contains("the session count is not known"),
+            "{stderr}"
+        );
+        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()], "no stop");
+        assert_eq!(
+            socket::lock_held(case.data_dir()).ok(),
+            Some(true),
+            "the holder lock stays held"
+        );
+        drop(service);
+    }
+    holder.abort();
 }
