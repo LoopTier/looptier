@@ -22,8 +22,8 @@ use crate::build_text;
 ///
 /// `version` is the package version. `variable` is the value of
 /// [`build_text::COMMIT_VAR`], when it is set. Each line is one
-/// instruction to cargo: a trigger, a variable of the crate, a warning,
-/// or the one error line of a bad variable.
+/// instruction to cargo. It is a trigger, a variable of the crate, a
+/// warning, or the one error line of a bad variable.
 pub fn script_lines(tree: &Path, version: &str, variable: Option<&str>) -> Vec<String> {
     let mut lines = vec![format!(
         "cargo::rerun-if-env-changed={}",
@@ -53,9 +53,9 @@ pub fn script_lines(tree: &Path, version: &str, variable: Option<&str>) -> Vec<S
 ///
 /// The call also adds the trigger lines of the tree to `lines`. Only the
 /// `.git` entry of the core tree counts. A copy of the tree inside
-/// another repository thus reads no commit of that repository. When the
-/// tree has a `.git` entry and `git` fails, the call adds one warning
-/// line: the build text then reads `unknown`.
+/// another repository thus reads no commit of that repository. A `.git`
+/// entry where `git` fails gives one warning line. The build text then
+/// reads `unknown`.
 fn git_state(tree: &Path, lines: &mut Vec<String>) -> Option<build_text::GitState> {
     let git_dir = git_dir(&tree.join(".git"))?;
     lines.extend(head_triggers(&git_dir));
