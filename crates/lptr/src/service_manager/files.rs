@@ -271,9 +271,14 @@ fn xml_escape(text: &str) -> String {
 /// A binary plist gives `None` too. A value can hold an XML part that the
 /// form never writes. Such a value gives `None` too. The parts are a
 /// character reference, another entity, a comment, and a `CDATA` part.
-/// The reader then names no path, and no status reads the wrong file.
+/// The form holds no comment, so a text with a comment anywhere gives
+/// `None`. A comment can hold the words of a false entry. The reader then
+/// names no path, and no status reads the wrong file.
 pub fn plist_program(text: &str) -> Option<PathBuf> {
     let body = text.strip_prefix(PLIST_HEADER)?;
+    if body.contains("<!--") {
+        return None;
+    }
     let (_, rest) = body.split_once("<key>ProgramArguments</key>")?;
     let (_, rest) = rest.split_once("<string>")?;
     let (value, _) = rest.split_once("</string>")?;
@@ -773,6 +778,26 @@ mod tests {
         .text()
         .replace("<string>/tmp/lptr", "<string><![CDATA[/tmp/x]]>");
         assert_eq!(plist_program(&cdata), None, "a CDATA part");
+    }
+
+    /// A plist with a comment gives no path. The comment holds a false
+    /// program entry before the real entry.
+    ///
+    /// Falsification: drop the comment check in `plist_program`. The
+    /// reader then gives `/tmp/wrong`, and the assertion goes RED.
+    #[test]
+    fn a_comment_gives_no_path() {
+        let text = Plist {
+            binary: PathBuf::from("/tmp/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace(
+            "<dict>\n",
+            "<dict>\n<!-- <key>ProgramArguments</key><array><string>/tmp/wrong</string></array> -->\n",
+        );
+        assert!(text.contains("/tmp/wrong"), "{text}");
+        assert_eq!(plist_program(&text), None);
     }
 
     /// A binary plist gives no path, also when one of its strings holds
