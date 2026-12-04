@@ -172,7 +172,9 @@ fn try_start_tunnel_server(
     }
 }
 
-/// Turn the C end of the socket pair of one connection into a stream.
+/// Turn the descriptor of one connection into a stream.
+///
+/// The descriptor is the C end of a Unix socket that the overlay made.
 fn stream_of(fd: c_int) -> tokio::net::UnixStream {
     // SAFETY: the overlay gave this descriptor to the caller, and no
     // other value owns it.
