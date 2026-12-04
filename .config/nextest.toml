@@ -24,8 +24,9 @@ threads-required = "num-test-threads"
 # test of another binary carries the `lan_tailscale_` prefix, and the
 # prefix rule selects it.
 #
-# The tunnel test of the Tailcat library starts two such nodes, a
-# tunnel server, and a tunnel client. Its binary joins the group too.
+# The tunnel tests of the Tailcat library start such nodes or the
+# engines of tunnel servers and tunnel clients. They carry the
+# `lan_tailscale_` prefix, so the prefix rule selects them.
 #
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
@@ -43,7 +44,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr-transport::tailcat_node) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
@@ -110,7 +111,7 @@ fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr-transport::tailcat_node) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | test(/^lan_tailscale_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 

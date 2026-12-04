@@ -318,7 +318,7 @@ fn node_address(node: &TailscaleNode) -> String {
 /// The lines of the test name each phase with the time since the start.
 /// A run with `--no-capture` gives them for a socket probe beside it.
 #[test]
-fn a_tailscale_node_and_a_tunnel_pass_bytes_together() {
+fn lan_tailscale_node_and_a_tunnel_pass_bytes_together() {
     let started = Instant::now();
     let phase = |name: &str| eprintln!("phase {:8.3} s: {name}", started.elapsed().as_secs_f64());
     let control = ControlFixture::start();
@@ -449,7 +449,7 @@ fn a_tailscale_node_and_a_tunnel_pass_bytes_together() {
 /// A token buffer with one more byte takes the token. A dial to a
 /// server whose relay server does not answer ends at its bound.
 #[test]
-fn the_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
+fn lan_tailscale_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
     let region = start_test_relay();
     let region_text = CString::new(region.as_str()).expect("the region holds no NUL byte");
 
