@@ -791,8 +791,8 @@ impl StartFacts {
 ///
 /// An absolute start word that is UTF-8 text is the answer, with no
 /// change. A `..` part after a folder link names the parent of the link
-/// target, so a lexical clean could name another file than the unit. The
-/// install already writes a clean path into the unit. The call runs no
+/// target. A lexical clean could thus name another file than the unit.
+/// The install already writes a clean path into the unit. The call runs no
 /// identity check. A link can
 /// move to a new build while the Service starts. The check would then
 /// give the resolved path of the old build. A later removal of that build
@@ -961,7 +961,9 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 /// case apart from a count of zero. A reachable Service that gives no
 /// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
 /// an IPC error, or a decode error therefore gives
-/// [`ManagerError::SessionsUnknown`].
+/// [`ManagerError::SessionsUnknown`]. So does a list whose holder state
+/// reads `needs_restart`: that holder failed its `hello`, so the mirror
+/// cannot list its sessions.
 pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
     answered_session_count(data_dir).map(|count| count.unwrap_or(0))
 }
@@ -982,16 +984,22 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
             .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
         match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
-            Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
-                .map(|list| {
+            Ok(Ok(Some(body))) => {
+                let list = lptr_ipc::decode_body::<ProcessListResult>(&body)
+                    .map_err(|_| ManagerError::SessionsUnknown)?;
+                // A holder whose `hello` failed holds sessions that the
+                // mirror cannot list. Its empty list is no count.
+                if list.holder_state.as_deref() == Some(HOLDER_NEEDS_RESTART) {
+                    return Err(ManagerError::SessionsUnknown);
+                }
+                Ok(Some(
                     list.processes
                         .iter()
                         .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
                         .filter(|process| process.session.is_none())
-                        .count()
-                })
-                .map(Some)
-                .map_err(|_| ManagerError::SessionsUnknown),
+                        .count(),
+                ))
+            }
             Ok(Err(crate::client::ClientError::NoService)) => Ok(None),
             _ => Err(ManagerError::SessionsUnknown),
         }
@@ -999,6 +1007,9 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
     runtime.shutdown_background();
     count
 }
+
+/// The holder state word of a holder whose `hello` failed.
+const HOLDER_NEEDS_RESTART: &str = "needs_restart";
 
 /// The process kinds whose rows the session count takes.
 const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];
