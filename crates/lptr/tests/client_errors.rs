@@ -462,6 +462,36 @@ fn another_build_prints_one_notice() {
     assert!(lines[0].contains("build unknown"), "{stderr}");
 }
 
+/// A stream read keeps the build text of its `final` too. A Service of
+/// another build answers a stream command with an error `final`. The
+/// command prints one notice line that names that build. The three
+/// commands read the stream on the three paths of the client: the reply
+/// reader of a stream, the reader task, and the bounded reader.
+///
+/// Wrong product: a stream read that keeps no build text. The command
+/// then prints no notice, and the count assertion goes RED.
+#[test]
+fn a_stream_read_prints_one_notice() {
+    let other = "0.1.0+aaaaaaaaa";
+    let frame = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: false,
+        result: None,
+        error: Some(lptr_ipc::IpcError::simple("no_link", "error-no-link")),
+        build: Some(other.into()),
+    })
+    .expect("the final must encode");
+    for args in [
+        &["status", "--watch"][..],
+        &["grant", "add", "abcd1234"][..],
+        &["control", "request", "abcdabcd"][..],
+    ] {
+        let (_, stderr) = run_against(frame.clone(), args);
+        let lines = notice_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{args:?}: one notice line: {stderr}");
+        assert!(lines[0].contains(other), "{args:?}: {stderr}");
+    }
+}
+
 /// A Service of the own build gives no notice.
 ///
 /// Wrong product: a client that prints the notice for each `final`. The

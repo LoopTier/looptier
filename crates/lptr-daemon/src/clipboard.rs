@@ -290,8 +290,10 @@ pub(crate) async fn handle_watch_flow(
     gone.abort();
     handle.close().await;
     match relayed? {
-        Relayed::Final(reply) => write_msg(writer, &reply).await,
-        Relayed::Closed => write_msg(writer, &session_end_msg(&session).await).await,
+        Relayed::Final(reply) => crate::ipc_server::write_server_msg(writer, &reply).await,
+        Relayed::Closed => {
+            crate::ipc_server::write_server_msg(writer, &session_end_msg(&session).await).await
+        }
         Relayed::ClientGone => Ok(()),
     }
 }

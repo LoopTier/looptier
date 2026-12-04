@@ -210,14 +210,45 @@ pub const WRITE_STALL_TIMEOUT_SECS: u64 = 10;
 /// Returns `CodecError` when the message exceeds the protocol cap or
 /// when the write stalls beyond [`WRITE_STALL_TIMEOUT_SECS`].
 ///
-/// A `final` gets the build text of this Service ([`service_build`]) when
-/// it names none. Each reply of the Service passes here, so each `final`
-/// names the build.
+/// The frame comes from [`encode_server_frame`], so a `final` names the
+/// build of this Service.
 pub(crate) async fn timed_write_msg(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     value: &ServerMsg,
 ) -> Result<(), CodecError> {
-    let frame = match value {
+    let frame = encode_server_frame(value)?;
+    let timeout = tokio::time::Duration::from_secs(WRITE_STALL_TIMEOUT_SECS);
+    match tokio::time::timeout(timeout, writer.write_all(&frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(CodecError::Io(e)),
+        Err(_) => Err(CodecError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "write stall timeout: the client is not reading",
+        ))),
+    }
+}
+
+/// Write one message of the Service with no deadline.
+///
+/// The last message of a stream goes here, such as the `final` at the end
+/// of a watch. A slow client then holds the credit of the Target, as the
+/// stream did. The frame comes from [`encode_server_frame`], so a `final`
+/// names the build of this Service.
+pub(crate) async fn write_server_msg(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    value: &ServerMsg,
+) -> Result<(), CodecError> {
+    let frame = encode_server_frame(value)?;
+    writer.write_all(&frame).await.map_err(CodecError::Io)
+}
+
+/// Encode one message of the Service as a frame.
+///
+/// A `final` gets the build text of this Service ([`service_build`]) when
+/// it names none. The timed writer and the untimed writer both encode
+/// here. Each `final` that the Service writes thus names the build.
+fn encode_server_frame(value: &ServerMsg) -> Result<Vec<u8>, CodecError> {
+    match value {
         ServerMsg::Final {
             ok,
             result,
@@ -228,17 +259,8 @@ pub(crate) async fn timed_write_msg(
             result: result.clone(),
             error: error.clone(),
             build: service_build().map(String::into_boxed_str),
-        })?,
-        _ => encode_frame(value)?,
-    };
-    let timeout = tokio::time::Duration::from_secs(WRITE_STALL_TIMEOUT_SECS);
-    match tokio::time::timeout(timeout, writer.write_all(&frame)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(CodecError::Io(e)),
-        Err(_) => Err(CodecError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "write stall timeout: the client is not reading",
-        ))),
+        }),
+        _ => encode_frame(value),
     }
 }
 
