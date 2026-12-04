@@ -8580,7 +8580,7 @@ mod tests {
     }
 
     /// The descriptor hook of a resume opens `/dev/null` at its number in
-    /// each case, and it leaves no other descriptor open.
+    /// each case. It leaves no other descriptor open.
     ///
     /// The first case asks for the lowest closed number. The open of
     /// `/dev/null` itself then takes that number. The second case asks for

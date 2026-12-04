@@ -895,13 +895,13 @@ fn watch_row(
 ///
 /// Two linked Services hold a joined profile `t`. The watch runs on the
 /// Target. A third Service joins the fixture as `node-c`. It then
-/// exchanges bytes with the Target over the tailnet: it offers control
+/// exchanges bytes with the Target over the tailnet. It offers control
 /// of itself to the Target, and the Target pings it. The node gives no
 /// event for a path, so the watch reads the paths at its next bus
 /// message. The Target then takes a new host name, and that change
 /// gives such a message. Last, the third Service removes its profile.
-/// The fixture keeps a node that logged out in the map of its peers, so
-/// the test then deletes the node on the fixture.
+/// The fixture keeps a node that logged out in the map of its peers.
+/// The test therefore deletes the node on the fixture.
 ///
 /// The watch prints one `added` row of `node-c`. Before the leave, it
 /// prints one `updated` row with the path `direct` or `relay test`.

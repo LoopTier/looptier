@@ -164,8 +164,8 @@ fn node_version() -> (String, String, bool) {
 /// This test therefore reads the stamp in the archive itself. The long
 /// stamp is the release with the suffix `-looptier`.
 ///
-/// The text of the short stamp is also a part of the long stamp, so a
-/// byte search cannot find it. The test therefore reads both stamps from
+/// The long stamp holds the text of the short stamp. A byte search
+/// therefore cannot find the short stamp. The test therefore reads both stamps from
 /// the node through a test export. The node must report the long stamp,
 /// the short stamp of the release, and a stable build.
 ///

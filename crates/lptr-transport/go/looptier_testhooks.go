@@ -1519,9 +1519,9 @@ func TsnetTrackedPhase(sd C.int) C.int {
 //
 // It returns 0, or ERANGE when a buffer is too short for its text.
 //
-// The text of the short stamp is also a part of the long stamp and of
-// the version file of the module. A byte search of the archive
-// therefore cannot find the short stamp. A test reads both values here.
+// The long stamp holds the text of the short stamp. The version file
+// of the module holds it too. A byte search of the archive therefore
+// cannot find the short stamp. A test reads both values here.
 //
 //export TsnetTestVersion
 func TsnetTestVersion(longOut *C.char, longLen C.int, shortOut *C.char, shortLen C.int, unstableOut *C.int) C.int {
