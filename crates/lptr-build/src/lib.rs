@@ -102,6 +102,10 @@ fn is_version(text: &str) -> bool {
 mod build_text;
 
 #[cfg(test)]
+#[path = "../build_support/build_script.rs"]
+mod build_script;
+
+#[cfg(test)]
 mod tests {
     use super::build_text::{BuildStamp, GitState, build_stamp};
     use super::*;
@@ -190,7 +194,8 @@ mod tests {
     /// values have 8 digits, 41 digits, or a letter that is no hex digit.
     ///
     /// Falsification: let the length check take 8 digits. The first
-    /// value then passes, and the assertion goes RED.
+    /// value then reaches `short_commit`, which panics on eight digits,
+    /// and the test goes RED.
     #[test]
     fn a_bad_variable_is_refused() {
         let forty_one = format!("{FULL}0");
@@ -205,12 +210,45 @@ mod tests {
         assert!(build_stamp("0.1.0", Some(""), None).is_err());
     }
 
-    /// A text over 64 bytes and a byte outside the holder rule fail the
-    /// build.
+    /// The refusal of a bad variable is one line, and it holds no byte of
+    /// the value.
+    ///
+    /// Falsification: put the value back into the error text. The line
+    /// break of the first value then reaches the error, and the
+    /// assertion goes RED.
     #[test]
-    fn a_text_outside_the_holder_rule_is_refused() {
-        let long = "1".repeat(64);
-        assert!(build_stamp(&long, None, None).is_err());
+    fn the_refusal_holds_no_byte_of_the_value() {
+        for value in ["0123456789\nabc", "0123456789\u{1b}[2J", "zzzzzzzzzz"] {
+            let error = build_stamp("0.1.0", Some(value), None).expect_err("a bad value");
+            assert_eq!(
+                error, "LPTR_BUILD_COMMIT must hold 9 to 40 hex digits",
+                "{value:?}"
+            );
+        }
+    }
+
+    /// A version that makes a text of exactly 64 bytes passes.
+    ///
+    /// Falsification: let the bound take 63 bytes. This text then fails,
+    /// and the assertion goes RED.
+    #[test]
+    fn a_text_of_64_bytes_passes() {
+        let version = "1".repeat(64 - "+unknown".len());
+        let stamp = build_stamp(&version, None, None).expect("64 bytes pass");
+        assert_eq!(stamp.text.len(), 64);
+        assert!(is_build_text(&stamp.text), "the holder takes 64 bytes");
+    }
+
+    /// A text of 65 bytes, and a byte outside the holder rule, fail the
+    /// build.
+    ///
+    /// Falsification: let the bound take 65 bytes. The first text then
+    /// passes, and the assertion goes RED.
+    #[test]
+    fn a_text_of_65_bytes_is_refused() {
+        let version = "1".repeat(65 - "+unknown".len());
+        let error = build_stamp(&version, None, None).expect_err("65 bytes fail");
+        assert!(error.contains("longer than 64 bytes"), "{error}");
         assert!(build_stamp("0.1.0_a", None, None).is_err());
     }
 
@@ -262,5 +300,264 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::build_script::script_lines;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    /// A small git tree in a temporary folder, with one commit on the
+    /// branch `trunk`.
+    struct GitTree {
+        dir: tempfile::TempDir,
+    }
+
+    impl GitTree {
+        fn new() -> Self {
+            let tree = Self {
+                dir: tempfile::TempDir::new().expect("a folder"),
+            };
+            tree.git(&["init", "-q", "-b", "trunk"]);
+            std::fs::write(tree.root().join("a.txt"), "one\n").expect("a file");
+            tree.git(&["add", "a.txt"]);
+            tree.commit("first");
+            tree
+        }
+
+        /// The folder of the tree, with its links resolved.
+        fn root(&self) -> PathBuf {
+            std::fs::canonicalize(self.dir.path()).expect("the folder resolves")
+        }
+
+        /// The git folder of the tree.
+        fn git_dir(&self) -> PathBuf {
+            self.root().join(".git")
+        }
+
+        /// Run one `git` call in the tree. The call takes no hook and no
+        /// signature of the user config. Answer its trimmed stdout.
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(self.root())
+                .args([
+                    "-c",
+                    "user.name=tester",
+                    "-c",
+                    "user.email=tester@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// Change a tracked file and commit it.
+        fn commit(&self, message: &str) {
+            let file = self.root().join("a.txt");
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            std::fs::write(&file, format!("{text}{message}\n")).expect("a change");
+            self.git(&["commit", "-q", "-a", "-m", message]);
+        }
+
+        /// The first nine digits of the commit of `HEAD`.
+        fn head(&self) -> String {
+            self.git(&["rev-parse", "HEAD"])[..9].to_string()
+        }
+
+        /// The script lines of the tree.
+        fn lines(&self, variable: Option<&str>) -> Vec<String> {
+            script_lines(&self.root(), "0.1.0", variable)
+        }
+    }
+
+    /// The value of one crate variable of the script lines.
+    fn env_value<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
+        let prefix = format!("cargo::rustc-env={name}=");
+        lines.iter().find_map(|line| line.strip_prefix(&prefix))
+    }
+
+    /// The trigger paths of the script lines.
+    fn triggers(lines: &[String]) -> Vec<PathBuf> {
+        lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("cargo::rerun-if-changed="))
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// The warning lines of the script lines.
+    fn warnings(lines: &[String]) -> Vec<&String> {
+        lines
+            .iter()
+            .filter(|line| line.starts_with("cargo::warning="))
+            .collect()
+    }
+
+    /// A clean tree gives the commit of `HEAD` and no mark. The triggers
+    /// are the variable, the `HEAD` file, and the file of the branch.
+    ///
+    /// Falsification: let the script read no git data. The text then
+    /// reads `unknown`, and the text assertion goes RED.
+    #[test]
+    fn the_script_reads_the_commit_of_the_tree() {
+        let tree = GitTree::new();
+        let lines = tree.lines(None);
+        let head = tree.head();
+        assert_eq!(
+            env_value(&lines, "LPTR_BUILD_TEXT"),
+            Some(format!("0.1.0+{head}").as_str()),
+            "{lines:?}"
+        );
+        assert_eq!(
+            env_value(&lines, "LPTR_BUILD_SHORT_COMMIT"),
+            Some(head.as_str())
+        );
+        assert_eq!(env_value(&lines, "LPTR_BUILD_DIRTY"), Some("false"));
+        assert_eq!(lines[0], "cargo::rerun-if-env-changed=LPTR_BUILD_COMMIT");
+        assert_eq!(
+            triggers(&lines),
+            [
+                tree.git_dir().join("HEAD"),
+                tree.git_dir().join("refs/heads/trunk")
+            ]
+        );
+        assert!(warnings(&lines).is_empty(), "{lines:?}");
+    }
+
+    /// A changed tracked file adds the mark. A new file that git does
+    /// not track adds none.
+    ///
+    /// Falsification: let the script set `dirty` to false. The changed
+    /// tree then reads clean, and the first assertion goes RED.
+    #[test]
+    fn the_script_marks_a_changed_tree() {
+        let tree = GitTree::new();
+        std::fs::write(tree.root().join("new.txt"), "untracked\n").expect("a file");
+        assert_eq!(
+            env_value(&tree.lines(None), "LPTR_BUILD_DIRTY"),
+            Some("false"),
+            "an untracked file is no change"
+        );
+        std::fs::write(tree.root().join("a.txt"), "changed\n").expect("a change");
+        let lines = tree.lines(None);
+        let head = tree.head();
+        assert_eq!(env_value(&lines, "LPTR_BUILD_DIRTY"), Some("true"));
+        assert_eq!(
+            env_value(&lines, "LPTR_BUILD_TEXT"),
+            Some(format!("0.1.0+{head}.dirty").as_str())
+        );
+    }
+
+    /// The variable wins over a changed tree. The script then reads no
+    /// git data and names no trigger file. A bad value gives one error
+    /// line and no crate variable.
+    ///
+    /// Falsification: let the script pass no variable to the build
+    /// stamp. The commit of the tree then wins, and the text assertion
+    /// goes RED.
+    #[test]
+    fn the_variable_wins_over_the_tree() {
+        let tree = GitTree::new();
+        std::fs::write(tree.root().join("a.txt"), "changed\n").expect("a change");
+        let lines = tree.lines(Some("ABCDEF0123456789"));
+        assert_eq!(
+            env_value(&lines, "LPTR_BUILD_TEXT"),
+            Some("0.1.0+abcdef012"),
+            "{lines:?}"
+        );
+        assert_eq!(env_value(&lines, "LPTR_BUILD_DIRTY"), Some("false"));
+        assert!(triggers(&lines).is_empty(), "{lines:?}");
+
+        let lines = tree.lines(Some("01234567"));
+        let errors: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("cargo::error="))
+            .collect();
+        assert_eq!(
+            errors,
+            ["cargo::error=LPTR_BUILD_COMMIT must hold 9 to 40 hex digits"]
+        );
+        assert_eq!(env_value(&lines, "LPTR_BUILD_TEXT"), None);
+    }
+
+    /// With the branch in `packed-refs`, the triggers are that file and
+    /// the folder of the loose refs. A commit then writes the loose file
+    /// of the branch into that folder, so cargo runs the script again.
+    /// The next run reads the new commit and watches the loose file.
+    ///
+    /// Falsification: drop the folder trigger. The trigger list after the
+    /// pack then lacks the folder, and that assertion goes RED.
+    #[test]
+    fn a_commit_on_a_packed_ref_lands_in_a_trigger() {
+        let tree = GitTree::new();
+        tree.git(&["pack-refs", "--all"]);
+        let loose = tree.git_dir().join("refs/heads/trunk");
+        assert!(!loose.exists(), "the pack moves the branch");
+        let folder = tree.git_dir().join("refs/heads");
+        let packed = triggers(&tree.lines(None));
+        assert_eq!(
+            packed,
+            [
+                tree.git_dir().join("HEAD"),
+                tree.git_dir().join("packed-refs"),
+                folder.clone()
+            ]
+        );
+
+        tree.commit("second");
+        assert!(loose.is_file(), "the commit writes a loose file");
+        assert!(
+            packed.iter().any(|trigger| loose.starts_with(trigger)),
+            "a trigger holds the new file: {packed:?}"
+        );
+        let lines = tree.lines(None);
+        let head = tree.head();
+        assert_eq!(
+            env_value(&lines, "LPTR_BUILD_TEXT"),
+            Some(format!("0.1.0+{head}").as_str())
+        );
+        assert_eq!(
+            triggers(&lines),
+            [tree.git_dir().join("HEAD"), loose],
+            "the next run watches the loose file"
+        );
+    }
+
+    /// A `.git` entry where git fails gives one warning line and the
+    /// commit word `unknown`. A tree with no `.git` entry gives no
+    /// warning.
+    ///
+    /// Falsification: drop the warning line. The first assertion goes
+    /// RED.
+    #[test]
+    fn a_failed_git_call_warns() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent/git\n").expect("an entry");
+        let lines = script_lines(dir.path(), "0.1.0", None);
+        assert_eq!(
+            warnings(&lines),
+            ["cargo::warning=git gave no commit for the tree; the build text reads unknown"],
+            "{lines:?}"
+        );
+        assert_eq!(env_value(&lines, "LPTR_BUILD_TEXT"), Some("0.1.0+unknown"));
+
+        let bare = tempfile::TempDir::new().expect("a folder");
+        let lines = script_lines(bare.path(), "0.1.0", None);
+        assert!(warnings(&lines).is_empty(), "{lines:?}");
+        assert!(triggers(&lines).is_empty(), "{lines:?}");
+        assert_eq!(env_value(&lines, "LPTR_BUILD_TEXT"), Some("0.1.0+unknown"));
     }
 }

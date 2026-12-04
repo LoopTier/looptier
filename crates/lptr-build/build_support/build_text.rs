@@ -52,7 +52,8 @@ pub struct BuildStamp {
 ///
 /// `variable` is the value of [`COMMIT_VAR`], when it is set. It wins
 /// over `git`, and the build then reads no git data. A value that is not
-/// 9 to 40 hex digits is an error that names the variable. With neither
+/// 9 to 40 hex digits is an error that names the variable, and not the
+/// value. With neither
 /// input, the commit word is [`UNKNOWN_COMMIT`]. A text that is longer
 /// than [`MAX_BUILD_BYTES`], or that holds a byte outside the holder
 /// rule, is an error too.
@@ -63,10 +64,12 @@ pub fn build_stamp(
 ) -> Result<BuildStamp, String> {
     let (commit, dirty) = match (variable, git) {
         (Some(value), _) => {
+            // The line names the variable and not its value. A value
+            // can hold a line break or a control byte, and the error is
+            // one line.
             if !is_hex_commit(value) {
                 return Err(format!(
-                    "{COMMIT_VAR} must hold {SHORT_COMMIT_LEN} to {FULL_COMMIT_LEN} hex digits, \
-                     not \"{value}\""
+                    "{COMMIT_VAR} must hold {SHORT_COMMIT_LEN} to {FULL_COMMIT_LEN} hex digits"
                 ));
             }
             (short_commit(value), false)

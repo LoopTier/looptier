@@ -11,5 +11,7 @@ build = "build.rs"
 workspace = true
 
 # The tests check each build text against the rule of the session holder.
+# They run the build script work in a small git tree of a temporary folder.
 [dev-dependencies]
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
+tempfile = "3"

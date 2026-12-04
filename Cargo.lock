@@ -3233,6 +3233,7 @@ name = "lptr-build"
 version = "0.1.0"
 dependencies = [
  "lptr-cap-terminal",
+ "tempfile",
 ]
 
 [[package]]
