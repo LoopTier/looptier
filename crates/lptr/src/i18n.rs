@@ -1300,8 +1300,18 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] =
-    &["service-holder-line", "service-binary-missing-line"];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "service-holder-line",
+    "service-binary-missing-line",
+    "msg-service-upgrade-help",
+    "msg-service-upgrade-json-help",
+    "msg-service-upgrade-not-installed",
+    "msg-service-upgrade-outside-manager",
+    "msg-service-upgrade-other-binary",
+    "msg-service-upgrade-current",
+    "msg-service-upgraded",
+    "msg-service-other-build-notice",
+];
 
 /// The catalog key of a parameter error.
 const INVALID_PARAMS_KEY: &str = "error-invalid-params";

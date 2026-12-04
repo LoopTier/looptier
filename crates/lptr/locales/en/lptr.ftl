@@ -720,6 +720,18 @@ service-binary-line = binary: { $path }, version on disk { $disk }, running { $r
 service-binary-missing-line = binary: { $path } is missing, running { $running }
 service-value-unknown = unknown
 service-holder-line = holder: { $build }
+msg-service-upgrade-help = Move the installed service and its session holder to the build at the unit path. Each session lives.
+msg-service-upgrade-json-help = Print the result as JSON.
+msg-service-upgrade-not-installed = no service is installed; nothing changed
+msg-service-upgrade-outside-manager = a service runs outside the service manager; no second service starts, and nothing changed
+msg-service-upgrade-other-binary = the unit names { $path }, which is not this program; nothing changed
+msg-service-upgrade-current = the build { $build } is current; nothing changed
+msg-service-upgraded =
+    { $count ->
+        [one] the service moved from { $before } to { $after }; { $count } session lives
+       *[other] the service moved from { $before } to { $after }; { $count } sessions live
+    }
+msg-service-other-build-notice = notice: the service runs build { $service }, and this lptr is build { $client }. To move the service to this build, run: lptr service upgrade
 service-manual-setup = { $reason }; the unit file text follows for a manual setup
 error-service-no-runtime-dir = XDG_RUNTIME_DIR is not set; no user service manager is reachable from this session
 error-service-no-user-manager = no systemd user manager on this host ({ $condition })

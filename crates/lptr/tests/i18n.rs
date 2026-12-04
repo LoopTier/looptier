@@ -2578,3 +2578,70 @@ fn agent_keys_in_every_locale() {
     let keys: Vec<&String> = row.as_object().expect("a row").keys().collect();
     assert_eq!(keys, ["availability", "id", "name", "type"]);
 }
+
+/// The catalog keys of the packaging texts: the lines of `service
+/// upgrade`, the notice of another build, the help of the new command,
+/// the holder line, and the missing word of `service status`.
+const PACKAGING_KEYS: &[&str] = &[
+    "msg-service-upgrade-help",
+    "msg-service-upgrade-json-help",
+    "msg-service-upgrade-not-installed",
+    "msg-service-upgrade-outside-manager",
+    "msg-service-upgrade-other-binary",
+    "msg-service-upgrade-current",
+    "msg-service-upgraded",
+    "msg-service-other-build-notice",
+    "service-holder-line",
+    "service-binary-missing-line",
+];
+
+/// Every packaging key exists in English. Each other launch locale holds
+/// it with each argument of the English text, unless the key waits for
+/// its translation.
+///
+/// The strict form is `pending_translation_list_is_empty`: it passes
+/// after the translation step.
+///
+/// Falsification: remove `msg-service-other-build-notice` from the English
+/// catalog. The English assertion goes RED. Drop a packaging key from the
+/// pending list. The locale loop goes RED until the translation.
+#[test]
+fn every_key_of_the_packaging_texts_is_in_each_locale() {
+    let en_keys = en_catalog_keys();
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let en_content =
+        std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl")).expect("English");
+    for key in PACKAGING_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in PACKAGING_KEYS {
+            if !keys.contains(*key) {
+                assert!(
+                    lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+                    "{locale} misses {key}"
+                );
+                continue;
+            }
+            if let (Some(en_value), Some(value)) = (
+                catalog_value(&en_content, key),
+                catalog_value(&content, key),
+            ) {
+                assert_eq!(
+                    placeholders(&value),
+                    placeholders(&en_value),
+                    "{locale}: the arguments of {key}"
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+}
