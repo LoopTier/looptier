@@ -2417,7 +2417,7 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 /// `Install`. The second install then refuses with the open session, and
 /// its exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_build_reinstall_restarts_the_service_alone() {
+async fn lan_same_build_reinstall_restarts_the_service_alone() {
     use common::holders::{alive, holder_pids, send_signal, wait_until};
     let fixture = common::services::Fixture::start(1).await;
     let data_dir = fixture.target.dir().to_path_buf();
@@ -2638,7 +2638,7 @@ async fn same_build_reinstall_restarts_the_service_alone() {
 /// fails on the held lock after 5 s, and the exit code assertion goes
 /// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn migration_guards_and_ends_the_old_holder() {
+async fn lan_migration_guards_and_ends_the_old_holder() {
     use common::holders::{alive, holder_pids, wait_until};
     use lptr_cap_terminal::holder::socket::{lock_held, socket_path};
     let fixture = common::services::Fixture::start(1).await;

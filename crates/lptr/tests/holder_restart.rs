@@ -1188,7 +1188,7 @@ const NEWER_BUILD: &str = "99.0.0+bbbbbbbbb";
 /// Wrong product: a step that ignores a failed check and exits 0. The
 /// exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upgrade_keeps_the_holder_when_the_check_fails() {
+async fn lan_upgrade_keeps_the_holder_when_the_check_fails() {
     let bench = bench_with_holder_build(NEWER_BUILD).await;
     let units = Units::new(&bench);
     let holder = bench.holder_pid();
@@ -1246,7 +1246,7 @@ async fn upgrade_keeps_the_holder_when_the_check_fails() {
 /// Wrong product: a step that refuses a move to an older build. The exit
 /// code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upgrade_to_an_older_build_follows_the_check() {
+async fn lan_upgrade_to_an_older_build_follows_the_check() {
     let bench = bench_with_holder_build(NEWER_BUILD).await;
     let units = Units::new(&bench);
     let sessions = bench.sessions().await;

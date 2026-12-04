@@ -253,7 +253,7 @@ async fn restart_warns_with_sessions_and_forces() {
 /// `force` to the session rule. The forced stop or the forced reinstall
 /// then refuses, and its exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
+async fn lan_stop_uninstall_and_reinstall_need_force_with_sessions() {
     let fixture = Fixture::start(1).await;
     let _guard = HolderGuard {
         data_dir: fixture.target.dir().to_path_buf(),
