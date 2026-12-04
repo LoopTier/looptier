@@ -1851,6 +1851,9 @@ impl FakeToolsBuilder {
                     "#!/bin/sh\n\
                      echo \"systemctl $*\" >> '{record_text}'\n\
                      {watch}\
+                     holder_word() {{ if [ -e '{holder_active}' ]; then cat '{holder_active}'; else echo inactive; fi; }}\n\
+                     socket_word() {{ if [ -e '{socket_active}' ]; then cat '{socket_active}'; else echo inactive; fi; }}\n\
+                     refuse() {{ echo 'Job for lptr-holder.socket failed: its service is active.' >&2; exit 1; }}\n\
                      IFS='|'\n\
                      case \"$*\" in\n\
                      {failing}\
@@ -1862,16 +1865,19 @@ impl FakeToolsBuilder {
                      if [ -e '{socket_active}' ]; then word=$(cat '{socket_active}'); fi; \
                      echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
                      \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"--user|stop|lptr-holder.service\") printf inactive > '{holder_active}'; exit 0 ;;\n\
+                     \"--user|stop|lptr-holder.socket\") printf inactive > '{socket_active}'; exit 0 ;;\n\
+                     \"--user|enable|--now|lptr-holder.socket\"|\"--user|start|lptr-holder.socket\") \
+                     if [ \"$(holder_word)\" = active ] && [ \"$(socket_word)\" != active ]; then refuse; fi; \
+                     printf active > '{socket_active}'; exit 0 ;;\n\
+                     \"--user|restart|lptr-holder.socket\") \
+                     if [ \"$(holder_word)\" = active ]; then refuse; fi; \
+                     printf active > '{socket_active}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
-                     \"--user|enable|--now|lptr-holder.socket\"|\
                      \"--user|enable|lptr.service\"|\
                      \"--user|restart|lptr.service\"|\
-                     \"--user|restart|lptr-holder.socket\"|\
                      \"--user|stop|lptr.service\"|\
-                     \"--user|stop|lptr-holder.service\"|\
-                     \"--user|stop|lptr-holder.socket\"|\
-                     \"--user|start|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
                      *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
@@ -2117,6 +2123,12 @@ impl FakeTools {
     ///
     /// The answer starts as `inactive`. The fake exits 0 for `active`
     /// alone, as the real tool does, and 3 for every other word.
+    ///
+    /// The fake keeps the states as systemd does. A stop of a holder unit
+    /// makes it `inactive`. A start of the socket unit makes it `active`.
+    /// While the service reads `active`, the fake refuses a start of an
+    /// inactive socket unit and each restart of the socket unit. It then
+    /// exits 1, as systemd refuses such a start.
     pub fn set_holder_active(&self, word: &str) {
         std::fs::write(holder_active_path(self.dir.path()), word)
             .expect("the state file of the holder service");

@@ -98,8 +98,9 @@ impl Systemd {
     /// before the write. A held lock then names such a holder. The call
     /// sends SIGTERM to the process ID of the peer of the holder socket.
     /// That ID must be greater than 1 (see
-    /// [`lptr_cap_terminal::holder::activation::signal_target`]). It makes
-    /// no query of the user manager for the signal. It then waits up to
+    /// [`lptr_cap_terminal::holder::activation::signal_target`]). Before
+    /// the signal it asks the user manager for the state of the socket
+    /// unit. An active socket unit gets no signal. It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
     /// unit folder. With the free lock, the call removes a stale
@@ -311,22 +312,21 @@ impl Manager for Systemd {
         write_manager_file(&service_path, &self.holder_service.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
+        if socket_changed && holder_active && !keep_socket {
+            // The socket unit stops first, so no connect starts a holder
+            // in the gap. The stop of the service then ends the holder and
+            // its sessions. Both stops come before any start of the socket
+            // unit: systemd refuses that start while the service is active.
+            for unit in [HOLDER_SOCKET_UNIT, HOLDER_SERVICE_UNIT] {
+                self.runner.run_ok(SYSTEMCTL, &["--user", "stop", unit])?;
+            }
+        }
+        // The socket unit starts here, after a forced stop too.
         self.runner.run_ok(
             SYSTEMCTL,
             &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
         )?;
-        if socket_changed && holder_active && !keep_socket {
-            // The socket unit stops first, so no connect starts a holder
-            // in the gap. The stop of the service then ends the holder and
-            // its sessions. The socket unit starts last.
-            for (verb, unit) in [
-                ("stop", HOLDER_SOCKET_UNIT),
-                ("stop", HOLDER_SERVICE_UNIT),
-                ("start", HOLDER_SOCKET_UNIT),
-            ] {
-                self.runner.run_ok(SYSTEMCTL, &["--user", verb, unit])?;
-            }
-        } else if socket_changed && !keep_socket {
+        if socket_changed && !holder_active {
             self.runner
                 .run_ok(SYSTEMCTL, &["--user", "restart", HOLDER_SOCKET_UNIT])?;
         }

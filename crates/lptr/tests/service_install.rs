@@ -2512,8 +2512,10 @@ async fn same_build_reinstall_restarts_the_service_alone() {
         calls
     };
 
-    // A running holder keeps the old socket unit without `--force`.
+    // A running holder keeps the old socket unit without `--force`. Its
+    // socket unit is active, as after each install.
     tools.set_holder_active("active");
+    tools.set_holder_socket_active("active");
     fs::write(&socket_unit, &changed).unwrap();
     let before = tools.records().len();
     let (_, stderr) = install("third", INSTALL).await;
@@ -2572,13 +2574,17 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     fs::write(&socket_unit, &changed).unwrap();
     let before = tools.records().len();
     install("fifth", &["service", "install", "--force"]).await;
+    // Both stops come before the start of the socket unit.
+    let mut forced = calls(&[]);
+    let start = forced
+        .iter()
+        .position(|call| *call == systemctl("enable --now lptr-holder.socket"))
+        .expect("the socket unit starts");
+    forced.insert(start, systemctl("stop lptr-holder.service"));
+    forced.insert(start, systemctl("stop lptr-holder.socket"));
     assert_eq!(
         tools.records().split_off(before),
-        calls(&[
-            "stop lptr-holder.socket",
-            "stop lptr-holder.service",
-            "start lptr-holder.socket"
-        ]),
+        forced,
         "the forced install stops the socket unit first"
     );
     assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
@@ -4543,6 +4549,7 @@ fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
         .show(&running_show(&lptr_bin()))
         .write();
     tools.set_holder_active("active");
+    tools.set_holder_socket_active("active");
 
     let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
     assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
@@ -4587,11 +4594,14 @@ fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
 /// It stops `lptr-holder.socket` first, then `lptr-holder.service`. Then
 /// it starts `lptr-holder.socket`. No connect can start a holder in the gap.
 ///
-/// No Service answers, so the install fails after its wait. The calls
-/// before the wait are the subject.
+/// The holder service is active, and the socket unit is inactive. The
+/// fake `systemctl` refuses a start of the socket unit while the service
+/// is active, as systemd does. No Service answers, so the install fails
+/// after its wait. The calls before the wait are the subject.
 ///
 /// Falsification: stop the holder service before the socket unit. The
-/// order assertion goes RED.
+/// order assertion goes RED. Start the socket unit before the two stops.
+/// The fake refuses that start, and the order assertion goes RED.
 #[test]
 fn force_stops_the_socket_unit_first() {
     let case = Case::new();
@@ -4615,6 +4625,7 @@ fn force_stops_the_socket_unit_first() {
                 "stop lptr-holder.socket",
                 "stop lptr-holder.service",
                 "start lptr-holder.socket",
+                "enable --now lptr-holder.socket",
                 "restart lptr-holder.socket",
             ]
             .iter()
@@ -4626,7 +4637,7 @@ fn force_stops_the_socket_unit_first() {
         [
             &systemctl("stop lptr-holder.socket"),
             &systemctl("stop lptr-holder.service"),
-            &systemctl("start lptr-holder.socket"),
+            &systemctl("enable --now lptr-holder.socket"),
         ],
         "{records:?}"
     );
