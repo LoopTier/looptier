@@ -6,11 +6,20 @@ This file lists the third-party components that `lptr` links or embeds.
 
 - Source: https://github.com/tailscale/libtailscale
 - License: BSD-3-Clause
-- Pin: commit 59d4bb8
+- Pin: commit 0f16785
 - Submodule: `third_party/libtailscale`
 - Usage: embedded userspace Tailscale node (c-archive, linked when
   the `net-tailscale` feature is on)
-- Embeds: tailscale.com v1.94.1 (the Go runtime ships inside lptr)
+- Embeds: Tailscale v1.106.3 (module `tailscale.com`, BSD-3-Clause), built
+  with Go 1.27.4. The Go runtime ships inside lptr.
+
+## Tailcat
+
+- Source: https://github.com/tailscale/tailcat
+- License: BSD-3-Clause
+- Version: v0.8.0 (module `github.com/tailscale/tailcat`)
+- Usage: tunnel library inside the libtailscale c-archive. The build adds it
+  only when the `net-tailcat` feature is on.
 
 ## EasyTier
 

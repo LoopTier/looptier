@@ -21,6 +21,9 @@ cargo build --workspace
 cargo nextest run
 ```
 
+The embedded Tailscale node is Tailscale v1.106.3. Its build needs Go 1.27.4.
+The oldest macOS for `lptr` is macOS 13, the floor of Go 1.27.
+
 The secure channel uses the `aws-lc-rs` crypto provider. Its build needs a C
 compiler on the host. It needs no cmake and no bindgen.
 
