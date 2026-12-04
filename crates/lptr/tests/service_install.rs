@@ -3372,8 +3372,8 @@ impl UpgradeBench {
 /// The `systemctl show` answer of a running unit that names `binary`.
 ///
 /// The main process is this test process. The socket of a
-/// [`SilentService`] and of an in-process Service listens in it, so
-/// their answers come from the main process of the unit.
+/// [`SilentService`] and of an in-process Service listens in it. Their
+/// answers thus come from the main process of the unit.
 fn running_show(binary: &Path) -> String {
     running_show_with_pid(binary, std::process::id())
 }
@@ -4979,7 +4979,7 @@ fn a_list_with_no_holder_state_is_no_count_under_the_lock() {
 /// Then a second Service starts, and the holder answers a frame that
 /// decodes to no `hello`. The mirror of that Service keeps its first
 /// state, `absent`. In both cases the install of the old form refuses
-/// with the line of `sessions_unknown`, stops nothing, and the holder
+/// with the line of `sessions_unknown`. It stops nothing, and the holder
 /// lock stays held.
 ///
 /// Wrong product: let `answered_session_count` ignore the holder state.

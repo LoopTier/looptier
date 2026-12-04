@@ -161,7 +161,7 @@ impl HolderServiceUnit {
     }
 }
 
-/// The program path of a unit text: the first word of the first
+/// The program path of a unit text. It is the first word of the first
 /// `ExecStart=` line, with the quote rule of [`UnitFile::text`] undone.
 ///
 /// The reader knows only the form that [`UnitFile::text`] writes. A word

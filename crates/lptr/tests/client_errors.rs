@@ -465,8 +465,9 @@ fn another_build_prints_one_notice() {
 /// A stream read keeps the build text of its `final` too. A Service of
 /// another build answers a stream command with an error `final`. The
 /// command prints one notice line that names that build. The three
-/// commands read the stream on the three paths of the client: the reply
-/// reader of a stream, the reader task, and the bounded reader.
+/// commands read the stream on the three paths of the client. The paths
+/// are the reply reader of a stream, the reader task, and the bounded
+/// reader.
 ///
 /// Wrong product: a stream read that keeps no build text. The command
 /// then prints no notice, and the count assertion goes RED.

@@ -2139,8 +2139,8 @@ impl FakeTools {
     ///
     /// The fake keeps the states as systemd does. A stop of a holder unit
     /// makes it `inactive`. A start of the socket unit makes it `active`.
-    /// While the service reads `active`, the fake refuses a start of an
-    /// inactive socket unit and each restart of the socket unit. It then
+    /// While the service reads `active`, the fake refuses each restart of
+    /// the socket unit. It also refuses a start of an inactive socket unit. It then
     /// exits 1, as systemd refuses such a start.
     pub fn set_holder_active(&self, word: &str) {
         std::fs::write(holder_active_path(self.dir.path()), word)
