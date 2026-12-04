@@ -1030,6 +1030,11 @@ enum ServiceAction {
         #[arg(long)]
         json: bool,
     },
+    // The help of `upgrade` comes from the catalog (`localize_help`).
+    Upgrade {
+        #[arg(long)]
+        json: bool,
+    },
     // The help of `logs` and the parser of `--since` come from the
     // catalog (`localize_help`).
     Logs {
@@ -1283,6 +1288,15 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
             }
             "run" => localize_run_help(action, cat),
             "logs" => localize_logs_help(action, cat),
+            "upgrade" => {
+                let action = set_about(
+                    action,
+                    cat,
+                    cat.get("msg-service-upgrade-help"),
+                    "`lptr service upgrade`",
+                );
+                set_arg_help(action, "json", cat.get("msg-service-upgrade-json-help"))
+            }
             _ => action,
         })
     })
@@ -1506,24 +1520,31 @@ fn main() {
         install_client_log_sink();
     }
 
+    BUILD_NOTICE.store(
+        !matches!(cli.command, Command::Service { .. }),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     let result = match cli.command {
         Command::Service { action } => match action {
             ServiceAction::Run { log_level } => cmd_service_run(&data_dir, log_level),
             ServiceAction::Install { force } => {
-                process::exit(commands::service::run_install(&cat, &data_dir, force))
+                exit_with_notice(commands::service::run_install(&cat, &data_dir, force))
             }
             ServiceAction::Uninstall { force } => {
-                process::exit(commands::service::run_uninstall(&cat, &data_dir, force))
+                exit_with_notice(commands::service::run_uninstall(&cat, &data_dir, force))
             }
-            ServiceAction::Start => process::exit(commands::service::run_start(&cat, &data_dir)),
+            ServiceAction::Start => exit_with_notice(commands::service::run_start(&cat, &data_dir)),
             ServiceAction::Stop { force } => {
-                process::exit(commands::service::run_stop(&cat, &data_dir, force))
+                exit_with_notice(commands::service::run_stop(&cat, &data_dir, force))
             }
             ServiceAction::Restart { force } => {
-                process::exit(commands::service::run_restart(&cat, &data_dir, force))
+                exit_with_notice(commands::service::run_restart(&cat, &data_dir, force))
             }
             ServiceAction::Status { json } => {
-                process::exit(commands::service::run_status(&cat, &data_dir, json))
+                exit_with_notice(commands::service::run_status(&cat, &data_dir, json))
+            }
+            ServiceAction::Upgrade { json } => {
+                exit_with_notice(commands::service::run_upgrade(&cat, &data_dir, json))
             }
             ServiceAction::Logs {
                 lines,
@@ -1537,7 +1558,7 @@ fn main() {
                     since,
                     json,
                 };
-                process::exit(commands::service::run_logs(&cat, &args))
+                exit_with_notice(commands::service::run_logs(&cat, &args))
             }
         },
         Command::Network { action } => match action {
@@ -1642,7 +1663,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("error-control-server-change")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let fields = SetFields {
                     name,
@@ -1660,7 +1681,7 @@ fn main() {
                 network,
                 auth_key_stdin,
                 timeout,
-            } => process::exit(cmd_network_login(
+            } => exit_with_notice(cmd_network_login(
                 &cat,
                 &data_dir,
                 network,
@@ -1688,7 +1709,7 @@ fn main() {
                     image_dir: image,
                     json,
                 };
-                process::exit(run_async_code(
+                exit_with_notice(run_async_code(
                     &cat,
                     commands::clipboard::run_watch(
                         &cat,
@@ -1713,7 +1734,7 @@ fn main() {
                 }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
-                process::exit(run_async_code(
+                exit_with_notice(run_async_code(
                     &cat,
                     commands::clipboard::run_get(
                         &cat,
@@ -1740,24 +1761,24 @@ fn main() {
                         clipboard_usage("set", cat.get("error-clipboard-empty-text"))
                     }
                     Err(commands::clipboard::InputError::NotText) => {
-                        process::exit(commands::clipboard::report(
+                        exit_with_notice(commands::clipboard::report(
                             &cat,
                             &point,
                             &commands::clipboard::not_text_error(),
                         ))
                     }
                     Err(commands::clipboard::InputError::NotPng) => {
-                        process::exit(commands::clipboard::report(
+                        exit_with_notice(commands::clipboard::report(
                             &cat,
                             &point,
                             &commands::clipboard::not_png_error(),
                         ))
                     }
-                    Err(commands::clipboard::InputError::Io(error)) => process::exit(
+                    Err(commands::clipboard::InputError::Io(error)) => exit_with_notice(
                         commands::clipboard::report(&cat, &point, &ClientError::Io(error)),
                     ),
                 };
-                process::exit(run_async_code(
+                exit_with_notice(run_async_code(
                     &cat,
                     commands::clipboard::run_set(
                         &cat,
@@ -1784,7 +1805,7 @@ fn main() {
                 // reads no request at all.
                 if words.is_empty() {
                     eprintln!("{}: {}", cat.error_prefix(), cat.error_exec_no_words());
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
@@ -1797,7 +1818,7 @@ fn main() {
                     json,
                     words,
                 };
-                process::exit(cmd_terminal_exec(&cat, &data_dir, args));
+                exit_with_notice(cmd_terminal_exec(&cat, &data_dir, args));
             }
             TerminalAction::Result {
                 args,
@@ -1812,7 +1833,7 @@ fn main() {
                     commands::terminal::parse_handle,
                 );
                 let point = connect_point(&cat, point);
-                process::exit(cmd_terminal_result(
+                exit_with_notice(cmd_terminal_result(
                     &cat,
                     &data_dir,
                     &point,
@@ -1832,7 +1853,7 @@ fn main() {
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
                 let target = lptr::attach::Target::New { name, cwd, shell };
-                process::exit(cmd_terminal_attach(
+                exit_with_notice(cmd_terminal_attach(
                     &cat,
                     &data_dir,
                     &point,
@@ -1852,7 +1873,7 @@ fn main() {
                     Ok(value.to_string())
                 });
                 let point = connect_point(&cat, point);
-                process::exit(cmd_terminal_control(
+                exit_with_notice(cmd_terminal_control(
                     &cat,
                     &data_dir,
                     &point,
@@ -1872,7 +1893,7 @@ fn main() {
                 });
                 let point = connect_point(&cat, point);
                 let target = lptr::attach::Target::Existing { session };
-                process::exit(cmd_terminal_attach(
+                exit_with_notice(cmd_terminal_attach(
                     &cat,
                     &data_dir,
                     &point,
@@ -2008,7 +2029,7 @@ fn main() {
             }
         },
         Command::Agent { action } => {
-            process::exit(commands::agent::run(&cat, &data_dir, *action, agent_usage))
+            exit_with_notice(commands::agent::run(&cat, &data_dir, *action, agent_usage))
         }
         Command::Process { action } => match action {
             ProcessAction::List { kind, json, watch } => {
@@ -2176,13 +2197,13 @@ fn main() {
                 with_point_note(&cat, &point, result)
             }
             PointAction::Use { point, clear, json } => {
-                process::exit(commands::point_use::run(
+                exit_with_notice(commands::point_use::run(
                     &cat, &data_dir, point, clear, json,
                 ));
             }
             PointAction::List => {
                 eprintln!("{}: {}", cat.error_prefix(), cat.usage_point_list_removed());
-                process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
             }
             PointAction::Remove { point } => {
                 let params = encode_body(&PointParams {
@@ -2213,7 +2234,7 @@ fn main() {
                     && let Some(id) = removed_id.as_deref()
                     && !commands::point_use::clear_after_remove(&cat, id)
                 {
-                    process::exit(1);
+                    exit_with_notice(1);
                 }
                 removed
             }
@@ -2436,7 +2457,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("usage-file-mv-empty-path")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let point = connect_point(&cat, one_point(&cat, from_point, to_point));
                 let args = commands::files::MvArgs {
@@ -2467,7 +2488,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("usage-file-rm-empty-path")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let point = connect_point(&cat, point);
                 let args = commands::files::RmArgs {
@@ -2486,7 +2507,7 @@ fn main() {
                 // A stopped removal printed its count, and a partial one
                 // its skipped entries. The code is the code of an error.
                 if ended != commands::files::RmEnd::Done {
-                    process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
                 }
                 with_point_note(&cat, &point, result)
             }
@@ -2527,7 +2548,7 @@ fn main() {
                             cwd: session.cwd,
                             shell: session.shell,
                         };
-                        process::exit(cmd_terminal_attach(
+                        exit_with_notice(cmd_terminal_attach(
                             &cat,
                             &data_dir,
                             &point,
@@ -2574,7 +2595,7 @@ fn main() {
                             network: network.network,
                         };
                         let target = commands::agent::Target::Point(point);
-                        process::exit(commands::agent_session::start(
+                        exit_with_notice(commands::agent_session::start(
                             &cat, &data_dir, &target, new,
                         ));
                     }
@@ -2605,7 +2626,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("usage-file-recursive-stdout")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 if json && local.as_deref() == Some("-") {
                     eprintln!(
@@ -2613,7 +2634,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("usage-file-json-stdout")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let (point, path) = defaults::split_remote(&remote);
                 let point = connect_point(&cat, point);
@@ -2634,10 +2655,10 @@ fn main() {
                 match ended {
                     // Ctrl-C: the temporary file is gone, and the code
                     // is the code of an interrupt.
-                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    commands::files::GetEnd::Interrupted => exit_with_notice(130),
                     // The skipped list is printed. The code is the code
                     // of an error.
-                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Partial => exit_with_notice(lptr_ipc::EXIT_CODE_ERROR),
                     commands::files::GetEnd::Done => {}
                 }
                 with_point_note(&cat, &point, result)
@@ -2656,7 +2677,7 @@ fn main() {
                         cat.error_prefix(),
                         cat.get("usage-file-recursive-stdin")
                     );
-                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
                 }
                 let (point, path) = defaults::split_remote(&remote);
                 let point = connect_point(&cat, point);
@@ -2676,10 +2697,10 @@ fn main() {
                 });
                 match ended {
                     // Ctrl-C: the Target deletes its temporary file.
-                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    commands::files::GetEnd::Interrupted => exit_with_notice(130),
                     // The skipped list is printed. The code is the code
                     // of an error.
-                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Partial => exit_with_notice(lptr_ipc::EXIT_CODE_ERROR),
                     commands::files::GetEnd::Done => {}
                 }
                 with_point_note(&cat, &point, result)
@@ -2693,11 +2714,11 @@ fn main() {
                 cat.error_prefix(),
                 cat.usage_removed_use_control()
             );
-            process::exit(lptr_ipc::EXIT_CODE_USAGE);
+            exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
         }
         Command::RetiredGrantGroup { .. } => {
             eprintln!("{}: {}", cat.error_prefix(), cat.usage_removed_use_grant());
-            process::exit(lptr_ipc::EXIT_CODE_USAGE);
+            exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
         }
     };
 
@@ -2712,8 +2733,51 @@ fn main() {
             // The handler printed the report. A second line would repeat it.
             CliError::Reported => {}
         }
-        process::exit(lptr_ipc::EXIT_CODE_ERROR);
+        exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
     }
+    print_build_notice();
+}
+
+/// True while the command still prints the notice of another build.
+///
+/// The `service` commands print no notice. A notice prints one time.
+static BUILD_NOTICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Print the notice of another build, then exit with `code`.
+fn exit_with_notice(code: i32) -> ! {
+    print_build_notice();
+    process::exit(code)
+}
+
+/// Print one notice line on stderr when the Service runs another build.
+///
+/// The build text comes from the last `final` of the command. A `final`
+/// with no build text counts as another build, and its build reads
+/// `unknown`. A command that read no `final` prints nothing.
+fn print_build_notice() {
+    use std::sync::atomic::Ordering;
+    if !BUILD_NOTICE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let Some(service) = lptr::client::last_service_build() else {
+        return;
+    };
+    if service.as_deref() == Some(lptr_build::BUILD) {
+        return;
+    }
+    let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
+    let unknown = cat.service_value_unknown();
+    let service = commands::status::checked_build(service.as_deref()).unwrap_or(&unknown);
+    eprintln!(
+        "{}",
+        cat.get2(
+            "msg-service-other-build-notice",
+            "service",
+            service,
+            "client",
+            lptr_build::BUILD
+        )
+    );
 }
 
 /// Run one client call on a runtime of its own.
@@ -2749,7 +2813,7 @@ fn connect_point(cat: &Catalog, positional: Option<String>) -> defaults::Resolve
             point.announce(cat);
             point
         }
-        Err(error) => process::exit(error.report(cat)),
+        Err(error) => exit_with_notice(error.report(cat)),
     }
 }
 
@@ -2862,7 +2926,7 @@ fn cmd_watch(
     json: bool,
     view: &mut dyn lptr::watch::WatchView,
 ) -> ! {
-    process::exit(run_async_code(
+    exit_with_notice(run_async_code(
         cat,
         lptr::watch::run(cat, data_dir, cmd, params, json, view),
     ))
@@ -3104,7 +3168,7 @@ fn one_point(cat: &Catalog, from: Option<String>, to: Option<String>) -> Option<
         (Some(one), None) | (None, Some(one)) => {
             let default = match defaults::resolve_point_here(None) {
                 Ok(default) => default.value,
-                Err(error) => process::exit(error.report(cat)),
+                Err(error) => exit_with_notice(error.report(cat)),
             };
             (one, default)
         }
@@ -3124,7 +3188,7 @@ fn one_point(cat: &Catalog, from: Option<String>, to: Option<String>) -> Option<
         cat.error_prefix(),
         cat.get("usage-file-mv-cross-point")
     );
-    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+    exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
 }
 
 /// `terminal attach --control`: run one control client.
@@ -3163,7 +3227,7 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 
     let base = dirs::data_dir().unwrap_or_else(|| {
         eprintln!("{}: {}", cat.error_prefix(), cat.error_no_data_dir());
-        process::exit(lptr_ipc::EXIT_CODE_ERROR);
+        exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
     });
 
     base.join(defaults::product_dir_name())
@@ -3248,7 +3312,7 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
             Ok(r) => r.map_err(CliError::Client)?,
             Err(_) => {
                 eprintln!("{}", cat.service_status_not_responding());
-                process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
             }
         };
 
@@ -3301,7 +3365,7 @@ fn cmd_holder_group(
             };
             if let Err(error) = resumed {
                 eprintln!("{}: {error}", cat.error_prefix());
-                process::exit(EXIT_CODE_ERROR);
+                exit_with_notice(EXIT_CODE_ERROR);
             }
             Ok(())
         }
@@ -3321,7 +3385,7 @@ fn cmd_holder_group(
                 dry_run,
                 network: network.network,
             };
-            process::exit(commands::holder::run_restart(cat, data_dir, args));
+            exit_with_notice(commands::holder::run_restart(cat, data_dir, args));
         }
         Some(HolderAction::Stop {
             point,
@@ -3335,7 +3399,7 @@ fn cmd_holder_group(
                 dry_run,
                 network: network.network,
             };
-            process::exit(commands::holder::run_stop(cat, data_dir, args));
+            exit_with_notice(commands::holder::run_stop(cat, data_dir, args));
         }
     }
 }
@@ -3358,7 +3422,7 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     // run starts its runtime after its change of the environment.
     if let Err(error) = unsafe { lptr_cap_terminal::holder::run(data_dir) } {
         eprintln!("{}: {error}", cat.error_prefix());
-        process::exit(EXIT_CODE_ERROR);
+        exit_with_notice(EXIT_CODE_ERROR);
     }
     Ok(())
 }
@@ -3827,7 +3891,7 @@ fn cmd_control_request_ipc(
                     }
                     Ok(pr) if pr.state == "cancelled" => {
                         eprintln!("{}", cat.get("msg-link-cancelled"));
-                        process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                        exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
                     }
                     Ok(_pr) => {
                         return Err(CliError::Client(ClientError::Protocol(
@@ -4238,7 +4302,7 @@ fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliEr
                         println!("{}", cat.msg_link_complete(&pick_result.id));
                     } else {
                         eprintln!("{}", cat.msg_wrong_pick());
-                        process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                        exit_with_notice(lptr_ipc::EXIT_CODE_ERROR);
                     }
                 }
                 Ok(())
@@ -4473,7 +4537,7 @@ fn cmd_network_set(
             cat.error_prefix(),
             cat.get("usage-network-set-no-field")
         );
-        process::exit(lptr_ipc::EXIT_CODE_USAGE);
+        exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
     }
     if let Some(url) = duplicate_peer(&peer) {
         eprintln!(
@@ -4481,7 +4545,7 @@ fn cmd_network_set(
             cat.error_prefix(),
             cat.get1("usage-network-duplicate-peer", "url", url)
         );
-        process::exit(lptr_ipc::EXIT_CODE_USAGE);
+        exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
     }
     let secret = if secret_stdin {
         Some(read_secret_line(cat)?)
@@ -4571,7 +4635,7 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
                     cat.error_prefix(),
                     cat.get1("usage-network-duplicate-peer", "url", url)
                 );
-                process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
             }
             (
                 "easytier".to_string(),

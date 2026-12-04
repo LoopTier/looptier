@@ -136,40 +136,58 @@ fn is_check_failure(error: &ClientError) -> bool {
     matches!(error, ClientError::IpcError(error) if CHECK_CODES.contains(&error.code.as_str()))
 }
 
+/// The end of the holder step after an install.
+#[derive(Debug)]
+pub enum HolderStepEnd {
+    /// The step ran: the holder moved, or it had no reason to move.
+    Ran,
+    /// The check of the new binary refused the saved state. The old
+    /// holder runs on with every session.
+    CheckFailed,
+    /// Another failure. The error line is printed.
+    Failed,
+}
+
 /// The upgrade step of `service install`. A holder of another build moves
 /// to the build of the Service in place.
 ///
 /// The step sends `holder_restart` with `only_other_build`. Equal builds
 /// and no holder print nothing. A restart prints the line of `holder
-/// restart`. A failed check prints the error line, then one warning line
-/// that names `lptr holder restart --force`. Every other failure prints its
-/// error line alone. The Service is installed and runs in each case, so the
-/// install keeps exit code 0.
-pub fn upgrade_after_install(cat: &Catalog, data_dir: &Path) {
+/// restart` when `print` is true. A failed check prints the error line,
+/// then one warning line that names `lptr holder restart --force`. Every
+/// other failure prints its error line alone. The answer says how the
+/// step ended. The install keeps exit code 0 on each end, because the
+/// Service is installed and runs.
+pub fn upgrade_after_install(cat: &Catalog, data_dir: &Path, print: bool) -> HolderStepEnd {
     let params = HolderRestartParams {
         only_other_build: true,
         ..HolderRestartParams::default()
     };
+    let check_failed = std::cell::Cell::new(false);
     let warn = |error: &ClientError| {
         if is_check_failure(error) {
+            check_failed.set(true);
             eprintln!("{}", cat.get("warn-install-holder-check"));
         }
     };
-    let Ok(result) = fetch_then::<_, HolderRestartResult>(
+    let result = match fetch_then::<_, HolderRestartResult>(
         cat,
         data_dir,
         &Target::Own,
         CMD_HOLDER_RESTART,
         &params,
         warn,
-    ) else {
-        return;
+    ) {
+        Ok(result) => result,
+        Err(_) if check_failed.get() => return HolderStepEnd::CheckFailed,
+        Err(_) => return HolderStepEnd::Failed,
     };
-    if result.restarted {
+    if result.restarted && print {
         for line in restart_lines(cat, &result) {
             print_line(&line);
         }
     }
+    HolderStepEnd::Ran
 }
 
 /// The catalog key of the error line of a failed check.
