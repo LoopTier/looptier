@@ -2574,8 +2574,12 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     install("fifth", &["service", "install", "--force"]).await;
     assert_eq!(
         tools.records().split_off(before),
-        calls(&["stop lptr-holder.service", "restart lptr-holder.socket"]),
-        "the forced install stops the holder service first"
+        calls(&[
+            "stop lptr-holder.socket",
+            "stop lptr-holder.service",
+            "start lptr-holder.socket"
+        ]),
+        "the forced install stops the socket unit first"
     );
     assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
 
@@ -2696,6 +2700,7 @@ async fn migration_guards_and_ends_the_old_holder() {
             MANAGER_CHECK.to_string(),
             ACTIVE_CHECK.to_string(),
             systemctl("stop lptr.service"),
+            systemctl("is-active lptr-holder.socket"),
             systemctl("daemon-reload"),
             systemctl("enable --now lptr-holder.socket"),
             systemctl("enable --now lptr.service"),
@@ -2881,6 +2886,9 @@ async fn first_install_over_a_held_lock_needs_force() {
 /// Its value is the data directory.
 const STAND_IN_VAR: &str = "LPTR_TEST_STAND_IN_HOLDER";
 
+/// The variable that lets SIGTERM end a stand-in holder.
+const STAND_IN_TERM_VAR: &str = "LPTR_TEST_STAND_IN_TERM";
+
 /// The body of a stand-in holder that ignores SIGTERM.
 ///
 /// Without the variable the case does nothing, so a plain run of the
@@ -2894,10 +2902,13 @@ fn stand_in_holder_entry() {
         return;
     };
     let data_dir = PathBuf::from(data_dir);
-    // SAFETY: the call sets one signal disposition of this child process.
-    // The child runs this case alone and installs no handler of its own.
-    unsafe {
-        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    if std::env::var_os(STAND_IN_TERM_VAR).is_none() {
+        // SAFETY: the call sets one signal disposition of this child
+        // process. The child runs this case alone and installs no handler
+        // of its own.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
     }
     let _lock = lptr_cap_terminal::holder::socket::take_lock(&data_dir)
         .expect("the lock test runs")
@@ -2918,11 +2929,22 @@ struct StandIn {
 
 impl StandIn {
     /// Start the stand-in for `data_dir` and wait for its lock and socket.
+    /// The stand-in ignores SIGTERM.
     fn start(data_dir: &Path) -> Self {
+        Self::start_with(data_dir, true)
+    }
+
+    /// Start the stand-in for `data_dir` and wait for its lock and socket.
+    /// With `ignore_term` false, SIGTERM ends it.
+    fn start_with(data_dir: &Path, ignore_term: bool) -> Self {
         use common::holders::wait_until;
         use lptr_cap_terminal::holder::socket::{lock_held, socket_path};
         let exe = std::env::current_exe().expect("the test binary has a path");
-        let child = std::process::Command::new(exe)
+        let mut command = std::process::Command::new(exe);
+        if !ignore_term {
+            command.env(STAND_IN_TERM_VAR, "1");
+        }
+        let child = command
             .args([
                 "--exact",
                 "stand_in_holder_entry",
@@ -3020,7 +3042,11 @@ fn migration_fails_on_a_lock_that_stays_held() {
     assert_eq!(files, 1, "the unit folder holds the old unit alone");
     assert_eq!(
         tools.records(),
-        [MANAGER_CHECK.to_string(), systemctl("stop lptr.service")],
+        [
+            MANAGER_CHECK.to_string(),
+            systemctl("stop lptr.service"),
+            systemctl("is-active lptr-holder.socket"),
+        ],
         "the calls before the bound"
     );
 }
@@ -4051,4 +4077,428 @@ async fn install_of_the_same_build_prints_no_restart_line() {
         "the holder keeps its process ID"
     );
     assert_eq!(bench.sessions().await, sessions, "the session stays");
+}
+
+/// One CBOR body that decodes as a `service_info` result, as a
+/// `holder_restart` result, and as a `process_list` result. A socket of
+/// [`SilentService::answering`] gives one frame to each request, so the
+/// steps of `service upgrade` read their answers from this one body.
+fn upgrade_answer(build: &str, holder_state: Option<&str>) -> Vec<u8> {
+    let mut body = serde_json::json!({
+        "state": "running",
+        "version": "0.1.0",
+        "uptime_seconds": 1,
+        "build": build,
+        "running": true,
+        "restarted": false,
+        "processes": [],
+    });
+    if let Some(state) = holder_state {
+        body["holder_state"] = serde_json::Value::from(state);
+    }
+    lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: true,
+        result: Some(lptr_ipc::encode_body(&body).expect("the body must encode")),
+        error: None,
+        build: Some(build.into()),
+    })
+    .expect("the final must encode")
+}
+
+/// Report whether a record of the fake tools changes a unit.
+fn changes_a_unit(records: &[String]) -> bool {
+    records.iter().any(|line| {
+        [
+            "daemon-reload",
+            "enable",
+            "restart",
+            "stop",
+            "start",
+            "kickstart",
+        ]
+        .iter()
+        .any(|verb| line.split_whitespace().any(|word| word == *verb))
+    })
+}
+
+/// Run `service upgrade` with `args` and give the exit code, stdout, and
+/// stderr.
+fn run_upgrade(case: &Case, tools: &FakeTools, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = case
+        .cmd(tools, &lptr_bin())
+        .args(["service", "upgrade"])
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The unit files of a case and their texts.
+fn unit_texts(case: &Case) -> Vec<(String, String)> {
+    let mut texts: Vec<(String, String)> = fs::read_dir(case.unit_path().parent().unwrap())
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read_to_string(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    texts.sort();
+    texts
+}
+
+/// With the Service, the holder, and the unit text of this build, the
+/// step changes nothing. It says that the build is current and exits 0.
+/// The JSON form names the action `none`, the reason `current`, both
+/// builds, and the session count.
+///
+/// Wrong product: a step that runs the reinstall in each state. The
+/// record assertion goes RED.
+#[test]
+fn upgrade_with_equal_builds_changes_nothing() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, None));
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    let before = unit_texts(&case);
+
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "the build {} is current; nothing changed\n",
+            lptr_build::BUILD
+        )
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let parts = lptr_build::parse(lptr_build::BUILD).expect("the own build parses");
+    let build = serde_json::json!({
+        "version": parts.version,
+        "commit": parts.commit,
+        "dirty": parts.dirty,
+    });
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "action": "none",
+            "reason": "current",
+            "before": build,
+            "after": build,
+            "sessions": 0,
+        })
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+}
+
+/// With no unit file, the step says that no Service is installed and
+/// exits 0. It runs the manager check alone.
+///
+/// Wrong product: a step that installs when no unit exists. The record
+/// assertion goes RED.
+#[test]
+fn upgrade_with_no_unit_changes_nothing() {
+    let case = Case::new();
+    let tools = FakeTools::builder().write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "no service is installed; nothing changed\n");
+    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+    assert!(!case.unit_path().exists(), "no write");
+
+    let (code, stdout, _) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0));
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(json["action"], "none");
+    assert_eq!(json["reason"], "not_installed");
+    assert_eq!(
+        json["before"],
+        serde_json::json!({"version": null, "commit": null, "dirty": null})
+    );
+    assert_eq!(json["sessions"], 0);
+}
+
+/// A Service that answers while the manager runs no main process runs
+/// outside the manager. The step says so, starts no second Service, and
+/// exits 0. The same input with the build of another binary at the
+/// unit path takes this first check.
+///
+/// Wrong product: a step that runs the identity check of the unit path
+/// first. The second run then names the unit path, and its line
+/// assertion goes RED.
+#[test]
+fn upgrade_beside_a_hand_run_service_starts_nothing() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, None));
+    let tools = FakeTools::builder()
+        .show("ActiveState=inactive\nSubState=dead\n")
+        .write();
+    let before = unit_texts(&case);
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "a service runs outside the service manager; no second service starts, and nothing changed\n"
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+
+    let other = TempDir::new().unwrap();
+    let other_binary = other.path().join("lptr");
+    fs::copy(lptr_bin(), &other_binary).unwrap();
+    let tools = FakeTools::builder()
+        .show(&format!(
+            "ActiveState=inactive\nSubState=dead\nExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+            other_binary.display(),
+            other_binary.display()
+        ))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(json["reason"], "outside_manager", "the first check wins");
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+}
+
+/// A unit path that names another file than the running program changes
+/// nothing. The step prints that path and exits 0.
+///
+/// Wrong product: a step with no identity check. It then reads the other
+/// build as old and runs the reinstall, and the record assertion goes RED.
+#[test]
+fn upgrade_from_another_binary_changes_nothing() {
+    let case = Case::new();
+    let other = TempDir::new().unwrap();
+    let other_binary = other.path().join("lptr");
+    fs::copy(lptr_bin(), &other_binary).unwrap();
+    case.write_units(&other_binary);
+    let tools = FakeTools::builder()
+        .show(&running_show(&other_binary))
+        .write();
+    let before = unit_texts(&case);
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "the unit names {}, which is not this program; nothing changed\n",
+            other_binary.display()
+        )
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+}
+
+/// A changed socket unit text with a running holder keeps the old socket
+/// unit file under the step. The step writes the other two unit files and
+/// prints the warning that names `service install --force`. No call stops
+/// the holder. The step then moves on and exits 0.
+///
+/// Wrong product: a step that passes `force` to the reinstall. The holder
+/// service then stops, and the record assertion goes RED.
+#[test]
+fn upgrade_keeps_the_socket_unit_of_a_running_holder() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let socket_unit = case.unit_file("lptr-holder.socket");
+    let changed = format!("{}# changed\n", fs::read_to_string(&socket_unit).unwrap());
+    fs::write(&socket_unit, &changed).unwrap();
+    // An older unit text of the Service makes the step run the reinstall.
+    fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer("0.1.0+aaaaaaaaa", None));
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .write();
+    tools.set_holder_active("active");
+
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("lptr service install --force"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&socket_unit).unwrap(),
+        changed,
+        "the old socket unit stays"
+    );
+    let expected = UnitFile {
+        binary: lptr_bin(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(
+        fs::read_to_string(case.unit_path()).unwrap(),
+        expected.text()
+    );
+    let records = tools.records();
+    assert!(
+        !records.iter().any(|line| line.contains("stop lptr-holder")),
+        "no call stops the holder: {records:?}"
+    );
+    assert!(
+        records.contains(&systemctl("restart lptr.service")),
+        "the reinstall restarts the Service: {records:?}"
+    );
+    assert!(
+        stdout.contains("the service moved from 0.1.0+aaaaaaaaa to"),
+        "{stdout}"
+    );
+}
+
+/// The forced install of a changed socket unit under a running holder
+/// stops `lptr-holder.socket` first, then `lptr-holder.service`, and then
+/// starts `lptr-holder.socket`. No connect can start a holder in the gap.
+///
+/// No Service answers, so the install fails after its wait. The calls
+/// before the wait are the subject.
+///
+/// Falsification: stop the holder service before the socket unit. The
+/// order assertion goes RED.
+#[test]
+fn force_stops_the_socket_unit_first() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let socket_unit = case.unit_file("lptr-holder.socket");
+    let text = fs::read_to_string(&socket_unit).unwrap();
+    fs::write(&socket_unit, format!("{text}# changed\n")).unwrap();
+    let tools = FakeTools::builder().write();
+    tools.set_holder_active("active");
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install", "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "no Service answers");
+    let records = tools.records();
+    let socket_calls: Vec<&String> = records
+        .iter()
+        .filter(|line| {
+            [
+                "stop lptr-holder.socket",
+                "stop lptr-holder.service",
+                "start lptr-holder.socket",
+                "restart lptr-holder.socket",
+            ]
+            .iter()
+            .any(|call| line.ends_with(call))
+        })
+        .collect();
+    assert_eq!(
+        socket_calls,
+        [
+            &systemctl("stop lptr-holder.socket"),
+            &systemctl("stop lptr-holder.service"),
+            &systemctl("start lptr-holder.socket"),
+        ],
+        "{records:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&socket_unit).unwrap(),
+        text,
+        "the new text"
+    );
+}
+
+/// The move from the old unit form asks for the state of the socket unit
+/// before any signal. An active socket unit means that systemd is the
+/// peer of the holder socket, so the move sends no signal.
+///
+/// The unit folder holds the old `lptr.service` alone. A stand-in holds
+/// the holder lock and the holder socket, and SIGTERM ends it. The
+/// install then fails at the lock bound, and the stand-in runs on.
+///
+/// Falsification: drop the socket unit check of `end_old_holder`. The
+/// SIGTERM then ends the stand-in, and the first assertion goes RED.
+#[test]
+fn the_old_form_move_asks_for_the_socket_unit_state() {
+    use common::holders::alive;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let stand_in = StandIn::start_with(case.data_dir(), false);
+    let tools = FakeTools::builder().write();
+    tools.set_holder_socket_active("active");
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install", "--force"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        alive(stand_in.pid()),
+        "no signal reaches the peer: {stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        tools.records(),
+        [
+            MANAGER_CHECK.to_string(),
+            systemctl("stop lptr.service"),
+            systemctl("is-active lptr-holder.socket"),
+        ],
+        "the move asks for the socket unit"
+    );
+}
+
+/// A holder whose `hello` failed is no count of zero sessions. The list
+/// of the Service carries the holder state `needs_restart`, so the count
+/// is not known. The install of the old form without `--force` refuses
+/// with the line of `sessions_unknown` and ends no holder.
+///
+/// Falsification: let `answered_session_count` ignore the holder state.
+/// The empty list then counts zero, the install goes on, and the exit
+/// code assertion goes RED.
+#[test]
+fn a_failed_hello_does_not_read_as_no_session() {
+    use common::holders::alive;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let stand_in = StandIn::start(case.data_dir());
+    let _service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
+    );
+    assert_eq!(
+        lptr::service_manager::answered_session_count(case.data_dir())
+            .map_err(|error| error.code()),
+        Err("sessions_unknown")
+    );
+    let tools = FakeTools::builder().write();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the session count is not known"),
+        "{stderr}"
+    );
+    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()], "no stop");
+    assert!(alive(stand_in.pid()), "the holder runs on");
 }

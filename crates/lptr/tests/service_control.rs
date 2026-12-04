@@ -319,6 +319,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             MANAGER_CHECK,
             "systemctl --user show -p ActiveState lptr.service",
             "systemctl --user stop lptr.service",
+            "systemctl --user is-active lptr-holder.socket",
             "systemctl --user daemon-reload",
             "systemctl --user enable --now lptr-holder.socket",
             "systemctl --user enable --now lptr.service",
@@ -550,6 +551,7 @@ fn an_uncertain_session_count_refuses_without_force() {
         ok: true,
         result: Some(lptr_ipc::encode_body(&"no process list").unwrap()),
         error: None,
+        build: None,
     })
     .unwrap();
     for case in ["an IPC error", "a decode error"] {

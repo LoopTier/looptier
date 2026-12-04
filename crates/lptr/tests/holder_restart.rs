@@ -1097,6 +1097,158 @@ async fn a_downgrade_fails_the_check() {
     assert_eq!(bench.sessions().await, sessions, "the session stays");
 }
 
+/// A unit folder of the manager and the fake manager tools, beside a
+/// bench. The units name the `lptr` binary of this build and the data
+/// directory of the bench, as an install of the holder units left them.
+struct Units {
+    config: TempDir,
+    runtime: TempDir,
+    tools: common::FakeTools,
+}
+
+impl Units {
+    /// Write the three units for the bench, and make the fake tools. The
+    /// fake `systemctl show` names a running Service of this binary.
+    fn new(bench: &Bench) -> Self {
+        use lptr::service_manager::files::{HolderServiceUnit, HolderSocketUnit, UnitFile};
+        let config = TempDir::new().expect("the config folder must exist");
+        let folder = config.path().join("systemd/user");
+        std::fs::create_dir_all(&folder).expect("the unit folder must exist");
+        let data_dir = bench.dir().to_path_buf();
+        let unit = UnitFile {
+            binary: lptr(),
+            data_dir: Some(data_dir.clone()),
+        };
+        std::fs::write(folder.join("lptr.service"), unit.text()).expect("the unit writes");
+        let socket = HolderSocketUnit {
+            data_dir: data_dir.clone(),
+        };
+        let socket = socket.text().expect("the socket unit has a text");
+        std::fs::write(folder.join("lptr-holder.socket"), socket).expect("the unit writes");
+        let service = HolderServiceUnit {
+            binary: lptr(),
+            data_dir,
+        };
+        std::fs::write(folder.join("lptr-holder.service"), service.text())
+            .expect("the unit writes");
+        let show = format!(
+            "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+             MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+             ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+            lptr().display(),
+            lptr().display()
+        );
+        Self {
+            config,
+            runtime: TempDir::new().expect("the runtime folder must exist"),
+            tools: common::FakeTools::builder().show(&show).write(),
+        }
+    }
+
+    /// Run `service upgrade` on the data directory of the bench, with the
+    /// fake tools first on `PATH`.
+    async fn upgrade(&self, bench: &Bench) -> Output {
+        let mut command = Fixture::command(bench.dir(), "C");
+        command
+            .env("LPTR_CONFIG_DIR", bench.config.path())
+            .env("XDG_CONFIG_HOME", self.config.path())
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
+            .env("HOME", self.config.path())
+            .env("PATH", self.tools.path_env(false))
+            .env_remove("LPTR_POINT")
+            .args(["service", "upgrade"]);
+        wait_for_output(Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+        .await
+    }
+}
+
+/// The build text of a holder that is newer than this build.
+const NEWER_BUILD: &str = "99.0.0+bbbbbbbbb";
+
+/// `service upgrade` keeps the old holder when the state check fails.
+///
+/// The holder runs a newer build with one session. The install path
+/// answers `holder formats` without the format of the saved state. The
+/// step exits 1 with the error line and the warning that names
+/// `lptr holder restart --force`. The holder keeps its process ID, and the
+/// session keeps its shell.
+///
+/// Wrong product: a step that ignores a failed check and exits 0. The
+/// exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_keeps_the_holder_when_the_check_fails() {
+    let bench = bench_with_holder_build(NEWER_BUILD).await;
+    let units = Units::new(&bench);
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    let exe = script(
+        bench.scripts.path(),
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr().display()
+        ),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+
+    let refused = units.upgrade(&bench).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("cannot read the saved state"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("lptr holder restart --force"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(bench.holder_pid(), holder, "the old holder runs");
+    assert_eq!(bench.sessions().await, sessions, "the session stays");
+}
+
+/// `service upgrade` moves a newer holder to this older build when the
+/// state check passes. No version order stops the move.
+///
+/// The holder runs a newer build with one session. The install path runs
+/// this build and holds the format of the saved state. The step exits 0,
+/// and the session keeps its shell. A second step then finds the holder
+/// current: the holder runs this build.
+///
+/// Wrong product: a step that refuses a move to an older build. The exit
+/// code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_to_an_older_build_follows_the_check() {
+    let bench = bench_with_holder_build(NEWER_BUILD).await;
+    let units = Units::new(&bench);
+    let sessions = bench.sessions().await;
+
+    let moved = units.upgrade(&bench).await;
+    assert_eq!(moved.code, 0, "{}", moved.stderr);
+    let shells = |rows: &[(String, String, u32, u32)]| -> Vec<(String, u32)> {
+        rows.iter().map(|row| (row.0.clone(), row.3)).collect()
+    };
+    assert_eq!(
+        shells(&bench.sessions().await),
+        shells(&sessions),
+        "the session keeps its shell"
+    );
+
+    let again = units.upgrade(&bench).await;
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    let line = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(
+        line,
+        format!(
+            "the build {} is current; nothing changed\n",
+            lptr_build::BUILD
+        ),
+        "the holder runs this build"
+    );
+}
+
 /// `holder restart` with no holder prints the no-holder line and exits 0.
 ///
 /// Falsification: let the restart start a holder. The command then names

@@ -1858,6 +1858,9 @@ impl FakeToolsBuilder {
                      \"--user|is-active|lptr-holder.service\") word=inactive; \
                      if [ -e '{holder_active}' ]; then word=$(cat '{holder_active}'); fi; \
                      echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
+                     \"--user|is-active|lptr-holder.socket\") word=inactive; \
+                     if [ -e '{socket_active}' ]; then word=$(cat '{socket_active}'); fi; \
+                     echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
                      \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
@@ -1867,6 +1870,8 @@ impl FakeToolsBuilder {
                      \"--user|restart|lptr-holder.socket\"|\
                      \"--user|stop|lptr.service\"|\
                      \"--user|stop|lptr-holder.service\"|\
+                     \"--user|stop|lptr-holder.socket\"|\
+                     \"--user|start|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
                      *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
@@ -1874,6 +1879,7 @@ impl FakeToolsBuilder {
                     show_active = SHOW_FORMS[0],
                     show_status = SHOW_FORMS[1],
                     holder_active = holder_active_path(dir.path()).display(),
+                    socket_active = holder_socket_active_path(dir.path()).display(),
                 ),
             );
         }
@@ -1932,6 +1938,12 @@ fn presence_path(dir: &Path) -> std::path::PathBuf {
 /// word of `is-active lptr-holder.service`.
 fn holder_active_path(dir: &Path) -> std::path::PathBuf {
     dir.join("holder-active")
+}
+
+/// The state file of the fake `systemctl`. It holds the answer word of
+/// `is-active lptr-holder.socket`.
+fn holder_socket_active_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("holder-socket-active")
 }
 
 /// The state file of the fake `launchctl` in `dir`. It exists while the
@@ -2108,6 +2120,13 @@ impl FakeTools {
     pub fn set_holder_active(&self, word: &str) {
         std::fs::write(holder_active_path(self.dir.path()), word)
             .expect("the state file of the holder service");
+    }
+
+    /// Set the answer word of the fake `systemctl --user is-active
+    /// lptr-holder.socket`. The answer starts as `inactive`.
+    pub fn set_holder_socket_active(&self, word: &str) {
+        std::fs::write(holder_socket_active_path(self.dir.path()), word)
+            .expect("the state file of the holder socket");
     }
 
     /// The presence records of [`FakeToolsBuilder::watch_file`], one line
