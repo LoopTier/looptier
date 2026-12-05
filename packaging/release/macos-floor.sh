@@ -5,7 +5,8 @@
 #
 # The minimum is a macOS version, for example 13.0. For each file, the
 # script reads the load commands with "otool -l". Each Mach-O image of the
-# file must hold an LC_BUILD_VERSION command with the platform 1 (macOS).
+# file must hold exactly one LC_BUILD_VERSION command with the platform 1
+# (macOS).
 # Its "minos" value must equal the minimum. The compare is numeric for
 # each part, so 13 equals 13.0. The script prints the value of each image
 # on stdout. It checks every file, also after a failed one. The release
@@ -27,7 +28,8 @@
 # Exit codes:
 #   0  each image of each file names the minimum
 #   1  an image names another minimum or another platform, or an image
-#      has no LC_BUILD_VERSION command; stderr names the file
+#      has no LC_BUILD_VERSION command or more than one; stderr names the
+#      file
 #   2  a usage error, the script or otool cannot read a file, or otool
 #      shows no load command
 set -eu
@@ -51,7 +53,7 @@ case $minimum in
         ;;
 esac
 if [ "$minimum_form" != good ]; then
-    echo "macos-floor: the minimum $minimum is not a version such as 13.0" >&2
+    printf 'macos-floor: the minimum %s is not a version such as 13.0\n' "$minimum" >&2
     exit 2
 fi
 otool=${OTOOL:-otool}
@@ -60,14 +62,19 @@ otool=${OTOOL:-otool}
 result=0
 for file in "$@"; do
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-        echo "macos-floor: cannot read $file" >&2
+        printf 'macos-floor: cannot read %s\n' "$file" >&2
         result=2
         continue
     fi
+    # otool takes a path that starts with "-" as an option.
+    case $file in
+        -*) path=./$file ;;
+        *) path=$file ;;
+    esac
     # otool can exit 0 for a file that is not Mach-O. awk then finds no
     # load command and exits 3.
-    if ! commands=$(LC_ALL=C "$otool" -l "$file"); then
-        echo "macos-floor: $otool cannot read $file" >&2
+    if ! commands=$(LC_ALL=C "$otool" -l "$path"); then
+        printf 'macos-floor: %s cannot read %s\n' "$otool" "$file" >&2
         result=2
         continue
     fi
@@ -97,6 +104,7 @@ for file in "$@"; do
             in_build = ($2 == "LC_BUILD_VERSION")
             if (in_build) {
                 builds++
+                count[images]++
             }
             next
         }
@@ -110,9 +118,11 @@ for file in "$@"; do
                 exit 3
             }
             failed = 0
-            if (builds != images) {
-                print "macos-floor: " file " has no LC_BUILD_VERSION command for each image: images " images ", commands " (builds + 0) | "cat 1>&2"
-                failed = 1
+            for (i = 1; i <= images; i++) {
+                if (count[i] != 1) {
+                    print "macos-floor: " file ", image " i ", has " (count[i] + 0) " LC_BUILD_VERSION commands, not 1" | "cat 1>&2"
+                    failed = 1
+                }
             }
             for (i = 1; i <= builds; i++) {
                 print "macos-floor: " file " names the platform " platform[i] " and the minimum macOS " minos[i]
@@ -134,7 +144,7 @@ for file in "$@"; do
         1) [ "$result" -ge 1 ] || result=1 ;;
         3) result=2 ;;
         *)
-            echo "macos-floor: cannot read the load commands of $file" >&2
+            printf 'macos-floor: cannot read the load commands of %s\n' "$file" >&2
             result=2
             ;;
     esac

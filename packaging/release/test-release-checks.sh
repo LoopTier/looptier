@@ -402,7 +402,52 @@ a_mac_file_with_another_minimum_fails() {
 a_mac_file_without_a_build_version_fails() {
     mac 10.13 "$testdata/otool-version-min-10.13-x86_64.txt"
     want 1 "an LC_VERSION_MIN_MACOSX file" &&
-        has_err "has no LC_BUILD_VERSION command for each image: images 1, commands 0" "an LC_VERSION_MIN_MACOSX file"
+        has_err ", image 1, has 0 LC_BUILD_VERSION commands, not 1" "an LC_VERSION_MIN_MACOSX file"
+}
+
+# The fixtures below come from the recorded files: two files in a row
+# give a file of two images.
+each_image_needs_one_build_version() {
+    good=$testdata/otool-macos-13.0-arm64.txt
+    cat "$good" "$good" >"$dir/two-good.txt"
+    mac 13.0 "$dir/two-good.txt"
+    want 0 "two images of 13.0" || return 1
+    if [ "$(grep -c -F "names the platform 1 and the minimum macOS 13.0" "$dir/out")" -ne 2 ]; then
+        why="two images of 13.0: stdout does not hold two lines: $(tr '\n' ' ' <"$dir/out")"
+        return 1
+    fi
+    cat "$good" "$testdata/otool-macos-12.0-x86_64.txt" >"$dir/good-and-12.txt"
+    mac 13.0 "$dir/good-and-12.txt"
+    want 1 "images of 13.0 and 12.0" &&
+        has_err "names the minimum macOS 12.0, not 13.0" "images of 13.0 and 12.0" || return 1
+    # Image 1 has no build version command, and image 2 has two.
+    {
+        cat "$testdata/otool-version-min-10.13-x86_64.txt" "$good"
+        sed -n '/^Load command 1$/,/^ *ntools/p' "$good" | sed 's/^Load command 1$/Load command 4/'
+    } >"$dir/zero-and-two.txt"
+    mac 13.0 "$dir/zero-and-two.txt"
+    want 1 "images with 0 and 2 commands" &&
+        has_err ", image 1, has 0 LC_BUILD_VERSION commands, not 1" "images with 0 and 2 commands" &&
+        has_err ", image 2, has 2 LC_BUILD_VERSION commands, not 1" "images with 0 and 2 commands"
+}
+
+a_build_version_with_no_minimum_fails() {
+    grep -v 'minos' "$testdata/otool-macos-13.0-arm64.txt" >"$dir/no-minos.txt"
+    # With the minimum 0, only the check of an empty value finds the gap.
+    for minimum in 13.0 0; do
+        mac "$minimum" "$dir/no-minos.txt"
+        want 1 "no minos, minimum $minimum" &&
+            has_err "names the minimum macOS , not $minimum" "no minos, minimum $minimum" || return 1
+    done
+}
+
+a_path_that_starts_with_a_dash_is_read() {
+    cp "$testdata/otool-macos-13.0-arm64.txt" "$dir/-13.0.txt" || { why="cannot copy the fixture"; return 1; }
+    cd "$dir" || { why="cannot enter $dir"; return 1; }
+    mac 13.0 -13.0.txt
+    cd "$work" || { why="cannot enter $work"; return 1; }
+    want 0 "the path -13.0.txt" &&
+        has_out "-13.0.txt names the platform 1 and the minimum macOS 13.0" "the path -13.0.txt"
 }
 
 a_file_of_another_platform_fails() {
@@ -433,15 +478,17 @@ every_mac_file_is_checked() {
 macos_floor_usage_errors_exit_2() {
     good=$testdata/otool-macos-13.0-arm64.txt
     mac
-    want 2 "no argument" || return 1
+    want 2 "no argument" && has_err "usage: macos-floor.sh" "no argument" || return 1
     mac 13.0
-    want 2 "no file" || return 1
+    want 2 "no file" && has_err "usage: macos-floor.sh" "no file" || return 1
     for minimum in 13.x v13.0 13. .0 ""; do
         mac "$minimum" "$good"
-        want 2 "minimum '$minimum'" || return 1
+        want 2 "minimum '$minimum'" &&
+            has_err "is not a version such as 13.0" "minimum '$minimum'" || return 1
     done
     run env OTOOL=false "$here/macos-floor.sh" 13.0 "$good"
-    want 2 "an otool that fails"
+    want 2 "an otool that fails" &&
+        has_err "false cannot read" "an otool that fails"
 }
 
 # Two checksum values of the render tests.
@@ -628,6 +675,9 @@ glibc_floor_usage_errors_exit_2
 a_mac_file_at_the_minimum_passes
 a_mac_file_with_another_minimum_fails
 a_mac_file_without_a_build_version_fails
+each_image_needs_one_build_version
+a_build_version_with_no_minimum_fails
+a_path_that_starts_with_a_dash_is_read
 a_file_of_another_platform_fails
 a_file_that_is_not_mach_o_is_refused
 every_mac_file_is_checked
