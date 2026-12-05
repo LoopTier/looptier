@@ -955,3 +955,69 @@ async fn the_walk_ends_at_the_version_answer_of_a_listed_node() {
         "the walk must not dial the node after the version answer"
     );
 }
+
+/// The address hints of one peer, as plain values.
+fn hint_values(daemon: &Daemon, peer: &DeviceId) -> Vec<(String, String, u16, u64, u64)> {
+    let reg = daemon.network_registry().lock().unwrap();
+    let hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+    hints
+        .hints_for_device(&peer.full())
+        .into_iter()
+        .map(|(profile, hint)| {
+            (
+                profile.to_string(),
+                hint.address.clone(),
+                hint.port,
+                hint.last_success_utc,
+                hint.profile_added_utc,
+            )
+        })
+        .collect()
+}
+
+/// A version answer changes no state.
+///
+/// One running profile has no hint of the peer. Its listed node answers
+/// with the wire version 4. The dial must end with the version answer.
+/// The hints of the peer and the change count of the Service must be
+/// the same before and after the dial.
+///
+/// Falsification: record the route of the node after a version answer
+/// in `dial_session_on`. The hint store then holds the node, the change
+/// count grows, and both assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_answer_changes_no_state() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_profiles(tmp.path(), &[("old-net", 300)]);
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_stack = Arc::new(ListedStack {
+        inner: LoopbackStack::new(old.local_addr().unwrap().port()),
+        address: "10.99.0.4",
+        wait_for: None,
+    });
+    assert!(daemon.insert_test_stack("old-net".to_string(), Arc::clone(&old_stack) as _));
+    let old_task = spawn_old_listener(old, Arc::clone(&peer), 4);
+
+    let hints_before = hint_values(&daemon, &id_b);
+    let changes_before = daemon.changes().sequence();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let changes_after = daemon.changes().sequence();
+    let hints_after = hint_values(&daemon, &id_b);
+    old_task.abort();
+
+    assert!(
+        matches!(
+            result,
+            Err(lptr_daemon::DialError::PeerVersion { theirs: 4, .. })
+        ),
+        "the dial must end at the version answer, got: {result:?}"
+    );
+    assert_eq!(old_stack.inner.dials(), 1, "the walk dials the old node");
+    assert_eq!(hints_after, hints_before, "a version answer writes no hint");
+    assert_eq!(
+        changes_after, changes_before,
+        "a version answer publishes no change"
+    );
+}
