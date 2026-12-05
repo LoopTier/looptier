@@ -3325,6 +3325,72 @@ fn lan_tailscale_tunnel_a_node_close_closes_its_queued_connections() {
     rt.block_on(b.close());
 }
 
+/// A closed node reads the state `Stopped` and lists no path.
+#[test]
+fn lan_tailscale_tunnel_a_closed_node_reads_stopped_and_no_path() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (_dialed, _accepted) = connect(&a, &b).await;
+        assert!(
+            wait_until(PEER_WAIT, || b
+                .peers_sync()
+                .first()
+                .is_some_and(|peer| peer.presence == "online")),
+            "b must list a as online: {:?}",
+            b.peers_sync()
+        );
+        b.close().await;
+        assert_eq!(
+            b.state_sync(),
+            StackState::Stopped,
+            "a closed node reads stopped"
+        );
+        let peers = b.peers_sync();
+        assert!(
+            peers
+                .iter()
+                .all(|peer| peer.presence == "unknown" && peer.path.is_none()),
+            "a closed node lists no path: {peers:?}"
+        );
+        a.close().await;
+    });
+}
+
+/// A relay check that ends after the close of its node publishes
+/// nothing.
+///
+/// The hold of the test build keeps the dial of the first check of a
+/// new node. The node closes, and the test then releases the dial. The
+/// state must stay `Stopped`.
+#[test]
+fn lan_tailscale_tunnel_a_watch_result_after_the_close_is_dropped() {
+    let region = start_test_relay();
+    let rt = runtime();
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
+    let node = start_node(&region);
+    // SAFETY: the call takes one number.
+    let held = unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) } == 1;
+    rt.block_on(node.close());
+    let closed = node.state_sync();
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
+    assert!(held, "the first check must reach the hold");
+    assert_eq!(closed, StackState::Stopped, "a closed node reads stopped");
+    let changed = wait_until(Duration::from_secs(3), || {
+        node.state_sync() != StackState::Stopped
+    });
+    assert!(
+        !changed,
+        "a check after the close must publish nothing: {:?}",
+        node.state_sync()
+    );
+}
+
 /// `set_peers` drops a removed Point, and the node closes its tunnels.
 ///
 /// B dials A. A then removes B: its allow list loses the client key of

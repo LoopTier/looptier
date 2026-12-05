@@ -1120,7 +1120,7 @@ fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
             match check_relay(shared) {
                 Ok(()) => {
                     failures = 0;
-                    lock(&shared.inner).state = StackState::Joined;
+                    publish(shared, StackState::Joined);
                     next_check = Instant::now() + CHECK_INTERVAL;
                 }
                 Err(_) if shared.closed.load(Ordering::Acquire) => break,
@@ -1128,7 +1128,7 @@ fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
                     failures += 1;
                     if failures >= FAILED_CHECKS {
                         let cause = relay_cause(shared.relay_target.as_ref());
-                        lock(&shared.inner).state = StackState::Error(cause.to_string());
+                        publish(shared, StackState::Error(cause.to_string()));
                         next_check = Instant::now() + CHECK_INTERVAL;
                     }
                 }
@@ -1139,6 +1139,17 @@ fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => break,
         }
+    }
+}
+
+/// Publish a state of the watch thread, unless the node closed.
+///
+/// The check and the mark of the close use the lock of the state. A
+/// result that arrives after the close therefore changes nothing.
+fn publish(shared: &Shared, state: StackState) {
+    let mut inner = lock(&shared.inner);
+    if !inner.closed {
+        inner.state = state;
     }
 }
 
@@ -1245,13 +1256,19 @@ fn read_paths(shared: &Shared) {
         out_paths.insert(address, row);
     }
     let mut inner = lock(&shared.inner);
+    if inner.closed {
+        // A read that ran beside the close publishes nothing.
+        return;
+    }
     inner.in_paths = in_paths;
     inner.out_paths = out_paths;
 }
 
 /// Close each handle of the node.
 ///
-/// The close marks the node first, under the lock of its state. A dial
+/// The close marks the node first, under the lock of its state. It
+/// publishes the state `Stopped` and clears the paths under the same
+/// lock. A watch result after the mark is dropped. A dial
 /// that ends after the mark closes its own connection. The close then
 /// ends the watch thread and the server. The close of the server ends a
 /// blocked accept, and it waits for the calls that still run. The close
@@ -1264,6 +1281,9 @@ fn close_all(shared: &Shared) {
             return;
         }
         inner.closed = true;
+        inner.state = StackState::Stopped;
+        inner.in_paths.clear();
+        inner.out_paths.clear();
         shared.closed.store(true, Ordering::Release);
         inner
             .peers
