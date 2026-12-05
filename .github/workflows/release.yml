@@ -72,7 +72,9 @@ jobs:
           printf 'LPTR_BUILD_COMMIT=%s\n' "$commit" >>"$GITHUB_ENV"
       # The archive holds bin/protoc and include/. protoc finds the include
       # files beside its program, so bin/ and include/ stay together. The
-      # build reads the program from PROTOC.
+      # build reads the program from PROTOC. The SHA-256 check uses shasum
+      # of Perl: the Linux images and the macOS images have Perl, and
+      # macOS has no GNU sha256sum.
       - name: Get protoc from its release archive
         env:
           PROTOC_ASSET: ${{ matrix.protoc_asset }}
@@ -85,7 +87,7 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --max-time 300 --retry 3 \
             --output "$dir/$PROTOC_ASSET" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$PROTOC_ASSET"
-          printf '%s  %s\n' "$PROTOC_SHA256" "$dir/$PROTOC_ASSET" | sha256sum --check --strict
+          printf '%s  %s\n' "$PROTOC_SHA256" "$dir/$PROTOC_ASSET" | shasum -a 256 --check --strict
           unzip -q "$dir/$PROTOC_ASSET" 'bin/*' 'include/*' -d "$dir"
           printf 'PROTOC=%s\n' "$dir/bin/protoc" >>"$GITHUB_ENV"
       - name: Install Rust
@@ -130,11 +132,18 @@ jobs:
             'message Check { optional google.protobuf.Timestamp at = 1; }' >"$check/check.proto"
           "$PROTOC" --proto_path="$check" --descriptor_set_out="$check/check.pb" "$check/check.proto"
           printf 'protoc compiles a file that imports timestamp.proto\n'
-          # gawk and mawk print their version for "-W version". BusyBox
-          # awk ignores -W and prints its usage, which starts with the
-          # BusyBox version.
-          awk_file=$(readlink -f "$(command -v awk)")
-          awk_line=$(awk -W version 2>&1 </dev/null | sed -e '/^awk: warning/d' | head -n 1) || true
+          # These lines only show the awk of the runner, and no line
+          # stops the step. When readlink has no -f, the step shows the
+          # path of the link itself. gawk and mawk print their version
+          # for "--version". An awk that refuses that option gets "-W
+          # version". BusyBox awk ignores -W and prints its usage, which
+          # starts with the BusyBox version.
+          awk_path=$(command -v awk)
+          awk_file=$(readlink -f "$awk_path" 2>/dev/null) || awk_file=$awk_path
+          awk_line=$(awk --version 2>/dev/null </dev/null | head -n 1) || true
+          if [ -z "$awk_line" ]; then
+            awk_line=$(awk -W version 2>&1 </dev/null | sed -e '/^awk: warning/d' | head -n 1) || true
+          fi
           printf 'awk: %s: %s\n' "$awk_file" "$awk_line"
       - name: Build lptr
         env:
