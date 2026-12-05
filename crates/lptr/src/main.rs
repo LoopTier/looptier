@@ -125,12 +125,20 @@ enum Command {
     },
     /// Print the completion script of a shell.
     ///
+    /// The help texts come from the catalog (`localize_help`).
+    ///
     /// Example: `lptr completions bash`.
     Completions {
         /// The shell of the script.
         #[arg(value_enum)]
         shell: commands::completions::CompletionShell,
     },
+    /// Print the manual page of `lptr` in the roff form.
+    ///
+    /// The release archive holds the page as `lptr.1`. The help output
+    /// hides the command.
+    #[command(hide = true)]
+    Man,
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -1280,6 +1288,15 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
         if group.get_name() == "holder" {
             return localize_holder_help(group, cat);
         }
+        if group.get_name() == "completions" {
+            let group = set_about(
+                group,
+                cat,
+                cat.get("msg-completions-help"),
+                "`lptr completions bash`",
+            );
+            return set_arg_help(group, "shell", cat.get("msg-completions-shell-help"));
+        }
         if group.get_name() == "file" {
             return group.mut_subcommands(|action| match action.get_name() {
                 "agent" => localize_file_agent_help(action, cat),
@@ -1514,13 +1531,26 @@ fn main() {
     let _ = lptr_transport::tailscale::log_upload_disabled();
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
-    // The completion script reads the parser only. It returns before the
-    // data directory, the log sink, and the first Local IPC call. It
-    // prints no notice of another build, as `--version` prints none.
-    if let Command::Completions { shell } = cli.command {
-        use clap::CommandFactory;
-        commands::completions::print_script(shell, &localize_help(Cli::command(), &cat));
-        return;
+    // The completion script and the manual page read the parser only.
+    // Both return before the data directory, the log sink, and the first
+    // Local IPC call. Neither prints the notice of another build, as
+    // `--version` prints none.
+    use clap::CommandFactory;
+    match cli.command {
+        Command::Completions { shell } => {
+            commands::completions::print_script(shell, &localize_help(Cli::command(), &cat));
+            return;
+        }
+        Command::Man => {
+            if let Err(error) =
+                commands::completions::print_page(localize_help(Cli::command(), &cat))
+            {
+                eprintln!("{}: {error}", cat.error_prefix());
+                process::exit(lptr_ipc::EXIT_CODE_ERROR);
+            }
+            return;
+        }
+        _ => {}
     }
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
     // `service run` installs the sink of the Service itself. The holder
@@ -2736,8 +2766,8 @@ fn main() {
             eprintln!("{}: {}", cat.error_prefix(), cat.usage_removed_use_grant());
             exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
         }
-        // `main` returned for this command before the data directory.
-        Command::Completions { .. } => Ok(()),
+        // `main` returned for these commands before the data directory.
+        Command::Completions { .. } | Command::Man => Ok(()),
     };
 
     if let Err(e) = result {

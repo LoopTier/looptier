@@ -2581,8 +2581,8 @@ fn agent_keys_in_every_locale() {
 
 /// The catalog keys of the packaging texts. They are the lines of
 /// `service upgrade`, the notice of another build, and the help of the
-/// new command. The holder line and the missing word of `service status`
-/// are keys of the list too.
+/// two new commands. The holder line and the missing word of `service
+/// status` are keys of the list too.
 const PACKAGING_KEYS: &[&str] = &[
     "msg-service-upgrade-help",
     "msg-service-upgrade-json-help",
@@ -2602,6 +2602,8 @@ const PACKAGING_KEYS: &[&str] = &[
     "service-count-doubt-no-answer",
     "service-count-doubt-holder-lock",
     "service-count-doubt-holder-state",
+    "msg-completions-help",
+    "msg-completions-shell-help",
 ];
 
 /// Every packaging key exists in English. Each other launch locale holds
