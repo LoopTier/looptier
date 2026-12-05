@@ -688,11 +688,12 @@ async fn latest_interactive_sets_size() {
 /// Client A attaches on the pty harness and logs its events. A control
 /// client attaches. A `continue` before any pause gets an `error` line with
 /// `not_paused` and its ID. The reader of the control client then stops. A runs `seq 1 2000000` and
-/// a marker. A shows the marker before the reader of the control client
-/// resumes, 10 seconds later. The output reaches A without a gap of 3
-/// seconds. A wait for the paused client would take the 5 seconds of the
-/// pause bound. When the reader resumes, the control client prints
-/// `pause`. It still runs, `terminal show` still lists it, and it prints
+/// a marker. The reader of the control client stays stopped until A shows
+/// the marker, and 10 seconds at least. The output reaches A without a gap
+/// of 3 seconds. A wait for the paused client would take the 5 seconds of
+/// the pause bound. The wait for the marker has the line bound, not the
+/// pause time. A slow host thus still ends the output inside it. When the
+/// reader resumes, the control client prints `pause`. It still runs, `terminal show` still lists it, and it prints
 /// no output until `continue`. A `continue` request gives a snapshot that
 /// echoes its ID and shows the marker, and output follows it.
 ///
@@ -732,7 +733,7 @@ async fn paused_control_client() {
     interactive.reset_gap();
     let resume = held + Duration::from_secs(10);
     assert!(
-        interactive.wait_text("end-42", resume.saturating_duration_since(Instant::now())),
+        interactive.wait_text("end-42", LINE_BOUND),
         "A must end the output while the control client is paused: {}",
         interactive.screen_text()
     );
