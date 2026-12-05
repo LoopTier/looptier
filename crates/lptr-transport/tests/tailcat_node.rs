@@ -2503,6 +2503,38 @@ fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
     assert_eq!(server_close(server), 0);
 }
 
+/// The close of a client ends a path call that gets no answer.
+///
+/// The server closes, so a ping of the client gets no answer. A path
+/// call runs with its bound of 10 s. The close of the client must end
+/// that call at once, and return inside [`PATH_CLOSE_LIMIT`].
+#[test]
+fn lan_tailscale_tunnel_a_client_close_ends_a_running_path_call() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let client_key = admit_new_client(server);
+    let (conn, client) = dial_args_ok(&token, &client_key);
+    assert_eq!(server_close(server), 0);
+    let pinging = std::thread::spawn(move || client_path(client).map_err(|(rc, _)| rc));
+    assert!(
+        wait_until(CLOSE_WAIT, || running_calls(client) == 1),
+        "the path call must run"
+    );
+    let started = Instant::now();
+    assert_eq!(client_close(client), 0);
+    let took = started.elapsed();
+    let _ = join_within(pinging, CLOSE_WAIT, "the path thread");
+    close_fd(conn);
+    assert!(
+        took < PATH_CLOSE_LIMIT,
+        "the close must end a running path call: {took:?}"
+    );
+}
+
+/// The longest time of a client close beside a path call with no
+/// answer. The path call has a bound of 10 s.
+const PATH_CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
 /// The scrub list counts the owners of a secret, and it reads each
 /// text form. It removes a secret with its last owner. It takes the
 /// secrets of a dial.
