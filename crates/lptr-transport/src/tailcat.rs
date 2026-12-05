@@ -1155,18 +1155,60 @@ fn publish(shared: &Shared, state: StackState) {
 
 /// Name the cause of failed relay checks.
 ///
-/// A TCP connection to the relay server inside [`RELAY_CONNECT_BOUND`]
-/// gives [`CAUSE_REFUSED`]. No connection gives [`CAUSE_UNREACHABLE`].
+/// A TCP connection to the relay server gives [`CAUSE_REFUSED`]. No
+/// connection gives [`CAUSE_UNREACHABLE`]. One bound of
+/// [`RELAY_CONNECT_BOUND`] covers the name resolution and each connect
+/// attempt.
 fn relay_cause(target: Option<&(String, u16)>) -> &'static str {
-    use std::net::ToSocketAddrs;
     let Some((host, port)) = target else {
         return CAUSE_UNREACHABLE;
     };
-    let Ok(addrs) = (host.as_str(), *port).to_socket_addrs() else {
+    let (host, port) = (host.clone(), *port);
+    cause_within(
+        RELAY_CONNECT_BOUND,
+        |bound| resolve_within(host, port, bound),
+        |addr, bound| std::net::TcpStream::connect_timeout(addr, bound).is_ok(),
+    )
+}
+
+/// Resolve a host name inside `bound`.
+///
+/// The resolution runs on its own thread, because the call of the
+/// system has no bound. A thread that passes the bound ends by itself
+/// later. It gives `None` at the bound and at a failed resolution.
+fn resolve_within(host: String, port: u16, bound: Duration) -> Option<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("tailcat-resolve".to_string())
+        .stack_size(THREAD_STACK)
+        .spawn(move || {
+            let addrs = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.collect::<Vec<_>>());
+            let _ = sender.send(addrs);
+        })
+        .ok()?;
+    receiver.recv_timeout(bound).ok()?.ok()
+}
+
+/// Name the cause inside one bound: `resolve` gets the whole bound, and
+/// each `connect` gets the rest of it.
+fn cause_within(
+    bound: Duration,
+    resolve: impl FnOnce(Duration) -> Option<Vec<std::net::SocketAddr>>,
+    connect: impl Fn(&std::net::SocketAddr, Duration) -> bool,
+) -> &'static str {
+    let deadline = Instant::now() + bound;
+    let Some(addrs) = resolve(bound) else {
         return CAUSE_UNREACHABLE;
     };
     for addr in addrs {
-        if std::net::TcpStream::connect_timeout(&addr, RELAY_CONNECT_BOUND).is_ok() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if connect(&addr, left) {
             return CAUSE_REFUSED;
         }
     }
@@ -1464,7 +1506,40 @@ impl Drop for TailcatNode {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_LINE_BYTES, LineCut, read_log_lines};
+    use super::{CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut, cause_within, read_log_lines};
+    use std::time::{Duration, Instant};
+
+    /// A name with two addresses that do not answer ends inside the one
+    /// bound of the cause check. The resolution takes a part of it.
+    ///
+    /// Each stand-in connect waits for its whole bound, as a connect to
+    /// an address that does not answer.
+    #[test]
+    fn the_cause_check_keeps_one_bound() {
+        let bound = Duration::from_millis(900);
+        let addrs = vec![
+            "127.0.0.1:9".parse().expect("an address"),
+            "127.0.0.2:9".parse().expect("an address"),
+        ];
+        let started = Instant::now();
+        let cause = cause_within(
+            bound,
+            |_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Some(addrs)
+            },
+            |_, left| {
+                std::thread::sleep(left);
+                false
+            },
+        );
+        let took = started.elapsed();
+        assert_eq!(cause, CAUSE_UNREACHABLE);
+        assert!(
+            took < bound + Duration::from_millis(300),
+            "the check must end inside its bound of {bound:?}: {took:?}"
+        );
+    }
 
     /// A stream at the bound or over it with no line end gives no line.
     /// A line of 100,000 bytes with a line end gives nothing, and the
