@@ -2970,6 +2970,13 @@ fn lan_tailscale_tunnel_a_node_close_ends_each_handle() {
     let a = start_node(&region);
     let b = start_node(&region);
     link_nodes(&a, &b);
+    // The first relay check of each node makes and closes its own
+    // client. The table count waits for its end.
+    assert!(
+        wait_until(PEER_WAIT, || b.state_sync() == StackState::Joined
+            && a.state_sync() == StackState::Joined),
+        "the first relay check of each node must pass"
+    );
     rt.block_on(async {
         let (mut dialed, _accepted) = connect(&a, &b).await;
         let before = table_size();
