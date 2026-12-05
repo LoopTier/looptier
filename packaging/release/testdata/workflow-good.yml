@@ -1,19 +1,21 @@
-# A test input of the workflow readers of test-release-checks.sh, written by
-# hand on 2026-12-05. Each job other than check needs check: directly, or
-# through a job that does. The needs lists use the three forms that the
+# A test input of the workflow readers of test-release-checks.sh, written
+# by hand on 2026-12-05. Each job other than check needs check: directly,
+# or through a job that does. The needs lists use the three forms that the
 # reader takes. Each outside action has a commit pin, also under a quoted
-# "uses" key with a space before its colon. A job-level if: that calls no
-# status function does not break the gate. The run block that fetches a
-# file with curl checks its SHA-256. The build matrix names the five
-# targets with their runners. One entry has its keys in another order
-# and with quotes. Only the jobs attest and release have a write
-# permission. Only the job sign-macos reads a secret: the five signing
-# secrets, each in the env of one step. Only the job release makes a
-# release. The job release reads the release list with one gh api call.
-# The job package needs sign-macos, and sign-macos needs build. In
-# sign-macos, the cleanup step comes directly after the notarize step,
-# and the check step comes after the cleanup step. No line holds a YAML
-# anchor or alias.
+# "uses" key with a space before its colon. A job-level if: of the job
+# build that calls no status function does not break the gate. The jobs
+# sign-macos, package, attest, and release have no if: and no
+# continue-on-error. The one exception is the if: always() of the cleanup
+# step. The run block that fetches a file with curl checks its SHA-256.
+# The build matrix names the five targets with their runners. One entry
+# has its keys in another order and with quotes. Only the jobs attest and
+# release have a write permission. Only the job sign-macos reads a secret.
+# It reads the five signing secrets, each in the env of the step that uses
+# it. Only the job release makes a release. The job release reads the
+# release list with one gh api call. The job package needs sign-macos, and
+# sign-macos needs build. In sign-macos, the cleanup step comes directly
+# after the notarize step, and the check step comes after the cleanup
+# step. No line holds a YAML anchor or alias.
 name: release
 
 on:
@@ -33,6 +35,7 @@ jobs:
       - run: true
   build:
     needs: [check]
+    if: github.ref_type == 'tag'
     strategy:
       matrix:
         include:
@@ -87,7 +90,6 @@ jobs:
     needs:
       - build
       - sign-macos
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
       contents: read

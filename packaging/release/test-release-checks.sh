@@ -1461,8 +1461,11 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
 # Only the job sign-macos names a secret. It names the five signing
 # secrets, each one time, and each in the "env:" block of a step:
 #   <NAME>: ${{ secrets.<NAME> }}
-# with 10 spaces before it, below "env:" with 8 spaces. No line of a run
-# block names a secret. No line names TAP_DEPLOY_KEY. No job passes
+# with 10 spaces before it, below "env:" with 8 spaces. The two
+# certificate secrets are in the step that runs "sign-macos.sh keychain".
+# The three notary secrets are in the step that runs "sign-macos.sh
+# notarize". No line of a run block names a secret. No line names
+# TAP_DEPLOY_KEY. No job passes
 # "secrets: inherit". Only the job release names the token of the run,
 # in any letter case. The reader sees three forms of the token:
 # "github.token", "GITHUB_TOKEN", and the index form "github['token']"
@@ -1478,6 +1481,7 @@ read_secrets() {
             n = split("MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID", signing, " ")
             for (i = 1; i <= n; i++) {
                 wanted[signing[i]] = 1
+                use[signing[i]] = (i <= 2) ? "keychain" : "notarize"
             }
         }
         /^[[:space:]]*(#|$)/ { next }
@@ -1491,13 +1495,18 @@ read_secrets() {
             sub(/:.*$/, "", job)
             gsub(/["'\'']/, "", job)
             sub(/[[:space:]]+$/, "", job)
+            in_steps = 0
         }
+        indent == 4 { in_steps = ($0 ~ /^    steps:[[:space:]]*$/) }
+        job == "sign-macos" && in_steps && /^      -[[:space:]]/ { step++ }
         !in_run && /^[[:space:]]*(-[[:space:]]+)?["'\'']?run["'\'']?[[:space:]]*:/ {
             in_run = 1
             key = $0
             sub(/^[[:space:]]*(-[[:space:]]+)?/, "", key)
             run_indent = length($0) - length(key)
         }
+        in_run && job == "sign-macos" && /sign-macos\.sh[[:space:]]+keychain([[:space:]]|$)/ { kind[step] = kind[step] " keychain" }
+        in_run && job == "sign-macos" && /sign-macos\.sh[[:space:]]+notarize([[:space:]]|$)/ { kind[step] = kind[step] " notarize" }
         !in_run && job == "sign-macos" && $0 ~ /^        env:[[:space:]]*$/ { in_env = 1; next }
         /TAP_DEPLOY_KEY/ { print FNR ": " $0; next }
         /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ {
@@ -1512,6 +1521,7 @@ read_secrets() {
                 sub(/ .*$/, "", ref)
                 if (name == ref && (name in wanted)) {
                     seen[name]++
+                    secret_step[name] = step
                     next
                 }
             }
@@ -1531,6 +1541,8 @@ read_secrets() {
             for (i = 1; i <= n; i++) {
                 if (seen[signing[i]] != 1) {
                     print "the env blocks of the steps of sign-macos name the secret " signing[i] " " seen[signing[i]] + 0 " times, not 1 time"
+                } else if (kind[secret_step[signing[i]]] != " " use[signing[i]]) {
+                    print "the secret " signing[i] " is in the step " secret_step[signing[i]] ", which does not run only sign-macos.sh " use[signing[i]]
                 }
             }
         }
@@ -1675,22 +1687,27 @@ read_release_steps() {
     fi
 }
 
-# The run blocks of the job release, and the gates of the jobs attest and
-# release. awk joins a shell line that ends with "\" with the next line.
-# It prints a line for each break of these rules:
-#   - one "gh release create" line, with the word --draft;
+# The run blocks of the job release, and the gates of the jobs
+# sign-macos, package, attest, and release. awk joins a shell line that
+# ends with "\" with the next line. It prints a line for each break of
+# these rules:
+#   - one "release create" text, with the word --draft;
+#   - no "release delete" text;
 #   - one "gh release upload" line and one "gh release edit" line;
 #   - create, upload, and edit are in three steps, in this order;
 #   - only the edit line holds --draft=false;
-#   - no line of the jobs attest and release has the key "if" or
-#     "continue-on-error", outside a run block;
+#   - no line of the jobs sign-macos, package, attest, and release has
+#     the key "if" or "continue-on-error", outside a run block. The one
+#     exception is "if: always()" in the cleanup step of sign-macos. That
+#     step runs "security delete-keychain";
 #   - the create step and the edit step each hold the line
 #     '*-rc.*) set -- --prerelease --latest=false ;;' one time. No other
 #     step holds it;
 #   - the create line and the edit line pass "$@".
 # A step starts at a "- " line with 6 spaces below "steps:" of the job.
-# The reader does not see a call in a script that a step runs. It also
-# does not see a gh call with another word between "gh" and "release".
+# The reader does not see a call in a script that a step runs. For the
+# upload and the edit, it does not see a gh call with another word
+# between "gh" and "release".
 read_release_job() {
     found=$(awk '
         function key_of(line,    k) {
@@ -1711,7 +1728,10 @@ read_release_job() {
             print text
         }
         function check(text, nr) {
-            if (text ~ /gh[[:space:]]+release[[:space:]]+create([[:space:]]|$)/) {
+            if (text ~ /(^|[^[:alnum:]_-])release[[:space:]]+delete/) {
+                bad(nr ": the line deletes a release")
+            }
+            if (text ~ /(^|[^[:alnum:]_-])release[[:space:]]+create([[:space:]]|$)/) {
                 creates++
                 create_step = step
                 if (!has_word(text, "--draft")) {
@@ -1774,21 +1794,30 @@ read_release_job() {
         in_run {
             if (job == "release") {
                 shell($0, FNR)
+            } else if (job == "sign-macos" && $0 !~ /^[[:space:]]*#/ && $0 ~ /security[[:space:]]+delete-keychain([[:space:]]|$)/) {
+                cleanup[sign_step] = 1
             }
             next
         }
         /^[[:space:]]*(#|$)/ { next }
         indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
         in_jobs && indent == 2 { job = key_of($0); in_steps = 0; next }
-        job != "attest" && job != "release" { next }
-        {
-            key = key_of($0)
-            if (key == "if" || key == "continue-on-error") {
+        job != "sign-macos" && job != "package" && job != "attest" && job != "release" { next }
+        { key = key_of($0) }
+        indent == 4 { in_steps = (key == "steps") }
+        job == "release" && in_steps && indent == 6 && /^      -[[:space:]]/ { step++ }
+        job == "sign-macos" && in_steps && indent == 6 && /^      -[[:space:]]/ { sign_step++ }
+        key == "if" || key == "continue-on-error" {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            if (job == "sign-macos" && in_steps && key == "if" && value == "always()") {
+                always++
+                always_step = sign_step
+            } else {
                 bad(FNR ": the job " job " has the key " key)
             }
         }
-        indent == 4 { in_steps = (key == "steps") }
-        job == "release" && in_steps && indent == 6 && /^      -[[:space:]]/ { step++ }
         key == "run" {
             in_run = 1
             value = $0
@@ -1799,9 +1828,15 @@ read_release_job() {
                 shell(value, FNR)
                 end_run()
             }
+            if (job == "sign-macos" && value ~ /security[[:space:]]+delete-keychain([[:space:]]|$)/) {
+                cleanup[sign_step] = 1
+            }
         }
         END {
             end_run()
+            if (always != 1 || !(always_step in cleanup)) {
+                bad("the job sign-macos has " always + 0 " keys \"if: always()\", not one in the cleanup step")
+            }
             if (creates != 1 || uploads != 1 || edits != 1) {
                 bad("the job release has " creates + 0 " create, " uploads + 0 " upload, and " edits + 0 " edit lines, not one of each")
             } else if (!(create_step < upload_step && upload_step < edit_step)) {
@@ -1813,7 +1848,7 @@ read_release_job() {
         }
     ' "$1")
     if [ -n "$found" ]; then
-        why="$1: the job release breaks these rules: $(printf '%s' "$found" | tr '\n' ' ')"
+        why="$1: the job release or a gate breaks these rules: $(printf '%s' "$found" | tr '\n' ' ')"
         return 1
     fi
 }
@@ -2032,9 +2067,23 @@ only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token() {
         variant secret-twice.yml '^          MACOS_CERTIFICATE_PASSWORD:' '          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}' &&
         variant_replace secret-missing.yml '^          NOTARY_ISSUER_ID:' '          NOTARY_ISSUER_ID: none' &&
         variant tap-key.yml '^          NOTARY_ISSUER_ID:' '          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}' || return 1
+    # Two variants put a secret into a step that does not use it. Each
+    # secret stays named one time.
+    sed -e 's/MACOS_CERTIFICATE_P12/SWAP_NAME/g' -e 's/NOTARY_KEY_P8/MACOS_CERTIFICATE_P12/g' \
+        -e 's/SWAP_NAME/NOTARY_KEY_P8/g' "$testdata/workflow-good.yml" >"$dir/secret-swap.yml" || return 1
+    # The text ${{ ... }} is a workflow expression, so it stays in single
+    # quotes.
+    # shellcheck disable=SC2016
+    p12_line='          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}'
+    awk -v line="$p12_line" '
+        $0 == line { next }
+        { print }
+        /^      - run: packaging\/release\/sign-macos\.sh check/ { print "        env:"; print line }
+    ' "$testdata/workflow-good.yml" >"$dir/secret-in-check.yml" || return 1
     check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml" \
         "$dir/token-build.yml" "$dir/token-attest.yml" "$dir/token-index.yml" "$dir/secret-in-run.yml" \
-        "$dir/secret-job-env.yml" "$dir/secret-twice.yml" "$dir/secret-missing.yml" "$dir/tap-key.yml"
+        "$dir/secret-job-env.yml" "$dir/secret-twice.yml" "$dir/secret-missing.yml" "$dir/tap-key.yml" \
+        "$dir/secret-swap.yml" "$dir/secret-in-check.yml"
 }
 
 only_attest_and_release_have_a_write_permission() {
@@ -2078,11 +2127,23 @@ the_release_job_drafts_uploads_and_publishes_in_order() {
         variant release-step-if.yml '^      - name: Publish the release$' '        if: always()' &&
         variant attest-continue.yml '^  attest:$' '    continue-on-error: true' &&
         variant_replace release-rc-latest.yml '^            \*-rc\.\*\)' '            *-rc.*) set -- --prerelease ;;' &&
-        variant_replace release-edit-args.yml '^          gh release edit' '          gh release edit "$TAG" --draft=false' ||
+        variant_replace release-edit-args.yml '^          gh release edit' '          gh release edit "$TAG" --draft=false' &&
+        variant release-create-repo.yml '^          esac$' '          gh -R "$GH_REPO" release create "$TAG" --notes-file text.md' &&
+        variant release-delete.yml '^          esac$' '          gh release delete "$TAG"' ||
         return 1
     check_reader read_release_job workflow-good.yml "$dir/release-no-draft.yml" \
         "$dir/release-upload-publish.yml" "$dir/release-two-steps.yml" "$dir/release-step-if.yml" \
-        "$dir/attest-continue.yml" "$dir/release-rc-latest.yml" "$dir/release-edit-args.yml"
+        "$dir/attest-continue.yml" "$dir/release-rc-latest.yml" "$dir/release-edit-args.yml" \
+        "$dir/release-create-repo.yml" "$dir/release-delete.yml"
+}
+
+no_step_of_sign_macos_or_package_skips_a_failure() {
+    variant sign-notarize-continue.yml '^        run: packaging/release/sign-macos.sh notarize' '        continue-on-error: true' &&
+        variant_replace sign-cleanup-success.yml '^        if: always[(][)]$' '        if: success()' &&
+        variant sign-two-always.yml '^      - run: packaging/release/sign-macos.sh check' '        if: always()' &&
+        variant package-if.yml '^  package:$' '    if: github.event_name == '"'"'push'"'"'' || return 1
+    check_reader read_release_job workflow-good.yml "$dir/sign-notarize-continue.yml" \
+        "$dir/sign-cleanup-success.yml" "$dir/sign-two-always.yml" "$dir/package-if.yml"
 }
 
 the_package_job_needs_the_signed_files() {
@@ -2183,6 +2244,7 @@ only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token
 only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
 the_release_job_drafts_uploads_and_publishes_in_order
+no_step_of_sign_macos_or_package_skips_a_failure
 the_package_job_needs_the_signed_files
 no_file_of_the_build_starts_while_the_job_holds_a_credential
 the_workflow_has_no_anchor_and_no_alias
