@@ -1537,13 +1537,22 @@ mod tests {
         client_io.flush().await.expect("the flush must pass");
 
         // The listener sends the answer and no TLS byte. It then waits
-        // for the close of the dialer.
-        let mut received = [0u8; VERSION_ANSWER_LEN];
+        // for the close of the dialer. The dialer closes its write side
+        // and reads to the end, so each later byte shows.
         client_io
-            .read_exact(&mut received)
+            .shutdown()
             .await
-            .expect("the read must finish");
-        assert_eq!(received, build_version_answer(PROTOCOL_VERSION));
+            .expect("the write side must close");
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must reach the end of the stream");
+        assert_eq!(
+            received,
+            build_version_answer(PROTOCOL_VERSION),
+            "the eight bytes of the answer are all that the listener sends"
+        );
         drop(client_io);
 
         let error = listen_error_of(
@@ -1641,6 +1650,22 @@ mod tests {
         assert!(
             !listen.is_finished(),
             "the listener must wait for the close of the dialer"
+        );
+
+        // The dialer closes its write side and reads to the end. The
+        // eight bytes of the answer are all that the listener sends.
+        client_io
+            .shutdown()
+            .await
+            .expect("the write side must close");
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(1), client_io.read_to_end(&mut rest))
+            .await
+            .expect("the listener must close when the dialer closes")
+            .expect("the read must reach the end of the stream");
+        assert!(
+            rest.is_empty(),
+            "the listener sends no byte after the answer: {rest:?}"
         );
         drop(client_io);
 
