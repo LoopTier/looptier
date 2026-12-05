@@ -587,8 +587,8 @@ impl NetworkStack for StallStack {
 /// the node connects to a loopback listener.
 ///
 /// With `wait_for`, the peer read first waits until the walk dialed the
-/// node of that other stack, for five seconds at most. The walk then
-/// reads the two lists in a fixed order.
+/// node of that other stack. The wait takes five seconds at most. The
+/// walk then reads the two lists in a fixed order.
 struct ListedStack {
     inner: LoopbackStack,
     address: &'static str,
@@ -979,8 +979,8 @@ fn hint_values(daemon: &Daemon, peer: &DeviceId) -> Vec<(String, String, u16, u6
 ///
 /// One running profile has no hint of the peer. Its listed node answers
 /// with the wire version 4. The dial must end with the version answer.
-/// The hints of the peer and the change count of the Service must be
-/// the same before and after the dial.
+/// The dial must not change the hints of the peer. It must not change
+/// the change count of the Service.
 ///
 /// Falsification: record the route of the node after a version answer
 /// in `dial_session_on`. The hint store then holds the node, the change
