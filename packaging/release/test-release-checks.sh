@@ -321,8 +321,6 @@ a_file_at_the_floor_passes() {
         has_out "needs glibc $measured" "floor $measured on $lptr_file"
 }
 
-# The recorded file needs GLIBC_2.34 at most. It also names GLIBC_2.4,
-# which a text compare takes as higher.
 # A named file that cannot test the floor fails. A readelf fake prints
 # the recorded files: a static file with no glibc version, and a file
 # that needs glibc 2.34.
@@ -362,6 +360,8 @@ a_named_file_that_cannot_test_the_floor_fails() {
     done
 }
 
+# The recorded file needs GLIBC_2.34 at most. It also names GLIBC_2.4,
+# which a text compare takes as higher.
 the_glibc_compare_is_numeric() {
     true_file=$testdata/readelf-coreutils-true.txt
     for case in 2.4:1 2.33:1 2.34:0 2.34.0:0 2.35:0 3:0; do
@@ -755,6 +755,9 @@ render_usage_errors_exit_2() {
 # a "run" block counts for the download test.
 # A line of another form fails a test: the reader then finds no key, no
 # job check, or a line of another form, or a job does not need check.
+# No reader reads the flow form. So a line of the jobs block fails the
+# jobs test when its text after an optional "- " starts with "{" or "[".
+# A shell line of a run block with that start fails the test too.
 # These known forms are exceptions. They can pass a test that they
 # should fail:
 #   - a second on: block, because the on: reader reads the first one only;
@@ -796,11 +799,14 @@ tags" ]; then
 }
 
 # Each job other than check needs check, directly or through a job that
-# does. No job runs after a failed check: no job-level "if:" calls
-# always(), cancelled(), or failure(), in any letter case, and no line of
-# job check has the key "continue-on-error". awk prints each line of another job form and exits
-# 4, prints each line that breaks the gate and exits 5, or prints the
-# name of each other job.
+# does. No job runs after a failed check: no job-level "if:" calls a
+# status function, in any letter case, and no line of job check has the
+# key "continue-on-error". The status functions are always(), cancelled(),
+# failure(), and success(). GitHub adds no "success() &&" to an "if:"
+# that calls one of them. So "!success()" also lets a job run after a
+# failed check. awk prints each line of another job form or in flow form
+# and exits 4. It prints each line that breaks the gate and exits 5, or
+# else it prints the name of each other job.
 read_needs() {
     others=$(awk '
         function key_of(line,    k) {
@@ -818,6 +824,14 @@ read_needs() {
         in_jobs && /^[^[:space:]#]/ { in_jobs = 0 }
         !in_jobs || /^[[:space:]]*(#|$)/ { next }
         { indent = match($0, /[^ ]/) - 1; key = key_of($0) }
+        {
+            text = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", text)
+        }
+        text ~ /^[[{]/ {
+            bad[++bads] = FNR ": " $0
+            next
+        }
         indent < 4 {
             in_needs = 0
             in_if = 0
@@ -832,7 +846,7 @@ read_needs() {
             next
         }
         indent == 4 { in_needs = 0; in_if = (key == "if") }
-        in_if && tolower($0) ~ /(always|cancelled|failure)[[:space:]]*\(/ { gate[++gates] = FNR ": " $0 }
+        in_if && tolower($0) ~ /(always|cancelled|failure|success)[[:space:]]*\(/ { gate[++gates] = FNR ": " $0 }
         job == "check" && key == "continue-on-error" { gate[++gates] = FNR ": " $0 }
         /^    needs:/ {
             value = $0
@@ -902,7 +916,7 @@ read_needs() {
             return 1
             ;;
         4)
-            why="$1: these lines of the jobs block are not a job name: $(printf '%s' "$others" | tr '\n' ' ')"
+            why="$1: these lines of the jobs block are not a job name, or they are in flow form: $(printf '%s' "$others" | tr '\n' ' ')"
             return 1
             ;;
         5)
@@ -954,8 +968,14 @@ read_pins() {
 # Each "run" block that fetches a file with curl or wget also checks a
 # SHA-256 in the same block. The check is a sha256sum line or a
 # "shasum -a 256" line with -c or --check. The reader does not check the
-# order of the lines. awk prints the first line of each block that fetches
-# a file and has no check.
+# order of the lines. It also does not see these forms, so they pass:
+#   - a download by another tool than curl or wget, such as gh or git;
+#   - a download in a script that the run block calls;
+#   - a check of another file than the download;
+#   - a check whose result the block ignores, such as "|| true";
+#   - a check in a shell comment line.
+# awk prints the first line of each block that fetches a file and has no
+# check.
 read_downloads() {
     unchecked=$(awk '
         function end_block() {
@@ -1043,9 +1063,12 @@ no_job_runs_after_a_failed_check() {
     variant if-always.yml '^  build:$' '    if: always()' &&
         variant if-not-cancelled.yml '^  package:$' '    if: ${{ !cancelled() }}' &&
         variant if-failure.yml '^  build:$' '    if: >-\n      Failure()' &&
-        variant check-continue.yml '^  check:$' '    continue-on-error: true' || return 1
+        variant if-not-success.yml '^  build:$' '    if: ${{ !success() }}' &&
+        variant check-continue.yml '^  check:$' '    continue-on-error: true' &&
+        variant check-flow-step.yml '^    steps:$' '      - {run: true, continue-on-error: true}' || return 1
     check_reader read_needs workflow-good.yml "$dir/if-always.yml" "$dir/if-not-cancelled.yml" \
-        "$dir/if-failure.yml" "$dir/check-continue.yml"
+        "$dir/if-failure.yml" "$dir/if-not-success.yml" "$dir/check-continue.yml" \
+        "$dir/check-flow-step.yml"
 }
 
 each_download_has_a_sha256_check() {
