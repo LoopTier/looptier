@@ -79,6 +79,7 @@ a_signal_removes_the_temporary_files
 a_signal_during_the_copy_leaves_no_temporary_file
 a_target_that_is_a_folder_stops
 a_path_without_sysctl_uses_the_system_sysctl
+a_second_signal_does_not_stop_the_cleanup
 a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive
 a_word_size_that_cannot_be_read_stops
 "
@@ -262,6 +263,7 @@ rendered=$script
 dash_path=$(command -v dash)
 bash_path=$(command -v bash)
 cp_path=$(command -v cp)
+rm_path=$(command -v rm)
 sleep_path=$(command -v sleep)
 
 # Make a new case folder for the shell $shell. Set the folders, the
@@ -1493,6 +1495,37 @@ copy_signal_case() {
 
 a_signal_during_the_copy_leaves_no_temporary_file() {
     each_shell copy_signal_case
+}
+
+# TERM to the process group during the copy, and a second TERM to the shell
+# only while a slow stand-in rm runs in the cleanup. The cleanup ends its
+# work: no temporary file or folder stays.
+second_signal_case() {
+    cat >"$fakebin/rm" <<EOF
+#!/bin/sh
+: >'$cdir/rm-started'
+'$sleep_path' 2
+exec '$rm_path' "\$@"
+EOF
+    chmod 755 "$fakebin/rm" && start_slow_copy || return 1
+    kill -s TERM -- "-$group_pid"
+    if ! wait_for 200 test -e "$cdir/rm-started"; then
+        why="the cleanup did not start in 20 s"
+        end_group
+        return 1
+    fi
+    if ! alive "$group_pid"; then
+        why="the install run ended before the second signal"
+        end_group
+        return 1
+    fi
+    kill -s TERM "$group_pid"
+    group_ended "the second TERM" || return 1
+    want 143 "a second TERM" && no_part_file "a second TERM" && tmp_empty "a second TERM"
+}
+
+a_second_signal_does_not_stop_the_cleanup() {
+    each_shell second_signal_case
 }
 
 # A folder, or a link to a folder, at one of the five targets stops the

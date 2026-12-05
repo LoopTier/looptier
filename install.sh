@@ -52,9 +52,12 @@ stop() {
 }
 
 # Remove the temporary folder and each temporary file beside a target.
-# The exit trap calls this function, so shellcheck sees no caller.
+# The exit trap calls this function, so shellcheck sees no caller. The
+# function ignores HUP, INT, and TERM, so a second signal does not stop it
+# early.
 # shellcheck disable=SC2317
 cleanup() {
+    trap '' HUP INT TERM
     for leftover in "$staged" "$part_bin" "$part_bash" "$part_fish" "$part_zsh" "$part_man"; do
         if [ -n "$leftover" ]; then
             rm -f -- "$leftover"
