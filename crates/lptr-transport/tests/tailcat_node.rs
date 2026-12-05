@@ -22,8 +22,8 @@ use std::os::raw::{c_char, c_int};
 use std::time::{Duration, Instant};
 
 use lptr_transport::DEFAULT_PORT;
-use lptr_transport::stack::{NetworkStack, OverlayAccept};
-use lptr_transport::tailcat::{TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay};
+use lptr_transport::stack::{NetworkStack, OverlayAccept, StackState};
+use lptr_transport::tailcat::{MAP_URL_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay};
 use lptr_transport::tailscale::{TailscaleNode, server_closes};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -2908,4 +2908,180 @@ fn lan_tailscale_tunnel_two_nodes_pass_bytes_both_ways() {
         a.close().await;
         b.close().await;
     });
+}
+
+/// The close of a node closes its server and each client of its dials.
+/// A call beside or after the close gets an error, and the node does
+/// not start again.
+///
+/// B dials A, so B owns one tunnel client. An accept of B waits beside
+/// the close of B, and it must end with an error. The close of B ends
+/// its client, so the dialed end of B reads the end of the stream. The
+/// end of A gets no sign: the client sends nothing after its close.
+/// The table of the overlay loses the server and the client of B. Each
+/// later call of B gives an error, and the drop of the dialed stream
+/// closes nothing twice.
+#[test]
+fn lan_tailscale_tunnel_a_node_close_ends_each_handle() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut dialed, _accepted) = connect(&a, &b).await;
+        let before = table_size();
+        let (blocked, ()) = tokio::join!(
+            tokio::time::timeout(CLOSE_WAIT, b.listen(DEFAULT_PORT)),
+            b.close()
+        );
+        let blocked = blocked.expect("the close must end a blocked accept");
+        assert!(blocked.is_err(), "an accept beside the close must fail");
+        assert!(b.is_closed(), "the node reads closed");
+        assert!(
+            ends(&mut dialed, ACCEPT_WAIT).await,
+            "the close of the node must end the client of its dial"
+        );
+        assert_eq!(
+            table_size(),
+            before - 2,
+            "the close must close the server and the client of the node"
+        );
+        assert!(
+            b.dial(a.address(), DEFAULT_PORT).await.is_err(),
+            "a dial after the close"
+        );
+        assert!(
+            b.listen(DEFAULT_PORT).await.is_err(),
+            "a listen after the close"
+        );
+        assert!(
+            b.set_peers(Vec::new()).is_err(),
+            "a peer list after the close"
+        );
+        assert!(b.check_relay().is_err(), "a relay check after the close");
+        drop(dialed);
+        assert_eq!(
+            table_size(),
+            before - 2,
+            "the drop of a stream closes nothing twice"
+        );
+        a.close().await;
+    });
+}
+
+/// `set_peers` drops a removed Point, and the node closes its tunnels.
+///
+/// B dials A. A then removes B: its allow list loses the client key of
+/// B, and the drop closes the accepted connection. The accepted end
+/// reads the end of the stream, as a normal close. B removes A: B closes
+/// the client of its dial, and the dialed end reads the end of the
+/// stream. The peer lists are empty after it.
+#[test]
+fn lan_tailscale_tunnel_set_peers_drops_a_removed_point() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        let mut conn = accepted.conn;
+        assert!(
+            pass(&mut dialed, &mut conn, b"live").await,
+            "the bytes must pass"
+        );
+        a.set_peers(Vec::new()).expect("a must remove b");
+        assert!(
+            ends(&mut conn, ACCEPT_WAIT).await,
+            "the drop must end the accepted connection of a removed Point"
+        );
+        assert!(a.peers_sync().is_empty(), "a lists no peer");
+        b.set_peers(Vec::new()).expect("b must remove a");
+        assert!(
+            ends(&mut dialed, ACCEPT_WAIT).await,
+            "the removal must end the dialed connection to a removed Point"
+        );
+        assert!(b.peers_sync().is_empty(), "b lists no peer");
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A node reads the path of each tunnel and the state of its relay.
+///
+/// The first relay check of a node passes, so the state reads joined.
+/// After a dial of B to A, each node lists the other as online with a
+/// path. The node B dialed, so it also has the latency.
+#[test]
+fn lan_tailscale_tunnel_a_node_reads_its_paths_and_its_relay_state() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || a.state_sync() == StackState::Joined),
+        "the first relay check must pass: {:?}",
+        a.state_sync()
+    );
+    assert_eq!(
+        a.self_addrs_sync(),
+        [a.address()
+            .parse::<std::net::IpAddr>()
+            .expect("the address")]
+    );
+    link_nodes(&a, &b);
+    let offline = a.peers_sync();
+    assert_eq!(offline.len(), 1, "{offline:?}");
+    assert_eq!(offline[0].presence, "unknown", "no tunnel yet");
+    assert_eq!(offline[0].address, b.address());
+    rt.block_on(async {
+        let (_dialed, _accepted) = connect(&a, &b).await;
+        let online = |node: &TailcatNode, latency: bool| {
+            node.peers_sync().first().is_some_and(|peer| {
+                peer.presence == "online"
+                    && peer.path.is_some()
+                    && (!latency || peer.latency_ms.is_some())
+            })
+        };
+        assert!(
+            wait_until(PEER_WAIT, || online(&a, false)),
+            "a must list b as online: {:?}",
+            a.peers_sync()
+        );
+        assert!(
+            wait_until(PEER_WAIT, || online(&b, true)),
+            "b must list a as online with a latency: {:?}",
+            b.peers_sync()
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A node of the public relay source reads the relay map of the test
+/// variable.
+///
+/// The test serves a map with the region of the test relay. The node
+/// starts on that region. A map server that closes each connection
+/// makes the start fail with the cause of the failed map.
+#[test]
+fn lan_tailscale_tunnel_a_node_reads_the_map_of_the_test_variable() {
+    let region = start_test_relay();
+    let public = |url: &str| {
+        // SAFETY: the test sets the variable before it starts a node.
+        // The Go side keeps its own copy of the environment, and no
+        // other thread of the test reads the variable.
+        unsafe { std::env::set_var(MAP_URL_VAR, url) };
+        TailcatNode::start(&TailcatConfig {
+            relay: TailcatRelay::Public { region_id: None },
+            ..node_config(&region)
+        })
+    };
+    let node = public(&serve_relay_map(&region))
+        .unwrap_or_else(|e| panic!("a node must start on the served map: {e}"));
+    assert_eq!(i64::from(node.region_id()), TEST_REGION_ID);
+    drop(node);
+    let failed = public(&closing_map_url()).expect_err("a failed map must fail the start");
+    assert!(failed.to_string().contains("relay_map_failed"), "{failed}");
 }

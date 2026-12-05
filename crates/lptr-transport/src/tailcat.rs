@@ -167,6 +167,12 @@ const RELAY_CONNECT_BOUND: Duration = Duration::from_secs(5);
 /// The count of failed checks that change the state.
 const FAILED_CHECKS: u32 = 2;
 
+/// The count of accepted connections that wait for a listen call.
+const ACCEPT_QUEUE: usize = 64;
+
+/// The wait of the accept thread after a failed accept.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// The size of the queue between the log reader and its sink thread.
 const LOG_QUEUE_LINES: usize = 256;
 
@@ -285,6 +291,24 @@ struct Shared {
     peers_call: Mutex<()>,
     /// The stop of the watch thread. The close takes it.
     stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// The connections that the accept thread took, with the client
+    /// key of each one. A listen call takes them in order.
+    accepted: Mutex<Option<std::sync::mpsc::Receiver<(c_int, String)>>>,
+}
+
+impl Drop for Shared {
+    /// Close each connection that no listen call took.
+    fn drop(&mut self) {
+        let queue = self
+            .accepted
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(queue) = queue.take() {
+            while let Ok((fd, _)) = queue.try_recv() {
+                close_fd(fd);
+            }
+        }
+    }
 }
 
 /// One Tailcat node: a tunnel server and the clients of its dials.
@@ -627,6 +651,7 @@ impl TailcatNode {
         let node = node?;
         node.allow_current()?;
         node.open_listener(DEFAULT_PORT)?;
+        node.start_accept()?;
         node.start_watch();
         Ok(node)
     }
@@ -685,6 +710,7 @@ impl TailcatNode {
                 }),
                 peers_call: Mutex::new(()),
                 stop: Mutex::new(None),
+                accepted: Mutex::new(None),
             }),
         })
     }
@@ -828,6 +854,27 @@ impl TailcatNode {
         check_relay(&self.shared)
     }
 
+    /// Start the accept thread of the node.
+    ///
+    /// The thread takes each connection of the listener. It closes a
+    /// connection of the check key at once, so a relay check needs no
+    /// listen call of the Service. It puts each other connection into a
+    /// queue of [`ACCEPT_QUEUE`] places, and it closes a connection that
+    /// finds the queue full. The thread ends at the close of the server.
+    fn start_accept(&self) -> Result<(), TransportError> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(ACCEPT_QUEUE);
+        *lock(&self.shared.accepted) = Some(receiver);
+        let server = self.shared.server;
+        let check_public = self.shared.check_public.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tailcat-accept".to_string())
+            .stack_size(THREAD_STACK)
+            .spawn(move || accept_loop(server, &check_public, &sender));
+        spawned
+            .map(|_| ())
+            .map_err(|e| io_error("start the accept thread", e.to_string()))
+    }
+
     /// Start the watch thread of the node.
     fn start_watch(&self) {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -891,6 +938,43 @@ fn dial_token(
         return Err(io_error("dial", text_of(&err)));
     }
     Ok((conn, client))
+}
+
+/// The body of the accept thread. See [`TailcatNode::start_accept`].
+///
+/// A failed accept of one connection (a key that left the allow list,
+/// a connection that names no client) costs a short wait, and the
+/// thread goes on. EBADF names a server in close: the thread ends.
+fn accept_loop(
+    server: c_int,
+    check_public: &str,
+    queue: &std::sync::mpsc::SyncSender<(c_int, String)>,
+) {
+    loop {
+        let mut conn: c_int = -1;
+        // SAFETY: the out value and both buffers are writable, and the
+        // buffers carry their true length.
+        let accepted = text_call(|out, len, err, err_len| unsafe {
+            TailcatServerAccept(server, &mut conn, out, len, err, err_len)
+        });
+        let key = match accepted {
+            Ok(key) => key,
+            Err((rc, _)) if rc == libc::EBADF => return,
+            Err(_) => {
+                std::thread::sleep(ACCEPT_RETRY);
+                continue;
+            }
+        };
+        if key.as_str() == check_public {
+            close_fd(conn);
+            continue;
+        }
+        if let Err(e) = queue.try_send((conn, key.to_string())) {
+            let (std::sync::mpsc::TrySendError::Full((fd, _))
+            | std::sync::mpsc::TrySendError::Disconnected((fd, _))) = e;
+            close_fd(fd);
+        }
+    }
 }
 
 /// Run one relay check of the node of `shared`.
@@ -1257,38 +1341,33 @@ impl NetworkStack for TailcatNode {
         })
     }
 
-    /// Accept one connection of the tunnel server.
+    /// Take one connection of the accept thread.
     ///
-    /// The node listens on one port only. The accept closes each
-    /// connection of the check key at once, and it waits for the next
-    /// one. The result names the tunnel address of the entry whose
-    /// client key opened the connection.
+    /// The node listens on one port only. The accept thread closes each
+    /// connection of the check key. The result names the tunnel address
+    /// of the entry whose client key opened the connection.
     fn listen(&self, port: u16) -> BoxFut<'_, AcceptResult> {
         let shared = Arc::clone(&self.shared);
         let opened = self.open_listener(port);
         Box::pin(async move {
             opened?;
             let accepted = tokio::task::spawn_blocking(move || {
-                loop {
-                    let mut conn: c_int = -1;
-                    let server = shared.server;
-                    // SAFETY: the out value and both buffers are
-                    // writable, and the buffers carry their true length.
-                    let key = text_call(|out, len, err, err_len| unsafe {
-                        TailcatServerAccept(server, &mut conn, out, len, err, err_len)
-                    })
-                    .map_err(|e| call_error("accept", e))?;
-                    if key.as_str() == shared.check_public {
-                        close_fd(conn);
-                        continue;
-                    }
-                    let address = lock(&shared.inner)
-                        .peers
-                        .iter()
-                        .find(|p| p.client_key == key.as_str())
-                        .map(|p| p.address.clone());
-                    return Ok((conn, address));
+                let taken = {
+                    let queue = lock(&shared.accepted);
+                    let queue = queue.as_ref().ok_or_else(|| closed_error("accept"))?;
+                    queue.recv().map_err(|_| closed_error("accept"))?
+                };
+                let (conn, key) = taken;
+                if shared.closed.load(Ordering::Acquire) {
+                    close_fd(conn);
+                    return Err(closed_error("accept"));
                 }
+                let address = lock(&shared.inner)
+                    .peers
+                    .iter()
+                    .find(|p| p.client_key == key)
+                    .map(|p| p.address.clone());
+                Ok((conn, address))
             })
             .await
             .map_err(|e| io_error("accept join", e.to_string()))?;
@@ -1306,6 +1385,17 @@ impl NetworkStack for TailcatNode {
         Box::pin(async move {
             let _ = tokio::task::spawn_blocking(move || close_all(&shared)).await;
         })
+    }
+}
+
+impl std::fmt::Debug for TailcatNode {
+    /// Show the tunnel address and the close mark. The form holds no
+    /// key and no token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailcatNode")
+            .field("address", &self.shared.address)
+            .field("closed", &self.shared.closed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
     }
 }
 
