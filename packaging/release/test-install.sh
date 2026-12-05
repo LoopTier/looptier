@@ -1257,6 +1257,8 @@ broken_program_case() {
     keep_home
     run_install
     want 1 version && has_err "does not run on this system" version && one_err_line version &&
+        has_err "or the temporary folder $x_tmp/lptr-install." version &&
+        has_err "does not allow programs; you can set TMPDIR to a folder that allows programs" version &&
         home_same version && tmp_empty version || return 1
     printf '%s\n' "--version stdin=closed" >"$cdir/args-expected"
     if ! cmp -s "$cdir/args-expected" "$args_log"; then

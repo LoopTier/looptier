@@ -344,10 +344,12 @@ unpack() {
 # Start the new lptr one time, before the script changes a file of the
 # person. It gets the argument --version and a closed standard input. The
 # script does not read the version line. A file that does not start, or
-# that exits with another code than 0, stops the script.
+# that exits with another code than 0, stops the script. A temporary folder
+# on a file system that forbids programs also makes the start fail, so the
+# reason line names the folder and TMPDIR.
 check_runs() {
     if ! "$new_bin" --version <&- >/dev/null 2>&1; then
-        stop "the new lptr does not run on this system; the script installs nothing"
+        stop "the new lptr does not run on this system, or the temporary folder $work does not allow programs; you can set TMPDIR to a folder that allows programs; the script installs nothing"
     fi
 }
 
