@@ -3934,7 +3934,7 @@ const SETTLE_STEP: Duration = Duration::from_secs(1);
 /// them when two reads in a row are equal, or after [`PEER_WAIT`]. A
 /// live client opens its relay connection again in the background
 /// after the relay comes back. A base count before that end is too low.
-fn settled_counts() -> (usize, usize, usize) {
+fn settled_counts() -> (usize, i32, usize) {
     let read = || (open_fds(), go_routines(), os_threads());
     let started = Instant::now();
     let mut last = read();
