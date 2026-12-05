@@ -116,9 +116,8 @@ pub const VERSION_ANSWER_LEN: usize = 8;
 /// Build the 8-byte version answer of a listener.
 ///
 /// Layout: `"LPTR" (4 bytes) | version (1) | zero (3)`. A listener sends it
-/// before any TLS byte, in place of the handshake, when the preamble has
-/// the magic and another version. `version` is the version of the
-/// listener. The answer carries no other data of the device.
+/// in place of the TLS handshake. It does so when the preamble has the
+/// magic and another version. `version` is the version of the listener. The answer carries no other data of the device.
 pub fn build_version_answer(version: u8) -> [u8; VERSION_ANSWER_LEN] {
     [
         MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], version, 0x00, 0x00, 0x00,
@@ -657,7 +656,7 @@ mod tests {
 
     /// The preamble of a dialer is no version answer.
     ///
-    /// The kind byte sits in the place of the first zero byte, so the parse
+    /// The kind byte sits in the place of the first zero byte. So the parse
     /// refuses a preamble that a peer sends back.
     #[test]
     fn version_answer_refuses_a_preamble() {

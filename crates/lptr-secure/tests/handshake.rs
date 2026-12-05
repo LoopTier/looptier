@@ -1421,8 +1421,8 @@ async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
 /// Send one preamble to the listener of one protocol version.
 ///
 /// The call expects the refusal of the listener and no TLS byte. A
-/// preamble with the magic and another version gets the eight bytes of the
-/// version answer; each other preamble gets no byte. The call returns the
+/// preamble with the magic and another version gets the version answer.
+/// Each other preamble gets no byte. The call returns the
 /// error of the listener. The version of this release runs the production
 /// `accept` itself.
 async fn refuse_preamble_at(preamble: &[u8; PREAMBLE_LEN], version: u8) -> SecureError {

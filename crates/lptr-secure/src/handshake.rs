@@ -408,7 +408,7 @@ enum AnswerError {
 /// Judge the eight bytes of a version answer.
 ///
 /// An answer that names the own version of the dialer is no version
-/// answer: a listener of that version runs TLS.
+/// answer. A listener of that version runs TLS.
 fn answer_error(bytes: &[u8; VERSION_ANSWER_LEN], ours: u8) -> io::Error {
     let error = match parse_version_answer(bytes) {
         Ok(theirs) if theirs != ours => AnswerError::Version(theirs),
