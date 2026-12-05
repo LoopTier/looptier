@@ -4441,7 +4441,7 @@ fn upgrade_for_another_folder_of_the_main_process_exits_1() {
 
 /// The error line of a count that no answer proves.
 const NO_ANSWER_LINE: &str =
-    "error: the session count is not known: the service gave no usable answer within 2 seconds\n";
+    "error: the session count is not known: the service gave no usable answer\n";
 
 /// An unknown session count is not zero.
 ///

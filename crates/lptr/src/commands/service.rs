@@ -943,11 +943,7 @@ fn report_doubt(cat: &Catalog, doubt: CountDoubt) -> i32 {
     let cause = match doubt {
         CountDoubt::OtherProcess => cat.get("service-count-doubt-other-process"),
         CountDoubt::NoCredential => cat.get("service-count-doubt-no-credential"),
-        CountDoubt::NoAnswer => cat.get1(
-            "service-count-doubt-no-answer",
-            "secs",
-            &service_manager::SESSION_COUNT_WAIT.as_secs().to_string(),
-        ),
+        CountDoubt::NoAnswer => cat.get("service-count-doubt-no-answer"),
         CountDoubt::HolderLock => cat.get("service-count-doubt-holder-lock"),
         CountDoubt::HolderState => cat.get("service-count-doubt-holder-state"),
     };

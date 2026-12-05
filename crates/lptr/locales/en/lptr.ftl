@@ -740,7 +740,7 @@ error-service-upgrade-sessions-open =
     }
 service-count-doubt-other-process = a process that is not the main process of the unit answered
 service-count-doubt-no-credential = the system named no process for the connection to the service
-service-count-doubt-no-answer = the service gave no usable answer within { $secs } seconds
+service-count-doubt-no-answer = the service gave no usable answer
 service-count-doubt-holder-lock = a session holder runs, and no service answers
 service-count-doubt-holder-state = the service cannot list the sessions of its session holder
 msg-service-other-build-notice = notice: the service runs build { $service }, and this lptr is build { $client }. To move the service to this build, run: lptr service upgrade
