@@ -747,9 +747,12 @@ render_usage_errors_exit_2() {
 #     more spaces belongs to that key;
 #   - "needs:" holds one job, a list in brackets, or one "- <job>" line
 #     with 6 spaces before it for each job;
-#   - a "uses" key holds one value, then a comment or nothing.
-# A comment line and an empty line count for no rule. Only the pin test
-# reads a comment line, and a "uses" key in it fails that test.
+#   - a "uses" key holds one value, then a comment or nothing;
+#   - a "run" key starts a block: its line and each line below it with
+#     more spaces before it than the key.
+# An empty line counts for no rule. A comment line counts for two rules
+# only: a "uses" key in it fails the pin test, and a comment line inside
+# a "run" block counts for the download test.
 # A line of another form fails a test: the reader then finds no key, no
 # job check, or a line of another form, or a job does not need check.
 # These known forms are exceptions. They can pass a test that they
@@ -948,6 +951,43 @@ read_pins() {
     fi
 }
 
+# Each "run" block that fetches a file with curl or wget also checks a
+# SHA-256 in the same block. The check is a sha256sum line or a
+# "shasum -a 256" line with -c or --check. The reader does not check the
+# order of the lines. awk prints the first line of each block that fetches
+# a file and has no check.
+read_downloads() {
+    unchecked=$(awk '
+        function end_block() {
+            if (in_run && fetch && !checked) {
+                print start
+            }
+            in_run = 0
+        }
+        { indent = match($0, /[^ ]/) - 1 }
+        in_run && /^[[:space:]]*$/ { next }
+        in_run && /^[[:space:]]*#/ && indent <= key_indent { next }
+        in_run && indent <= key_indent { end_block() }
+        /^[[:space:]]*(-[[:space:]]+)?["'\'']?run["'\'']?[[:space:]]*:/ {
+            end_block()
+            in_run = 1
+            start = FNR ": " $0
+            fetch = 0
+            checked = 0
+            key = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", key)
+            key_indent = length($0) - length(key)
+        }
+        in_run && /(^|[^[:alnum:]_-])(curl|wget)([^[:alnum:]_-]|$)/ { fetch = 1 }
+        in_run && /(sha256sum|shasum[[:space:]]+-a[[:space:]]+256)[[:space:]].*(-c|--check)([[:space:]]|$)/ { checked = 1 }
+        END { end_block() }
+    ' "$1")
+    if [ -n "$unchecked" ]; then
+        why="$1: these run blocks fetch a file and check no SHA-256: $(printf '%s' "$unchecked" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # Write the file $dir/<name>: the good fixture, with <text> after the
 # first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
 # as a new line.
@@ -1008,6 +1048,12 @@ no_job_runs_after_a_failed_check() {
         "$dir/if-failure.yml" "$dir/check-continue.yml"
 }
 
+each_download_has_a_sha256_check() {
+    variant download-unchecked.yml '^    steps:$' '      - run: |\n          curl --fail --location --output tool.zip https://example.invalid/tool.zip\n          unzip tool.zip' &&
+        variant download-wget.yml '^    steps:$' '      - run: wget https://example.invalid/tool.zip' || return 1
+    check_reader read_downloads workflow-good.yml "$dir/download-unchecked.yml" "$dir/download-wget.yml"
+}
+
 each_outside_action_has_a_commit_pin() {
     variant uses-quoted.yml '^    steps:$' '      - "uses": actions/checkout@v7.0.1' &&
         variant uses-spaced.yml '^    steps:$' '      - uses : actions/checkout@v7.0.1' || return 1
@@ -1060,6 +1106,7 @@ only_a_tag_starts_the_workflow
 each_upload_job_needs_the_check_job
 no_job_runs_after_a_failed_check
 each_outside_action_has_a_commit_pin
+each_download_has_a_sha256_check
 "
 
 passed=0

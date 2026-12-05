@@ -3,7 +3,8 @@
 # through a job that does. The needs lists use the three forms that the
 # reader takes. Each outside action has a commit pin, also under a quoted
 # "uses" key with a space before its colon. A job-level if: that calls no
-# status function does not break the gate.
+# status function does not break the gate. The run block that fetches a
+# file with curl checks its SHA-256.
 name: release
 
 on:
@@ -28,6 +29,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./local-action
       - "uses" : actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get a tool
+        env:
+          TOOL_SHA256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: |
+          curl --fail --location --output tool.zip https://example.invalid/tool.zip
+          # The check stops the step on a difference.
+          printf '%s  %s\n' "$TOOL_SHA256" tool.zip | sha256sum --check --strict
+          unzip tool.zip
   package:
     needs:
       - build
