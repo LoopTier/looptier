@@ -1107,7 +1107,8 @@ fn close_client(client: c_int) {
 /// The body of the watch thread.
 ///
 /// The thread runs a relay check at the start, then every
-/// [`CHECK_INTERVAL`]. A failed check runs again at the next step.
+/// [`CHECK_INTERVAL`]. A path sweep never runs past the time of the
+/// next check. A failed check runs again at the next step.
 /// After [`FAILED_CHECKS`] failures in a row, the thread connects to
 /// the relay server, and the state names the cause. Every
 /// [`PATH_INTERVAL`], it reads the path of each tunnel. The thread ends
@@ -1115,6 +1116,7 @@ fn close_client(client: c_int) {
 fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
     let mut failures = 0;
     let mut next_check = Instant::now();
+    let mut next_client = 0;
     loop {
         if Instant::now() >= next_check {
             match check_relay(shared) {
@@ -1134,8 +1136,16 @@ fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
                 }
             }
         }
-        read_paths(shared);
-        match stopped.recv_timeout(PATH_INTERVAL) {
+        // One path sweep ends inside one interval, and before a check
+        // that is due later. The rest of the clients wait for the next
+        // sweep. So the path reads never move the relay check.
+        let start = Instant::now();
+        let mut end = start + PATH_INTERVAL;
+        if next_check > start {
+            end = end.min(next_check);
+        }
+        next_client = read_paths(shared, end, next_client);
+        match stopped.recv_timeout(end.saturating_duration_since(Instant::now())) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => break,
         }
@@ -1231,8 +1241,11 @@ struct ClientPath {
     latency_ms: f64,
 }
 
-/// Read the path of each tunnel in and each tunnel out.
-fn read_paths(shared: &Shared) {
+/// Read the path of each tunnel in and of the tunnels out, until `end`.
+///
+/// The sweep of the tunnels out starts at the place `first`. It gives
+/// the place of the first client of the next sweep.
+fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
     let server = shared.server;
     // SAFETY: both buffers are writable and carry their true length.
     let status = text_call(|out, len, err, err_len| unsafe {
@@ -1268,42 +1281,75 @@ fn read_paths(shared: &Shared) {
             .filter_map(|peer| peer.client.map(|handle| (handle, peer.address.clone())))
             .collect()
     };
-    let mut out_paths = HashMap::new();
-    for (client, address) in clients {
-        // SAFETY: both buffers are writable and carry their true
-        // length.
-        let read = text_call(|out, len, err, err_len| unsafe {
-            TailcatClientPath(client, bound_ms(PATH_BOUND), out, len, err, err_len)
-        });
-        let Some(path) = read
-            .ok()
-            .and_then(|text| serde_json::from_str::<ClientPath>(&text).ok())
-        else {
-            continue;
-        };
-        let latency_ms = Some(path.latency_ms.round().clamp(0.0, f64::from(u32::MAX)) as u32);
-        let row = if path.endpoint.is_empty() {
-            PathRow {
-                path: PathKind::Relay,
-                relay: Some(path.relay).filter(|r| !r.is_empty()),
-                latency_ms,
-            }
-        } else {
-            PathRow {
-                path: PathKind::Direct,
-                relay: None,
-                latency_ms,
-            }
-        };
-        out_paths.insert(address, row);
-    }
+    let (rows, next) = sweep(&clients, first, end, read_client_path);
     let mut inner = lock(&shared.inner);
     if inner.closed {
         // A read that ran beside the close publishes nothing.
-        return;
+        return next;
     }
     inner.in_paths = in_paths;
-    inner.out_paths = out_paths;
+    // A client that this sweep did not reach keeps its last row.
+    let live: BTreeSet<&String> = clients.iter().map(|(_, address)| address).collect();
+    inner.out_paths.retain(|address, _| live.contains(address));
+    for (address, row) in rows {
+        match row {
+            Some(row) => inner.out_paths.insert(address, row),
+            None => inner.out_paths.remove(&address),
+        };
+    }
+    next
+}
+
+/// Read the path of the clients in turn, from the place `first` on.
+///
+/// A read starts only when its bound of [`PATH_BOUND`] ends before
+/// `end`. The function gives the row of each read client, and the place
+/// of the first client of the next sweep.
+fn sweep<T: Clone>(
+    clients: &[(c_int, T)],
+    first: usize,
+    end: Instant,
+    mut read: impl FnMut(c_int) -> Option<PathRow>,
+) -> (Vec<(T, Option<PathRow>)>, usize) {
+    let count = clients.len();
+    let mut rows = Vec::new();
+    if count == 0 {
+        return (rows, 0);
+    }
+    for step in 0..count {
+        let place = (first + step) % count;
+        if Instant::now() + PATH_BOUND > end {
+            return (rows, place);
+        }
+        let (client, key) = &clients[place];
+        rows.push((key.clone(), read(*client)));
+    }
+    (rows, first % count)
+}
+
+/// Read the path of one tunnel client, with the bound [`PATH_BOUND`].
+fn read_client_path(client: c_int) -> Option<PathRow> {
+    // SAFETY: both buffers are writable and carry their true length.
+    let read = text_call(|out, len, err, err_len| unsafe {
+        TailcatClientPath(client, bound_ms(PATH_BOUND), out, len, err, err_len)
+    });
+    let path = read
+        .ok()
+        .and_then(|text| serde_json::from_str::<ClientPath>(&text).ok())?;
+    let latency_ms = Some(path.latency_ms.round().clamp(0.0, f64::from(u32::MAX)) as u32);
+    Some(if path.endpoint.is_empty() {
+        PathRow {
+            path: PathKind::Relay,
+            relay: Some(path.relay).filter(|r| !r.is_empty()),
+            latency_ms,
+        }
+    } else {
+        PathRow {
+            path: PathKind::Direct,
+            relay: None,
+            latency_ms,
+        }
+    })
 }
 
 /// Close each handle of the node.
@@ -1507,7 +1553,46 @@ impl Drop for TailcatNode {
 #[cfg(test)]
 mod tests {
     use super::{CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut, cause_within, read_log_lines};
+    use super::{PATH_BOUND, PathKind, PathRow, sweep};
     use std::time::{Duration, Instant};
+
+    /// A path sweep ends at its bound, and the next sweep goes on with
+    /// the next client.
+    ///
+    /// Each stand-in read takes 400 ms. The window holds the bound of
+    /// one read and one second more.
+    #[test]
+    fn a_path_sweep_ends_at_its_bound_and_goes_on_at_the_next() {
+        let clients: Vec<(i32, usize)> = (0..10).map(|n| (n, n as usize)).collect();
+        let read = |_| {
+            std::thread::sleep(Duration::from_millis(400));
+            Some(PathRow {
+                path: PathKind::Relay,
+                relay: None,
+                latency_ms: None,
+            })
+        };
+        let started = Instant::now();
+        let window = PATH_BOUND + Duration::from_secs(1);
+        let (rows, next) = sweep(&clients, 0, started + window, read);
+        let took = started.elapsed();
+        assert!(
+            took <= window,
+            "the sweep must end inside {window:?}: {took:?}"
+        );
+        assert!(
+            !rows.is_empty() && rows.len() < clients.len(),
+            "the sweep must read a part of the clients: {}",
+            rows.len()
+        );
+        assert_eq!(
+            next,
+            rows.len(),
+            "the next sweep starts after the last read"
+        );
+        let (later, _) = sweep(&clients, next, Instant::now() + window, read);
+        assert_eq!(later.first().map(|(key, _)| *key), Some(next));
+    }
 
     /// A name with two addresses that do not answer ends inside the one
     /// bound of the cause check. The resolution takes a part of it.
