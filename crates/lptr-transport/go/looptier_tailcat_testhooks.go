@@ -261,3 +261,40 @@ func TailcatTestRouteLine(h C.int, text *C.char) C.int {
 	s.route.logf("%s", C.GoString(text))
 	return 0
 }
+
+// tunnelDialHold holds one dial after the add of its secrets.
+//
+// A test of the scrub list reads the list while the dial stands there.
+var tunnelDialHold testHold
+
+// holdTunnelDial holds one dial until the test releases it.
+func holdTunnelDial() {
+	tunnelDialHold.enter(0)
+}
+
+// TailcatTestDialHoldArm holds the next dial after the add of its
+// secrets.
+//
+//export TailcatTestDialHoldArm
+func TailcatTestDialHoldArm() C.int {
+	return tunnelDialHold.arm(0)
+}
+
+// TailcatTestDialHoldWait waits until the armed dial enters the hold.
+//
+// It returns 1 when the dial arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TailcatTestDialHoldWait
+func TailcatTestDialHoldWait(boundMs C.int) C.int {
+	return tunnelDialHold.wait(boundMs)
+}
+
+// TailcatTestDialHoldRelease lets the held dial go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TailcatTestDialHoldRelease
+func TailcatTestDialHoldRelease() C.int {
+	return tunnelDialHold.release()
+}

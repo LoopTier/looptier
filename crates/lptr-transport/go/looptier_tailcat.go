@@ -908,6 +908,9 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 		}
 		removeLogSecrets(secrets...)
 	}()
+	// The test build can hold the dial here, after the add of its
+	// secrets.
+	holdTunnelDial()
 	var route *logRoute
 	if s := tailcatServerOf(logServer); s != nil {
 		route = s.route

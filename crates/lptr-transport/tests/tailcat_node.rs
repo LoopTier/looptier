@@ -161,6 +161,9 @@ unsafe extern "C" {
     fn TailcatTestTableSize() -> c_int;
     fn TsnetTestRouteDroppedLines() -> c_int;
     fn TailcatTestRouteLine(server: c_int, text: *const c_char) -> c_int;
+    fn TailcatTestDialHoldArm() -> c_int;
+    fn TailcatTestDialHoldWait(bound_ms: c_int) -> c_int;
+    fn TailcatTestDialHoldRelease() -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -2081,6 +2084,112 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
         "the close must return after the listen"
     );
     assert_eq!(closing.join().expect("the close thread must not panic"), 0);
+}
+
+/// The scrub list counts the owners of a secret, removes it with its
+/// last owner, reads each text form, and takes the secrets of a dial.
+///
+/// Two servers share one pre-shared key. The close of the first one
+/// keeps the key in the list, and the close of the second one removes
+/// it. While a server runs, the list holds the lower-case and the
+/// upper-case hex form, and the base64 forms of both alphabets. A dial
+/// of a token whose server closed adds the secrets of the token and of
+/// the client key. The test holds the dial and reads the list. After
+/// the failed dial, the list holds none of them.
+#[test]
+fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
+    let region = start_test_relay();
+    let (key, psk) = new_keys();
+    let secret = key_bytes(&psk, "psk:");
+    let hex = hex_of(&secret);
+    let padded = {
+        let mut text = base64_of(&secret, BASE64_STD);
+        while text.len() % 4 != 0 {
+            text.push('=');
+        }
+        text
+    };
+    let forms = [
+        hex.clone(),
+        hex.to_uppercase(),
+        base64_of(&secret, BASE64_STD),
+        base64_of(&secret, BASE64_URL),
+        padded,
+    ];
+    let line_of = |form: &str| format!("a line with {form} inside");
+    for form in &forms {
+        assert!(!scrub_drops(&line_of(form)), "no server holds {form} yet");
+    }
+    let args = StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        ..StartArgs::default()
+    };
+    let (first, _) = try_server_start(&args).expect("the first server must start");
+    let (second, _) = try_server_start(&args).expect("the second server must start");
+    for form in &forms {
+        assert!(
+            scrub_drops(&line_of(form)),
+            "the list must read the form {form}"
+        );
+    }
+    let token = server_token(first).expect("the token");
+    assert_eq!(server_close(first), 0);
+    assert!(
+        scrub_drops(&line_of(&hex)),
+        "the second owner must keep the key in the list"
+    );
+    assert_eq!(server_close(second), 0);
+    for form in &forms {
+        assert!(
+            !scrub_drops(&line_of(form)),
+            "the last close must remove the key; the list still reads {form}"
+        );
+    }
+    assert!(!scrub_drops(&token), "the last close must remove the token");
+
+    let (client, _) = new_keys();
+    let client_hex = key_hex(&client, "privkey:");
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
+    let dial_token = token.clone();
+    let dialing = std::thread::spawn(move || {
+        try_dial(&DialArgs {
+            token: &dial_token,
+            key: Some(&client),
+            port: c_int::from(PORT),
+            bound_ms: SHORT_DIAL_BOUND_MS,
+            log_server: 0,
+        })
+    });
+    // SAFETY: the call takes one number.
+    let held = unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) } == 1;
+    let during = (
+        scrub_drops(&token),
+        scrub_drops(&line_of(&hex)),
+        scrub_drops(&line_of(&client_hex)),
+    );
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
+    assert!(held, "the dial must reach the hold");
+    assert_eq!(
+        during,
+        (true, true, true),
+        "a dial must add the token, its pre-shared key, and the client key"
+    );
+    dialing
+        .join()
+        .expect("the dial thread must not panic")
+        .expect_err("a dial of a closed server must fail");
+    assert!(
+        !scrub_drops(&token),
+        "the failed dial must remove the token"
+    );
+    assert!(
+        !scrub_drops(&line_of(&client_hex)),
+        "the failed dial must remove the client key"
+    );
 }
 
 /// No log line holds a key, with the debug variable of the address
