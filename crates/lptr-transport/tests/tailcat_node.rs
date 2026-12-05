@@ -3570,3 +3570,57 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
         "{PING_CYCLES} pings must leave no descriptor, goroutine, or thread"
     );
 }
+
+/// Give whether the descriptor `fd` carries the close-on-exec flag.
+fn close_on_exec(fd: c_int) -> bool {
+    // SAFETY: the call reads the flags of one descriptor of the test.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0, "the flags of the descriptor {fd} must read");
+    flags & libc::FD_CLOEXEC != 0
+}
+
+/// Give the descriptors that a child process of the test holds.
+///
+/// The child lists its own descriptor folder. Linux and macOS both show
+/// the descriptors of the reading process there.
+fn child_fds() -> Vec<c_int> {
+    let out = std::process::Command::new("ls")
+        .arg("/dev/fd/")
+        .output()
+        .expect("the child process must run");
+    assert!(out.status.success(), "the child must list its descriptors");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// The descriptor of a dialed tunnel connection and of an accepted one
+/// carries the close-on-exec flag, and a child process holds neither.
+#[test]
+fn lan_tailscale_tunnel_connection_descriptors_stay_out_of_a_child_process() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let key = admit_new_client(server);
+    let accepting = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) = dial_args_ok(&token, &key);
+    let (peer, _) = join_within(accepting, ACCEPT_WAIT, "the accept thread").expect("the accept");
+    let ends = [(conn, "dialed"), (peer, "accepted")];
+    for (fd, what) in ends {
+        assert!(
+            close_on_exec(fd),
+            "the {what} connection must carry the close-on-exec flag"
+        );
+    }
+    let held = child_fds();
+    for (fd, what) in ends {
+        assert!(
+            !held.contains(&fd),
+            "a child process must not hold the {what} connection {fd}: {held:?}"
+        );
+    }
+    close_fd(conn);
+    close_fd(peer);
+    assert_eq!(client_close(client), 0);
+    assert_eq!(server_close(server), 0);
+}

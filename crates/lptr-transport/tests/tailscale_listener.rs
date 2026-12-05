@@ -35,6 +35,7 @@ use lptr_transport::tailscale::{
     use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
     wait_for_held_forward,
 };
+use std::os::raw::c_int;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1598,4 +1599,65 @@ fn a_peer_with_a_new_node_key_keeps_one_entry() {
     // SAFETY: the call takes no argument.
     let count = unsafe { TsnetTestPeerRekey() };
     assert_eq!(count, 1, "the set must hold the new key alone");
+}
+
+/// Give whether the descriptor `fd` carries the close-on-exec flag.
+fn close_on_exec(fd: c_int) -> bool {
+    // SAFETY: the call reads the flags of one descriptor of the test.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0, "the flags of the descriptor {fd} must read");
+    flags & libc::FD_CLOEXEC != 0
+}
+
+/// Give the descriptors that a child process of the test holds.
+///
+/// The child lists its own descriptor folder. Linux and macOS both show
+/// the descriptors of the reading process there.
+fn child_fds() -> Vec<c_int> {
+    let out = std::process::Command::new("ls")
+        .arg("/dev/fd/")
+        .output()
+        .expect("the child process must run");
+    assert!(out.status.success(), "the child must list its descriptors");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// The descriptor of an accepted connection and of a dialed connection
+/// carries the close-on-exec flag, and a child process holds neither.
+///
+/// The overlay makes the socket set of each connection, and the accept
+/// receives its own copy of the descriptor. Without the flag, each
+/// child process of the host program keeps the connection open.
+#[test]
+fn connection_descriptors_stay_out_of_a_child_process() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let accepted = open_test_conn(ld).expect("the accepted connection must open");
+    let conn = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+    let dialed = open_test_dial_conn().expect("the dialed connection must open");
+    let ends = [(conn, "accepted"), (dialed.host_fd, "dialed")];
+    for (fd, what) in ends {
+        assert!(
+            close_on_exec(fd),
+            "the {what} connection must carry the close-on-exec flag"
+        );
+    }
+    let held = child_fds();
+    for (fd, what) in ends {
+        assert!(
+            !held.contains(&fd),
+            "a child process must not hold the {what} connection {fd}: {held:?}"
+        );
+    }
+    for fd in [conn, accepted.peer_fd, dialed.host_fd, dialed.peer_fd] {
+        close_fd(fd);
+    }
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    close_fd(ld);
 }

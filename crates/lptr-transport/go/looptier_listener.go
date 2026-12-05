@@ -577,6 +577,28 @@ var trackedConns struct {
 	byHostFd map[C.int]*trackedConn
 }
 
+// socketpairCloseOnExec makes one stream socket pair and marks both
+// ends close-on-exec.
+//
+// The flag keeps each end out of a child process of the host program.
+// The flag SOCK_CLOEXEC belongs to Linux, and the Go syscall package
+// declares no such name on macOS. The portable form therefore makes
+// the pair without a flag, and then sets the flag with fcntl. The two
+// steps stand under the read side of syscall.ForkLock, so a fork of
+// the Go runtime cannot run between them. The Go standard library
+// uses the same form in net.sysSocket.
+func socketpairCloseOnExec() ([2]int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return fds, err
+	}
+	syscall.CloseOnExec(fds[0])
+	syscall.CloseOnExec(fds[1])
+	return fds, nil
+}
+
 // newTrackedConn makes the socket pair of one connection of the node.
 //
 // The function mirrors the upstream newConn. It makes a socket pair
@@ -602,7 +624,7 @@ var trackedConns struct {
 // of the pair into connOut. It returns nil and the error of the failed
 // step otherwise. The caller closes netConn on that path.
 func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
-	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	fds, err := socketpairCloseOnExec()
 	if err != nil {
 		return nil, err
 	}
@@ -969,6 +991,10 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 		return l.recErr(refusal)
 	}
 	conn := received[0]
+	// A received descriptor carries no close-on-exec flag: the flag
+	// belongs to the descriptor, not to the socket. macOS has no
+	// receive flag for it, so the call sets the flag here.
+	syscall.CloseOnExec(conn)
 
 	// The socket carries a stream, so the receive above can hold a
 	// part of the record. The rest of the record follows it.
