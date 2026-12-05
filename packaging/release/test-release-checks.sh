@@ -1562,11 +1562,19 @@ attest id-token write" ]; then
 # job uses an action for it. Outside that job, awk prints each line with
 # "gh release", an address of the release API, or uploads.github.com. It
 # also prints a "gh api" line that holds the word "releases". It skips
-# comment lines. In each job, it prints each action whose name holds
-# "release". A job name is a line with 2 spaces in the jobs block. A
-# release by a script that a step calls is not seen.
+# comment lines. In the job release, a "gh api" line must be the one
+# read of the release list, in exactly this form:
+#   tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+# Each other "gh api" line there is printed, so a call that writes fails.
+# In each job, awk prints each action whose name holds "release". A job
+# name is a line with 2 spaces in the jobs block. A release by a script
+# that a step calls is not seen.
 read_release_steps() {
-    found=$(awk '
+    # The text is a shell line of the workflow. The shell must not expand
+    # it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    read_call='tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '"'"'.[].tag_name'"'"')'
+    found=$(awk -v read_call="$read_call" '
         /^[[:space:]]*(#|$)/ { next }
         { indent = match($0, /[^ ]/) - 1 }
         indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
@@ -1581,6 +1589,14 @@ read_release_steps() {
             /api\.github\.com\/repos\/[^[:space:]]*\/releases/ || (/gh[[:space:]]+api/ && /releases/)) {
             print FNR ": " $0
             next
+        }
+        job == "release" && /gh[[:space:]]+api/ {
+            text = $0
+            sub(/^[[:space:]]+/, "", text)
+            if (text != read_call) {
+                print FNR ": " $0
+                next
+            }
         }
         /uses["'\'']?[[:space:]]*:/ {
             value = $0
@@ -1718,13 +1734,20 @@ only_attest_and_release_have_a_write_permission() {
 }
 
 only_the_release_job_makes_a_release() {
+    # The text $GH_REPO is a shell word of the workflow. The shell must
+    # not expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
     variant release-gh.yml '^    steps:$' '      - run: gh release upload v1.0.0 lptr.tar.gz' &&
         variant release-action.yml '^    steps:$' '      - uses: softprops/action-gh-release@0123456789abcdef0123456789abcdef01234567' &&
         variant release-api.yml '^    steps:$' '      - run: curl -X POST https://uploads.github.com/repos/o/r/releases/1/assets' &&
         variant release-gh-api.yml '^    steps:$' '      - run: gh api -X POST repos/{owner}/{repo}/releases -f tag_name=v1.0.0' &&
-        variant release-in-attest.yml '^  attest:$' '    env:\n      NOTE: gh release edit v1.0.0 --draft=false' || return 1
+        variant release-in-attest.yml '^  attest:$' '    env:\n      NOTE: gh release edit v1.0.0 --draft=false' &&
+        variant release-api-write.yml '^          tags=' '          gh api --method POST "repos/$GH_REPO/releases" -f tag_name="$TAG"' &&
+        variant_replace release-read-write.yml '^          tags=' '          tags=$(gh api --paginate --method POST "repos/$GH_REPO/releases?per_page=100" --jq '"'"'.[].tag_name'"'"')' ||
+        return 1
     check_reader read_release_steps workflow-good.yml "$dir/release-gh.yml" "$dir/release-action.yml" \
-        "$dir/release-api.yml" "$dir/release-gh-api.yml" "$dir/release-in-attest.yml"
+        "$dir/release-api.yml" "$dir/release-gh-api.yml" "$dir/release-in-attest.yml" \
+        "$dir/release-api-write.yml" "$dir/release-read-write.yml"
 }
 
 tests="

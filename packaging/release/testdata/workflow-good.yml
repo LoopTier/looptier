@@ -8,7 +8,7 @@
 # targets with their runners. One entry has its keys in another order
 # and with quotes. Only the jobs attest and release have a write
 # permission. No job reads a secret, and only the job release makes a
-# release.
+# release. The job release reads the release list with one gh api call.
 name: release
 
 on:
@@ -84,6 +84,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           gh release create "$TAG" --draft --notes-file text.md
           gh release upload "$TAG" release/*
           gh release edit "$TAG" --draft=false
