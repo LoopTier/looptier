@@ -9,8 +9,9 @@
 #
 # Two glibc tests need a Linux lptr file that needs a glibc above 2.35.
 # The argument names it, or else the variable RELEASE_CHECKS_LPTR. With
-# neither, the two tests skip. A named file that does not exist fails
-# both tests. The other tests read recorded tool output from the folder
+# neither, the two tests skip. A named file fails both tests when it does
+# not exist, when readelf shows no glibc version in it, or when it needs
+# glibc 2.35 or lower. The other tests read recorded tool output from the folder
 # testdata. Each file there names its tool and version.
 #
 # Exit codes:
@@ -281,9 +282,10 @@ measured_glibc() {
         LC_ALL=C sort -u -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1
 }
 
-# The lptr file, a skip reason, or a cause of failure. The file must
-# need a glibc above 2.35. A test that calls this function returns 0 on
-# a skip and 1 on a failure.
+# The lptr file, a skip reason, or a cause of failure. With no named
+# file, the tests skip. A named file must need a glibc above 2.35, or
+# the tests fail. A test that calls this function returns 0 on a skip
+# and 1 on a failure.
 lptr_measured() {
     if [ -z "$lptr_file" ]; then
         skip_because "no lptr file: give it as the argument or in RELEASE_CHECKS_LPTR"
@@ -295,11 +297,11 @@ lptr_measured() {
     fi
     measured=$(measured_glibc "$lptr_file")
     if [ -z "$measured" ]; then
-        skip_because "readelf shows no glibc version in $lptr_file"
+        why="readelf shows no glibc version in the named lptr file $lptr_file"
         return 1
     fi
     if [ "$(printf '%s\n' "$measured" 2.35 | LC_ALL=C sort -t . -k 1,1n -k 2,2n | tail -n 1)" = 2.35 ]; then
-        skip_because "$lptr_file needs glibc $measured, not a version above 2.35"
+        why="the named lptr file $lptr_file needs glibc $measured, not a version above 2.35, so it cannot test the floor"
         return 1
     fi
 }
@@ -321,6 +323,45 @@ a_file_at_the_floor_passes() {
 
 # The recorded file needs GLIBC_2.34 at most. It also names GLIBC_2.4,
 # which a text compare takes as higher.
+# A named file that cannot test the floor fails. A readelf fake prints
+# the recorded files: a static file with no glibc version, and a file
+# that needs glibc 2.34.
+a_named_file_that_cannot_test_the_floor_fails() {
+    if ! { mkdir "$dir/bin" && ln -s "$fake" "$dir/bin/readelf"; }; then
+        why="cannot make the readelf fake"
+        return 1
+    fi
+    for case in "readelf-static-ldconfig.txt:readelf shows no glibc version" \
+        "readelf-coreutils-true.txt:needs glibc 2.34, not a version above 2.35"; do
+        result=$(
+            PATH=$dir/bin:$PATH
+            lptr_file=$testdata/${case%%:*}
+            why=
+            skip_reason=
+            if lptr_measured; then
+                echo "lptr_measured returned 0"
+            fi
+            if [ -n "$skip_reason" ]; then
+                printf 'skip: %s\n' "$skip_reason"
+            fi
+            printf 'why: %s\n' "$why"
+        )
+        case $result in
+            *"why: "*"${case#*:}"*) ;;
+            *)
+                why="the named file ${case%%:*}: no failure with \"${case#*:}\": $(printf '%s' "$result" | tr '\n' ' ')"
+                return 1
+                ;;
+        esac
+        case $result in
+            *"returned 0"* | *"skip: "*)
+                why="the named file ${case%%:*}: a pass or a skip: $(printf '%s' "$result" | tr '\n' ' ')"
+                return 1
+                ;;
+        esac
+    done
+}
+
 the_glibc_compare_is_numeric() {
     true_file=$testdata/readelf-coreutils-true.txt
     for case in 2.4:1 2.33:1 2.34:0 2.34.0:0 2.35:0 3:0; do
@@ -696,13 +737,28 @@ render_usage_errors_exit_2() {
 
 # The readers of the workflow file are awk programs. They read this YAML
 # form only:
-#   - "on:", "jobs:", and the other top-level keys start at column 1;
-#   - a job name has 2 spaces before it, and a key of a job has 4;
+#   - "on:" and "jobs:" stand alone on their line at column 1;
+#   - the key of a line is the text before its first colon, with no
+#     quotes, no "- " in front, and no spaces at its ends;
+#   - in the jobs block, each line with fewer than 4 spaces before it is
+#     a job name: 2 spaces, letters, digits, "_", or "-", and a colon
+#     with no text after it;
+#   - a key of a job has 4 spaces before it, and each line below it with
+#     more spaces belongs to that key;
 #   - "needs:" holds one job, a list in brackets, or one "- <job>" line
 #     with 6 spaces before it for each job;
-#   - a "uses:" line holds one value, then a comment or nothing.
-# Another form fails a test: the reader then finds a missing key or a line
-# of another form. A comment line that holds "uses:" fails too.
+#   - a "uses" key holds one value, then a comment or nothing.
+# A comment line and an empty line count for no rule. Only the pin test
+# reads a comment line, and a "uses" key in it fails that test.
+# A line of another form fails a test: the reader then finds no key, no
+# job check, or a line of another form, or a job does not need check.
+# These known forms are exceptions. They can pass a test that they
+# should fail:
+#   - a second on: block, because the on: reader reads the first one only;
+#   - a branch name of 40 hex digits, which the pin reader takes as a
+#     commit;
+#   - a YAML alias, such as "if: *name", and a "?" key, because no
+#     reader reads them.
 workflow=$root/.github/workflows/release.yml
 
 # The on: block has one key "push" with one key "tags", and only the tag
@@ -711,7 +767,14 @@ read_on_block() {
     keys=$(awk '
         /^on:[[:space:]]*$/ { in_on = 1; next }
         in_on && /^[^[:space:]#]/ { exit }
-        in_on && /^[[:space:]]+[A-Za-z_-]+:/ { key = $1; sub(/:.*$/, "", key); print key }
+        in_on && /^[[:space:]]+[^[:space:]#-]/ {
+            key = $0
+            sub(/^[[:space:]]+/, "", key)
+            sub(/:.*$/, "", key)
+            gsub(/["'\'']/, "", key)
+            sub(/[[:space:]]+$/, "", key)
+            print key
+        }
     ' "$1")
     patterns=$(awk '
         /^on:[[:space:]]*$/ { in_on = 1; next }
@@ -730,19 +793,44 @@ tags" ]; then
 }
 
 # Each job other than check needs check, directly or through a job that
-# does. awk prints the name of each other job.
+# does. No job runs after a failed check: no job-level "if:" calls
+# always(), cancelled(), or failure(), in any letter case, and no line of
+# job check has the key "continue-on-error". awk prints each line of another job form and exits
+# 4, prints each line that breaks the gate and exits 5, or prints the
+# name of each other job.
 read_needs() {
-    if ! others=$(awk '
+    others=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
+            if (k !~ /:/) {
+                return ""
+            }
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
         /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
         in_jobs && /^[^[:space:]#]/ { in_jobs = 0 }
-        !in_jobs { next }
-        /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+        !in_jobs || /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1; key = key_of($0) }
+        indent < 4 {
+            in_needs = 0
+            in_if = 0
+            if ($0 !~ /^  [A-Za-z0-9_-]+:[[:space:]]*$/) {
+                bad[++bads] = FNR ": " $0
+                job = ""
+                next
+            }
             job = $1
             sub(/:$/, "", job)
             jobs[++count] = job
-            in_needs = 0
             next
         }
+        indent == 4 { in_needs = 0; in_if = (key == "if") }
+        in_if && tolower($0) ~ /(always|cancelled|failure)[[:space:]]*\(/ { gate[++gates] = FNR ": " $0 }
+        job == "check" && key == "continue-on-error" { gate[++gates] = FNR ": " $0 }
         /^    needs:/ {
             value = $0
             sub(/^    needs:[[:space:]]*/, "", value)
@@ -758,7 +846,6 @@ read_needs() {
                 from[++edges] = job
                 to[edges] = part[i]
             }
-            in_needs = 0
             next
         }
         in_needs && /^      - / {
@@ -771,6 +858,18 @@ read_needs() {
         }
         { in_needs = 0 }
         END {
+            if (bads > 0) {
+                for (i = 1; i <= bads; i++) {
+                    print bad[i]
+                }
+                exit 4
+            }
+            if (gates > 0) {
+                for (i = 1; i <= gates; i++) {
+                    print gate[i]
+                }
+                exit 5
+            }
             reach["check"] = 1
             changed = 1
             while (changed) {
@@ -792,28 +891,45 @@ read_needs() {
             }
             exit found ? 0 : 3
         }
-    ' "$1"); then
-        why="$1: the reader finds no job check"
-        return 1
-    fi
+    ' "$1")
+    case $? in
+        0) ;;
+        3)
+            why="$1: the reader finds no job check"
+            return 1
+            ;;
+        4)
+            why="$1: these lines of the jobs block are not a job name: $(printf '%s' "$others" | tr '\n' ' ')"
+            return 1
+            ;;
+        5)
+            why="$1: these lines let a job run after a failed check: $(printf '%s' "$others" | tr '\n' ' ')"
+            return 1
+            ;;
+        *)
+            why="$1: the reader of the jobs block fails"
+            return 1
+            ;;
+    esac
     if [ -n "$others" ]; then
         why="$1: these jobs do not need check: $(printf '%s' "$others" | tr '\n' ' ')"
         return 1
     fi
 }
 
-# Each "uses:" value of an outside action ends in "@" and 40 hex digits.
-# A value that starts with "./" is a local action. awk prints each line
-# of another form.
+# Each "uses" value of an outside action ends in "@" and 40 hex digits.
+# The key can have quotes and a space before its colon. A value that
+# starts with "./" is a local action. awk prints each line of another
+# form.
 read_pins() {
     unpinned=$(awk '
-        /uses:/ {
-            if ($0 !~ /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[^[:space:]#]+([[:space:]]+#.*)?$/) {
+        /uses["'\'']?[[:space:]]*:/ {
+            if ($0 !~ /^[[:space:]]*(-[[:space:]]+)?["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]+[^[:space:]#]+([[:space:]]+#.*)?$/) {
                 print FNR ": " $0
                 next
             }
             value = $0
-            sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+/, "", value)
+            sub(/^[[:space:]]*(-[[:space:]]+)?["'\'']?uses["'\'']?[[:space:]]*:[[:space:]]+/, "", value)
             sub(/[[:space:]].*$/, "", value)
             gsub(/["'\'']/, "", value)
             if (value ~ /^\.\//) {
@@ -827,21 +943,35 @@ read_pins() {
         }
     ' "$1")
     if [ -n "$unpinned" ]; then
-        why="$1: these uses: lines have no commit pin: $(printf '%s' "$unpinned" | tr '\n' ' ')"
+        why="$1: these uses lines have no commit pin: $(printf '%s' "$unpinned" | tr '\n' ' ')"
         return 1
     fi
 }
 
-# Run one reader on the good fixture, on each bad fixture, and on the
-# workflow file of the tree.
+# Write the file $dir/<name>: the good fixture, with <text> after the
+# first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
+# as a new line.
+variant() {
+    if ! awk -v pattern="$2" -v text="$3" '
+        { print }
+        !done && $0 ~ pattern { print text; done = 1 }
+        END { exit done ? 0 : 1 }
+    ' "$testdata/workflow-good.yml" >"$dir/$1"; then
+        why="the good fixture has no line $2 for the variant $1"
+        return 1
+    fi
+}
+
+# Run one reader on the good fixture, on each bad file, and on the
+# workflow file of the tree. A bad file is a path.
 check_reader() {
     reader=$1
     good=$2
     shift 2
     "$reader" "$testdata/$good" || return 1
     for bad in "$@"; do
-        if "$reader" "$testdata/$bad"; then
-            why="$reader passes the bad fixture $bad"
+        if "$reader" "$bad"; then
+            why="$reader passes the bad file ${bad##*/}"
             return 1
         fi
     done
@@ -853,15 +983,36 @@ check_reader() {
 }
 
 only_a_tag_starts_the_workflow() {
-    check_reader read_on_block workflow-good.yml workflow-branches.yml workflow-dispatch.yml
+    variant quoted-key.yml '^on:$' '  "workflow_dispatch":' &&
+        variant spaced-key.yml '^  push:$' '    branches : [main]' || return 1
+    check_reader read_on_block workflow-good.yml "$testdata/workflow-branches.yml" \
+        "$testdata/workflow-dispatch.yml" "$dir/quoted-key.yml" "$dir/spaced-key.yml"
 }
 
 each_upload_job_needs_the_check_job() {
-    check_reader read_needs workflow-good.yml workflow-no-needs.yml
+    variant job-comment.yml '^jobs:$' '  upload: # uploads\n    runs-on: ubuntu-22.04\n    steps:\n      - run: true' &&
+        variant job-quoted.yml '^jobs:$' '  "upload":\n    runs-on: ubuntu-22.04\n    steps:\n      - run: true' || return 1
+    check_reader read_needs workflow-good.yml "$testdata/workflow-no-needs.yml" \
+        "$dir/job-comment.yml" "$dir/job-quoted.yml"
+}
+
+no_job_runs_after_a_failed_check() {
+    # The text ${{ ... }} is a workflow expression. The shell must not
+    # expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    variant if-always.yml '^  build:$' '    if: always()' &&
+        variant if-not-cancelled.yml '^  package:$' '    if: ${{ !cancelled() }}' &&
+        variant if-failure.yml '^  build:$' '    if: >-\n      Failure()' &&
+        variant check-continue.yml '^  check:$' '    continue-on-error: true' || return 1
+    check_reader read_needs workflow-good.yml "$dir/if-always.yml" "$dir/if-not-cancelled.yml" \
+        "$dir/if-failure.yml" "$dir/check-continue.yml"
 }
 
 each_outside_action_has_a_commit_pin() {
-    check_reader read_pins workflow-good.yml workflow-tag-pin.yml
+    variant uses-quoted.yml '^    steps:$' '      - "uses": actions/checkout@v7.0.1' &&
+        variant uses-spaced.yml '^    steps:$' '      - uses : actions/checkout@v7.0.1' || return 1
+    check_reader read_pins workflow-good.yml "$testdata/workflow-tag-pin.yml" \
+        "$dir/uses-quoted.yml" "$dir/uses-spaced.yml"
 }
 
 tests="
@@ -879,6 +1030,7 @@ the_tree_version_has_a_tag_and_a_section
 check_tag_usage_errors_exit_2
 a_file_above_the_floor_fails
 a_file_at_the_floor_passes
+a_named_file_that_cannot_test_the_floor_fails
 the_glibc_compare_is_numeric
 a_glibc_name_without_a_number_fails
 a_file_with_no_glibc_version_fails
@@ -906,6 +1058,7 @@ render_refuses_an_existing_temporary_path
 render_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 each_upload_job_needs_the_check_job
+no_job_runs_after_a_failed_check
 each_outside_action_has_a_commit_pin
 "
 
