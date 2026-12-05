@@ -6,8 +6,8 @@
 # The job "build" gets protoc and Rust at pinned versions, builds lptr
 # for each of the five targets, checks the file, and keeps it as an
 # artifact of the run. The job "package" makes the five archives,
-# install.sh, the Homebrew formula, and SHA256SUMS. It keeps these files
-# as an artifact of the run. The job "attest" downloads that artifact.
+# install.sh, the Homebrew formula, SHA256SUMS, and the release text. It
+# keeps these files as an artifact of the run. The job "attest" downloads that artifact.
 # It makes a build provenance attestation for each archive, and it
 # starts no file of the build. No job uploads a release.
 #
@@ -294,6 +294,17 @@ jobs:
           time=$(git log -1 --format=%ct)
           packaging/release/package.sh "${TAG#v}" "$time" build-files . release-files \
             build-files/lptr-x86_64-unknown-linux-gnu/lptr
+      # The release text starts with the section of the version in the
+      # change log. A missing section stops the job before any upload.
+      # The script measures the glibc floor of each Linux file of the
+      # archives. The file goes beside the folder release, so no upload
+      # of that folder takes it.
+      - name: Make the release text
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          packaging/release/release-text.sh "$TAG" Cargo.toml CHANGELOG.md 2.35 build-files \
+            >release-files/release-text.md
       - name: Keep the release files for a later job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

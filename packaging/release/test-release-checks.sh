@@ -438,6 +438,165 @@ glibc_floor_usage_errors_exit_2() {
         has_err "is not a version such as 2.35" "a floor with a newline"
 }
 
+# The release text tests. Each Linux file of $dir/build is a recorded
+# readelf output, and the fake prints it. The arguments are pairs
+# <target>:<file of testdata>. The default pairs give three floors:
+# xeyes needs glibc 2.35, true needs 2.34, and hspell needs 2.14.
+write_build() {
+    [ "$#" -gt 0 ] || set -- x86_64-unknown-linux-gnu:readelf-x11-apps-xeyes.txt \
+        aarch64-unknown-linux-gnu:readelf-coreutils-true.txt \
+        armv7-unknown-linux-gnueabihf:readelf-hspell.txt
+    mkdir "$dir/build" || return 1
+    for pair in "$@"; do
+        mkdir "$dir/build/lptr-${pair%%:*}" &&
+            cp "$testdata/${pair#*:}" "$dir/build/lptr-${pair%%:*}/lptr" || return 1
+    done
+}
+
+release_text() {
+    run env READELF="$fake" "$here/release-text.sh" "$1" "$dir/Cargo.toml" "$dir/CHANGELOG.md" 2.35 "$dir/build"
+}
+
+# Print the text after the section: the three floors $1, $2, and $3 of
+# the x86_64, aarch64, and armv7 files, and the macOS lines.
+requirements() {
+    printf '%s\n' '' '### Requirements' '' \
+        "- x86_64-unknown-linux-gnu: glibc $1 or later" \
+        "- aarch64-unknown-linux-gnu: glibc $2 or later" \
+        "- armv7-unknown-linux-gnueabihf: glibc $3 or later" \
+        '- macOS 13 or later' '' \
+        'A bare program takes no stapled ticket, so macOS gets the ticket online at the first start.' \
+        'So the first start of the macOS file needs a network path to Apple.'
+}
+
+# Compare stdout of the last command with $dir/expected.
+same_text() {
+    if ! cmp -s "$dir/expected" "$dir/out"; then
+        why="$1: the text differs: $(diff "$dir/expected" "$dir/out" | head -c 600 | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# A failed run prints no text, so no part of a text reaches a release.
+no_text() {
+    if [ -s "$dir/out" ]; then
+        why="$1: the failed run printed text: $(head -c 300 "$dir/out" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+the_release_text_of_a_version_has_its_section_and_requirements() {
+    write_manifest 1.2.3
+    write_changelog
+    write_build || { why="cannot make the build folder"; return 1; }
+    { printf '%s\n' '### Added' '' '- The first line.' '' '- The second line.'
+        requirements 2.35 2.34 2.14; } >"$dir/expected"
+    release_text v1.2.3
+    want 0 "release text of v1.2.3" && same_text "release text of v1.2.3"
+}
+
+the_release_text_of_a_pre_release_has_its_section() {
+    write_manifest 1.2.3-rc.1
+    write_changelog
+    write_build || { why="cannot make the build folder"; return 1; }
+    { printf '%s\n' '- A line of the pre-release.'
+        requirements 2.35 2.34 2.14; } >"$dir/expected"
+    release_text v1.2.3-rc.1
+    want 0 "release text of v1.2.3-rc.1" && same_text "release text of v1.2.3-rc.1"
+}
+
+a_release_text_with_no_section_fails() {
+    write_manifest 1.2.3
+    write_changelog
+    write_build || { why="cannot make the build folder"; return 1; }
+    if ! grep -v -F -e '## [1.2.3] - 2026-12-05' "$dir/CHANGELOG.md" >"$dir/cut.md" ||
+        ! mv "$dir/cut.md" "$dir/CHANGELOG.md"; then
+        why="cannot cut the fixture"
+        return 1
+    fi
+    release_text v1.2.3
+    want 1 "no section 1.2.3" &&
+        has_err "has no section" "no section 1.2.3" &&
+        no_text "no section 1.2.3"
+}
+
+# The section of the version is the last text of the file. No heading
+# and no link line follows it, and the file ends with no new line.
+the_release_text_takes_the_last_section_of_the_file() {
+    write_manifest 1.2.3
+    printf '%s\n' '# Changelog' '' '## [1.2.4] - 2027-01-01' '' '- A later line.' '' \
+        '## [1.2.3] - 2026-12-05' '' '### Fixed' '' >"$dir/CHANGELOG.md"
+    printf '%s' '- The last line.' >>"$dir/CHANGELOG.md"
+    write_build || { why="cannot make the build folder"; return 1; }
+    { printf '%s\n' '### Fixed' '' '- The last line.'
+        requirements 2.35 2.34 2.14; } >"$dir/expected"
+    release_text v1.2.3
+    want 0 "the last section" && same_text "the last section"
+}
+
+# Each line names the floor of the file of its own target.
+the_release_text_names_the_floor_of_each_linux_file() {
+    write_manifest 1.2.3
+    write_changelog
+    write_build x86_64-unknown-linux-gnu:readelf-hspell.txt \
+        aarch64-unknown-linux-gnu:readelf-x11-apps-xeyes.txt \
+        armv7-unknown-linux-gnueabihf:readelf-coreutils-true.txt || {
+        why="cannot make the build folder"
+        return 1
+    }
+    { printf '%s\n' '### Added' '' '- The first line.' '' '- The second line.'
+        requirements 2.14 2.35 2.34; } >"$dir/expected"
+    release_text v1.2.3
+    want 0 "three other floors" && same_text "three other floors"
+}
+
+# A Linux file with no floor stops the text: a missing file, a static
+# file, and a file above the floor.
+a_release_text_with_a_missing_floor_fails() {
+    write_manifest 1.2.3
+    write_changelog
+    write_build x86_64-unknown-linux-gnu:readelf-x11-apps-xeyes.txt \
+        aarch64-unknown-linux-gnu:readelf-coreutils-true.txt || {
+        why="cannot make the build folder"
+        return 1
+    }
+    release_text v1.2.3
+    want 1 "no armv7 file" &&
+        has_err "the lptr file of armv7-unknown-linux-gnueabihf is missing" "no armv7 file" &&
+        no_text "no armv7 file" || return 1
+    if ! mkdir "$dir/build/lptr-armv7-unknown-linux-gnueabihf" ||
+        ! cp "$testdata/readelf-static-ldconfig.txt" "$dir/build/lptr-armv7-unknown-linux-gnueabihf/lptr"; then
+        why="cannot copy the static file"
+        return 1
+    fi
+    release_text v1.2.3
+    want 1 "a static armv7 file" &&
+        has_err "glibc-floor.sh exited 1 for armv7-unknown-linux-gnueabihf" "a static armv7 file" &&
+        no_text "a static armv7 file" || return 1
+    cp "$testdata/readelf-getconf-abi-name.txt" "$dir/build/lptr-armv7-unknown-linux-gnueabihf/lptr" || {
+        why="cannot copy the file above the floor"
+        return 1
+    }
+    release_text v1.2.3
+    want 1 "an armv7 file above the floor" &&
+        has_err "above the floor 2.35" "an armv7 file above the floor" &&
+        no_text "an armv7 file above the floor"
+}
+
+release_text_usage_errors_exit_2() {
+    write_manifest 1.2.3
+    write_changelog
+    write_build || { why="cannot make the build folder"; return 1; }
+    run "$here/release-text.sh" v1.2.3 "$dir/Cargo.toml" "$dir/CHANGELOG.md" 2.35
+    want 2 "four arguments" && has_err "usage: release-text.sh" "four arguments" || return 1
+    run env READELF="$fake" "$here/release-text.sh" v1.2.3 "$dir/Cargo.toml" "$dir/absent.md" 2.35 "$dir/build"
+    want 2 "a missing CHANGELOG.md" && has_err "cannot read" "a missing CHANGELOG.md" &&
+        no_text "a missing CHANGELOG.md" || return 1
+    run env READELF="$fake" "$here/release-text.sh" v1.2.3 "$dir/Cargo.toml" "$dir/CHANGELOG.md" 2.x "$dir/build"
+    want 2 "a floor of another form" && has_err "is not a version such as 2.35" "a floor of another form" &&
+        no_text "a floor of another form"
+}
+
 # The macOS tests read recorded otool output through the fake.
 mac() {
     run env OTOOL="$fake" "$here/macos-floor.sh" "$@"
@@ -1509,6 +1668,13 @@ a_file_with_no_glibc_version_fails
 every_file_is_checked
 a_file_that_readelf_cannot_read_is_refused
 glibc_floor_usage_errors_exit_2
+the_release_text_of_a_version_has_its_section_and_requirements
+the_release_text_of_a_pre_release_has_its_section
+a_release_text_with_no_section_fails
+the_release_text_takes_the_last_section_of_the_file
+the_release_text_names_the_floor_of_each_linux_file
+a_release_text_with_a_missing_floor_fails
+release_text_usage_errors_exit_2
 a_mac_file_at_the_minimum_passes
 a_mac_file_with_another_minimum_fails
 a_mac_file_without_a_build_version_fails
