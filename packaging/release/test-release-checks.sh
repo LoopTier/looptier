@@ -352,6 +352,76 @@ glibc_floor_usage_errors_exit_2() {
     want 2 "a floor with a newline"
 }
 
+# The macOS tests read recorded otool output through the fake.
+mac() {
+    run env OTOOL="$fake" "$here/macos-floor.sh" "$@"
+}
+
+a_mac_file_at_the_minimum_passes() {
+    file=$testdata/otool-macos-13.0-arm64.txt
+    for minimum in 13.0 13 13.0.0; do
+        mac "$minimum" "$file"
+        want 0 "minimum $minimum on 13.0" &&
+            has_out "minimum macOS 13.0" "minimum $minimum on 13.0" || return 1
+    done
+}
+
+a_mac_file_with_another_minimum_fails() {
+    mac 13.0 "$testdata/otool-macos-12.0-x86_64.txt"
+    want 1 "minimum 13.0 on 12.0" &&
+        has_err "names the minimum macOS 12.0, not 13.0" "minimum 13.0 on 12.0" || return 1
+    for minimum in 14.0 13.1 13.0.1 12.9; do
+        mac "$minimum" "$testdata/otool-macos-13.0-arm64.txt"
+        want 1 "minimum $minimum on 13.0" &&
+            has_err "names the minimum macOS 13.0, not $minimum" "minimum $minimum on 13.0" || return 1
+    done
+}
+
+a_mac_file_without_a_build_version_fails() {
+    mac 10.13 "$testdata/otool-version-min-10.13-x86_64.txt"
+    want 1 "an LC_VERSION_MIN_MACOSX file" &&
+        has_err "has no LC_BUILD_VERSION command for each image: images 1, commands 0" "an LC_VERSION_MIN_MACOSX file"
+}
+
+a_file_of_another_platform_fails() {
+    mac 16.0 "$testdata/otool-ios-16.0-arm64.txt"
+    want 1 "an iOS file" &&
+        has_err "names the platform 2, not 1 (macOS)" "an iOS file"
+}
+
+a_file_that_is_not_mach_o_is_refused() {
+    mac 13.0 "$testdata/otool-not-mach-o.txt"
+    want 2 "a C source file" &&
+        has_err "no load command" "a C source file"
+}
+
+every_mac_file_is_checked() {
+    good=$testdata/otool-macos-13.0-arm64.txt
+    mac 13.0 "$testdata/otool-macos-12.0-x86_64.txt" "$good"
+    want 1 "12.0, then 13.0" &&
+        has_out "$good names the platform 1 and the minimum macOS 13.0" "12.0, then 13.0" || return 1
+    mac 13.0 "$dir/absent" "$good"
+    want 2 "missing file, then 13.0" &&
+        has_out "$good names the platform 1 and the minimum macOS 13.0" "missing file, then 13.0" || return 1
+    mac 13.0 "$testdata/otool-not-mach-o.txt" "$testdata/otool-macos-12.0-x86_64.txt"
+    want 2 "not Mach-O, then 12.0" &&
+        has_err "names the minimum macOS 12.0, not 13.0" "not Mach-O, then 12.0"
+}
+
+macos_floor_usage_errors_exit_2() {
+    good=$testdata/otool-macos-13.0-arm64.txt
+    mac
+    want 2 "no argument" || return 1
+    mac 13.0
+    want 2 "no file" || return 1
+    for minimum in 13.x v13.0 13. .0 ""; do
+        mac "$minimum" "$good"
+        want 2 "minimum '$minimum'" || return 1
+    done
+    run env OTOOL=false "$here/macos-floor.sh" 13.0 "$good"
+    want 2 "an otool that fails"
+}
+
 # The workflow must start on a tag push only. The test reads the top-level
 # "on:" block in its block form: one key "push" with one key "tags", and
 # only the tag pattern v*.
@@ -400,6 +470,13 @@ a_file_with_no_glibc_version_fails
 every_file_is_checked
 a_file_that_readelf_cannot_read_is_refused
 glibc_floor_usage_errors_exit_2
+a_mac_file_at_the_minimum_passes
+a_mac_file_with_another_minimum_fails
+a_mac_file_without_a_build_version_fails
+a_file_of_another_platform_fails
+a_file_that_is_not_mach_o_is_refused
+every_mac_file_is_checked
+macos_floor_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 "
 
