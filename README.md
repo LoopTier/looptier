@@ -36,6 +36,12 @@ The integration tests need the headscale test fixture. The tests read the
 absent fixture fails the test suite. The failure is loud by design, because a
 skip hides the overlay tests on a broken host.
 
+## Versions
+
+A 0.x release gives no promise for the wire version. Two devices with
+different 0.x releases can fail to connect. Use the same release on each
+device. `CHANGELOG.md` lists the changes of each release.
+
 ## Secure channel
 
 Every connection starts with an 8-byte plaintext preamble. The preamble carries
