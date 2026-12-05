@@ -4446,9 +4446,9 @@ const NO_ANSWER_LINE: &str =
 /// An unknown session count is not zero.
 ///
 /// Before the step, the Service, the holder, and the units are current,
-/// and the list reads `needs_restart`. The `--json` run refuses with the
-/// line of the unknown count and exits 1. Stdout holds no JSON, and no
-/// unit changes. After the step, the Service unit holds an older text, so
+/// and the list reads `needs_restart`. The run with no argument and the
+/// `--json` run refuse with the line of the unknown count and exit 1.
+/// Stdout stays empty, and no unit changes. After the step, the Service unit holds an older text, so
 /// the step runs the reinstall and the holder step. The six answers up to
 /// the holder step permit a count. The list after the step reads
 /// `needs_restart`. Each run then prints the error line and exits 1, and
@@ -4465,17 +4465,19 @@ fn upgrade_with_an_unknown_count_exits_1() {
         case.data_dir(),
         upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
     );
-    let tools = FakeTools::builder()
-        .show(&running_show(&lptr_bin()))
-        .write();
-    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
-    assert_eq!(code, Some(1), "{stderr}");
-    assert_eq!(stdout, "", "no JSON before the step");
-    assert!(
-        stderr.contains("the session count is not known"),
-        "{stderr}"
-    );
-    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result before the step");
+        assert!(
+            stderr.contains("the session count is not known"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    }
 
     drop(service);
     let counted = upgrade_answer(lptr_build::BUILD, None);
