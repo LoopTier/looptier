@@ -13,13 +13,15 @@
 # The variable READELF names another readelf program. The default is
 # readelf. A cross toolchain or a test sets it.
 #
-# Limit: the script reads the numbered GLIBC_ names only. It ignores
-# GLIBC_PRIVATE and other names without a number.
+# A GLIBC_ name without a version number, such as GLIBC_ABI_DT_RELR or
+# GLIBC_PRIVATE, has no compare with the floor. The script names each
+# such name on stderr, and the file fails.
 #
 # Exit codes:
 #   0  each file needs the floor or a lower glibc version
-#   1  a file needs a version above the floor, or the version sections
-#      of a file name no glibc version; stderr names the file
+#   1  a file needs a version above the floor, a file needs a GLIBC_
+#      name without a number, or the version sections of a file name no
+#      glibc version; stderr names the file
 #   2  a usage error, or the script or readelf cannot read a file
 set -eu
 
@@ -42,7 +44,7 @@ case $floor in
         ;;
 esac
 if [ "$floor_form" != good ]; then
-    echo "glibc-floor: the floor $floor is not a version such as 2.35" >&2
+    printf 'glibc-floor: the floor %s is not a version such as 2.35\n' "$floor" >&2
     exit 2
 fi
 readelf=${READELF:-readelf}
@@ -51,20 +53,22 @@ readelf=${READELF:-readelf}
 result=0
 for file in "$@"; do
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-        echo "glibc-floor: cannot read $file" >&2
+        printf 'glibc-floor: cannot read %s\n' "$file" >&2
         result=2
         continue
     fi
     if ! sections=$(LC_ALL=C "$readelf" -V -W -- "$file"); then
-        echo "glibc-floor: $readelf cannot read $file" >&2
+        printf 'glibc-floor: %s cannot read %s\n' "$readelf" "$file" >&2
         result=2
         continue
     fi
     # awk prints the highest version. It exits 0 at or below the floor,
-    # 1 above the floor, and 3 when it finds no version. awk reads the
-    # floor from the environment: -v would change a backslash.
+    # 1 above the floor, 3 when it finds no numbered version, and 4 for a
+    # name without a number at or below the floor. It names each such
+    # name on stderr. awk reads the floor and the file name from the
+    # environment: -v would change a backslash.
     set +e
-    highest=$(printf '%s\n' "$sections" | FLOOR=$floor awk '
+    highest=$(printf '%s\n' "$sections" | FLOOR=$floor FILE=$file awk '
         function compare(a, b,    x, y, n, m, i, p, q) {
             n = split(a, x, ".")
             m = split(b, y, ".")
@@ -82,39 +86,57 @@ for file in "$@"; do
         }
         {
             line = $0
-            while (match(line, /GLIBC_[0-9]+(\.[0-9]+)*/)) {
-                version = substr(line, RSTART + 6, RLENGTH - 6)
+            while (match(line, /GLIBC_[A-Za-z0-9_.]*/)) {
+                name = substr(line, RSTART, RLENGTH)
+                line = substr(line, RSTART + RLENGTH)
+                if (name !~ /^GLIBC_[0-9]+(\.[0-9]+)*$/) {
+                    if (!(name in seen)) {
+                        seen[name] = 1
+                        unknown[++unknowns] = name
+                    }
+                    continue
+                }
+                version = substr(name, 7)
                 if (highest == "" || compare(version, highest) > 0) {
                     highest = version
                 }
-                line = substr(line, RSTART + RLENGTH)
             }
         }
         END {
+            for (i = 1; i <= unknowns; i++) {
+                print "glibc-floor: " ENVIRON["FILE"] " needs " unknown[i] ", a name without a version number" | "cat 1>&2"
+            }
             if (highest == "") {
                 exit 3
             }
             print highest
-            exit (compare(highest, ENVIRON["FLOOR"]) > 0) ? 1 : 0
+            if (compare(highest, ENVIRON["FLOOR"]) > 0) {
+                exit 1
+            }
+            exit (unknowns > 0) ? 4 : 0
         }
     ')
     status=$?
     set -e
     case $status in
         0)
-            echo "glibc-floor: $file needs glibc $highest"
+            printf 'glibc-floor: %s needs glibc %s\n' "$file" "$highest"
             ;;
         1)
-            echo "glibc-floor: $file needs glibc $highest"
-            echo "glibc-floor: $file needs glibc $highest, above the floor $floor" >&2
+            printf 'glibc-floor: %s needs glibc %s\n' "$file" "$highest"
+            printf 'glibc-floor: %s needs glibc %s, above the floor %s\n' "$file" "$highest" "$floor" >&2
             [ "$result" -ge 1 ] || result=1
             ;;
         3)
-            echo "glibc-floor: the version sections of $file name no glibc version" >&2
+            printf 'glibc-floor: the version sections of %s name no glibc version\n' "$file" >&2
+            [ "$result" -ge 1 ] || result=1
+            ;;
+        4)
+            printf 'glibc-floor: %s needs glibc %s\n' "$file" "$highest"
             [ "$result" -ge 1 ] || result=1
             ;;
         *)
-            echo "glibc-floor: cannot read the version sections of $file" >&2
+            printf 'glibc-floor: cannot read the version sections of %s\n' "$file" >&2
             result=2
             ;;
     esac

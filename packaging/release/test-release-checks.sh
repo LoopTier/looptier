@@ -9,8 +9,9 @@
 #
 # Two glibc tests need a Linux lptr file that needs a glibc above 2.35.
 # The argument names it, or else the variable RELEASE_CHECKS_LPTR. With
-# neither, the two tests skip. The other tests read recorded tool output
-# from the folder testdata. Each file there names its tool and version.
+# neither, the two tests skip. A named file that does not exist fails
+# both tests. The other tests read recorded tool output from the folder
+# testdata. Each file there names its tool and version.
 #
 # Exit codes:
 #   0  no test failed
@@ -257,14 +258,16 @@ measured_glibc() {
         LC_ALL=C sort -u -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1
 }
 
-# The lptr file, or a skip reason. The file must need a glibc above 2.35.
+# The lptr file, a skip reason, or a cause of failure. The file must
+# need a glibc above 2.35. A test that calls this function returns 0 on
+# a skip and 1 on a failure.
 lptr_measured() {
     if [ -z "$lptr_file" ]; then
         skip_because "no lptr file: give it as the argument or in RELEASE_CHECKS_LPTR"
         return 1
     fi
     if [ ! -f "$lptr_file" ]; then
-        skip_because "the lptr file $lptr_file does not exist"
+        why="the named lptr file $lptr_file does not exist"
         return 1
     fi
     measured=$(measured_glibc "$lptr_file")
@@ -279,7 +282,7 @@ lptr_measured() {
 }
 
 a_file_above_the_floor_fails() {
-    lptr_measured || return 0
+    lptr_measured || { [ -n "$skip_reason" ]; return; }
     run "$here/glibc-floor.sh" 2.35 "$lptr_file"
     want 1 "floor 2.35 on $lptr_file" &&
         has_out "needs glibc $measured" "floor 2.35 on $lptr_file" &&
@@ -287,7 +290,7 @@ a_file_above_the_floor_fails() {
 }
 
 a_file_at_the_floor_passes() {
-    lptr_measured || return 0
+    lptr_measured || { [ -n "$skip_reason" ]; return; }
     run "$here/glibc-floor.sh" "$measured" "$lptr_file"
     want 0 "floor $measured on $lptr_file" &&
         has_out "needs glibc $measured" "floor $measured on $lptr_file"
@@ -303,6 +306,19 @@ the_glibc_compare_is_numeric() {
         want "${case#*:}" "floor $floor" &&
             has_out "needs glibc 2.34" "floor $floor" || return 1
     done
+}
+
+# The recorded file needs GLIBC_2.36 at most, and GLIBC_ABI_DT_RELR.
+a_glibc_name_without_a_number_fails() {
+    abi_file=$testdata/readelf-getconf-abi-name.txt
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.41 "$abi_file"
+    want 1 "floor 2.41 on a file with GLIBC_ABI_DT_RELR" &&
+        has_out "needs glibc 2.36" "floor 2.41 on a file with GLIBC_ABI_DT_RELR" &&
+        has_err "needs GLIBC_ABI_DT_RELR, a name without a version number" "floor 2.41 on a file with GLIBC_ABI_DT_RELR" || return 1
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.35 "$abi_file"
+    want 1 "floor 2.35 on a file with GLIBC_ABI_DT_RELR" &&
+        has_err "above the floor 2.35" "floor 2.35 on a file with GLIBC_ABI_DT_RELR" &&
+        has_err "needs GLIBC_ABI_DT_RELR" "floor 2.35 on a file with GLIBC_ABI_DT_RELR"
 }
 
 a_file_with_no_glibc_version_fails() {
@@ -321,7 +337,10 @@ every_file_is_checked() {
         has_out "$true_file needs glibc 2.34" "missing file, then true" || return 1
     run env READELF="$fake" "$here/glibc-floor.sh" 2.30 "$true_file" "$testdata/readelf-static-ldconfig.txt"
     want 1 "true above the floor, then static file" &&
-        has_err "name no glibc version" "true above the floor, then static file"
+        has_err "name no glibc version" "true above the floor, then static file" || return 1
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.30 "$dir/absent" "$true_file"
+    want 2 "missing file, then true above the floor" &&
+        has_err "above the floor 2.30" "missing file, then true above the floor"
 }
 
 a_file_that_readelf_cannot_read_is_refused() {
@@ -334,22 +353,25 @@ a_file_that_readelf_cannot_read_is_refused() {
     want 2 "a text file" &&
         has_err "cannot read" "a text file" || return 1
     run env READELF=false "$here/glibc-floor.sh" 2.35 "$testdata/readelf-coreutils-true.txt"
-    want 2 "a readelf that fails"
+    want 2 "a readelf that fails" &&
+        has_err "false cannot read" "a readelf that fails"
 }
 
 glibc_floor_usage_errors_exit_2() {
     true_file=$testdata/readelf-coreutils-true.txt
     run "$here/glibc-floor.sh"
-    want 2 "no argument" || return 1
+    want 2 "no argument" && has_err "usage: glibc-floor.sh" "no argument" || return 1
     run "$here/glibc-floor.sh" 2.35
-    want 2 "no file" || return 1
+    want 2 "no file" && has_err "usage: glibc-floor.sh" "no file" || return 1
     for floor in 2.x v2.35 2. .35 ""; do
         run env READELF="$fake" "$here/glibc-floor.sh" "$floor" "$true_file"
-        want 2 "floor '$floor'" || return 1
+        want 2 "floor '$floor'" &&
+            has_err "is not a version such as 2.35" "floor '$floor'" || return 1
     done
     run env READELF="$fake" "$here/glibc-floor.sh" "2.35
 3" "$true_file"
-    want 2 "a floor with a newline"
+    want 2 "a floor with a newline" &&
+        has_err "is not a version such as 2.35" "a floor with a newline"
 }
 
 # The macOS tests read recorded otool output through the fake.
@@ -564,6 +586,7 @@ check_tag_usage_errors_exit_2
 a_file_above_the_floor_fails
 a_file_at_the_floor_passes
 the_glibc_compare_is_numeric
+a_glibc_name_without_a_number_fails
 a_file_with_no_glibc_version_fails
 every_file_is_checked
 a_file_that_readelf_cannot_read_is_refused
