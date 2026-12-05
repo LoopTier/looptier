@@ -1660,10 +1660,8 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         log_server: server,
     })
     .expect("a second admitted client must reach the server");
-    let (second_peer, _) = accepted
-        .join()
-        .expect("the accept thread")
-        .expect("the accept");
+    let (second_peer, _) =
+        join_within(accepted, ACCEPT_WAIT, "the accept thread").expect("the accept");
     assert!(
         echo_round(second_conn, second_peer, b"two"),
         "the bytes must pass"
@@ -1988,7 +1986,7 @@ fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
     })
     .expect("an admitted client must reach the server");
     assert_eq!(
-        short.join().expect("the accept thread must not panic"),
+        join_within(short, ACCEPT_WAIT, "the accept thread"),
         Err(ERANGE),
         "a short key buffer must give ERANGE"
     );
@@ -2004,9 +2002,7 @@ fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
     panic_next_hand_off(HAND_OFF_ACCEPT);
     let accepting = std::thread::spawn(move || accept_tunnel(server));
     let (conn, client) = dial_args_ok(&token, &client_key);
-    let failed = accepting
-        .join()
-        .expect("the accept thread must not panic")
+    let failed = join_within(accepting, ACCEPT_WAIT, "the accept thread")
         .expect_err("an accept that fails at its hand-off must fail");
     assert!(failed.contains("panic in the tunnel"), "{failed}");
     assert!(
@@ -2123,7 +2119,11 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
     let mut seen = Vec::new();
     while !seen.contains(&marker) && Instant::now() < deadline {
         route_line(server, &marker);
-        while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+        // The deadline stands inside the loop too: a reader that gets
+        // a line each 100 ms must not keep the loop past it.
+        while Instant::now() < deadline
+            && let Ok(line) = rx.recv_timeout(Duration::from_millis(100))
+        {
             seen.push(line);
         }
     }
@@ -2272,7 +2272,7 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
     );
     release_call_hold();
     assert_eq!(
-        reading.join().expect("the token thread must not panic"),
+        join_within(reading, CLOSE_WAIT, "the token thread"),
         Ok(token.clone()),
         "the running call must end with its own result"
     );
@@ -2296,10 +2296,7 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
     );
     release_call_hold();
     assert_eq!(
-        listening
-            .join()
-            .expect("the listen thread must not panic")
-            .map_err(|(rc, _)| rc),
+        join_within(listening, CLOSE_WAIT, "the listen thread").map_err(|(rc, _)| rc),
         Err(EBADF),
         "a listen beside the close must open no listener"
     );
@@ -2412,9 +2409,7 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
         (true, true, true),
         "a dial must add the token, its pre-shared key, and the client key"
     );
-    dialing
-        .join()
-        .expect("the dial thread must not panic")
+    join_within(dialing, CLOSE_WAIT, "the dial thread")
         .expect_err("a dial of a closed server must fail");
     assert!(
         !scrub_drops(&token),
