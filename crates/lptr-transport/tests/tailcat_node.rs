@@ -11,9 +11,9 @@
 //!
 //! The tunnel uses the test relay server of the overlay. It runs on the
 //! loopback address inside the test process, so no test reaches a public
-//! relay server. A start without a region names a closed local port as
-//! the address of the relay map. The Tailscale nodes use the headscale
-//! fixture.
+//! relay server. A start without a region names a local server that
+//! closes each connection as the address of the relay map. The
+//! Tailscale nodes use the headscale fixture.
 
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
@@ -753,14 +753,22 @@ fn collect_lines(read: OwnedFd) -> std::thread::JoinHandle<Vec<String>> {
     })
 }
 
-/// A local address of the relay map whose port has no listener.
-fn closed_map_url() -> String {
+/// A local address of the relay map whose server closes each
+/// connection at once.
+///
+/// The listener keeps its port until the process ends, so no other
+/// socket can take the port before the fetch.
+fn closing_map_url() -> String {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
     let port = socket
         .local_addr()
         .expect("the socket has an address")
         .port();
-    drop(socket);
+    std::thread::spawn(move || {
+        for stream in socket.incoming() {
+            drop(stream);
+        }
+    });
     format!("http://127.0.0.1:{port}/derpmap.json")
 }
 
@@ -1167,11 +1175,13 @@ fn lan_tailscale_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
     .expect_err("a dial with a bad token must fail");
     assert!(bad_token.contains("the token"), "{bad_token}");
 
-    // A relay region on a port with no listener: the server starts, and
-    // no client reaches it.
+    // A relay region on an address that cannot answer: the server
+    // starts, and no client reaches it. The address 192.0.2.1 is of the
+    // documentation block of RFC 5737, so no host holds it.
     let mut dead: serde_json::Value =
         serde_json::from_str(&region).expect("the region of the test relay is JSON");
-    dead["Nodes"][0]["DERPPort"] = serde_json::json!(1);
+    dead["Nodes"][0]["HostName"] = serde_json::json!("192.0.2.1");
+    dead["Nodes"][0]["IPv4"] = serde_json::json!("192.0.2.1");
     dead["Nodes"][0]["STUNPort"] = serde_json::json!(-1);
     let (dead_server, dead_token) = start_tunnel_server(&dead.to_string(), PORT);
     let dead_key = admit_new_client(dead_server);
@@ -1251,8 +1261,10 @@ fn tunnel_keys_are_new_and_give_one_public_key() {
 ///
 /// The test reads the token and the address twice, and it reads the
 /// facts of the token. A second server with the same keys gives the
-/// same token. A start without a region fetches the relay map from a
-/// closed local port, and it gets its own code. After the close, and
+/// same token. A relay with the certificate flag and the port zero
+/// gives the flag and the port 443. A start without a region fetches
+/// the relay map from a server that closes each connection, and it
+/// gets its own code. After the close, and
 /// with a wrong handle, each call of a server gives EBADF.
 #[test]
 fn lan_tailscale_tunnel_server_start_token_and_close() {
@@ -1305,6 +1317,18 @@ fn lan_tailscale_tunnel_server_start_token_and_close() {
     assert_eq!(rc, -1);
     assert!(e.contains("the token"), "{e}");
 
+    // A relay that skips the check of its certificate sets the flag of
+    // the token. A relay port of zero reads 443.
+    let mut insecure = relay.clone();
+    insecure["Nodes"][0]["InsecureForTests"] = serde_json::json!(true);
+    insecure["Nodes"][0]["DERPPort"] = serde_json::json!(0);
+    let flagged = server_start(&insecure.to_string());
+    let flagged_info = token_info(&server_token(flagged).expect("the token of the flagged server"))
+        .expect("the facts of the flagged token");
+    assert_eq!(flagged_info["insecure_for_tests"], true, "{flagged_info}");
+    assert_eq!(flagged_info["relays"][0]["port"], 443, "{flagged_info}");
+    assert_eq!(server_close(flagged), 0);
+
     let (again, _) = try_server_start(&StartArgs {
         log_fd: None,
         ..args
@@ -1342,7 +1366,7 @@ fn lan_tailscale_tunnel_server_start_token_and_close() {
     assert_eq!(server_close(mapped), 0);
 
     let started = Instant::now();
-    let map_url = closed_map_url();
+    let map_url = closing_map_url();
     let (rc, e) = try_server_start(&StartArgs {
         map_url: Some(&map_url),
         ..StartArgs::default()
