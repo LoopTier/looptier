@@ -1818,6 +1818,60 @@ read_release_job() {
     fi
 }
 
+# The job package needs the job sign-macos, and the job sign-macos needs
+# the job build. awk prints each job of these two with its needs, in the
+# forms of the needs reader.
+read_sign_needs() {
+    needs=$(awk '
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        in_jobs && indent == 2 { job = $0; sub(/^ +/, "", job); sub(/:.*$/, "", job); in_needs = 0; next }
+        job != "package" && job != "sign-macos" { next }
+        indent == 4 { in_needs = 0 }
+        /^    needs:/ {
+            value = $0
+            sub(/^    needs:[[:space:]]*/, "", value)
+            if (value == "") {
+                in_needs = 1
+                next
+            }
+            gsub(/[][,"'\'']/, " ", value)
+            k = split(value, part, " ")
+            for (i = 1; i <= k; i++) {
+                print job " " part[i]
+            }
+            next
+        }
+        in_needs && /^      - / {
+            value = $0
+            sub(/^      - /, "", value)
+            gsub(/["'\''[:space:]]/, "", value)
+            print job " " value
+        }
+    ' "$1")
+    if ! printf '%s\n' "$needs" | grep -q -x 'package sign-macos' ||
+        ! printf '%s\n' "$needs" | grep -q -x 'sign-macos build'; then
+        why="$1: package does not need sign-macos, or sign-macos does not need build: $(printf '%s' "$needs" | tr '\n' ';')"
+        return 1
+    fi
+}
+
+# The workspace reader of the secrets reads a subset of YAML. It cannot
+# place a line with an anchor or an alias in a value place, also inside
+# a quoted value. So no line other than a comment line has ": &x",
+# ": *x", "- &x", or "- *x", for a name x. awk prints each such line.
+read_yaml_form() {
+    found=$(awk '
+        /^[[:space:]]*#/ { next }
+        /(:|^[ ]*-)[ ]+[&*][A-Za-z0-9_-]/ { print FNR ": " $0 }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: these lines hold an anchor or an alias form: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # Write the file $dir/<name>: the good fixture, with <text> after the
 # first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
 # as a new line.
@@ -1982,6 +2036,20 @@ the_release_job_drafts_uploads_and_publishes_in_order() {
         "$dir/attest-continue.yml" "$dir/release-rc-latest.yml" "$dir/release-edit-args.yml"
 }
 
+the_package_job_needs_the_signed_files() {
+    variant_replace package-no-sign.yml '^      - sign-macos$' '      - build' &&
+        variant_replace sign-no-build.yml '^    needs: \[build\]$' '    needs: [check]' || return 1
+    check_reader read_sign_needs workflow-good.yml "$dir/package-no-sign.yml" "$dir/sign-no-build.yml"
+}
+
+the_workflow_has_no_anchor_and_no_alias() {
+    variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
+        variant yaml-alias.yml '^  build:$' '    env: *shared' &&
+        variant yaml-quoted.yml '^  attest:$' '    env:\n      NOTE: "a: *x"' || return 1
+    check_reader read_yaml_form workflow-good.yml "$dir/yaml-anchor.yml" "$dir/yaml-alias.yml" \
+        "$dir/yaml-quoted.yml"
+}
+
 tests="
 a_wrong_tag_fails
 a_missing_changelog_section_fails
@@ -2048,6 +2116,8 @@ only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token
 only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
 the_release_job_drafts_uploads_and_publishes_in_order
+the_package_job_needs_the_signed_files
+the_workflow_has_no_anchor_and_no_alias
 "
 
 passed=0

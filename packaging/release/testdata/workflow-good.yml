@@ -10,6 +10,8 @@
 # permission. Only the job sign-macos reads a secret: the five signing
 # secrets, each in the env of one step. Only the job release makes a
 # release. The job release reads the release list with one gh api call.
+# The job package needs sign-macos, and sign-macos needs build. No line
+# holds a YAML anchor or alias.
 name: release
 
 on:
@@ -76,6 +78,7 @@ jobs:
   package:
     needs:
       - build
+      - sign-macos
     if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
