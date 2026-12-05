@@ -861,3 +861,82 @@ async fn a_silent_listener_ends_the_handshake_at_the_budget() {
         "each dial reaches the hint"
     );
 }
+
+/// Accept connections as the listener of an older release.
+///
+/// Each connection gets the version rule of `version`. A dialer of this
+/// release therefore gets the version answer.
+fn spawn_old_listener(
+    listener: tokio::net::TcpListener,
+    peer: Arc<Party>,
+    version: u8,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let configs = lptr_secure::ServerConfigs::new(
+            peer.signer(),
+            Arc::new(common::TestTrust { known: Vec::new() }),
+            Arc::new(common::TestGate(false)),
+        )
+        .expect("the listener configurations must build");
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = lptr_secure::accept_as_version(stream, &configs, version).await;
+        }
+    })
+}
+
+/// The walk ends at the version answer of a listed node.
+///
+/// Two running profiles have no hint of the peer. The later-added one
+/// ranks first. Its node answers with the wire version 4. The node of
+/// the other profile is a live listener of this release. The dial must
+/// end with the version answer, and the walk must not dial the second
+/// node.
+///
+/// Falsification: let the walk go on to the next node after a version
+/// answer in `dial_session_on`. The second node then gives a Session,
+/// and the error and the dial-count assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_walk_ends_at_the_version_answer_of_a_listed_node() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_profiles(tmp.path(), &[("old-net", 300), ("live-net", 100)]);
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_key = daemon.identity().public_key().clone();
+
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_stack = Arc::new(ListedStack {
+        inner: LoopbackStack::new(old.local_addr().unwrap().port()),
+        address: "10.99.0.4",
+    });
+    assert!(daemon.insert_test_stack("old-net".to_string(), Arc::clone(&old_stack) as _));
+    let old_task = spawn_old_listener(old, Arc::clone(&peer), 4);
+
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_stack = Arc::new(ListedStack {
+        inner: LoopbackStack::new(live.local_addr().unwrap().port()),
+        address: "10.99.0.5",
+    });
+    assert!(daemon.insert_test_stack("live-net".to_string(), Arc::clone(&live_stack) as _));
+    let responder = spawn_responder(live, Arc::clone(&peer), vec![local_key]);
+
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    old_task.abort();
+    responder.abort();
+
+    match result {
+        Err(lptr_daemon::DialError::PeerVersion { ours, theirs }) => {
+            assert_eq!(ours, lptr_proto::PROTOCOL_VERSION, "ours is this release");
+            assert_eq!(theirs, 4, "theirs is the version of the answer");
+        }
+        other => panic!("the dial must end at the version answer, got: {other:?}"),
+    }
+    assert_eq!(
+        old_stack.inner.dials(),
+        1,
+        "the walk dials the old node once"
+    );
+    assert_eq!(
+        live_stack.inner.dials(),
+        0,
+        "the walk must not dial the node after the version answer"
+    );
+}

@@ -7925,6 +7925,16 @@ pub enum DialError {
     PeerBindingMismatch,
     /// The handshake failed for another reason.
     HandshakeFailed(String),
+    /// The peer answered with another wire version.
+    ///
+    /// The answer came in place of TLS, so the dial ended there. The walk
+    /// tries no other candidate of the peer.
+    PeerVersion {
+        /// The wire version of this Point.
+        ours: u8,
+        /// The wire version of the peer.
+        theirs: u8,
+    },
     /// No candidate answered inside the walk budget. The value holds
     /// the budget in seconds.
     WalkTimeout(u64),
@@ -7968,6 +7978,10 @@ impl std::fmt::Display for DialError {
                 write!(f, "the peer key does not match the target device")
             }
             Self::HandshakeFailed(d) => write!(f, "handshake failed: {d}"),
+            Self::PeerVersion { ours, theirs } => write!(
+                f,
+                "the peer runs wire version {theirs}, and this Point runs wire version {ours}"
+            ),
             Self::WalkTimeout(secs) => {
                 write!(f, "no candidate answered within {secs} seconds")
             }
@@ -8344,6 +8358,11 @@ enum WalkHit<T> {
     Raw(Box<dyn lptr_transport::Connection>),
     /// A peer-list connection whose handshake already passed.
     Secured(T, lptr_secure::HandshakeOutcome),
+    /// A peer-list node answered with another wire version.
+    ///
+    /// The walk ends here. Each node of the peer runs one build, so no
+    /// other candidate gives a Session.
+    VersionAnswer(lptr_secure::SecureError),
 }
 
 impl Daemon {
@@ -8912,17 +8931,23 @@ pub async fn dial_session_on(
                     let Ok(conn) = stack.dial(&addr, port).await else {
                         continue;
                     };
-                    // A node of another key fails the pin here. The
-                    // walk then tries the next node.
-                    if let Ok((tls, outcome)) =
-                        lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
-                            .await
+                    match lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
+                        .await
                     {
-                        return Some((
-                            WalkHit::Secured(tls, outcome),
-                            Some(profile_id),
-                            Some((addr, port)),
-                        ));
+                        Ok((tls, outcome)) => {
+                            return Some((
+                                WalkHit::Secured(tls, outcome),
+                                Some(profile_id),
+                                Some((addr, port)),
+                            ));
+                        }
+                        // A version answer ends the walk.
+                        Err(answer @ lptr_secure::SecureError::PeerVersion { .. }) => {
+                            return Some((WalkHit::VersionAnswer(answer), None, None));
+                        }
+                        // A node of another key fails the pin here. The
+                        // walk then tries the next node.
+                        Err(_) => {}
                     }
                 }
             }
@@ -8963,6 +8988,7 @@ pub async fn dial_session_on(
             }
         }
         WalkHit::Secured(stream, outcome) => (stream, outcome),
+        WalkHit::VersionAnswer(answer) => return Err(dial_secure_error(answer)),
     };
 
     // Build the session (we are the initiator).
@@ -9016,9 +9042,9 @@ pub(crate) fn admission_error_to_dial(error: AdmissionError) -> DialError {
 ///
 /// A refusal by the listener and a wrong key of the listener are two
 /// different messages. The refusal message belongs to the listener alert
-/// alone. A closed connection, an I/O failure, a missing application
-/// protocol, and the deadline are dial failures. Every other failure names
-/// the handshake.
+/// alone. A version answer names both wire versions. A closed connection,
+/// an I/O failure, a missing application protocol, and the deadline are
+/// dial failures. Every other failure names the handshake.
 ///
 /// The linked dial and the two link dials share this mapping. One
 /// failure therefore gives one message on every dial path.
@@ -9027,6 +9053,10 @@ pub(crate) fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
     match error {
         SecureError::PeerRejected => DialError::PeerRejected,
         SecureError::PeerBindingMismatch => DialError::PeerBindingMismatch,
+        SecureError::PeerVersion { theirs } => DialError::PeerVersion {
+            ours: lptr_proto::PROTOCOL_VERSION,
+            theirs,
+        },
         // A listener of the retired protocol version closes the connection
         // before any TLS byte. The dialer reads that close here.
         failure @ (SecureError::Io { .. }
