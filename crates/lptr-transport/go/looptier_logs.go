@@ -235,14 +235,14 @@ func removeLogSecrets(secrets ...[]byte) {
 // content of each quoted text of the line, because a %q verb writes
 // bytes with escapes.
 //
-// The scrub has four limits. It does not see:
+// The scrub has four limits:
 //
-//   - a hex form with spaces between the bytes, as the verb "% x"
-//     writes it;
-//   - a part of a secret, such as a prefix or a short form;
-//   - a secret that one call writes in two parts, each in its own
-//     line or its own write;
-//   - a line from before the registration of the secret.
+//   - It does not see a hex form with spaces between the bytes. The
+//     verb "% x" writes that form.
+//   - It does not see a part of a secret, such as a prefix.
+//   - It does not see a secret that one call writes in two parts.
+//   - It does not see a line from before the registration of the
+//     secret.
 //
 // The library writes none of these forms today. A new log line of the
 // library that holds a secret in such a form passes the scrub.
