@@ -14,9 +14,11 @@
 # Each run of install.sh gets a new home folder, a new TMPDIR, the address
 # variable LPTR_INSTALL_BASE_URL, and the test certificate in
 # CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, and sysctl programs come first
-# on PATH. Each archive holds a stand-in program for lptr that the test
-# writes. The stand-in prints a version line and records its arguments. No
-# test runs a real lptr.
+# on PATH. Each archive has the layout of a release archive: one top folder
+# with the name of the archive, a stand-in program for lptr, the manual
+# page, the license files, and the three completion scripts in the folder
+# completions. The test writes each file. The stand-in prints a version
+# line and records its arguments. No test runs a real lptr.
 #
 # Each test runs install.sh under dash and under bash. The script comes
 # through stdin, as with the install line. The tests
@@ -383,7 +385,7 @@ make_release() {
     r_folder=lptr-$r_version-$r_target
     r_archive=$r_folder.tar.gz
     r_stage=$cdir/stage/$r_version-$r_target
-    mkdir -p "$r_dir" "$r_stage/$r_folder" || { why="cannot make $r_dir"; return 1; }
+    mkdir -p "$r_dir" "$r_stage/$r_folder/completions" || { why="cannot make $r_dir"; return 1; }
     cat >"$r_stage/$r_folder/lptr" <<EOF
 #!/bin/sh
 # The stand-in lptr of $r_target.
@@ -409,6 +411,14 @@ EOF
     for file in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY.md; do
         printf 'A test file.\n' >"$r_stage/$r_folder/$file" || return 1
     done
+    printf '.TH LPTR 1\n.\\" The manual page of the archive of %s\n' "$r_target" \
+        >"$r_stage/$r_folder/lptr.1" &&
+        printf '# The bash completion of the archive of %s\n' "$r_target" \
+            >"$r_stage/$r_folder/completions/lptr.bash" &&
+        printf '# The fish completion of the archive of %s\n' "$r_target" \
+            >"$r_stage/$r_folder/completions/lptr.fish" &&
+        printf '#compdef lptr\n# The zsh completion of the archive of %s\n' "$r_target" \
+            >"$r_stage/$r_folder/completions/_lptr" || return 1
     case $r_kind in
         plain) tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder" ;;
         two-folders)
