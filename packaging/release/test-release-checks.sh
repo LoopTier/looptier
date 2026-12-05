@@ -1220,6 +1220,165 @@ read_downloads() {
     fi
 }
 
+# The build matrix names the five targets, each with its runner, and the
+# build job runs on the runner of its entry. An entry starts at a line
+# "- <key>:" below "include:" of the job build, and its keys can come in
+# any order. awk prints "<target> <runner>" for each entry and the
+# runs-on value of the job. A matrix outside "include:" is not read.
+read_targets() {
+    pairs=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
+        function value_of(line,    v) {
+            v = line
+            sub(/^[^:]*:[[:space:]]*/, "", v)
+            sub(/[[:space:]]+#.*$/, "", v)
+            gsub(/["'\'']/, "", v)
+            sub(/[[:space:]]+$/, "", v)
+            return v
+        }
+        function flush() {
+            if (entry) {
+                print target " " runner
+            }
+            entry = 0
+            target = ""
+            runner = ""
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { flush(); in_jobs = ($0 ~ /^jobs:/); in_include = 0; job = ""; next }
+        in_jobs && indent == 2 { flush(); in_include = 0; job = key_of($0); next }
+        job != "build" { next }
+        indent == 4 && key_of($0) == "runs-on" { print "runs-on " value_of($0) }
+        in_include && indent <= include_indent { flush(); in_include = 0 }
+        key_of($0) == "include" { in_include = 1; include_indent = indent; next }
+        in_include && $0 ~ /^[[:space:]]*-[[:space:]]/ { flush(); entry = 1 }
+        in_include && key_of($0) == "target" { target = value_of($0) }
+        in_include && key_of($0) == "runner" { runner = value_of($0) }
+        END { flush() }
+    ' "$1" | LC_ALL=C sort)
+    # The text ${{ matrix.runner }} is a workflow expression. The shell
+    # must not expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    expected='aarch64-apple-darwin macos-15
+aarch64-unknown-linux-gnu ubuntu-22.04-arm
+armv7-unknown-linux-gnueabihf ubuntu-22.04
+runs-on ${{ matrix.runner }}
+x86_64-apple-darwin macos-15-intel
+x86_64-unknown-linux-gnu ubuntu-22.04'
+    if [ "$pairs" != "$expected" ]; then
+        why="$1: the build targets and runners are: $(printf '%s' "$pairs" | tr '\n' ';')"
+        return 1
+    fi
+}
+
+# No line other than a comment line names "secrets": no job reads a
+# secret, and no job passes "secrets: inherit". A step that reads a
+# secret through a script that it calls is not seen.
+read_secrets() {
+    found=$(awk '
+        /^[[:space:]]*#/ { next }
+        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ { print FNR ": " $0 }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: these lines name a secret: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# The top level has the permission "contents: read" only. The job
+# package has exactly the four permissions of the attestation. No other
+# job has a permission with the value write or write-all. awk prints
+# "<owner> <key> <value>" for each permission, with the owner "top" for
+# the top level, and "<owner> = <value>" for a value on the key line.
+read_permissions() {
+    perms=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*/, "", k)
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
+        function value_of(line,    v) {
+            v = line
+            sub(/^[^:]*:[[:space:]]*/, "", v)
+            sub(/[[:space:]]+#.*$/, "", v)
+            gsub(/["'\'']/, "", v)
+            sub(/[[:space:]]+$/, "", v)
+            return v
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        in_perm && indent > perm_indent { print owner " " key_of($0) " " value_of($0); next }
+        { in_perm = 0 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
+        indent == 2 && in_jobs { job = key_of($0) }
+        (indent == 0 && !in_jobs) || (indent == 4 && in_jobs) {
+            if (key_of($0) == "permissions") {
+                owner = (indent == 0) ? "top" : job
+                in_perm = 1
+                perm_indent = indent
+                if (value_of($0) != "") {
+                    print owner " = " value_of($0)
+                }
+            }
+        }
+    ' "$1" | LC_ALL=C sort)
+    top=$(printf '%s\n' "$perms" | grep '^top ')
+    package=$(printf '%s\n' "$perms" | grep '^package ')
+    others=$(printf '%s\n' "$perms" | grep -v -e '^top ' -e '^package ' | grep -i 'write')
+    if [ "$top" != "top contents read" ]; then
+        why="$1: the top-level permissions are not contents: read only: $(printf '%s' "$top" | tr '\n' ';')"
+        return 1
+    fi
+    if [ "$package" != "package artifact-metadata write
+package attestations write
+package contents read
+package id-token write" ]; then
+        why="$1: the permissions of the job package are: $(printf '%s' "$package" | tr '\n' ';')"
+        return 1
+    fi
+    if [ -n "$others" ]; then
+        why="$1: another job than package has a write permission: $(printf '%s' "$others" | tr '\n' ';')"
+        return 1
+    fi
+}
+
+# No job makes, publishes, or uploads a release. awk prints each line
+# other than a comment line with "gh release", an address of the
+# release API or of uploads.github.com, or an action whose name holds
+# "release". A release by a script that a step calls is not seen.
+read_release_steps() {
+    found=$(awk '
+        /^[[:space:]]*#/ { next }
+        /gh[[:space:]]+release/ || /uploads\.github\.com/ || /api\.github\.com\/repos\/[^[:space:]]*\/releases/ {
+            print FNR ": " $0
+            next
+        }
+        /uses["'\'']?[[:space:]]*:/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/@.*$/, "", value)
+            if (tolower(value) ~ /release/) {
+                print FNR ": " $0
+            }
+        }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: these lines make or upload a release: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # Write the file $dir/<name>: the good fixture, with <text> after the
 # first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
 # as a new line.
@@ -1296,6 +1455,38 @@ each_outside_action_has_a_commit_pin() {
         "$dir/uses-quoted.yml" "$dir/uses-spaced.yml"
 }
 
+the_build_matrix_has_the_five_targets_and_their_runners() {
+    variant target-sixth.yml '^        include:$' '          - target: riscv64gc-unknown-linux-gnu\n            runner: ubuntu-22.04' &&
+        variant target-runner.yml '^        include:$' '          - target: x86_64-apple-darwin\n            runner: macos-15' || return 1
+    check_reader read_targets workflow-good.yml "$dir/target-sixth.yml" "$dir/target-runner.yml"
+}
+
+no_job_reads_a_secret() {
+    # The text ${{ ... }} is a workflow expression. The shell must not
+    # expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    variant secret-env.yml '^    steps:$' '      - run: printf x\n        env:\n          TOKEN: ${{ secrets.TAP_TOKEN }}' &&
+        variant secret-inherit.yml '^  check:$' '    secrets: inherit' || return 1
+    check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml"
+}
+
+only_the_package_job_has_a_write_permission() {
+    variant perm-build.yml '^  build:$' '    permissions:\n      contents: write' &&
+        variant perm-top.yml '^permissions:$' '  packages: write' &&
+        variant perm-all.yml '^  check:$' '    permissions: write-all' &&
+        variant perm-package.yml '^      contents: read$' '      packages: write' || return 1
+    check_reader read_permissions workflow-good.yml "$dir/perm-build.yml" "$dir/perm-top.yml" \
+        "$dir/perm-all.yml" "$dir/perm-package.yml"
+}
+
+no_job_makes_or_uploads_a_release() {
+    variant release-gh.yml '^    steps:$' '      - run: gh release upload v1.0.0 lptr.tar.gz' &&
+        variant release-action.yml '^    steps:$' '      - uses: softprops/action-gh-release@0123456789abcdef0123456789abcdef01234567' &&
+        variant release-api.yml '^    steps:$' '      - run: curl -X POST https://uploads.github.com/repos/o/r/releases/1/assets' || return 1
+    check_reader read_release_steps workflow-good.yml "$dir/release-gh.yml" "$dir/release-action.yml" \
+        "$dir/release-api.yml"
+}
+
 tests="
 a_wrong_tag_fails
 a_missing_changelog_section_fails
@@ -1350,6 +1541,10 @@ each_upload_job_needs_the_check_job
 no_job_runs_after_a_failed_check
 each_outside_action_has_a_commit_pin
 each_download_has_a_sha256_check
+the_build_matrix_has_the_five_targets_and_their_runners
+no_job_reads_a_secret
+only_the_package_job_has_a_write_permission
+no_job_makes_or_uploads_a_release
 "
 
 passed=0

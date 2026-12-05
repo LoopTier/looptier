@@ -4,7 +4,10 @@
 # reader takes. Each outside action has a commit pin, also under a quoted
 # "uses" key with a space before its colon. A job-level if: that calls no
 # status function does not break the gate. The run block that fetches a
-# file with curl checks its SHA-256.
+# file with curl checks its SHA-256. The build matrix names the five
+# targets with their runners, one entry with its keys in another order
+# and with quotes. Only the job package has a write permission, and no
+# job reads a secret or makes a release.
 name: release
 
 on:
@@ -24,7 +27,21 @@ jobs:
       - run: true
   build:
     needs: [check]
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-22.04 # a cross build
+          - runner: "macos-15"
+            os: macos
+            target: 'aarch64-apple-darwin'
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./local-action
@@ -41,6 +58,11 @@ jobs:
     needs:
       - build
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      "attestations": write
+      artifact-metadata: write # the storage record
     steps:
       - run: true
   release:
