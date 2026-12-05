@@ -78,6 +78,7 @@ the_folder_variables_are_kept
 a_signal_removes_the_temporary_files
 a_signal_during_the_copy_leaves_no_temporary_file
 a_target_that_is_a_folder_stops
+a_path_without_sysctl_uses_the_system_sysctl
 a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive
 a_word_size_that_cannot_be_read_stops
 "
@@ -242,6 +243,14 @@ if ! wait_for 100 test -s "$work/ports"; then
 fi
 read -r tls_port plain_port <"$work/ports"
 
+# Mount the file $1 over /usr/sbin/sysctl and run the other arguments. The
+# test runs this script in a new user and mount namespace only.
+cat >"$work/bind-sysctl.sh" <<'EOF'
+mount --bind "$1" /usr/sbin/sysctl || exit 125
+shift
+exec "$@"
+EOF
+
 # The script under test: a copy with the release version 9.8.7, written by
 # the release tool.
 script=$work/install.sh
@@ -278,6 +287,7 @@ new_case() {
     x_data_home=
     x_standin_exit=
     x_standin_fail=
+    x_sysctl=
     write_fakes &&
         set_uname Linux x86_64 &&
         set_ldd_version 2.41 &&
@@ -500,9 +510,15 @@ EOF
 
 # Run the install script through stdin under $shell, in the case folder.
 # Keep the exit code in $status, and the output in $cdir/out and $cdir/err.
+# With x_sysctl set, the run gets a new user and mount namespace, and the
+# file $x_sysctl is mounted over /usr/sbin/sysctl in it only. The run is
+# then root of the namespace. GNU tar as root keeps the owner of each file
+# of the archive, and that owner is not in the namespace. So TAR_OPTIONS
+# turns this off for such a run only.
 run_install() {
     cd "$cdir" || return 1
-    timeout -k 5 60 env -i \
+    ${x_sysctl:+unshare --user --map-root-user --mount sh "$work/bind-sysctl.sh" "$x_sysctl"} \
+        timeout -k 5 60 env -i \
         ${x_home:+"HOME=$x_home"} \
         "TMPDIR=$x_tmp" \
         "PATH=$fakebin:${x_path:-$PATH}" \
@@ -513,6 +529,7 @@ run_install() {
         ${x_data_home:+"XDG_DATA_HOME=$x_data_home"} \
         ${x_standin_exit:+"STANDIN_EXIT=$x_standin_exit"} \
         ${x_standin_fail:+"STANDIN_FAIL=$x_standin_fail"} \
+        ${x_sysctl:+"TAR_OPTIONS=--no-same-owner"} \
         "$shell_path" -s -- "$@" <"$script" >"$cdir/out" 2>"$cdir/err"
     status=$?
     cd "$work" || return 1
@@ -1504,6 +1521,36 @@ target_folder_case() {
 
 a_target_that_is_a_folder_stops() {
     each_shell target_folder_case
+}
+
+# The sysctl of PATH comes first. With no sysctl on PATH, the script runs
+# /usr/sbin/sysctl. A stand-in that names an arm64 processor replaces that
+# file in a namespace of the run, so the test needs unshare and mount.
+system_sysctl_case() {
+    set_uname Darwin x86_64 && make_release 9.8.7 aarch64-apple-darwin &&
+        make_release 9.8.7 x86_64-apple-darwin || return 1
+    printf '#!/bin/sh\necho "hw.optional.arm64: 1"\n' >"$cdir/system-sysctl" &&
+        chmod 755 "$cdir/system-sysctl" && x_sysctl=$cdir/system-sysctl || return 1
+    # The fake sysctl on PATH names no arm64 processor, and it comes first.
+    run_install
+    installed "sysctl on PATH" || return 1
+    if ! grep -F -q -e "# The stand-in lptr of x86_64-apple-darwin." "$home/.local/bin/lptr"; then
+        why="sysctl on PATH: the installed lptr is not the file of x86_64-apple-darwin"
+        return 1
+    fi
+    # No sysctl on PATH: the system file names the arm64 processor.
+    rm -rf "$home" && mkdir "$home" && make_toolbin && x_path=$toolbin &&
+        rm "$fakebin/sysctl" || return 1
+    run_install
+    installed "no sysctl on PATH" || return 1
+    if ! grep -F -q -e "# The stand-in lptr of aarch64-apple-darwin." "$home/.local/bin/lptr"; then
+        why="no sysctl on PATH: the installed lptr is not the file of aarch64-apple-darwin"
+        return 1
+    fi
+}
+
+a_path_without_sysctl_uses_the_system_sysctl() {
+    each_shell system_sysctl_case
 }
 
 # A 64-bit kernel names aarch64 also under a system of 32-bit programs.

@@ -177,8 +177,13 @@ detect_target() {
                 arm64) target=aarch64-apple-darwin ;;
                 x86_64)
                     # A shell under Rosetta sees x86_64 on Apple silicon.
-                    # sysctl names the real processor.
-                    case $(sysctl hw.optional.arm64 2>/dev/null) in
+                    # sysctl names the real processor. A short PATH can
+                    # lack /usr/sbin, the folder of sysctl on macOS.
+                    sysctl_tool=/usr/sbin/sysctl
+                    if command -v sysctl >/dev/null 2>&1; then
+                        sysctl_tool=sysctl
+                    fi
+                    case $("$sysctl_tool" hw.optional.arm64 2>/dev/null) in
                         *": 1") target=aarch64-apple-darwin ;;
                         *) target=x86_64-apple-darwin ;;
                     esac
