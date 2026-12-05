@@ -192,10 +192,11 @@ impl UpgradeReason {
 /// every session. The command then exits 1, as it does for each other
 /// end where the holder did not move.
 ///
-/// An unknown session count is not zero. The command then prints the
-/// error line with the cause and exits 1, with no JSON on stdout. That
-/// holds before the step and after it. The count after the step takes
-/// the same proof.
+/// An unknown session count is not zero. A reading that changes nothing
+/// needs no count: it exits 0, and its JSON result names no count. Each
+/// other end with an unknown count prints the error line with the cause
+/// and exits 1, with no JSON on stdout. That holds before the step and
+/// after it. The count after the step takes the same proof.
 pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -228,12 +229,13 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
             println!("{line}");
             return 0;
         }
-        // A Service outside the manager gets no count and no build.
+        // These readings change nothing, so they need no count. An
+        // unknown count gives no count and no build. A Service outside the
+        // manager is such a count.
         let (before, sessions) = match &read {
             ManagedSessions::Counted { info, sessions } => (info.build.as_deref(), Some(*sessions)),
             ManagedSessions::NoService => (None, Some(0)),
-            ManagedSessions::Unknown(CountDoubt::OtherProcess) => (None, None),
-            ManagedSessions::Unknown(doubt) => return report_doubt(cat, *doubt),
+            ManagedSessions::Unknown(_) => (None, None),
         };
         print_upgrade_json(reason, before, before, sessions);
         0
@@ -389,8 +391,8 @@ fn names_running_program(path: &Path) -> bool {
 
 /// Print the JSON result of `service upgrade`. The result holds the
 /// action, the reason, the two builds, and the session count after the
-/// step. A Service outside the manager gets no count: `sessions` is then
-/// `null`.
+/// step. An unknown count, such as the count of a Service outside the
+/// manager, is `null`.
 fn print_upgrade_json(
     reason: UpgradeReason,
     before: Option<&str>,

@@ -5205,8 +5205,15 @@ fn upgrade_takes_no_force_option() {
 /// A unit path that names another file than the running program changes
 /// nothing. The step prints that path and exits 0.
 ///
+/// The manager names the test process as the main process, and no Service
+/// answers. The count is thus not known. The reading changes nothing, so
+/// it needs no count: the JSON form exits 0 and names no count and no
+/// build.
+///
 /// Wrong product: a step with no identity check. It then reads the other
 /// build as old and runs the reinstall, and the record assertion goes RED.
+/// A JSON form that refuses an unknown count exits 1, and its exit code
+/// assertion goes RED.
 #[test]
 fn upgrade_from_another_binary_changes_nothing() {
     let case = Case::new();
@@ -5226,6 +5233,22 @@ fn upgrade_from_another_binary_changes_nothing() {
             "the unit names {}, which is not this program; nothing changed\n",
             other_binary.display()
         )
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "action": "none",
+            "reason": "other_binary",
+            "before": null,
+            "after": null,
+            "sessions": null,
+        })
     );
     assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
     assert_eq!(unit_texts(&case), before, "no write");
