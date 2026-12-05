@@ -1208,25 +1208,62 @@ fn relay_cause(target: Option<&(String, u16)>) -> &'static str {
     )
 }
 
+/// True while a resolver thread of a cause check runs.
+///
+/// The call of the system has no bound, so a resolver thread can live
+/// past its check. A later check then starts no second thread.
+static RESOLVING: AtomicBool = AtomicBool::new(false);
+
+/// The mark of the one resolver thread. The drop clears
+/// [`RESOLVING`], also after a panic of the thread and after a failed
+/// start of it.
+struct ResolverMark;
+
+impl Drop for ResolverMark {
+    fn drop(&mut self) {
+        RESOLVING.store(false, Ordering::Release);
+    }
+}
+
 /// Resolve a host name inside `bound`.
 ///
-/// The resolution runs on its own thread, because the call of the
-/// system has no bound. A thread that passes the bound ends by itself
-/// later. It gives `None` at the bound and at a failed resolution.
+/// See [`resolve_on_thread`].
 fn resolve_within(host: String, port: u16, bound: Duration) -> Option<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs;
+    resolve_on_thread(bound, move || {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .map(|addrs| addrs.collect())
+    })
+}
+
+/// Run the resolution `lookup` on its own thread, and wait for it
+/// inside `bound`.
+///
+/// The call of the system has no bound. A thread that passes the bound
+/// ends by itself later. One resolver thread lives at a time: while
+/// one runs, the call starts no thread and gives `None` at once. It
+/// gives `None` at the bound and at a failed resolution too. Each
+/// `None` names the relay unreachable.
+fn resolve_on_thread(
+    bound: Duration,
+    lookup: impl FnOnce() -> Option<Vec<std::net::SocketAddr>> + Send + 'static,
+) -> Option<Vec<std::net::SocketAddr>> {
+    if RESOLVING.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let mark = ResolverMark;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("tailcat-resolve".to_string())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let addrs = (host.as_str(), port)
-                .to_socket_addrs()
-                .map(|addrs| addrs.collect::<Vec<_>>());
-            let _ = sender.send(addrs);
+            let _mark = mark;
+            let _ = sender.send(lookup());
         })
         .ok()?;
-    receiver.recv_timeout(bound).ok()?.ok()
+    receiver.recv_timeout(bound).ok()?
 }
 
 /// Name the cause inside one bound: `resolve` gets the whole bound, and
@@ -1623,8 +1660,9 @@ impl Drop for TailcatNode {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut, cause_within, read_log_lines};
+    use super::{CAUSE_REFUSED, CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut};
     use super::{PATH_BOUND, PathKind, PathRow, sweep};
+    use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
     use std::time::{Duration, Instant};
 
     /// A path sweep ends at its bound, and the next sweep goes on with
@@ -1695,6 +1733,65 @@ mod tests {
             took < bound + Duration::from_millis(300),
             "the check must end inside its bound of {bound:?}: {took:?}"
         );
+    }
+
+    /// The count of cause checks while one resolver thread blocks.
+    const HELD_CHECKS: usize = 5;
+
+    /// A cause check starts no resolver thread while an older one still
+    /// blocks, and it names the relay unreachable at once.
+    ///
+    /// A stand-in resolution blocks until the test lets it go. Five
+    /// cause checks then run. Only the first one starts a thread. After
+    /// the release, the next check starts a thread again.
+    #[test]
+    fn a_blocked_resolver_starts_no_second_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        let started = Arc::new(AtomicUsize::new(0));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let bound = Duration::from_millis(200);
+        let connect = |_: &std::net::SocketAddr, _| true;
+        let mut causes = Vec::new();
+        let checks = Instant::now();
+        for _ in 0..HELD_CHECKS {
+            let started = Arc::clone(&started);
+            let released = Arc::clone(&released);
+            causes.push(cause_within(
+                bound,
+                |bound| {
+                    resolve_on_thread(bound, move || {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let _ = released.lock().map(|r| r.recv());
+                        None
+                    })
+                },
+                connect,
+            ));
+        }
+        let took = checks.elapsed();
+        assert_eq!(started.load(Ordering::SeqCst), 1, "one resolver thread");
+        assert!(
+            causes.iter().all(|cause| *cause == CAUSE_UNREACHABLE),
+            "each check names the relay unreachable: {causes:?}"
+        );
+        assert!(
+            took < bound * 2,
+            "the checks after the first one wait for no bound: {took:?}"
+        );
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while RESOLVING.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().expect("an address");
+        let after = cause_within(
+            bound,
+            |bound| resolve_on_thread(bound, move || Some(vec![addr])),
+            connect,
+        );
+        assert_eq!(after, CAUSE_REFUSED, "a check after the release resolves");
     }
 
     /// A stream at the bound or over it with no line end gives no line.
