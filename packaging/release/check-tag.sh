@@ -45,7 +45,7 @@ case $tag in
 esac
 for file in "$manifest" "$changelog"; do
     if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-        echo "check-tag: cannot read $file" >&2
+        printf 'check-tag: cannot read %s\n' "$file" >&2
         exit 2
     fi
 done
@@ -66,7 +66,7 @@ case $tag in
         ;;
 esac
 if [ "$form" != good ]; then
-    echo "check-tag: the tag $tag does not have the form v<version> or v<version>-rc.<n>" >&2
+    printf 'check-tag: the tag %s does not have the form v<version> or v<version>-rc.<n>\n' "$tag" >&2
     exit 1
 fi
 tag_version=${tag#v}
@@ -86,15 +86,15 @@ if ! version=$(awk '
         exit
     }
 ' "$manifest"); then
-    echo "check-tag: cannot read the package version of $manifest" >&2
+    printf 'check-tag: cannot read the package version of %s\n' "$manifest" >&2
     exit 2
 fi
 if [ -z "$version" ]; then
-    echo "check-tag: $manifest has no version in its [workspace.package] table" >&2
+    printf 'check-tag: %s has no version in its [workspace.package] table\n' "$manifest" >&2
     exit 2
 fi
 if [ "$tag_version" != "$version" ]; then
-    echo "check-tag: the tag $tag names version $tag_version, but the workspace version is $version" >&2
+    printf 'check-tag: the tag %s names version %s, but the workspace version is %s\n' "$tag" "$tag_version" "$version" >&2
     exit 1
 fi
 
@@ -138,15 +138,15 @@ set -e
 case $status in
     0) ;;
     3)
-        echo "check-tag: $changelog has no section \"## [$version]\"" >&2
+        printf 'check-tag: %s has no section "## [%s]"\n' "$changelog" "$version" >&2
         exit 1
         ;;
     4)
-        echo "check-tag: the section \"## [$version]\" of $changelog is empty" >&2
+        printf 'check-tag: the section "## [%s]" of %s is empty\n' "$version" "$changelog" >&2
         exit 1
         ;;
     *)
-        echo "check-tag: cannot read $changelog" >&2
+        printf 'check-tag: cannot read %s\n' "$changelog" >&2
         exit 2
         ;;
 esac
@@ -154,5 +154,5 @@ esac
 if [ "$print_section" = true ]; then
     printf '%s\n' "$section"
 else
-    echo "check-tag: the tag $tag equals the workspace version, and $changelog has its section"
+    printf 'check-tag: the tag %s equals the workspace version, and %s has its section\n' "$tag" "$changelog"
 fi

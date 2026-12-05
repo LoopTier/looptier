@@ -46,7 +46,7 @@ cat >"$fake" <<'EOF'
 for last in "$@"; do :; done
 grep -v '^#' "$last"
 EOF
-chmod +x "$fake" || { echo "test-release-checks: cannot make $fake" >&2; exit 2; }
+chmod +x "$fake" || { printf 'test-release-checks: cannot make %s\n' "$fake" >&2; exit 2; }
 
 # Run one command. Keep its exit status in $status, and its output in
 # $dir/out and $dir/err. The command never stops this script.
@@ -173,7 +173,8 @@ a_pre_release_tag_of_an_equal_version_passes() {
     write_manifest 1.2.3-rc.1
     write_changelog
     run "$here/check-tag.sh" v1.2.3-rc.1 "$dir/Cargo.toml" "$dir/CHANGELOG.md"
-    want 0 "tag v1.2.3-rc.1 on version 1.2.3-rc.1"
+    want 0 "tag v1.2.3-rc.1 on version 1.2.3-rc.1" &&
+        has_out "equals the workspace version" "tag v1.2.3-rc.1 on version 1.2.3-rc.1"
 }
 
 a_tag_of_another_form_fails() {
@@ -184,6 +185,25 @@ v1.2.3"; do
         run "$here/check-tag.sh" "$tag" "$dir/Cargo.toml" "$dir/CHANGELOG.md"
         want 1 "tag $tag" && has_err "does not have the form" "tag $tag" || return 1
     done
+}
+
+# The echo of dash cuts a line at "\c". The scripts print a path with
+# printf, so the whole line stays.
+a_path_with_a_backslash_prints_whole() {
+    write_manifest 1.2.3
+    write_changelog
+    mv "$dir/CHANGELOG.md" "$dir/log\\c.md" || { why="cannot rename the fixture"; return 1; }
+    run "$here/check-tag.sh" v1.2.3 "$dir/Cargo.toml" "$dir/log\\c.md"
+    want 0 "the path log\\c.md" &&
+        has_out "log\\c.md has its section" "the path log\\c.md"
+}
+
+a_heading_with_more_text_is_not_a_section() {
+    write_manifest 1.2.3
+    printf '%s\n' '# Changelog' '' '## [1.2.3]x' '' '- A line under a wrong heading.' >"$dir/CHANGELOG.md"
+    run "$here/check-tag.sh" v1.2.3 "$dir/Cargo.toml" "$dir/CHANGELOG.md"
+    want 1 "heading ## [1.2.3]x" &&
+        has_err "has no section" "heading ## [1.2.3]x"
 }
 
 an_empty_changelog_section_fails() {
@@ -225,26 +245,29 @@ the_tree_version_has_a_tag_and_a_section() {
         return 1
     fi
     run "$here/check-tag.sh" "v$version" "$dir/Cargo.toml" "$dir/CHANGELOG.md"
-    want 0 "tag v$version on the tree" || return 1
+    want 0 "tag v$version on the tree" &&
+        has_out "equals the workspace version" "tag v$version on the tree" || return 1
     run "$here/check-tag.sh" "v$version-rc.1" "$dir/Cargo.toml" "$dir/CHANGELOG.md"
-    want 1 "tag v$version-rc.1 on the tree"
+    want 1 "tag v$version-rc.1 on the tree" &&
+        has_err "but the workspace version is $version" "tag v$version-rc.1 on the tree"
 }
 
 check_tag_usage_errors_exit_2() {
     write_manifest 1.2.3
     write_changelog
     run "$here/check-tag.sh"
-    want 2 "no argument" || return 1
+    want 2 "no argument" && has_err "usage: check-tag.sh" "no argument" || return 1
     run "$here/check-tag.sh" v1.2.3 "$dir/Cargo.toml"
-    want 2 "two arguments" || return 1
+    want 2 "two arguments" && has_err "usage: check-tag.sh" "two arguments" || return 1
     run "$here/check-tag.sh" --print-section v1.2.3 "$dir/Cargo.toml"
-    want 2 "--print-section and two arguments" || return 1
+    want 2 "--print-section and two arguments" &&
+        has_err "usage: check-tag.sh" "--print-section and two arguments" || return 1
     run "$here/check-tag.sh" --notes v1.2.3 "$dir/Cargo.toml"
-    want 2 "an unknown option" || return 1
+    want 2 "an unknown option" && has_err "usage: check-tag.sh" "an unknown option" || return 1
     run "$here/check-tag.sh" v1.2.3 "$dir/absent.toml" "$dir/CHANGELOG.md"
-    want 2 "a missing Cargo.toml" || return 1
+    want 2 "a missing Cargo.toml" && has_err "cannot read" "a missing Cargo.toml" || return 1
     run "$here/check-tag.sh" v1.2.3 "$dir/Cargo.toml" "$dir/absent.md"
-    want 2 "a missing CHANGELOG.md" || return 1
+    want 2 "a missing CHANGELOG.md" && has_err "cannot read" "a missing CHANGELOG.md" || return 1
     printf '[package]\nversion = "1.2.3"\n' >"$dir/package-only.toml"
     run "$here/check-tag.sh" v1.2.3 "$dir/package-only.toml" "$dir/CHANGELOG.md"
     want 2 "no [workspace.package] version" &&
@@ -660,6 +683,8 @@ an_equal_tag_passes
 a_pre_release_tag_of_a_release_version_fails
 a_pre_release_tag_of_an_equal_version_passes
 a_tag_of_another_form_fails
+a_heading_with_more_text_is_not_a_section
+a_path_with_a_backslash_prints_whole
 an_empty_changelog_section_fails
 the_section_text_prints_on_request
 the_tree_version_has_a_tag_and_a_section
@@ -697,19 +722,19 @@ failed=0
 not_run=0
 for test in $tests; do
     dir=$work/$test
-    mkdir "$dir" || { echo "test-release-checks: cannot make $dir" >&2; exit 2; }
+    mkdir "$dir" || { printf 'test-release-checks: cannot make %s\n' "$dir" >&2; exit 2; }
     why=
     skip_reason=
     if "$test"; then
         if [ -n "$skip_reason" ]; then
-            echo "skip $test: $skip_reason"
+            printf 'skip %s: %s\n' "$test" "$skip_reason"
             not_run=$((not_run + 1))
         else
             echo "pass $test"
             passed=$((passed + 1))
         fi
     else
-        echo "FAIL $test: ${why:-no cause recorded}"
+        printf 'FAIL %s: %s\n' "$test" "${why:-no cause recorded}"
         failed=$((failed + 1))
     fi
 done
