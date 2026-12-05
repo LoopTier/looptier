@@ -4652,6 +4652,100 @@ fn upgrade_json_names_both_builds_and_the_count_after_the_step() {
     );
 }
 
+/// The variable that makes [`stand_in_service_entry`] run. It holds the
+/// data directory of the stand-in Service.
+const STAND_IN_SERVICE_VAR: &str = "LPTR_TEST_STAND_IN_SERVICE";
+
+/// The child entry of a stand-in Service of this test binary.
+///
+/// Without the variable the case does nothing, so a plain run of the
+/// suite passes it at once. With it, the child waits until the socket of
+/// the data directory is gone. It then binds that socket and answers each
+/// connection with one terminal session of this build. It ends when its
+/// standard input closes.
+#[test]
+fn stand_in_service_entry() {
+    use std::io::Read;
+    let Some(data_dir) = std::env::var_os(STAND_IN_SERVICE_VAR) else {
+        return;
+    };
+    let data_dir = PathBuf::from(data_dir);
+    let socket = data_dir.join("lptr.sock");
+    let gone = common::holders::wait_until(Duration::from_secs(60), || !socket.exists());
+    assert!(gone, "the first Service leaves the socket");
+    let _service =
+        SilentService::answering(&data_dir, upgrade_answer_with_a_session(lptr_build::BUILD));
+    let mut input = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut input);
+    std::process::exit(0);
+}
+
+/// The proof after the step reads the new main process of the unit.
+///
+/// The Service unit holds an older text, so the step runs the reinstall.
+/// A Service in the test process answers the two reads before the step,
+/// with an older build and no session. Then it leaves the socket. A child
+/// process of the test takes the socket and answers each later read with
+/// one session. The manager names the test process before the restart,
+/// and the child after it. The step exits 0, and the JSON result counts
+/// the session of the child.
+///
+/// Wrong product: a proof after the step with the main process of the
+/// first read. The child is then another process, and the exit code
+/// assertion goes RED.
+#[test]
+fn upgrade_reads_the_new_main_process_after_the_restart() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let older = "0.1.0+aaaaaaaaa";
+    let _first =
+        SilentService::answering_then_gone(case.data_dir(), vec![upgrade_answer(older, None); 2]);
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    let child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "stand_in_service_entry",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(STAND_IN_SERVICE_VAR, case.data_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the stand-in Service starts");
+    let child = common::services::Guard::new(child);
+    let pid = u32::try_from(child.pid().expect("the child runs")).expect("a process ID fits");
+    let tools = FakeTools::builder()
+        .show(&running_show(&lptr_bin()))
+        .show_after_restart(&running_show_with_pid(&lptr_bin(), pid))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let parts = lptr_build::parse(lptr_build::BUILD).expect("the own build parses");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "action": "upgraded",
+            "reason": "upgraded",
+            "before": {"version": "0.1.0", "commit": "aaaaaaaaa", "dirty": false},
+            "after": {
+                "version": parts.version,
+                "commit": parts.commit,
+                "dirty": parts.dirty,
+            },
+            "sessions": 1,
+        })
+    );
+    assert!(
+        tools.records().contains(&systemctl("restart lptr.service")),
+        "{:?}",
+        tools.records()
+    );
+}
+
 /// The unit path stays under the step. The unit names a link to the
 /// running program, so the identity check passes. The reinstall writes
 /// the path of the link, not the path of the running program.
