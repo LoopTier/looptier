@@ -646,34 +646,174 @@ render_usage_errors_exit_2() {
     fi
 }
 
-# The workflow must start on a tag push only. The test reads the top-level
-# "on:" block in its block form: one key "push" with one key "tags", and
-# only the tag pattern v*.
-only_a_tag_starts_the_workflow() {
-    workflow=$root/.github/workflows/release.yml
-    if [ ! -f "$workflow" ]; then
-        skip_because "the workflow file .github/workflows/release.yml is absent"
-        return 0
-    fi
+# The readers of the workflow file are awk programs. They read this YAML
+# form only:
+#   - "on:", "jobs:", and the other top-level keys start at column 1;
+#   - a job name has 2 spaces before it, and a key of a job has 4;
+#   - "needs:" holds one job, a list in brackets, or one "- <job>" line
+#     with 6 spaces before it for each job;
+#   - a "uses:" line holds one value, then a comment or nothing.
+# Another form fails a test: the reader then finds a missing key or a line
+# of another form. A comment line that holds "uses:" fails too.
+workflow=$root/.github/workflows/release.yml
+
+# The on: block has one key "push" with one key "tags", and only the tag
+# pattern v*.
+read_on_block() {
     keys=$(awk '
         /^on:[[:space:]]*$/ { in_on = 1; next }
         in_on && /^[^[:space:]#]/ { exit }
         in_on && /^[[:space:]]+[A-Za-z_-]+:/ { key = $1; sub(/:.*$/, "", key); print key }
-    ' "$workflow")
+    ' "$1")
     patterns=$(awk '
         /^on:[[:space:]]*$/ { in_on = 1; next }
         in_on && /^[^[:space:]#]/ { exit }
         in_on && /^[[:space:]]+-[[:space:]]/ { item = $2; gsub(/["'\'']/, "", item); print item }
-    ' "$workflow")
+    ' "$1")
     if [ "$keys" != "push
 tags" ]; then
-        why="the keys of the on: block are not push and tags only: $(printf '%s' "$keys" | tr '\n' ' ')"
+        why="$1: the keys of the on: block are not push and tags only: $(printf '%s' "$keys" | tr '\n' ' ')"
         return 1
     fi
     if [ "$patterns" != "v*" ]; then
-        why="the tag patterns are not v* only: $(printf '%s' "$patterns" | tr '\n' ' ')"
+        why="$1: the tag patterns are not v* only: $(printf '%s' "$patterns" | tr '\n' ' ')"
         return 1
     fi
+}
+
+# Each job other than check needs check, directly or through a job that
+# does. awk prints the name of each other job.
+read_needs() {
+    if ! others=$(awk '
+        /^jobs:[[:space:]]*$/ { in_jobs = 1; next }
+        in_jobs && /^[^[:space:]#]/ { in_jobs = 0 }
+        !in_jobs { next }
+        /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+            job = $1
+            sub(/:$/, "", job)
+            jobs[++count] = job
+            in_needs = 0
+            next
+        }
+        /^    needs:/ {
+            value = $0
+            sub(/^    needs:[[:space:]]*/, "", value)
+            if (value == "") {
+                in_needs = 1
+                next
+            }
+            gsub(/\[/, " ", value)
+            gsub(/\]/, " ", value)
+            gsub(/[,"'\'']/, " ", value)
+            n = split(value, part, " ")
+            for (i = 1; i <= n; i++) {
+                from[++edges] = job
+                to[edges] = part[i]
+            }
+            in_needs = 0
+            next
+        }
+        in_needs && /^      - / {
+            value = $0
+            sub(/^      - /, "", value)
+            gsub(/["'\''[:space:]]/, "", value)
+            from[++edges] = job
+            to[edges] = value
+            next
+        }
+        { in_needs = 0 }
+        END {
+            reach["check"] = 1
+            changed = 1
+            while (changed) {
+                changed = 0
+                for (k = 1; k <= edges; k++) {
+                    if (!(from[k] in reach) && (to[k] in reach)) {
+                        reach[from[k]] = 1
+                        changed = 1
+                    }
+                }
+            }
+            found = 0
+            for (j = 1; j <= count; j++) {
+                if (jobs[j] == "check") {
+                    found = 1
+                } else if (!(jobs[j] in reach)) {
+                    print jobs[j]
+                }
+            }
+            exit found ? 0 : 3
+        }
+    ' "$1"); then
+        why="$1: the reader finds no job check"
+        return 1
+    fi
+    if [ -n "$others" ]; then
+        why="$1: these jobs do not need check: $(printf '%s' "$others" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# Each "uses:" value of an outside action ends in "@" and 40 hex digits.
+# A value that starts with "./" is a local action. awk prints each line
+# of another form.
+read_pins() {
+    unpinned=$(awk '
+        /uses:/ {
+            if ($0 !~ /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+[^[:space:]#]+([[:space:]]+#.*)?$/) {
+                print FNR ": " $0
+                next
+            }
+            value = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+/, "", value)
+            sub(/[[:space:]].*$/, "", value)
+            gsub(/["'\'']/, "", value)
+            if (value ~ /^\.\//) {
+                next
+            }
+            at = index(value, "@")
+            pin = substr(value, at + 1)
+            if (at == 0 || length(pin) != 40 || pin ~ /[^0-9a-f]/) {
+                print FNR ": " $0
+            }
+        }
+    ' "$1")
+    if [ -n "$unpinned" ]; then
+        why="$1: these uses: lines have no commit pin: $(printf '%s' "$unpinned" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# Run one reader on the good fixture, on each bad fixture, and on the
+# workflow file of the tree.
+check_reader() {
+    reader=$1
+    good=$2
+    shift 2
+    "$reader" "$testdata/$good" || return 1
+    for bad in "$@"; do
+        if "$reader" "$testdata/$bad"; then
+            why="$reader passes the bad fixture $bad"
+            return 1
+        fi
+    done
+    if [ ! -f "$workflow" ]; then
+        why="the workflow file .github/workflows/release.yml is absent"
+        return 1
+    fi
+    "$reader" "$workflow"
+}
+
+only_a_tag_starts_the_workflow() {
+    check_reader read_on_block workflow-good.yml workflow-branches.yml workflow-dispatch.yml
+}
+
+each_upload_job_needs_the_check_job() {
+    check_reader read_needs workflow-good.yml workflow-no-needs.yml
+}
+
+each_outside_action_has_a_commit_pin() {
+    check_reader read_pins workflow-good.yml workflow-tag-pin.yml
 }
 
 tests="
@@ -715,6 +855,8 @@ render_refuses_the_template_as_output
 render_refuses_a_name_given_twice
 render_usage_errors_exit_2
 only_a_tag_starts_the_workflow
+each_upload_job_needs_the_check_job
+each_outside_action_has_a_commit_pin
 "
 
 passed=0

@@ -1,0 +1,112 @@
+# Build and check the release files of a version tag.
+#
+# A push of a tag v* starts this workflow. No branch, no schedule, and no
+# manual start starts it. The job "check" compares the tag with the
+# workspace version and the change log, and it tests the check scripts.
+# The job "build" builds lptr for each target and checks the file. This
+# form uploads nothing.
+#
+# No step puts a value of the event into a shell line directly. A step
+# takes such a value through "env:" and quotes it. The test script
+# packaging/release/test-release-checks.sh reads this file.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tree and its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Compare the tag with the workspace version and the change log
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/release/check-tag.sh "$TAG" Cargo.toml CHANGELOG.md
+      - name: Test the check scripts
+        run: packaging/release/test-release-checks.sh
+
+  build:
+    needs: [check]
+    strategy:
+      fail-fast: true
+      # One entry for each target. "os" selects the floor check. "starts"
+      # tells that the runner can start the file.
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            os: linux
+            starts: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out the tree and its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Set the build commit to the commit of the tag
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          printf 'LPTR_BUILD_COMMIT=%s\n' "$commit" >>"$GITHUB_ENV"
+      # The build script of lptr-transport sets GOTOOLCHAIN from the go.mod
+      # file of the libtailscale submodule: the toolchain line, else the go
+      # line. This step reads the same lines and shows that Go version.
+      - name: Check the build tools
+        run: |
+          go_mod=third_party/libtailscale/go.mod
+          want=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$go_mod")
+          if [ -z "$want" ]; then
+            want=$(awk '$1 == "go" { print $2; exit }' "$go_mod")
+          fi
+          got=$(GOTOOLCHAIN="go$want" go env GOVERSION)
+          if [ "$got" != "go$want" ]; then
+            printf 'the Go version of the build is %s, not go%s\n' "$got" "$want" >&2
+            exit 1
+          fi
+          printf 'Go: %s\n' "$got"
+          cargo --version
+          rustc --version
+          protoc --version
+          pkg-config --modversion avahi-client
+      - name: Build lptr
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --package lptr --target "$TARGET"
+      - name: Search the file for test hook names
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/hook-scan.sh "target/$TARGET/release/lptr"
+      - name: Check the glibc floor
+        if: matrix.os == 'linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/glibc-floor.sh 2.35 "target/$TARGET/release/lptr"
+      - name: Compare the version line with the tag
+        if: matrix.starts
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          want="lptr ${TAG#v}+$(printf '%s' "$LPTR_BUILD_COMMIT" | cut -c 1-9)"
+          got=$("target/$TARGET/release/lptr" --version)
+          if [ "$got" != "$want" ]; then
+            printf 'the version line is "%s", not "%s"\n' "$got" "$want" >&2
+            exit 1
+          fi
+          printf 'the version line is "%s"\n' "$got"

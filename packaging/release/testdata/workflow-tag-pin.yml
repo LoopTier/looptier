@@ -1,0 +1,36 @@
+# A test input of the workflow readers of test-release-checks.sh: the good
+# file, and one outside action with a tag in place of a commit pin.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: true
+  build:
+    needs: [check]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./local-action
+  package:
+    needs:
+      - build
+    runs-on: ubuntu-22.04
+    steps:
+      - run: true
+  release:
+    needs: package
+    runs-on: ubuntu-22.04
+    steps:
+      - run: true
