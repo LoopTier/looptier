@@ -179,6 +179,9 @@ unsafe extern "C" {
     fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
     fn TailcatTestFailNextDrops(count: c_int);
     fn TailcatTestKeptConns(server: c_int, key: *const c_char) -> c_int;
+    fn TailcatTestRelayAcceptHoldArm() -> c_int;
+    fn TailcatTestRelayAcceptHoldWait(bound_ms: c_int) -> c_int;
+    fn TailcatTestRelayAcceptHoldRelease() -> c_int;
     fn TailcatTestCallOrder(out: *mut c_char, out_len: c_int) -> c_int;
     fn TailcatTestClientPing(
         client: c_int,
@@ -3965,6 +3968,50 @@ fn set_relay_down(region: &str, down: bool) {
     // SAFETY: the call takes two numbers.
     let rc = unsafe { TailcatTestRelaySetDown(port, c_int::from(down)) };
     assert_eq!(rc, 0, "the test relay must change its state");
+}
+
+/// The wait of the take-down test for the end of the take-down while
+/// the accept of the relay holds.
+const TAKE_DOWN_WAIT: Duration = Duration::from_millis(500);
+
+/// The take-down of the test relay ends a connection that its accept
+/// took beside the take-down.
+///
+/// The hold of the test build keeps the accept of a new TCP connection
+/// after its read of the down mark. The take-down of the relay starts
+/// beside it. The test lets the accept go on, and the take-down ends.
+/// The connection must then read the end of the stream.
+#[test]
+fn lan_tailscale_tunnel_a_take_down_of_the_test_relay_ends_an_accepted_connection() {
+    use std::os::fd::AsRawFd;
+    let region = start_test_relay();
+    let value: serde_json::Value = serde_json::from_str(&region).expect("the region is JSON");
+    let port = value["Nodes"][0]["DERPPort"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .expect("the region names its relay port");
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestRelayAcceptHoldArm() }, 0);
+    let conn = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the relay connect");
+    // SAFETY: the call takes one number.
+    let held = unsafe { TailcatTestRelayAcceptHoldWait(HOLD_WAIT_MS) } == 1;
+    let downing = {
+        let region = region.clone();
+        std::thread::spawn(move || set_relay_down(&region, true))
+    };
+    // The take-down runs until its end, or until it waits for the held
+    // accept.
+    wait_until(TAKE_DOWN_WAIT, || downing.is_finished());
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestRelayAcceptHoldRelease() }, 0);
+    join_within(downing, CLOSE_WAIT, "the take-down");
+    let ended = reads_eof(conn.as_raw_fd(), LINE_WAIT);
+    set_relay_down(&region, false);
+    assert!(held, "the accept must reach the hold");
+    assert!(
+        ended,
+        "the take-down must end the connection of the held accept"
+    );
 }
 
 /// Send one ping of the library from the client `client` to its server.

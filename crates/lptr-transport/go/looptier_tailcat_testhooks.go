@@ -66,10 +66,14 @@ var testRelays map[int]*testRelay
 // The relay server then carries nothing, as a relay server that is
 // down. The port stays the same, so the relay comes back on the same
 // address.
+//
+// The mutex covers the down mark and the list of the connections. An
+// accept reads the mark and adds its connection in one section. The
+// take-down therefore sees each connection that an accept added.
 type relayListener struct {
 	net.Listener
-	down  atomic.Bool
 	mu    sync.Mutex
+	down  bool
 	conns map[*relayConn]bool
 }
 
@@ -95,12 +99,16 @@ func (l *relayListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if l.down.Load() {
+		c := &relayConn{Conn: conn, l: l}
+		l.mu.Lock()
+		if l.down {
+			l.mu.Unlock()
 			conn.Close()
 			continue
 		}
-		c := &relayConn{Conn: conn, l: l}
-		l.mu.Lock()
+		// The test build can hold the accept here, after the read of
+		// the mark and before the add.
+		relayAcceptHold.enter(0)
 		if l.conns == nil {
 			l.conns = map[*relayConn]bool{}
 		}
@@ -113,11 +121,12 @@ func (l *relayListener) Accept() (net.Conn, error) {
 // setDown takes the relay down or brings it back. The take-down closes
 // each open connection.
 func (l *relayListener) setDown(down bool) {
-	l.down.Store(down)
+	l.mu.Lock()
+	l.down = down
 	if !down {
+		l.mu.Unlock()
 		return
 	}
-	l.mu.Lock()
 	open := make([]*relayConn, 0, len(l.conns))
 	for c := range l.conns {
 		open = append(open, c)
@@ -126,6 +135,38 @@ func (l *relayListener) setDown(down bool) {
 	for _, c := range open {
 		c.Close()
 	}
+}
+
+// relayAcceptHold holds one accept of a test relay after the read of
+// its down mark, and before the add of its connection.
+var relayAcceptHold testHold
+
+// TailcatTestRelayAcceptHoldArm holds the next accept of a test relay
+// after the read of its down mark.
+//
+//export TailcatTestRelayAcceptHoldArm
+func TailcatTestRelayAcceptHoldArm() C.int {
+	return relayAcceptHold.arm(0)
+}
+
+// TailcatTestRelayAcceptHoldWait waits until the armed accept enters
+// the hold.
+//
+// It returns 1 when the accept arrived inside boundMs milliseconds,
+// and 0 when it did not.
+//
+//export TailcatTestRelayAcceptHoldWait
+func TailcatTestRelayAcceptHoldWait(boundMs C.int) C.int {
+	return relayAcceptHold.wait(boundMs)
+}
+
+// TailcatTestRelayAcceptHoldRelease lets the held accept go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TailcatTestRelayAcceptHoldRelease
+func TailcatTestRelayAcceptHoldRelease() C.int {
+	return relayAcceptHold.release()
 }
 
 // TailcatTestRelayStart starts one relay server and one STUN server on
