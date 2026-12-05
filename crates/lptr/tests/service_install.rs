@@ -4832,7 +4832,7 @@ fn upgrade_refuses_an_unknown_count_before_any_write() {
 
 /// Open sessions refuse a step whose reinstall ends the holder.
 ///
-/// The unit folder holds the old unit form, so the reinstall moves the
+/// The unit folder holds the old unit form. The reinstall then moves the
 /// host to the holder units and ends the holder. The main process of the
 /// unit answers one terminal session. Each run refuses with the line of
 /// `sessions_open` and exits 1. No unit changes, and stdout stays empty.
