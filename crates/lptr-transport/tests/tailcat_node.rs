@@ -16,7 +16,7 @@
 //! Tailscale nodes use the headscale fixture.
 
 use std::ffi::{CStr, CString};
-use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
+use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int};
 use std::time::{Duration, Instant};
@@ -719,17 +719,65 @@ fn open_fds() -> usize {
 /// Give whether a read of the connection `fd` gives the end of file
 /// inside `bound`. The descriptor stays open.
 fn reads_eof(fd: c_int, bound: Duration) -> bool {
-    use std::os::fd::IntoRawFd;
-    // SAFETY: the descriptor is open, and the test owns it. The stream
-    // gives it back with `into_raw_fd`.
-    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    stream
-        .set_read_timeout(Some(bound))
-        .expect("the read bound must set");
+    if !readable_within(fd, bound) {
+        return false;
+    }
     let mut buf = [0u8; 64];
-    let got = (&stream).read(&mut buf);
-    let _ = stream.into_raw_fd();
-    matches!(got, Ok(0))
+    // SAFETY: the descriptor is open, and the test owns it. The buffer
+    // is writable and carries its true length.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    n == 0
+}
+
+/// Wait until the descriptor `fd` has bytes or the end of file, or
+/// until `bound` passes. Give whether it is readable.
+///
+/// The wait uses `poll`. macOS refuses a read bound on a socket whose
+/// other end closed: `set_read_timeout` then gives `EINVAL`.
+fn readable_within(fd: c_int, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = c_int::try_from(left.as_millis()).unwrap_or(c_int::MAX);
+        let mut entry = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the entry is one valid and writable `pollfd`.
+        let rc = unsafe { libc::poll(&mut entry, 1, ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Read exactly `buf.len()` bytes from the connection `fd` inside
+/// `bound`. Give false at the end of file, at an error, and at the
+/// bound. The descriptor stays open.
+fn read_exact_within(fd: c_int, buf: &mut [u8], bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    let mut got = 0;
+    while got < buf.len() {
+        if !readable_within(fd, deadline.saturating_duration_since(Instant::now())) {
+            return false;
+        }
+        let rest = &mut buf[got..];
+        // SAFETY: the descriptor is open, and the test owns it. The
+        // rest of the buffer is writable and carries its true length.
+        let n = unsafe { libc::read(fd, rest.as_mut_ptr().cast(), rest.len()) };
+        match usize::try_from(n) {
+            Ok(0) => return false,
+            Ok(n) => got += n,
+            Err(_) if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// The lower-case hex form of the bytes of a key text.
@@ -824,19 +872,14 @@ fn serve_relay_map(region: &str) -> String {
 /// Write `bytes` to the connection `fd` and read the same count back
 /// from `peer`. The read gives up after [`LINE_WAIT`].
 fn echo_round(fd: c_int, peer: c_int, bytes: &[u8]) -> bool {
-    // SAFETY: both descriptors are open, and the test owns them. The
-    // values leave them open: `into_raw_fd` gives each one back.
-    let mut out = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut back = unsafe { std::os::unix::net::UnixStream::from_raw_fd(peer) };
-    let mut buf = vec![0u8; bytes.len()];
-    let ok = back.set_read_timeout(Some(LINE_WAIT)).is_ok()
-        && out.write_all(bytes).is_ok()
-        && back.read_exact(&mut buf).is_ok()
-        && buf == bytes;
     use std::os::fd::IntoRawFd;
+    // SAFETY: the descriptor is open, and the test owns it. The value
+    // leaves it open: `into_raw_fd` gives it back.
+    let mut out = unsafe { std::fs::File::from_raw_fd(fd) };
+    let wrote = out.write_all(bytes).is_ok();
     let _ = out.into_raw_fd();
-    let _ = back.into_raw_fd();
-    ok
+    let mut buf = vec![0u8; bytes.len()];
+    wrote && read_exact_within(peer, &mut buf, LINE_WAIT) && buf == bytes
 }
 
 /// Close a descriptor of the test.
