@@ -68,21 +68,29 @@ has_err() {
 # Write the stand-in lptr $1. Its answer to "man" comes from the mode $2.
 # "good" prints the page, and "empty-fish" prints no fish script.
 # "man-fails" exits 3 for "man". It adds the line "start <arguments>" to
-# the side file $dir/lptr-env. Then it adds each variable of its start
-# environment, one line each, in byte order. /proc/<pid>/environ holds
-# the environment that the start gave, before the shell adds a variable.
+# the side files $dir/lptr-names and $dir/lptr-values. Then it adds the
+# name of each variable of its start environment to lptr-names, and the
+# whole entry of HOME, LC_ALL, and PATH to lptr-values, in byte order.
+# /proc/<pid>/environ holds the environment that the start gave, before
+# the shell adds a variable. A NUL byte ends each entry of that file. So
+# the split at the NUL byte keeps a line break of a value inside its
+# entry, and no part of another value reaches a side file.
 write_lptr() {
     cat >"$1" <<EOF
 #!/bin/sh
 mode=$2
 testdata='$testdata'
-side='$dir/lptr-env'
+side='$dir/lptr'
 EOF
     cat >>"$1" <<'EOF'
 {
     printf 'start %s\n' "$*"
-    tr '\000' '\n' <"/proc/$$/environ" | LC_ALL=C sort
-} >>"$side"
+    cut -z -d= -f1 <"/proc/$$/environ" | tr '\000' '\n' | LC_ALL=C sort
+} >>"$side-names"
+{
+    printf 'start %s\n' "$*"
+    grep -z -E '^(HOME|LC_ALL|PATH)=' <"/proc/$$/environ" | tr '\000' '\n' | LC_ALL=C sort
+} >>"$side-values"
 case "$*" in
     "completions bash") sed 1d "$testdata/lptr-completions-bash.txt" ;;
     "completions zsh") sed 1d "$testdata/lptr-completions-zsh.txt" ;;
@@ -336,6 +344,29 @@ a_failed_native_lptr_stops_the_script() {
     no_output "$dir/out1"
 }
 
+# Compare the side files of the stand-in with the starts $1, one
+# "<arguments>" line each, and the home $2. The names must be HOME,
+# LC_ALL, and PATH. The values must be <home>, C, and /usr/bin:/bin.
+# The message shows the name of each variable. It shows the value of
+# HOME, LC_ALL, and PATH only, because a test environment can hold a
+# token.
+same_start_env() {
+    names=$(printf '%s\n' "$1" | while IFS= read -r args; do
+        printf 'start %s\nHOME\nLC_ALL\nPATH\n' "$args"
+    done)
+    values=$(printf '%s\n' "$1" | while IFS= read -r args; do
+        printf 'start %s\nHOME=%s\nLC_ALL=C\nPATH=/usr/bin:/bin\n' "$args" "$2"
+    done)
+    if [ "$(cat "$dir/lptr-names")" != "$names" ]; then
+        why="the starts of the native lptr got the names: $(tr '\n' ';' <"$dir/lptr-names")"
+        return 1
+    fi
+    if [ "$(cat "$dir/lptr-values")" != "$values" ]; then
+        why="the starts of the native lptr got: $(tr '\n' ';' <"$dir/lptr-values")"
+        return 1
+    fi
+}
+
 # Each of the four starts of the native lptr gets exactly HOME, PATH, and
 # LC_ALL=C. HOME is the folder home in the temporary folder of package.sh.
 # The test itself runs with more variables, and none of them may pass.
@@ -343,7 +374,7 @@ the_native_lptr_starts_with_a_clean_environment() {
     make_inputs || { why="cannot make the inputs"; return 1; }
     PACKAGE_TEST_MARK=leak package "$dir/out1"
     want 0 "package the release files" || return 1
-    home=$(sed -n 's/^HOME=//p' "$dir/lptr-env" | head -n 1)
+    home=$(sed -n 's/^HOME=//p' "$dir/lptr-values" | head -n 1)
     case $home in
         "$dir"/.package.*/home) ;;
         *)
@@ -351,17 +382,37 @@ the_native_lptr_starts_with_a_clean_environment() {
             return 1
             ;;
     esac
-    expected=$(for args in "completions bash" "completions fish" "completions zsh" man; do
-        printf 'start %s\nHOME=%s\nLC_ALL=C\nPATH=/usr/bin:/bin\n' "$args" "$home"
-    done)
-    got=$(cat "$dir/lptr-env")
-    if [ "$got" != "$expected" ]; then
-        # The environment of a test can hold a token. So the message shows
-        # the value of HOME, PATH, and LC_ALL only, and the name of each
-        # other variable.
-        names=$(printf '%s\n' "$got" | sed -E -e '/^start /b' -e '/^(HOME|PATH|LC_ALL)=/b' \
-            -e '/^[A-Za-z_][A-Za-z0-9_]*=/{s/=.*$//;b' -e '}' -e 's/.*/<a line of a value>/')
-        why="the starts of the native lptr got: $(printf '%s' "$names" | tr '\n' ';')"
+    same_start_env "completions bash
+completions fish
+completions zsh
+man" "$home"
+}
+
+# A value with a line break reaches the stand-in, as a package.sh with no
+# "env -i" would give it. The last line of the value looks like a name
+# with "=". The check fails and names the variable. No part of the value
+# is in a side file or in the message.
+a_leaked_value_with_a_line_break_does_not_print() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    value=$(printf 'TESTVALUEONE\nQUJD=')
+    env -i HOME="$dir/home" LC_ALL=C PATH=/usr/bin:/bin PACKAGE_TEST_MARK="$value" "$dir/lptr" man >/dev/null
+    if same_start_env man "$dir/home"; then
+        why="the check passes a start with the variable PACKAGE_TEST_MARK"
+        return 1
+    fi
+    case $why in
+        *TESTVALUEONE* | *QUJD*)
+            why="the message holds a part of the value"
+            return 1
+            ;;
+        *"HOME;LC_ALL;PACKAGE_TEST_MARK;PATH;"*) ;;
+        *)
+            why="the message does not name the variable PACKAGE_TEST_MARK"
+            return 1
+            ;;
+    esac
+    if grep -q -e TESTVALUEONE -e QUJD "$dir/lptr-names" "$dir/lptr-values"; then
+        why="a side file holds a part of the value"
         return 1
     fi
 }
@@ -399,6 +450,7 @@ a_missing_license_stops_the_script
 an_empty_completion_text_stops_the_script
 a_failed_native_lptr_stops_the_script
 the_native_lptr_starts_with_a_clean_environment
+a_leaked_value_with_a_line_break_does_not_print
 package_usage_errors_exit_2
 "
 
