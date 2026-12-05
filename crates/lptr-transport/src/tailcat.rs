@@ -1460,7 +1460,9 @@ impl NetworkStack for TailcatNode {
     /// The first dial of an entry makes its tunnel client, with the
     /// saved token and the own client key of the entry. Each later dial
     /// uses the same client. Many dials to one entry can run at one
-    /// time. A dial gives up after [`DIAL_BOUND`].
+    /// time. A dial gives up after [`DIAL_BOUND`]. A dial whose entry
+    /// left or changed before its end gives an error, and it keeps no
+    /// connection.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
         let addr = addr.to_string();
         let shared = Arc::clone(&self.shared);
@@ -1490,12 +1492,29 @@ impl NetworkStack for TailcatNode {
                 };
                 // The owner of the descriptor closes it when the caller
                 // dropped the dial before its end.
-                let fd = client_dial(client, port)?;
-                if lock(&shared.inner).closed {
-                    // The close of the node ran beside the dial.
-                    return Err(closed_error("dial"));
+                let dialed = client_dial(client, port);
+                let owned = {
+                    let inner = lock(&shared.inner);
+                    if inner.closed {
+                        // The close of the node ran beside the dial.
+                        return Err(closed_error("dial"));
+                    }
+                    inner
+                        .peers
+                        .iter()
+                        .any(|p| p.address == addr && p.client == Some(client))
+                };
+                if !owned {
+                    // A removal or a change of the entry ran beside the
+                    // dial. The entry no longer owns this client, so the
+                    // client and its connection end.
+                    close_client(client);
+                    return Err(io_error(
+                        "dial",
+                        format!("the peer {addr} was removed during the dial"),
+                    ));
                 }
-                Ok(fd)
+                dialed
             })
             .await
             .map_err(|e| io_error("dial join", e.to_string()))?;

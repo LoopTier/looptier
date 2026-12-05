@@ -3481,6 +3481,51 @@ fn lan_tailscale_tunnel_a_failed_drop_stops_no_other_drop() {
     });
 }
 
+/// A dial that ends after the removal of its peer gives an error.
+///
+/// The hold of the test build keeps a passed dial of B before its
+/// return. B then removes A. After the release, the dial must fail.
+#[test]
+fn lan_tailscale_tunnel_a_dial_after_the_removal_of_its_peer_fails() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || b.state_sync() == StackState::Joined
+            && a.state_sync() == StackState::Joined),
+        "the first relay checks must pass"
+    );
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (first, accepted) = connect(&a, &b).await;
+        drop((first, accepted));
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
+        let dialing = b.dial(a.address(), DEFAULT_PORT);
+        let removing = async {
+            // SAFETY: the call takes one number.
+            let held =
+                tokio::task::spawn_blocking(|| unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) })
+                    .await
+                    .expect("the wait");
+            b.set_peers(Vec::new()).expect("b must remove a");
+            // SAFETY: the call takes no argument.
+            assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
+            held
+        };
+        let (dialed, held) = tokio::join!(tokio::time::timeout(ACCEPT_WAIT, dialing), removing);
+        assert_eq!(held, 1, "the dial must reach the hold");
+        let dialed = dialed.expect("the dial must end");
+        assert!(
+            dialed.is_err(),
+            "a dial that ends after the removal of its peer must fail"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
 /// `set_peers` drops a removed Point, and the node closes its tunnels.
 ///
 /// B dials A. A then removes B: its allow list loses the client key of
