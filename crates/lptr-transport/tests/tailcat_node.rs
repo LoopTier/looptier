@@ -3295,12 +3295,38 @@ fn lan_tailscale_tunnel_a_dropped_listen_loses_no_connection() {
 /// queue test.
 const QUEUED_CONNS: usize = 3;
 
-/// The close of a node closes each connection that waits in its accept
-/// queue, also while the node value lives.
+/// Give the open descriptors of the process.
 ///
-/// B dials A three times, and A has no listen call. The connections
-/// wait in the queue of A. After the close of A, the drop of the node
-/// value must close no more descriptor.
+/// The list of the descriptor folder also names the descriptor of its
+/// own read. The call drops each number that is not open after the
+/// read.
+fn open_fd_set() -> std::collections::BTreeSet<c_int> {
+    std::fs::read_dir("/dev/fd")
+        .expect("the descriptor list must read")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect::<Vec<c_int>>()
+        .into_iter()
+        .filter(|fd| fd_is_open(*fd))
+        .collect()
+}
+
+/// Give whether the descriptor `fd` is open.
+fn fd_is_open(fd: c_int) -> bool {
+    // SAFETY: the call reads the flags of one descriptor number, and it
+    // changes nothing.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+}
+
+/// The close of a node closes each connection that waits in its accept
+/// queue.
+///
+/// A first connection of B to A makes the client of B, and it ends.
+/// B then dials A three times, and A has no listen call. The
+/// connections wait in the queue of A. B drops its ends. The
+/// descriptors that are open now and were not open before the three
+/// dials are the queue of A. Their count is three or more. After the
+/// close of A, each one of them must be closed, while the node value
+/// still lives.
 #[test]
 fn lan_tailscale_tunnel_a_node_close_closes_its_queued_connections() {
     let region = start_test_relay();
@@ -3308,6 +3334,12 @@ fn lan_tailscale_tunnel_a_node_close_closes_its_queued_connections() {
     let a = start_node(&region);
     let b = start_node(&region);
     link_nodes(&a, &b);
+    let before = rt.block_on(async {
+        let (first, accepted) = connect(&a, &b).await;
+        drop((first, accepted));
+        settled_counts();
+        open_fd_set()
+    });
     let dialed = rt.block_on(async {
         let mut dialed = Vec::new();
         for _ in 0..QUEUED_CONNS {
@@ -3317,25 +3349,38 @@ fn lan_tailscale_tunnel_a_node_close_closes_its_queued_connections() {
                 .unwrap_or_else(|e| panic!("b must reach a: {e}"));
             dialed.push(conn);
         }
-        // The accept thread of A puts each connection into the queue.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        a.close().await;
         dialed
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let closed = open_fds();
-    drop(a);
-    let fell = wait_until(Duration::from_secs(3), || open_fds() < closed);
-    assert!(
-        !fell,
-        "the close must close each queued connection; the drop closed more: {} < {closed}",
-        open_fds()
-    );
     drop(dialed);
+    settled_counts();
+    let queued: Vec<c_int> = open_fd_set().difference(&before).copied().collect();
+    assert!(
+        queued.len() >= QUEUED_CONNS,
+        "the queue of a must hold {QUEUED_CONNS} descriptors: {queued:?}"
+    );
+    rt.block_on(a.close());
+    let ended = wait_until(CLOSE_WAIT, || queued.iter().all(|fd| !fd_is_open(*fd)));
+    println!(
+        "the close ended {} descriptors: {queued:?}",
+        queued.iter().filter(|fd| !fd_is_open(**fd)).count()
+    );
+    assert!(
+        ended,
+        "the close must close each queued connection: open {:?}",
+        queued
+            .iter()
+            .filter(|fd| fd_is_open(**fd))
+            .collect::<Vec<_>>()
+    );
+    drop(a);
     rt.block_on(b.close());
 }
 
 /// A closed node reads the state `Stopped` and lists no path.
+///
+/// B dials A, so B holds a path out to A and A holds a path in from B.
+/// A closes first, while the connection lives: A must drop its path in.
+/// B then closes and must drop its path out.
 #[test]
 fn lan_tailscale_tunnel_a_closed_node_reads_stopped_and_no_path() {
     let region = start_test_relay();
@@ -3343,15 +3388,34 @@ fn lan_tailscale_tunnel_a_closed_node_reads_stopped_and_no_path() {
     let a = start_node(&region);
     let b = start_node(&region);
     link_nodes(&a, &b);
+    let online = |node: &TailcatNode| {
+        node.peers_sync()
+            .first()
+            .is_some_and(|peer| peer.presence == "online")
+    };
+    let no_path = |node: &TailcatNode| {
+        node.peers_sync()
+            .iter()
+            .all(|peer| peer.presence == "unknown" && peer.path.is_none())
+    };
     rt.block_on(async {
         let (_dialed, _accepted) = connect(&a, &b).await;
         assert!(
-            wait_until(PEER_WAIT, || b
-                .peers_sync()
-                .first()
-                .is_some_and(|peer| peer.presence == "online")),
-            "b must list a as online: {:?}",
+            wait_until(PEER_WAIT, || online(&a) && online(&b)),
+            "a must list b by its path in, and b must list a by its path out: {:?} {:?}",
+            a.peers_sync(),
             b.peers_sync()
+        );
+        a.close().await;
+        assert_eq!(
+            a.state_sync(),
+            StackState::Stopped,
+            "a closed node reads stopped"
+        );
+        assert!(
+            no_path(&a),
+            "a closed node lists no path in: {:?}",
+            a.peers_sync()
         );
         b.close().await;
         assert_eq!(
@@ -3359,14 +3423,11 @@ fn lan_tailscale_tunnel_a_closed_node_reads_stopped_and_no_path() {
             StackState::Stopped,
             "a closed node reads stopped"
         );
-        let peers = b.peers_sync();
         assert!(
-            peers
-                .iter()
-                .all(|peer| peer.presence == "unknown" && peer.path.is_none()),
-            "a closed node lists no path: {peers:?}"
+            no_path(&b),
+            "a closed node lists no path out: {:?}",
+            b.peers_sync()
         );
-        a.close().await;
     });
 }
 
@@ -3583,6 +3644,65 @@ fn lan_tailscale_tunnel_a_dial_after_the_removal_of_its_peer_fails() {
             dialed.is_err(),
             "a dial that ends after the removal of its peer must fail"
         );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A dial that ends after a new credential of its peer gives an error.
+///
+/// The hold of the test build keeps a passed dial of B before its
+/// return. B then gets the entry of A with the same token, so the same
+/// address, and a new own client key. The entry then needs a new
+/// client, so B closes the old one. After the release, the dial of the
+/// old client must fail.
+#[test]
+fn lan_tailscale_tunnel_a_dial_after_a_new_credential_of_its_peer_fails() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || b.state_sync() == StackState::Joined
+            && a.state_sync() == StackState::Joined),
+        "the first relay checks must pass"
+    );
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    let (b_new, _) = new_keys();
+    a.set_peers(vec![
+        entry_of(&b, "b", &b_out, &a_out),
+        entry_of(&b, "b2", &b_new, &a_out),
+    ])
+    .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+    rt.block_on(async {
+        let (first, accepted) = connect(&a, &b).await;
+        drop((first, accepted));
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
+        let dialing = b.dial(a.address(), DEFAULT_PORT);
+        let changing = async {
+            // SAFETY: the call takes one number.
+            let held =
+                tokio::task::spawn_blocking(|| unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) })
+                    .await
+                    .expect("the wait");
+            b.set_peers(vec![entry_of(&a, "a", &a_out, &b_new)])
+                .expect("b must take the new credential of a");
+            // SAFETY: the call takes no argument.
+            assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
+            held
+        };
+        let (dialed, held) = tokio::join!(tokio::time::timeout(ACCEPT_WAIT, dialing), changing);
+        assert_eq!(held, 1, "the dial must reach the hold");
+        let dialed = dialed.expect("the dial must end");
+        assert!(
+            dialed.is_err(),
+            "a dial that ends after a new credential of its peer must fail"
+        );
+        assert_eq!(b.peers_sync()[0].address, a.address(), "the address stays");
         a.close().await;
         b.close().await;
     });

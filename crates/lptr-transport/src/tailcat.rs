@@ -1794,15 +1794,17 @@ mod tests {
         assert_eq!(after, CAUSE_REFUSED, "a check after the release resolves");
     }
 
-    /// A stream at the bound or over it with no line end gives no line.
-    /// A line of 100,000 bytes with a line end gives nothing, and the
-    /// next line arrives whole. A line of exactly the bound arrives.
+    /// A stream at the bound of 8192 bytes or over it with no line end
+    /// gives no line. A line of 100,000 bytes with a line end gives
+    /// nothing, and the next line arrives whole. A line of exactly 8192
+    /// bytes arrives. The test names the bound as a number, so a change
+    /// of the constant fails it.
     ///
     /// Falsification: give a full part of the bound to the callback.
     /// The first case then gets a line and goes RED.
     #[test]
     fn the_log_reader_gives_no_part_of_a_long_line() {
-        for len in [LOG_LINE_BYTES, LOG_LINE_BYTES + 1] {
+        for len in [8192, 8193] {
             let mut lines = Vec::new();
             read_log_lines(&vec![b'x'; len][..], |line| lines.push(line));
             assert!(
@@ -1814,17 +1816,13 @@ mod tests {
         let mut stream = vec![b'y'; 100_000];
         stream.push(b'\n');
         stream.extend_from_slice(b"after\n");
-        stream.extend(vec![b'w'; LOG_LINE_BYTES]);
+        stream.extend(vec![b'w'; 8192]);
         stream.push(b'\n');
         let mut lines = Vec::new();
         read_log_lines(&stream[..], |line| lines.push(line));
         assert_eq!(lines.len(), 2, "two whole lines: {:?}", lines.first());
         assert_eq!(lines[0], "after");
-        assert_eq!(
-            lines[1].len(),
-            LOG_LINE_BYTES,
-            "a line of the bound arrives"
-        );
+        assert_eq!(lines[1].len(), 8192, "a line of the bound arrives");
     }
 
     /// The buffer of the reader stays at the bound while a long line
