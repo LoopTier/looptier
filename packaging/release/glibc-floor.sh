@@ -19,9 +19,9 @@
 #
 # Exit codes:
 #   0  each file needs the floor or a lower glibc version
-#   1  a file needs a version above the floor, a file needs a GLIBC_
-#      name without a number, or the version sections of a file name no
-#      glibc version; stderr names the file
+#   1  a file needs a version above the floor or a GLIBC_ name without
+#      a number. Or the version sections of a file name no glibc version.
+#      stderr names the file.
 #   2  a usage error, or the script or readelf cannot read a file
 set -eu
 
@@ -62,9 +62,9 @@ for file in "$@"; do
         result=2
         continue
     fi
-    # awk prints the highest version. It exits 0 at or below the floor,
-    # 1 above the floor, 3 when it finds no numbered version, and 4 for a
-    # name without a number at or below the floor. It names each such
+    # awk prints the highest version. It exits 0 at or below the floor
+    # and 1 above the floor. It exits 3 when it finds no numbered version.
+    # It exits 4 for a name without a number at or below the floor. It names each such
     # name on stderr. awk reads the floor and the file name from the
     # environment: -v would change a backslash.
     set +e

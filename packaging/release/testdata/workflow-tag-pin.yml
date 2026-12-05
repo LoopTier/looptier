@@ -1,5 +1,5 @@
-# A test input of the workflow readers of test-release-checks.sh: the good
-# file, and one outside action with a tag in place of a commit pin.
+# A test input of the workflow readers of test-release-checks.sh. It is
+# the good file, and one outside action has a tag in place of a commit pin.
 name: release
 
 on:

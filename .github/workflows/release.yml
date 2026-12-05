@@ -3,9 +3,9 @@
 # A push of a tag v* starts this workflow. No branch, no schedule, and no
 # manual start starts it. The job "check" compares the tag with the
 # workspace version and the change log, and it tests the check scripts.
-# The job "build" gets protoc and Rust at pinned versions, builds lptr
-# for each of the five targets, checks the file, and keeps it as an
-# artifact of the run. The job "package" makes the five archives,
+# The job "build" gets protoc and Rust at pinned versions. It builds lptr
+# for each of the five targets and checks the file. It keeps the file as
+# an artifact of the run. The job "package" makes the five archives,
 # install.sh, the Homebrew formula, SHA256SUMS, and the release text. It
 # keeps these files as an artifact of the run. The job "attest" downloads that artifact.
 # It makes a build provenance attestation for each archive, and it
@@ -112,7 +112,7 @@ jobs:
       # The archive holds bin/protoc and include/. protoc finds the include
       # files beside its program, so bin/ and include/ stay together. The
       # build reads the program from PROTOC. The SHA-256 check uses shasum
-      # of Perl: the Linux images and the macOS images have Perl, and
+      # of Perl. The Linux images and the macOS images have Perl, and
       # macOS has no GNU sha256sum.
       - name: Get protoc from its release archive
         env:
@@ -157,8 +157,8 @@ jobs:
           printf '%s\n' "$go_root/bin" >>"$GITHUB_PATH"
           printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$MACOS_FLOOR" >>"$GITHUB_ENV"
       # The build script of lptr-transport sets GOTOOLCHAIN from the go.mod
-      # file of the libtailscale submodule: the toolchain line, else the go
-      # line. This step reads the same lines and shows that Go version. It
+      # file of the libtailscale submodule. It takes the toolchain line, else
+      # the go line. This step reads the same lines and shows that Go version. It
       # also checks the Rust version and protoc, and it shows the awk of
       # the runner.
       - name: Check the build tools
@@ -210,7 +210,7 @@ jobs:
       # The armv7 file is a cross build on an x86_64 runner. Rust and the
       # C code of the build use the cross compiler. HOST_CC keeps the C code
       # of the build scripts on the compiler of the runner. The build script
-      # of lptr-transport runs "go build" with the environment of cargo, so
+      # of lptr-transport runs "go build" with the environment of cargo. So
       # Go gets its target and its C compiler from these variables.
       - name: Install the armv7 cross compiler
         if: matrix.target == 'armv7-unknown-linux-gnueabihf'

@@ -10,8 +10,8 @@
 # Two glibc tests need a Linux lptr file that needs a glibc above 2.35.
 # The argument names it, or else the variable RELEASE_CHECKS_LPTR. With
 # neither, the two tests skip. A named file fails both tests when it does
-# not exist, when readelf shows no glibc version in it, or when it needs
-# glibc 2.35 or lower. The other tests read recorded tool output from the folder
+# not exist or when readelf shows no glibc version in it. It also fails
+# them when it needs glibc 2.35 or lower. The other tests read recorded tool output from the folder
 # testdata. Each file there names its tool and version.
 #
 # Exit codes:
@@ -322,8 +322,8 @@ a_file_at_the_floor_passes() {
 }
 
 # A named file that cannot test the floor fails. A readelf fake prints
-# the recorded files: a static file with no glibc version, and a file
-# that needs glibc 2.34.
+# two recorded files. One is a static file with no glibc version, and one
+# needs glibc 2.34.
 a_named_file_that_cannot_test_the_floor_fails() {
     if ! { mkdir "$dir/bin" && ln -s "$fake" "$dir/bin/readelf"; }; then
         why="cannot make the readelf fake"
@@ -457,7 +457,7 @@ release_text() {
     run env READELF="$fake" "$here/release-text.sh" "$1" "$dir/Cargo.toml" "$dir/CHANGELOG.md" 2.35 "$dir/build"
 }
 
-# Print the text after the section: the three floors $1, $2, and $3 of
+# Print the text after the section. It holds the floors $1, $2, and $3 of
 # the x86_64, aarch64, and armv7 files, and the macOS lines.
 requirements() {
     printf '%s\n' '' '### Requirements' '' \
@@ -550,8 +550,8 @@ the_release_text_names_the_floor_of_each_linux_file() {
     want 0 "three other floors" && same_text "three other floors"
 }
 
-# A Linux file with no floor stops the text: a missing file, a static
-# file, and a file above the floor.
+# A Linux file with no floor stops the text. The test uses a missing
+# file, a static file, and a file above the floor.
 a_release_text_with_a_missing_floor_fails() {
     write_manifest 1.2.3
     write_changelog
@@ -798,8 +798,8 @@ render_refuses_a_name_given_twice() {
     fi
 }
 
-# The temporary path <output>.tmp exists before the write: as the
-# template, as another file, and as a link to no file. The script must
+# The temporary path <output>.tmp exists before the write. It is the
+# template, another file, or a link to no file. The script must
 # change none of them and write no output.
 render_refuses_an_existing_temporary_path() {
     write_template
@@ -914,8 +914,8 @@ f_sum_of() {
     done
 }
 
-# Render the formula as the release workflow does, with version 0.1.0-rc.1
-# and the checksum of each of the four targets, into $dir/lptr.rb.
+# Render the formula as the release workflow does, into $dir/lptr.rb. Use
+# the version 0.1.0-rc.1 and the checksum of each of the four targets.
 render_formula() {
     set --
     for target in $f_targets; do
@@ -924,8 +924,8 @@ render_formula() {
     run "$here/render.sh" "$formula" "$dir/lptr.rb" 0.1.0-rc.1 "$@"
 }
 
-# Print the lines of the block that starts with the line $1 of the file
-# $2, up to its "end" line with the same indent. Each line is printed
+# Print the lines of a block of the file $2. The block starts with the
+# line $1 and ends at its "end" line with the same indent. Each line is printed
 # without its leading spaces.
 block_of() {
     in_block=0
@@ -1109,23 +1109,23 @@ the_rendered_formula_is_ruby() {
 # The readers of the workflow file are awk programs. They read this YAML
 # form only:
 #   - "on:" and "jobs:" stand alone on their line at column 1;
-#   - the key of a line is the text before its first colon, with no
+#   - the key of a line is the text before its first colon. It has no
 #     quotes, no "- " in front, and no spaces at its ends;
 #   - in the jobs block, each line with fewer than 4 spaces before it is
-#     a job name: 2 spaces, letters, digits, "_", or "-", and a colon
-#     with no text after it;
-#   - a key of a job has 4 spaces before it, and each line below it with
+#     a job name. A job name line has 2 spaces, letters, digits, "_", or
+#     "-", and a colon with no text after it;
+#   - a key of a job has 4 spaces before it. Each line below it with
 #     more spaces belongs to that key;
 #   - "needs:" holds one job, a list in brackets, or one "- <job>" line
 #     with 6 spaces before it for each job;
 #   - a "uses" key holds one value, then a comment or nothing;
-#   - a "run" key starts a block: its line and each line below it with
-#     more spaces before it than the key.
+#   - a "run" key starts a block. The block is its line and each line
+#     below it with more spaces before it than the key.
 # An empty line counts for no rule. A comment line counts for two rules
-# only: a "uses" key in it fails the pin test, and a comment line inside
-# a "run" block counts for the download test.
-# A line of another form fails a test: the reader then finds no key, no
-# job check, or a line of another form, or a job does not need check.
+# only. A "uses" key in it fails the pin test. A comment line inside a
+# "run" block counts for the download test.
+# A line of another form fails a test. The reader then finds no key, no
+# job check, or a line of another form. Or a job does not need check.
 # No reader reads the flow form. So a line of the jobs block fails the
 # jobs test when its text after an optional "- " starts with "{" or "[".
 # A shell line of a run block with that start fails the test too.
@@ -1170,14 +1170,14 @@ tags" ]; then
 }
 
 # Each job other than check needs check, directly or through a job that
-# does. No job runs after a failed check: no job-level "if:" calls a
-# status function, in any letter case, and no line of job check has the
-# key "continue-on-error". The status functions are always(), cancelled(),
+# does. No job runs after a failed check. No job-level "if:" calls a
+# status function, in any letter case. No line of job check has the key
+# "continue-on-error". The status functions are always(), cancelled(),
 # failure(), and success(). GitHub adds no "success() &&" to an "if:"
 # that calls one of them. So "!success()" also lets a job run after a
 # failed check. awk prints each line of another job form or in flow form
-# and exits 4. It prints each line that breaks the gate and exits 5, or
-# else it prints the name of each other job.
+# and exits 4. It prints each line that breaks the gate and exits 5.
+# Else it prints the name of each other job.
 read_needs() {
     others=$(awk '
         function key_of(line,    k) {
@@ -1379,12 +1379,12 @@ read_downloads() {
     fi
 }
 
-# The build matrix names the five targets, each with its runner, and the
+# The build matrix names the five targets, each with its runner. The
 # build job runs on the runner of its entry. An entry starts at a line
 # "- <key>:" below "include:" of the job build. The first such line sets
 # the indent of the list, and a deeper "- " line starts no entry. The
 # keys of an entry can come in any order. awk takes a "target" or a
-# "runner" key only at the indent of the first key of the entry, so a
+# "runner" key only at the indent of the first key of the entry. So a
 # key of a nested mapping does not count. awk prints "<target> <runner>"
 # for each entry and the runs-on value of the job. A matrix outside
 # "include:" is not read.
@@ -1496,9 +1496,9 @@ read_secrets() {
 # The top level has the permission "contents: read" only. The job attest
 # has exactly the three permissions of the attestation. The job release
 # has exactly "contents: write". No other job has a permission with the
-# value write or write-all. awk prints
-# "<owner> <key> <value>" for each permission, with the owner "top" for
-# the top level, and "<owner> = <value>" for a value on the key line.
+# value write or write-all. awk prints "<owner> <key> <value>" for each
+# permission. The owner of the top level is "top". A value on the key
+# line gives "<owner> = <value>".
 read_permissions() {
     perms=$(awk '
         function key_of(line,    k) {

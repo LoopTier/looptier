@@ -22,9 +22,9 @@
 #
 # Exit codes:
 #   0  the script printed the text
-#   1  check-tag.sh found a wrong tag or no section, a Linux file is
+#   1  check-tag.sh found a wrong tag or no section. Or a Linux file is
 #      missing or empty, or glibc-floor.sh found no version or a version
-#      above the floor; stderr names the cause
+#      above the floor. stderr names the cause.
 #   2  a usage error, or a script cannot read a file
 set -eu
 
@@ -51,8 +51,9 @@ stop() {
     exit "$1"
 }
 
-# check-tag.sh exits 1 for a wrong tag or a missing section, and 2 for a
-# usage error or a file that it cannot read. This script keeps that code.
+# check-tag.sh exits 1 for a wrong tag or a missing section. It exits 2
+# for a usage error or a file that it cannot read. This script keeps
+# that code.
 set +e
 section=$("$here/check-tag.sh" --print-section "$tag" "$manifest" "$changelog")
 status=$?

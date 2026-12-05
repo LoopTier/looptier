@@ -27,9 +27,9 @@
 #
 # Exit codes:
 #   0  each image of each file names the minimum
-#   1  an image names another minimum or another platform, or an image
-#      has no LC_BUILD_VERSION command or more than one; stderr names the
-#      file
+#   1  an image names another minimum or another platform. Or an image
+#      has no LC_BUILD_VERSION command or more than one. stderr names the
+#      file.
 #   2  a usage error, the script or otool cannot read a file, or otool
 #      shows no load command
 set -eu

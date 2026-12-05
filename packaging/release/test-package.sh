@@ -65,8 +65,8 @@ has_err() {
     fi
 }
 
-# Write the stand-in lptr $1. Its answer to "man" comes from the mode $2:
-# "good" prints the page, "empty-fish" prints no fish script, and
+# Write the stand-in lptr $1. Its answer to "man" comes from the mode $2.
+# "good" prints the page, and "empty-fish" prints no fish script.
 # "man-fails" exits 3 for "man". It adds the line "start <arguments>" to
 # the side file $dir/lptr-env. Then it adds each variable of its start
 # environment, one line each, in byte order. /proc/<pid>/environ holds
@@ -103,9 +103,9 @@ EOF
     chmod 755 "$1"
 }
 
-# Make the inputs in $dir: build/ with one lptr file for each target, as
-# a download gives it (mode 644), tree/ with the files of the tree, and
-# the stand-in lptr.
+# Make the inputs in $dir. build/ gets one lptr file for each target, as
+# a download gives it (mode 644). tree/ gets the files of the tree. $dir
+# also gets the stand-in lptr.
 make_inputs() {
     mkdir "$dir/build" "$dir/tree" "$dir/tree/packaging" "$dir/tree/packaging/homebrew" || return 1
     for target in $targets; do

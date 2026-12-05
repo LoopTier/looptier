@@ -19,7 +19,7 @@
 # Exit codes:
 #   0  the tag equals the version, and the section exists and holds text
 #   1  the tag has another form, the tag and the version differ, or the
-#      section is missing or empty; stderr names the cause and the values
+#      section is missing or empty. stderr names the cause and the values.
 #   2  a usage error, or the script cannot read a file or the package
 #      version
 set -eu

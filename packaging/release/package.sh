@@ -18,21 +18,21 @@
 #
 # The output folder gets two folders:
 #   release/  the archive lptr-<version>-<target>.tar.gz of each target,
-#             install.sh with the version, and SHA256SUMS with one
-#             sha256sum line for each archive and for install.sh
+#             install.sh with the version, and SHA256SUMS. SHA256SUMS has
+#             one sha256sum line for each archive and for install.sh.
 #   formula/  lptr.rb, the Homebrew formula with the version and the
 #             SHA-256 of the four archives that it names
 #
-# Each archive holds one folder lptr-<version>-<target> with lptr,
+# Each archive holds one folder lptr-<version>-<target>. It holds lptr,
 # lptr.1, LICENSE-APACHE, LICENSE-MIT, NOTICE, THIRD-PARTY.md, and the
-# folder completions with lptr.bash, lptr.fish, and _lptr. The members
+# folder completions. That folder holds lptr.bash, lptr.fish, and _lptr. The members
 # are in byte order of their names, with no "./" prefix. lptr and each
 # folder have the mode 755, and each other file has 644. The owner and
 # the group are the numbers 0 with no names, and each member has the
 # time <time>. So two runs with the same inputs give the same archives.
 #
 # The script starts the native lptr with LC_ALL=C, so the texts are in
-# English. A zipped artifact keeps no file mode, so the script starts a
+# English. A zipped artifact keeps no file mode. So the script starts a
 # copy of the native lptr with the mode 755.
 #
 # The script writes into a temporary folder beside the output folder.
@@ -42,9 +42,10 @@
 # Exit codes:
 #   0  the script wrote the output folder
 #   1  an input is missing or empty, or the native lptr failed or wrote
-#      an empty text; stderr names the cause
-#   2  a usage error, the output folder exists, a tool is missing or not
-#      GNU tar, or tar, gzip, sha256sum, or the render script failed
+#      an empty text. stderr names the cause.
+#   2  a usage error, the output folder exists, or a tool is missing or
+#      is not GNU tar. Or tar, gzip, sha256sum, or the render script
+#      failed.
 # Another failed command, such as cp, stops the script with its own exit
 # code. In each case of failure, no output folder exists.
 set -eu

@@ -18,9 +18,9 @@
 #
 # Exit codes:
 #   0  the script wrote the output, and the output holds no placeholder
-#   1  the template holds no placeholder, a given name has no placeholder
-#      in the template, or a placeholder gets no value; the script then
-#      writes no output, and stderr names the cause
+#   1  the template holds no placeholder, or a given name has no
+#      placeholder in the template. Or a placeholder gets no value. The
+#      script then writes no output, and stderr names the cause.
 #   2  a usage error, the output is the template, the path
 #      <output>.tmp exists, or the script cannot read the template or
 #      write the output
@@ -73,8 +73,8 @@ if [ ! -f "$template" ] || [ ! -r "$template" ]; then
     printf 'render: cannot read %s\n' "$template" >&2
     exit 2
 fi
-# POSIX does not define -ef. dash, bash, and the BusyBox sh have it, and
-# so do the sh of Ubuntu and of macOS that run this script.
+# POSIX does not define -ef. dash, bash, and the BusyBox sh have it. The
+# sh of Ubuntu and of macOS that run this script have it too.
 # shellcheck disable=SC3013
 if [ "$output" -ef "$template" ]; then
     printf 'render: the output %s is the template %s\n' "$output" "$template" >&2

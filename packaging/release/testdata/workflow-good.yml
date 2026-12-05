@@ -5,7 +5,7 @@
 # "uses" key with a space before its colon. A job-level if: that calls no
 # status function does not break the gate. The run block that fetches a
 # file with curl checks its SHA-256. The build matrix names the five
-# targets with their runners, one entry with its keys in another order
+# targets with their runners. One entry has its keys in another order
 # and with quotes. Only the jobs attest and release have a write
 # permission. No job reads a secret, and only the job release makes a
 # release.
