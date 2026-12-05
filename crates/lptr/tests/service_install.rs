@@ -4945,6 +4945,39 @@ fn upgrade_reads_the_path_of_a_unit_that_is_not_loaded() {
     assert_eq!(unit_texts(&case), before, "no write");
 }
 
+/// A unit file with more than one `ExecStart=` line gives no path. The
+/// unit is not loaded, so the step reads the file. The step prints the
+/// unknown word for the path, changes nothing, and exits 0.
+///
+/// The first line names the running program, and a reset line and a line
+/// of another binary follow. systemd starts the other binary.
+///
+/// Wrong product: a reader that takes the first line. The step then reads
+/// the running program and runs the reinstall, and the record assertion
+/// goes RED.
+#[test]
+fn upgrade_with_more_than_one_start_line_changes_nothing() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let text = fs::read_to_string(case.unit_path()).unwrap().replace(
+        "service run\n",
+        "service run\nExecStart=\nExecStart=/other/lptr service run\n",
+    );
+    fs::write(case.unit_path(), &text).unwrap();
+    let tools = FakeTools::builder()
+        .show("LoadState=not-found\nUnitFileState=\nActiveState=inactive\nSubState=dead\n")
+        .write();
+    let before = unit_texts(&case);
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "the unit names unknown, which is not this program; nothing changed\n"
+    );
+    assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    assert_eq!(unit_texts(&case), before, "no write");
+}
+
 /// A changed socket unit text with a running holder keeps the old socket
 /// unit file under the step. The step writes the other two unit files and
 /// prints the warning that names `service install --force`. No call stops

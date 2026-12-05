@@ -161,16 +161,23 @@ impl HolderServiceUnit {
     }
 }
 
-/// The program path of a unit text. It is the first word of the first
+/// The program path of a unit text. It is the first word of the one
 /// `ExecStart=` line, with the quote rule of [`UnitFile::text`] undone.
 ///
-/// The reader knows only the form that [`UnitFile::text`] writes. A word
-/// with a `%` or a `$` that is not doubled is not of that form. It gives
-/// `None`, and so does a quote that does not close.
+/// The reader knows only the form that [`UnitFile::text`] writes. That
+/// form has one `ExecStart=` line. A text with more than one such line
+/// gives `None`: an empty line resets the list in systemd, and the reader
+/// does not follow a reset. A word with a `%` or a `$` that is not
+/// doubled is not of that form. It gives `None`, and so does a quote that
+/// does not close.
 pub fn unit_program(text: &str) -> Option<PathBuf> {
-    let value = text
+    let mut values = text
         .lines()
-        .find_map(|line| line.strip_prefix("ExecStart="))?;
+        .filter_map(|line| line.strip_prefix("ExecStart="));
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
     let word = match value.strip_prefix('"') {
         Some(rest) => {
             let mut word = String::new();
@@ -839,6 +846,29 @@ mod tests {
         assert_eq!(unit_program("ExecStart=/a%b service run\n"), None);
         assert_eq!(unit_program("ExecStart=\"/a b service run\n"), None);
         assert_eq!(unit_program("[Service]\nType=exec\n"), None);
+    }
+
+    /// A unit text with more than one `ExecStart=` line gives no path.
+    /// The three inputs are a reset line, two paths, and an empty first
+    /// line.
+    ///
+    /// Falsification: take the first `ExecStart=` line. The reset input
+    /// and the input of two paths then give `/this/lptr`, and their
+    /// assertions go RED.
+    #[test]
+    fn more_than_one_start_line_gives_no_path() {
+        for text in [
+            "ExecStart=/this/lptr service run\nExecStart=\nExecStart=/other/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart=/other/lptr service run\n",
+            "ExecStart=\nExecStart=/this/lptr service run\n",
+        ] {
+            assert_eq!(unit_program(text), None, "{text}");
+        }
+        assert_eq!(
+            unit_program("ExecStart=/this/lptr service run\n"),
+            Some(PathBuf::from("/this/lptr")),
+            "one line gives its path"
+        );
     }
 
     /// A plist with a comment gives no path. The comment holds a false
