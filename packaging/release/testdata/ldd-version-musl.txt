@@ -1,0 +1,7 @@
+# Written by hand on 2026-12-05: no host of the tests has the musl C library.
+# The form follows the musl loader, which prints its name and version when it
+# runs as ldd. The install script looks only for the word "musl".
+musl libc (x86_64)
+Version 1.2.5
+Dynamic Program Loader
+Usage: ldd [options] [--] pathname

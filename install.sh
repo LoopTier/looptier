@@ -1,0 +1,470 @@
+#!/bin/sh
+# Install lptr from a LoopTier release.
+#
+# Usage:
+#   curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+#   sh install.sh [--version <version>]
+#
+# The script selects the release archive of this system and processor. It
+# downloads the archive and the checksum file SHA256SUMS of the version into
+# a new temporary folder. It checks the SHA-256 value of the archive before it
+# unpacks the archive or runs a part of it. It puts lptr into the install
+# folder with one rename, and it writes the completion scripts and the manual
+# page below the home. It then runs "lptr service upgrade" of the new file.
+# The script needs no root right and no compiler. It edits no shell file.
+#
+# With no option, the script installs the version that it holds. The release
+# workflow writes that version into the copy of each release.
+#
+# Variables:
+#   LPTR_VERSION           the version to install; --version takes priority
+#   LPTR_INSTALL_DIR       the install folder; the default is ~/.local/bin
+#   XDG_DATA_HOME          the data folder; the default is ~/.local/share
+#   LPTR_INSTALL_BASE_URL  the address that holds the folder v<version> of
+#                          each release; the default is the release download
+#                          address of the repository. It must start with
+#                          https://. The tests of the script set it.
+#
+# Exit codes:
+#   1      a stop: the line on stderr gives the reason. Before a stop, the
+#          script puts no file below the home. An installed lptr keeps its
+#          bytes.
+#   other  the exit code of "lptr service upgrade" after the install
+#
+# All code is in functions, and the last line calls main. So a copy that the
+# download cut short defines functions only, or it has a syntax error. It
+# runs nothing.
+
+# Print one reason line and stop with exit 1. The exit trap removes the
+# temporary files.
+stop() {
+    printf 'install.sh: %s\n' "$1" >&2
+    exit 1
+}
+
+# Remove the temporary folder and each temporary file beside a target.
+# The exit trap calls this function, so shellcheck sees no caller.
+# shellcheck disable=SC2317
+cleanup() {
+    for leftover in "$part_bin" "$part_bash" "$part_fish" "$part_zsh" "$part_man"; do
+        if [ -n "$leftover" ]; then
+            rm -f -- "$leftover"
+        fi
+    done
+    if [ -n "$work" ]; then
+        rm -rf -- "$work"
+    fi
+}
+
+# Read the options and the variables. Set version, install_dir, data_dir,
+# and base.
+parse_args() {
+    version=${LPTR_VERSION:-}
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --version)
+                if [ "$#" -lt 2 ]; then
+                    stop "the option --version needs a version"
+                fi
+                version=$2
+                shift 2
+                ;;
+            *)
+                stop "unknown argument $1; usage: install.sh [--version <version>]"
+                ;;
+        esac
+    done
+    if [ -z "$version" ]; then
+        # The release workflow replaces the placeholder in this line.
+        version='@VERSION@'
+        case $version in
+            *@*) stop "this copy of the script holds no release version; give --version <version>" ;;
+        esac
+    fi
+    # The version goes into an address and into file names, so it must have
+    # the form of a release tag without the "v".
+    case $version in
+        *"$nl"*) stop "the version must have the form <x>.<y>.<z> or <x>.<y>.<z>-rc.<n>" ;;
+    esac
+    if ! printf '%s\n' "$version" | grep -E -x -q '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?'; then
+        stop "the version $version does not have the form <x>.<y>.<z> or <x>.<y>.<z>-rc.<n>"
+    fi
+
+    if [ -z "${HOME:-}" ]; then
+        stop "HOME is not set"
+    fi
+    install_dir=${LPTR_INSTALL_DIR:-$HOME/.local/bin}
+    case $install_dir in
+        /*) ;;
+        *) install_dir=$PWD/$install_dir ;;
+    esac
+    while :; do
+        case $install_dir in
+            ?*/) install_dir=${install_dir%/} ;;
+            *) break ;;
+        esac
+    done
+    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+
+    base=${LPTR_INSTALL_BASE_URL:-https://github.com/LoopTier/looptier/releases/download}
+    case $base in
+        https://*) ;;
+        *) stop "LPTR_INSTALL_BASE_URL must start with https://" ;;
+    esac
+    base=${base%/}
+}
+
+# Find each tool that the script needs. Set hash_tool.
+need_tools() {
+    for tool in curl tar mktemp grep; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            stop "the tool $tool is missing; install it and run the script again"
+        fi
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash_tool=sha256sum
+    elif command -v shasum >/dev/null 2>&1; then
+        hash_tool=shasum
+    else
+        stop "the tool sha256sum or shasum is missing; install one and run the script again"
+    fi
+}
+
+# Select the archive from the system and the processor. Set os and target.
+detect_target() {
+    os=$(uname -s)
+    cpu=$(uname -m)
+    case $os in
+        Linux)
+            case $cpu in
+                x86_64) target=x86_64-unknown-linux-gnu ;;
+                aarch64) target=aarch64-unknown-linux-gnu ;;
+                armv7l) target=armv7-unknown-linux-gnueabihf ;;
+                *) stop "no release archive exists for the processor $cpu on Linux" ;;
+            esac
+            ;;
+        Darwin)
+            case $cpu in
+                arm64) target=aarch64-apple-darwin ;;
+                x86_64)
+                    # A shell under Rosetta sees x86_64 on Apple silicon.
+                    # sysctl names the real processor.
+                    case $(sysctl hw.optional.arm64 2>/dev/null) in
+                        *": 1") target=aarch64-apple-darwin ;;
+                        *) target=x86_64-apple-darwin ;;
+                    esac
+                    ;;
+                *) stop "no release archive exists for the processor $cpu on macOS" ;;
+            esac
+            ;;
+        *)
+            stop "no release archive exists for the system $os"
+            ;;
+    esac
+}
+
+# Return 0 when the version $1 is at least $2.$3. Compare the first two
+# numbers. Return 2 when $1 does not start with numbers.
+version_at_least() {
+    case $1 in
+        *.*)
+            have_major=${1%%.*}
+            have_rest=${1#*.}
+            have_minor=${have_rest%%.*}
+            ;;
+        *)
+            have_major=$1
+            have_minor=0
+            ;;
+    esac
+    case $have_major in
+        '' | *[!0-9]*) return 2 ;;
+    esac
+    case $have_minor in
+        '' | *[!0-9]*) return 2 ;;
+    esac
+    if [ "$have_major" -ne "$2" ]; then
+        [ "$have_major" -gt "$2" ]
+        return
+    fi
+    [ "$have_minor" -ge "$3" ]
+}
+
+# Stop on a glibc below 2.35, on a system with no glibc, and on macOS below
+# 13. The release files of Linux need glibc 2.35; those of macOS need 13.0.
+check_floor() {
+    case $os in
+        Linux)
+            if ! command -v ldd >/dev/null 2>&1; then
+                stop "ldd is missing, so the script cannot read the glibc version; lptr needs glibc 2.35 or later"
+            fi
+            ldd_text=$(ldd --version 2>&1)
+            case $ldd_text in
+                *musl*) stop "this system has the musl C library; lptr needs glibc 2.35 or later" ;;
+            esac
+            # The first line of glibc ends in its version, such as
+            # "ldd (Debian GLIBC 2.41-12) 2.41".
+            first_line=${ldd_text%%"$nl"*}
+            glibc=${first_line##* }
+            version_at_least "$glibc" 2 35
+            case $? in
+                0) ;;
+                1) stop "this system has glibc $glibc; lptr needs glibc 2.35 or later" ;;
+                *) stop "ldd names no glibc version; lptr needs glibc 2.35 or later" ;;
+            esac
+            ;;
+        Darwin)
+            macos=$(sw_vers -productVersion 2>/dev/null)
+            version_at_least "$macos" 13 0
+            case $? in
+                0) ;;
+                1) stop "this system runs macOS $macos; lptr needs macOS 13 or later" ;;
+                *) stop "the script cannot read the macOS version; lptr needs macOS 13 or later" ;;
+            esac
+            ;;
+    esac
+}
+
+# Download the address $1 into the file $2. HTTPS only, also after a
+# redirect, and an HTTP error fails.
+download() {
+    if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --output "$2" "$1" </dev/null; then
+        stop "cannot download $1"
+    fi
+}
+
+# Print the SHA-256 value of the file $1.
+sha256_of() {
+    if [ "$hash_tool" = sha256sum ]; then
+        hash_line=$(sha256sum <"$1")
+    else
+        hash_line=$(shasum -a 256 <"$1")
+    fi
+    printf '%s\n' "${hash_line%% *}"
+}
+
+# Compare the SHA-256 value of the archive with its one line in SHA256SUMS.
+# The line has the form of sha256sum: the value, a space, a space or "*",
+# and the name.
+verify() {
+    expected=
+    lines=0
+    while IFS= read -r sums_line || [ -n "$sums_line" ]; do
+        sums_name=${sums_line#* }
+        sums_name=${sums_name#[ *]}
+        if [ "$sums_name" = "$archive" ]; then
+            lines=$((lines + 1))
+            expected=${sums_line%% *}
+        fi
+    done <"$work/SHA256SUMS"
+    if [ "$lines" -ne 1 ]; then
+        stop "SHA256SUMS has $lines lines for $archive, not one"
+    fi
+    case $expected in
+        *[!0-9a-f]*) stop "the line of $archive in SHA256SUMS holds no SHA-256 value" ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        stop "the line of $archive in SHA256SUMS holds no SHA-256 value"
+    fi
+    actual=$(sha256_of "$work/$archive")
+    if [ "$actual" != "$expected" ]; then
+        stop "the SHA-256 value of $archive differs from SHA256SUMS; the script installs nothing"
+    fi
+}
+
+# Unpack lptr only. The archive holds one folder, and lptr is in it. The
+# folder name and lptr must be plain names. Set new_bin.
+unpack() {
+    if ! tar -tzf "$work/$archive" >"$work/list"; then
+        stop "cannot read the archive $archive"
+    fi
+    folder=
+    while IFS= read -r entry || [ -n "$entry" ]; do
+        top=${entry%%/*}
+        if [ -z "$folder" ]; then
+            folder=$top
+        fi
+        if [ -z "$top" ] || [ "$top" != "$folder" ]; then
+            stop "the archive $archive holds another name than one folder"
+        fi
+    done <"$work/list"
+    case $folder in
+        '' | . | .. | -* | *[!A-Za-z0-9._-]*)
+            stop "the archive $archive holds no folder with a plain name"
+            ;;
+    esac
+    if ! grep -F -x -q -e "$folder/lptr" "$work/list"; then
+        stop "the archive $archive holds no $folder/lptr"
+    fi
+    if ! mkdir "$work/unpack" || ! tar -xzf "$work/$archive" -C "$work/unpack" "$folder/lptr"; then
+        stop "cannot unpack lptr from the archive $archive"
+    fi
+    new_bin=$work/unpack/$folder/lptr
+    if [ -L "$new_bin" ] || [ ! -f "$new_bin" ]; then
+        stop "lptr in the archive $archive is not a plain file"
+    fi
+    if ! chmod 755 "$new_bin"; then
+        stop "cannot make lptr executable"
+    fi
+}
+
+# Write the completion scripts and the manual page with the new lptr into
+# the temporary folder. This also shows that the file runs on this system,
+# before the script replaces an installed lptr.
+make_extras() {
+    for shell_name in bash zsh fish; do
+        if ! "$new_bin" completions "$shell_name" >"$work/completion.$shell_name" </dev/null; then
+            stop "the new lptr does not run on this system; the script installs nothing"
+        fi
+    done
+    if ! "$new_bin" man >"$work/lptr.1" </dev/null; then
+        stop "the new lptr cannot write its manual page; the script installs nothing"
+    fi
+}
+
+# Copy the file $1 to a new temporary file in the folder $2, with the mode
+# $3. Print the path of the temporary file. The caller renames it later.
+stage_file() {
+    if ! mkdir -p -- "$2"; then
+        return 1
+    fi
+    staged=$(mktemp "$2/.lptr-install.XXXXXX") || return 1
+    if ! cp -- "$1" "$staged" || ! chmod "$3" "$staged"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+    printf '%s\n' "$staged"
+}
+
+# Copy lptr to a temporary file in the install folder. rename_into_place
+# moves it to its name later, with one rename.
+place() {
+    if ! part_bin=$(stage_file "$new_bin" "$install_dir" 755); then
+        part_bin=
+        stop "cannot write lptr in the folder $install_dir"
+    fi
+}
+
+# Copy the completion scripts and the manual page to temporary files in
+# their folders. The manual page needs an install folder with the name bin.
+place_extras() {
+    bash_dir=$data_dir/bash-completion/completions
+    fish_dir=$data_dir/fish/vendor_completions.d
+    zsh_dir=$data_dir/zsh/site-functions
+    if ! part_bash=$(stage_file "$work/completion.bash" "$bash_dir" 644); then
+        part_bash=
+        stop "cannot write the bash completion script in the folder $bash_dir"
+    fi
+    if ! part_fish=$(stage_file "$work/completion.fish" "$fish_dir" 644); then
+        part_fish=
+        stop "cannot write the fish completion script in the folder $fish_dir"
+    fi
+    if ! part_zsh=$(stage_file "$work/completion.zsh" "$zsh_dir" 644); then
+        part_zsh=
+        stop "cannot write the zsh completion script in the folder $zsh_dir"
+    fi
+    man_dir=
+    case $install_dir in
+        */bin)
+            man_dir=${install_dir%/bin}/share/man/man1
+            if ! part_man=$(stage_file "$work/lptr.1" "$man_dir" 644); then
+                part_man=
+                stop "cannot write the manual page in the folder $man_dir"
+            fi
+            ;;
+    esac
+}
+
+# Each file is ready. Rename each one into place, lptr first.
+rename_into_place() {
+    if ! mv -f -- "$part_bin" "$install_dir/lptr"; then
+        stop "cannot rename lptr into the folder $install_dir"
+    fi
+    part_bin=
+    printf 'Installed lptr %s at %s\n' "$version" "$install_dir/lptr"
+    if ! mv -f -- "$part_bash" "$bash_dir/lptr" ||
+        ! mv -f -- "$part_fish" "$fish_dir/lptr.fish" ||
+        ! mv -f -- "$part_zsh" "$zsh_dir/_lptr"; then
+        stop "cannot rename a completion script into its folder"
+    fi
+    part_bash=
+    part_fish=
+    part_zsh=
+    if [ -n "$man_dir" ]; then
+        if ! mv -f -- "$part_man" "$man_dir/lptr.1"; then
+            stop "cannot rename the manual page into the folder $man_dir"
+        fi
+        part_man=
+    else
+        printf 'The install folder %s does not have the name bin, so the script writes no manual page.\n' "$install_dir"
+    fi
+}
+
+# Say when the install folder is not on PATH, and print the line to add.
+# Print the line that zsh needs for the completion folder. Edit no file.
+path_notice() {
+    case ":${PATH:-}:" in
+        *":$install_dir:"*) ;;
+        *)
+            printf 'The folder %s is not on PATH. Add this line to the start file of your shell:\n' "$install_dir"
+            # The text $PATH is for the shell of the person, not for this one.
+            # shellcheck disable=SC2016
+            printf '  export PATH="%s:$PATH"\n' "$install_dir"
+            ;;
+    esac
+    printf 'For zsh, add this line to ~/.zshrc before compinit:\n'
+    # The text $fpath is for zsh, not for this shell.
+    # shellcheck disable=SC2016
+    printf '  fpath=("%s" $fpath)\n' "$zsh_dir"
+}
+
+# Run the upgrade step of the new file. Its output shows, and the script
+# ends with its exit code. With no installed Service, the step starts
+# nothing and names the next step.
+run_upgrade_step() {
+    printf 'Running: %s service upgrade\n' "$install_dir/lptr"
+    "$install_dir/lptr" service upgrade </dev/null
+    upgrade_status=$?
+}
+
+main() {
+    set -u
+    nl='
+'
+    work=
+    part_bin=
+    part_bash=
+    part_fish=
+    part_zsh=
+    part_man=
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    need_tools
+    parse_args "$@"
+    detect_target
+    check_floor
+
+    if ! work=$(mktemp -d "${TMPDIR:-/tmp}/lptr-install.XXXXXX"); then
+        work=
+        stop "cannot make a temporary folder"
+    fi
+    archive=lptr-$version-$target.tar.gz
+    printf 'Downloading lptr %s for %s\n' "$version" "$target"
+    download "$base/v$version/$archive" "$work/$archive"
+    download "$base/v$version/SHA256SUMS" "$work/SHA256SUMS"
+    verify
+    unpack
+    make_extras
+    place
+    place_extras
+    rename_into_place
+    path_notice
+    run_upgrade_step
+    exit "$upgrade_status"
+}
+
+main "$@"
