@@ -75,3 +75,6 @@ func holdConnCleanup(_ uint64) {}
 
 // holdTunnelCall does nothing without the test hooks.
 func holdTunnelCall(_ C.int) {}
+
+// tunnelHandOff does nothing without the test hooks.
+func tunnelHandOff(_ int) {}

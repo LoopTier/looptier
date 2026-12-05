@@ -40,6 +40,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -51,6 +52,15 @@ import (
 // tailcatMapFailed is the return code of a server start whose fetch of
 // the relay map failed.
 const tailcatMapFailed = -2
+
+// The hand-off points of the calls that give a resource to the caller.
+// The test build can fail a call at its point, after each resource of
+// the call exists.
+const (
+	handOffStart = iota + 1
+	handOffDial
+	handOffAccept
+)
 
 // tailcatStartBound bounds the fetch of the relay map and the pick of
 // the region at a server start.
@@ -385,20 +395,40 @@ func TailcatKeyPublic(privText *C.char, pubOut *C.char, pubLen C.int, errOut *C.
 // token does not carry that number, so the caller saves it for the
 // next start.
 //
+// The caller owns each text and each buffer. The call copies each
+// input text, and it keeps no pointer of the caller. The caller
+// clears the buffers of the keys when it no longer needs them.
+//
 // It returns the handle of the server, a positive number. It returns
 // -2 when the fetch of the relay map failed, and -1 for another
-// failure. Both carry the error text in errOut.
+// failure. Both carry the error text in errOut. A failed call leaves
+// no server, no secret in the scrub list, and no open log route.
 //
 //export TailcatServerStart
 func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.char, logFd C.int, regionOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	route := newLogRoute(logFd)
-	started := false
-	defer func() {
-		if !started {
-			route.close()
-		}
-	}()
 	defer recoverTailcat(&rc, errOut, errLen)
+	// The roll-back frees what the call made, on each error path and
+	// after a panic. It runs before the recover, so the recover also
+	// covers a panic of the roll-back. The hand-off to the table sets
+	// started.
+	started := false
+	var srv *tailcat.Server
+	running := false
+	var registered [][]byte
+	defer func() {
+		if started {
+			return
+		}
+		if running {
+			srv.Close()
+		}
+		removeLogSecrets(registered...)
+		route.close()
+	}()
+	if regionOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the region"))
+	}
 	k, err := parseNodeKey(nodeKey)
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
@@ -410,7 +440,7 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 		return failTailcat(errOut, errLen, errors.New("looptier: the pre-shared key is not valid"))
 	}
 	ts := &tailcatServer{route: route, allow: map[key.NodePublic]bool{}}
-	srv := &tailcat.Server{Key: k, PresharedKey: p, Logf: route.logf, AllowClient: ts.allows}
+	srv = &tailcat.Server{Key: k, PresharedKey: p, Logf: route.logf, AllowClient: ts.allows}
 	raw := k.Raw32()
 	ts.secrets = [][]byte{raw[:], p[:]}
 	if region != nil {
@@ -445,14 +475,19 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 		srv.Region = ci.Region[0]
 	}
 	addLogSecrets(ts.secrets...)
+	registered = append(registered, ts.secrets...)
 	if err := srv.StartContext(ctx); err != nil {
-		removeLogSecrets(ts.secrets...)
 		return failTailcat(errOut, errLen, err)
 	}
+	running = true
 	token := []byte(srv.TailcatAddr())
 	addLogSecrets(token)
+	registered = append(registered, token)
 	ts.secrets = append(ts.secrets, token)
 	ts.srv = srv
+	// The test build can fail the call here, after each resource of the
+	// call exists.
+	tunnelHandOff(handOffStart)
 	*regionOut = C.int(srv.Region.RegionID)
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
@@ -555,6 +590,9 @@ func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, 
 	if pub == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no client key"))
 	}
+	if droppedOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the drop"))
+	}
 	var k key.NodePublic
 	if err := k.UnmarshalText([]byte(C.GoString(pub))); err != nil {
 		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the client key: %w", err))
@@ -608,11 +646,22 @@ func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc 
 //
 // It returns 0 on success. It returns EBADF for an unknown handle, and
 // for a server without a listener. It returns -1 for a failed accept,
-// with the error text in errOut.
+// with the error text in errOut. It returns -1 for a null connOut, and
+// ERANGE for a null keyOut, before it takes a connection.
+//
+// A keyOut buffer that is too short for the key gives ERANGE after the
+// accept. The call then closes the accepted connection, so the client
+// reads the end of file. A failed call leaves no descriptor.
 //
 //export TailcatServerAccept
 func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
+	if connOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the connection"))
+	}
+	if keyOut == nil {
+		return C.ERANGE
+	}
 	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
@@ -624,22 +673,44 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	if ln == nil {
 		return C.EBADF
 	}
+	// The roll-back frees the connection on each error path and after a
+	// panic, until the descriptor goes to the caller.
+	var conn net.Conn
+	fd := C.int(-1)
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		if fd >= 0 {
+			// The close of the C end ends both copy goroutines, and
+			// they close the connection.
+			syscall.Close(int(fd))
+			*connOut = -1
+		} else if conn != nil {
+			conn.Close()
+		}
+	}()
 	conn, err := ln.Accept()
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
 	k, ok := s.srv.PeerKey(conn.RemoteAddr())
 	if !ok {
-		conn.Close()
 		return failTailcat(errOut, errLen, errors.New("looptier: the connection names no client"))
 	}
 	if !writeCText(keyOut, keyLen, k.String()) {
-		conn.Close()
 		return C.ERANGE
 	}
-	if _, err := trackDialedConn(conn, connOut); err != nil {
+	// The step closes the connection on its own failure.
+	tracked := conn
+	conn = nil
+	if _, err := trackDialedConn(tracked, connOut); err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
+	fd = *connOut
+	tunnelHandOff(handOffAccept)
+	done = true
 	return 0
 }
 
@@ -723,12 +794,22 @@ func TailcatServerClose(h C.int) (rc C.int) {
 // goes into clientOut. The client lives on after the call, because the
 // connection needs it.
 //
+// The caller owns each text and each buffer. The call copies the token
+// and the key, and it keeps no pointer of the caller. The caller
+// clears the buffers of the token and the key when it no longer needs
+// them.
+//
 // It returns 0 on success. It returns -1 for a failed dial, with the
-// error text in errOut. The client of a failed dial is closed.
+// error text in errOut. It returns -1 for a null connOut or clientOut
+// before it makes a client. A failed call leaves no client, no
+// descriptor, and no secret in the scrub list.
 //
 //export TailcatDial
 func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connOut, clientOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
+	if connOut == nil || clientOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the connection or the client"))
+	}
 	if token == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no token"))
 	}
@@ -753,24 +834,40 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 		secrets = append(secrets, info.PresharedKey[:])
 	}
 	addLogSecrets(secrets...)
+	// The roll-back frees what the call made, on each error path and
+	// after a panic, until the client goes to the table.
+	var c *tailcat.Client
+	fd := C.int(-1)
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		if fd >= 0 {
+			syscall.Close(int(fd))
+			*connOut = -1
+		}
+		if c != nil {
+			c.Close()
+		}
+		removeLogSecrets(secrets...)
+	}()
 	var route *logRoute
 	if s := tailcatServerOf(logServer); s != nil {
 		route = s.route
 	}
-	c := &tailcat.Client{Server: addr, Key: k, Logf: route.logf}
+	c = &tailcat.Client{Server: addr, Key: k, Logf: route.logf}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	conn, err := c.DialTCPPort(ctx, uint16(port))
 	if err != nil {
-		c.Close()
-		removeLogSecrets(secrets...)
 		return failTailcat(errOut, errLen, err)
 	}
 	if _, err := trackDialedConn(conn, connOut); err != nil {
-		c.Close()
-		removeLogSecrets(secrets...)
 		return failTailcat(errOut, errLen, err)
 	}
+	fd = *connOut
+	tunnelHandOff(handOffDial)
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
 	if tailcatTable.clients == nil {
@@ -780,6 +877,7 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	tailcatTable.clients[h] = &tailcatClient{c: c, secrets: secrets, ctx: clientCtx, cancel: clientCancel}
 	*clientOut = h
+	done = true
 	return 0
 }
 

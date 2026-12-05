@@ -157,6 +157,8 @@ unsafe extern "C" {
     fn TailcatTestCallHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestCallHoldRelease() -> c_int;
     fn TailcatTestRunningCalls(handle: c_int) -> c_int;
+    fn TailcatTestPanicNextHandOff(point: c_int) -> c_int;
+    fn TailcatTestTableSize() -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -625,6 +627,51 @@ fn release_call_hold() {
         0,
         "the hold must release"
     );
+}
+
+/// The hand-off points of the panic hook.
+const HAND_OFF_START: c_int = 1;
+const HAND_OFF_DIAL: c_int = 2;
+const HAND_OFF_ACCEPT: c_int = 3;
+
+/// Fail the next call at the hand-off point `point` with a panic.
+fn panic_next_hand_off(point: c_int) {
+    // SAFETY: the call takes one number.
+    assert_eq!(unsafe { TailcatTestPanicNextHandOff(point) }, 0);
+}
+
+/// Give the count of the servers and the clients of the overlay.
+fn table_size() -> c_int {
+    // SAFETY: the call takes no argument and reads one count.
+    unsafe { TailcatTestTableSize() }
+}
+
+/// Give the count of the open descriptors of the process.
+fn open_fds() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .expect("the descriptor list must read")
+        .count()
+}
+
+/// Give whether a read of the connection `fd` gives the end of file
+/// inside `bound`. The descriptor stays open.
+fn reads_eof(fd: c_int, bound: Duration) -> bool {
+    use std::os::fd::IntoRawFd;
+    // SAFETY: the descriptor is open, and the test owns it. The stream
+    // gives it back with `into_raw_fd`.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    stream
+        .set_read_timeout(Some(bound))
+        .expect("the read bound must set");
+    let mut buf = [0u8; 64];
+    let got = (&stream).read(&mut buf);
+    let _ = stream.into_raw_fd();
+    matches!(got, Ok(0))
+}
+
+/// The lower-case hex form of the bytes of a key text.
+fn key_hex(text: &str, prefix: &str) -> String {
+    hex_of(&key_bytes(text, prefix))
 }
 
 /// Open a pipe. Give the read end and the raw write end.
@@ -1416,6 +1463,251 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         assert_eq!(client_path(handle).map_err(|(rc, _)| rc), Err(EBADF));
         assert_eq!(client_close(handle), EBADF);
     }
+}
+
+/// A failed call leaves no server, no client, no descriptor, and no
+/// secret in the scrub list.
+///
+/// The test gives a null out value to the start, the dial, and the
+/// accept. Each call answers an error that names the out value. A
+/// start with a bad key and a log route closes the route. A panic at
+/// the hand-off point of the start, the dial, and the accept tests the
+/// roll-back of each call. An accept with a short key buffer gives
+/// ERANGE and closes the accepted connection.
+#[test]
+fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
+    let region = start_test_relay();
+    let (key, psk) = new_keys();
+    let psk_hex = key_hex(&psk, "psk:");
+    let table = table_size();
+    let ended = |lines: &std::thread::JoinHandle<Vec<String>>| {
+        wait_until(CLOSE_WAIT, || lines.is_finished())
+    };
+
+    // A null out value of the region.
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    let (key_c, psk_c, region_c) = (c_text(&key), c_text(&psk), c_text(&region));
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: each text ends with a NUL byte. The out value is null on
+    // purpose. The buffer is writable and carries its true length.
+    let rc = unsafe {
+        TailcatServerStart(
+            key_c.as_ptr(),
+            psk_c.as_ptr(),
+            region_c.as_ptr(),
+            0,
+            std::ptr::null(),
+            write,
+            std::ptr::null_mut(),
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, -1, "a null region out value must fail");
+    assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
+    assert!(ended(&lines), "a failed start must close its log route");
+    assert_eq!(table_size(), table);
+    assert!(!scrub_drops(&psk_hex), "a failed start keeps no secret");
+
+    // A bad key with a log route.
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    let (rc, e) = try_server_start(&StartArgs {
+        key: Some("privkey:00"),
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .expect_err("a bad key must fail");
+    assert_eq!(rc, -1, "{e}");
+    assert!(
+        ended(&lines),
+        "a start with a bad key must close its log route"
+    );
+
+    // A panic at the hand-off of the start. The same keys give the same
+    // token, so a first server gives the token.
+    let keys = StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        ..StartArgs::default()
+    };
+    let (first, _) = try_server_start(&keys).expect("the first server must start");
+    let token = server_token(first).expect("the token");
+    assert_eq!(server_close(first), 0);
+    assert!(!scrub_drops(&token), "a closed server keeps no token");
+    let fds = open_fds();
+    let (read, write) = log_pipe();
+    let lines = collect_lines(read);
+    panic_next_hand_off(HAND_OFF_START);
+    let (rc, e) = try_server_start(&StartArgs {
+        log_fd: Some(write),
+        ..keys
+    })
+    .expect_err("a start that fails at its hand-off must fail");
+    assert_eq!(rc, -1, "{e}");
+    assert!(e.contains("panic in the tunnel"), "{e}");
+    assert!(ended(&lines), "the roll-back must close the log route");
+    assert_eq!(table_size(), table, "the roll-back must keep no server");
+    assert!(!scrub_drops(&psk_hex), "the roll-back must remove the key");
+    assert!(!scrub_drops(&token), "the roll-back must remove the token");
+    assert!(
+        wait_until(CLOSE_WAIT, || open_fds() <= fds),
+        "the roll-back must close each descriptor of the engine: {} > {fds}",
+        open_fds()
+    );
+
+    // Null out values of the dial and the accept.
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let table = table_size();
+    let client_key = admit_new_client(server);
+    let (token_c, client_c) = (c_text(&token), c_text(&client_key));
+    let mut out: c_int = -1;
+    for (conn_out, client_out) in [
+        (&mut out as *mut c_int, std::ptr::null_mut()),
+        (std::ptr::null_mut(), &mut out as *mut c_int),
+    ] {
+        let mut err = vec![0u8; TEXT_BUFFER];
+        // SAFETY: the texts end with a NUL byte. One out value is null
+        // on purpose. The buffer is writable and carries its length.
+        let rc = unsafe {
+            TailcatDial(
+                token_c.as_ptr(),
+                client_c.as_ptr(),
+                c_int::from(OTHER_PORT),
+                TUNNEL_DIAL_BOUND_MS,
+                0,
+                conn_out,
+                client_out,
+                err.as_mut_ptr().cast(),
+                TEXT_BUFFER as c_int,
+            )
+        };
+        assert_eq!(rc, -1, "a dial with a null out value must fail");
+        assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
+        assert_eq!(table_size(), table, "the dial must keep no client");
+        assert!(
+            !scrub_drops(&key_hex(&client_key, "privkey:")),
+            "the dial must keep no secret"
+        );
+    }
+    let mut key_out = vec![0u8; TEXT_BUFFER];
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the out value is null on purpose. The buffers are
+    // writable and carry their true length.
+    let rc = unsafe {
+        TailcatServerAccept(
+            server,
+            std::ptr::null_mut(),
+            key_out.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, -1, "an accept with a null descriptor out value");
+    assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
+    // SAFETY: the key buffer is null on purpose. The out value and the
+    // error buffer are writable.
+    let rc = unsafe {
+        TailcatServerAccept(
+            server,
+            &mut out,
+            std::ptr::null_mut(),
+            0,
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, ERANGE, "an accept with a null key buffer");
+
+    // A short key buffer: the accept closes the connection.
+    let short = std::thread::spawn(move || {
+        let mut conn: c_int = -1;
+        // SAFETY: the out value and both buffers are writable, and the
+        // buffers carry their true length.
+        text_call(8, |out, len, err, err_len| unsafe {
+            TailcatServerAccept(server, &mut conn, out, len, err, err_len)
+        })
+        .map_err(|(rc, _)| rc)
+    });
+    let (conn, client) = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&client_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: 0,
+    })
+    .expect("an admitted client must reach the server");
+    assert_eq!(
+        short.join().expect("the accept thread must not panic"),
+        Err(ERANGE),
+        "a short key buffer must give ERANGE"
+    );
+    assert!(
+        reads_eof(conn, ACCEPT_WAIT),
+        "the accept must close the connection of a short key buffer"
+    );
+    close_fd(conn);
+    assert_eq!(client_close(client), 0);
+
+    // A panic at the hand-off of the accept.
+    let client_key = admit_new_client(server);
+    panic_next_hand_off(HAND_OFF_ACCEPT);
+    let accepting = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) = dial_args_ok(&token, &client_key);
+    let failed = accepting
+        .join()
+        .expect("the accept thread must not panic")
+        .expect_err("an accept that fails at its hand-off must fail");
+    assert!(failed.contains("panic in the tunnel"), "{failed}");
+    assert!(
+        reads_eof(conn, ACCEPT_WAIT),
+        "the roll-back of the accept must close the connection"
+    );
+    close_fd(conn);
+    assert_eq!(client_close(client), 0);
+
+    // A panic at the hand-off of the dial.
+    let client_key = admit_new_client(server);
+    let table = table_size();
+    let fds = open_fds();
+    panic_next_hand_off(HAND_OFF_DIAL);
+    let failed = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&client_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: 0,
+    })
+    .expect_err("a dial that fails at its hand-off must fail");
+    assert!(failed.contains("panic in the tunnel"), "{failed}");
+    assert_eq!(table_size(), table, "the roll-back must keep no client");
+    assert!(
+        !scrub_drops(&key_hex(&client_key, "privkey:")),
+        "the roll-back must remove the key of the client"
+    );
+    assert!(
+        wait_until(CLOSE_WAIT, || open_fds() <= fds),
+        "the roll-back must close the descriptor and the engine: {} > {fds}",
+        open_fds()
+    );
+    assert_eq!(server_close(server), 0);
+}
+
+/// Dial `OTHER_PORT` with an admitted key, and give the descriptor and
+/// the client handle.
+fn dial_args_ok(token: &str, key: &str) -> (c_int, c_int) {
+    try_dial(&DialArgs {
+        token,
+        key: Some(key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: 0,
+    })
+    .unwrap_or_else(|e| panic!("an admitted client must reach the server: {e}"))
 }
 
 /// A close takes no new call, and it waits for the calls that run.

@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
@@ -193,4 +194,48 @@ func TailcatTestRunningCalls(h C.int) C.int {
 		return C.int(c.gate.running())
 	}
 	return -1
+}
+
+// panicHandOff holds the hand-off point that fails its next call, or
+// zero for none.
+var panicHandOff atomic.Int32
+
+// tunnelHandOff fails the call with a panic when the test armed its
+// point. The call then holds each resource that it made, so the
+// panic tests the roll-back of the call.
+func tunnelHandOff(point int) {
+	if panicHandOff.CompareAndSwap(int32(point), 0) {
+		panic("the test hook failed the hand-off")
+	}
+}
+
+// TailcatTestPanicNextHandOff fails the next call at one hand-off
+// point with a panic.
+//
+// The point is 1 for the server start, 2 for the dial, and 3 for the
+// accept. Each point stands after each resource of its call exists,
+// and before the call gives the resource to the caller.
+//
+// It returns 0 on success, and EINVAL for an unknown point.
+//
+//export TailcatTestPanicNextHandOff
+func TailcatTestPanicNextHandOff(point C.int) C.int {
+	if point < handOffStart || point > handOffAccept {
+		return C.EINVAL
+	}
+	panicHandOff.Store(int32(point))
+	return 0
+}
+
+// TailcatTestTableSize gives the count of the servers and the clients
+// of the table.
+//
+// A test of a failed call reads the count before and after the call.
+// A failed call must leave no server and no client.
+//
+//export TailcatTestTableSize
+func TailcatTestTableSize() C.int {
+	tailcatTable.mu.Lock()
+	defer tailcatTable.mu.Unlock()
+	return C.int(len(tailcatTable.servers) + len(tailcatTable.clients))
 }
