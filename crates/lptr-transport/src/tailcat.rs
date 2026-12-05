@@ -476,7 +476,7 @@ fn close_fd(fd: c_int) {
 
 /// Turn the descriptor of one connection into a stream.
 ///
-/// The descriptor is the C end of a Unix socket pair that the overlay
+/// The descriptor is the C end of a Unix socketpair that the overlay
 /// made. The stream owns it.
 #[cfg(unix)]
 fn stream_of(fd: c_int) -> Result<tokio::net::UnixStream, TransportError> {
