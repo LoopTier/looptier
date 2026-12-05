@@ -5,6 +5,9 @@
 # workspace version and the change log, and it tests the check scripts.
 # The job "build" gets protoc and Rust at pinned versions, builds lptr
 # for each of the five targets, checks the file, and keeps it as an
+# artifact of the run. The job "package" makes the five archives,
+# install.sh, the Homebrew formula, and SHA256SUMS. It makes a build
+# provenance attestation for each archive and keeps the files as an
 # artifact of the run. No job uploads a release.
 #
 # No step puts a value of the event into a shell line directly. A step
@@ -40,6 +43,8 @@ jobs:
         run: packaging/release/check-tag.sh "$TAG" Cargo.toml CHANGELOG.md
       - name: Test the check scripts
         run: packaging/release/test-release-checks.sh
+      - name: Test the package script
+        run: packaging/release/test-package.sh
 
   build:
     needs: [check]
@@ -256,4 +261,50 @@ jobs:
         with:
           name: lptr-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/lptr
+          if-no-files-found: error
+
+  # The only job with a write permission. The attestation needs an OIDC
+  # token, a write of the attestation, and a write of the storage record.
+  # These are the permissions of the usage text of actions/attest. The
+  # checkout needs a read of the tree.
+  package:
+    needs: [build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Each artifact goes into its own folder build-files/lptr-<target>.
+      - name: Download the lptr file of each target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lptr-*
+          path: build-files
+          merge-multiple: false
+      # The time of each archive member is the commit time of the tag
+      # commit. The native x86_64 Linux file writes the completion scripts
+      # and the manual page.
+      - name: Make the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          time=$(git log -1 --format=%ct)
+          packaging/release/package.sh "${TAG#v}" "$time" build-files . release-files \
+            build-files/lptr-x86_64-unknown-linux-gnu/lptr
+      - name: Make the build attestation of each archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-files/release/lptr-*.tar.gz
+      - name: Keep the release files for a later job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: release-files
           if-no-files-found: error
