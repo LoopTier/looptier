@@ -731,6 +731,12 @@ msg-service-upgraded =
         [one] the service moved from { $before } to { $after }; { $count } session lives
        *[other] the service moved from { $before } to { $after }; { $count } sessions live
     }
+error-service-upgrade-count-unknown = the session count is not known: { $cause }
+service-count-doubt-other-process = a process that is not the main process of the unit answered
+service-count-doubt-no-credential = the system named no process for the connection to the service
+service-count-doubt-no-answer = the service gave no usable answer within { $secs } seconds
+service-count-doubt-holder-lock = a session holder runs, and no service answers
+service-count-doubt-holder-state = the service cannot list the sessions of its session holder
 msg-service-other-build-notice = notice: the service runs build { $service }, and this lptr is build { $client }. To move the service to this build, run: lptr service upgrade
 service-manual-setup = { $reason }; the unit file text follows for a manual setup
 error-service-no-runtime-dir = XDG_RUNTIME_DIR is not set; no user service manager is reachable from this session

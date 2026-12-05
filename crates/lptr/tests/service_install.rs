@@ -4382,11 +4382,12 @@ fn upgrade_beside_a_service_of_another_folder_changes_nothing() {
 ///
 /// Before the step, the Service, the holder, and the units are current,
 /// and the list reads `needs_restart`. The `--json` run refuses with the
-/// line of `sessions_unknown` and exits 1. Stdout holds no JSON, and no
+/// line of the unknown count and exits 1. Stdout holds no JSON, and no
 /// unit changes. After the step, the Service unit holds an older text, so
-/// the step runs the reinstall and the holder step. The list after the
-/// step reads `needs_restart`. Each run then prints the error line and
-/// exits 1, and stdout stays empty.
+/// the step runs the reinstall and the holder step. The six answers up to
+/// the holder step permit a count. The list after the step reads
+/// `needs_restart`. Each run then prints the error line and exits 1, and
+/// stdout stays empty.
 ///
 /// Wrong product: a step that counts an unknown list as zero sessions.
 /// It prints the result and exits 0, and the exit code assertion goes
@@ -4395,7 +4396,7 @@ fn upgrade_beside_a_service_of_another_folder_changes_nothing() {
 fn upgrade_with_an_unknown_count_exits_1() {
     let case = Case::new();
     case.write_units(&lptr_bin());
-    let _service = SilentService::answering(
+    let service = SilentService::answering(
         case.data_dir(),
         upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
     );
@@ -4411,7 +4412,13 @@ fn upgrade_with_an_unknown_count_exits_1() {
     );
     assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
 
+    drop(service);
+    let counted = upgrade_answer(lptr_build::BUILD, None);
+    let unknown = upgrade_answer(lptr_build::BUILD, Some("needs_restart"));
     for args in [&[][..], &["--json"][..]] {
+        let mut answers = vec![counted.clone(); 6];
+        answers.push(unknown.clone());
+        let _service = SilentService::answering_each(case.data_dir(), answers);
         fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
         let tools = FakeTools::builder()
             .show(&running_show(&lptr_bin()))
@@ -4661,6 +4668,7 @@ fn upgrade_with_a_failed_holder_step_exits_1() {
                 answer.clone(),
                 answer.clone(),
                 answer.clone(),
+                answer.clone(),
                 failed.clone(),
                 answer,
             ],
@@ -4673,6 +4681,191 @@ fn upgrade_with_a_failed_holder_step_exits_1() {
         assert_eq!(stdout, "", "{args:?}: no result");
         assert!(stderr.starts_with("error:"), "{args:?}: {stderr}");
     }
+}
+
+/// The line of an outside Service on stdout.
+const OUTSIDE_LINE: &str =
+    "a service runs outside the service manager; no second service starts, and nothing changed\n";
+
+/// A first read that passes its bound proves nothing.
+///
+/// The manager runs a Service of the old unit form, and its main process
+/// is a live process. A Service that a person started by hand answers on
+/// this data directory. Its first `service_info` read passes the bound of
+/// the read. Each later read gives zero sessions. The process of the
+/// connection is not the main process of the unit. The step reads a
+/// Service outside the manager. It stops nothing, changes no unit, and
+/// exits 0 in the text form and in the JSON form. The JSON form names no
+/// count and no build.
+///
+/// Wrong product: a step that skips the process check when the first
+/// read fails. It counts zero sessions and stops `lptr.service`, and the
+/// record assertion goes RED.
+#[test]
+fn upgrade_after_a_silent_first_read_changes_nothing() {
+    use common::holders::alive;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let mut main = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("the main process starts");
+    let main_pid = i32::try_from(main.id()).expect("a process ID fits");
+    let before = unit_texts(&case);
+    for args in [&[][..], &["--json"][..]] {
+        let _service = SilentService::answering_each(
+            case.data_dir(),
+            vec![Vec::new(), upgrade_answer("0.1.0+aaaaaaaaa", None)],
+        );
+        let tools = FakeTools::builder()
+            .show(&running_show_with_pid(&lptr_bin(), main.id()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        let records = tools.records();
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        if args.is_empty() {
+            assert_eq!(stdout, OUTSIDE_LINE);
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "action": "none",
+                    "reason": "outside_manager",
+                    "before": null,
+                    "after": null,
+                    "sessions": null,
+                })
+            );
+        }
+        assert!(!changes_a_unit(&records), "{args:?}: {records:?}");
+        assert!(
+            !records.iter().any(|line| line.contains("stop")),
+            "{args:?}: no stop call: {records:?}"
+        );
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+        assert!(alive(main_pid), "{args:?}: the main process runs on");
+    }
+    let _ = main.kill();
+    let _ = main.wait();
+}
+
+/// No Service after the step, while a holder holds the holder lock, is
+/// no count of zero.
+///
+/// The Service unit holds an older text, so the step runs the reinstall.
+/// The test holds the holder lock. The Service gives its five answers up
+/// to a `holder_restart` that passes. Then it exits, and no Service
+/// answers. Each run prints the error line with the cause and exits 1.
+/// Stdout holds no result.
+///
+/// Wrong product: a step that reads no Service after the step as zero
+/// sessions. It prints the result and exits 0, and the exit code
+/// assertion goes RED.
+#[test]
+fn upgrade_with_no_service_after_the_step_and_a_held_lock_exits_1() {
+    use lptr_cap_terminal::holder::socket::lock_path;
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let lock = fs::File::create(lock_path(case.data_dir())).unwrap();
+    lock.try_lock().expect("the test holds the holder lock");
+    let answer = upgrade_answer_with(lptr_build::BUILD, Some(lptr_build::BUILD), Some("running"));
+    for args in [&[][..], &["--json"][..]] {
+        fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+        let _service = SilentService::answering_then_gone(case.data_dir(), vec![answer.clone(); 5]);
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert!(
+            stderr.lines().any(|line| line
+                == "error: the session count is not known: a session holder runs, and no service answers"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            tools.records().contains(&systemctl("restart lptr.service")),
+            "{args:?}: the step ran: {:?}",
+            tools.records()
+        );
+    }
+}
+
+/// An unknown count refuses the step before any write.
+///
+/// The Service unit holds an older text, so the step would run the
+/// reinstall. The holder units keep the holder, so the reinstall ends no
+/// session. The list reads `needs_restart`. Each run prints the error
+/// line with the cause and exits 1. No unit file changes, and no manager
+/// call changes a unit.
+///
+/// Wrong product: a step that counts only for a reinstall that ends the
+/// holder. It rewrites the unit file first, and the text assertion goes
+/// RED.
+#[test]
+fn upgrade_refuses_an_unknown_count_before_any_write() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+    let before = unit_texts(&case);
+    let _service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer(lptr_build::BUILD, Some("needs_restart")),
+    );
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert_eq!(
+            stderr,
+            "error: the session count is not known: the service cannot list the sessions of its session holder\n",
+            "{args:?}"
+        );
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+        assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+    }
+}
+
+/// A Service outside the manager gets no count, also in the JSON form.
+///
+/// The main process of the unit is a live process. A Service that a
+/// person started by hand answers `service_info`, and its list passes
+/// the bound of the read. The `--json` run exits 0 with the reason
+/// `outside_manager` and no count. No unit changes.
+///
+/// Wrong product: a JSON form that counts the sessions of that Service.
+/// The list passes its bound, the step exits 1, and the exit code
+/// assertion goes RED.
+#[test]
+fn upgrade_json_beside_a_service_outside_the_manager_exits_0() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let _service = SilentService::answering_each(
+        case.data_dir(),
+        vec![upgrade_answer(lptr_build::BUILD, None), Vec::new()],
+    );
+    let mut main = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("the main process starts");
+    let tools = FakeTools::builder()
+        .show(&running_show_with_pid(&lptr_bin(), main.id()))
+        .write();
+    let before = unit_texts(&case);
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+    let records = tools.records();
+    let _ = main.kill();
+    let _ = main.wait();
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(json["reason"], "outside_manager");
+    assert_eq!(json["sessions"], serde_json::Value::Null, "no count");
+    assert!(!changes_a_unit(&records), "{records:?}");
+    assert_eq!(unit_texts(&case), before, "no write");
 }
 
 /// `service upgrade` has no `--force` option. The parser refuses it with

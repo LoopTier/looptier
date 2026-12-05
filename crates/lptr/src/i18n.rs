@@ -1311,6 +1311,12 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-service-upgrade-current",
     "msg-service-upgraded",
     "msg-service-other-build-notice",
+    "error-service-upgrade-count-unknown",
+    "service-count-doubt-other-process",
+    "service-count-doubt-no-credential",
+    "service-count-doubt-no-answer",
+    "service-count-doubt-holder-lock",
+    "service-count-doubt-holder-state",
 ];
 
 /// The catalog key of a parameter error.

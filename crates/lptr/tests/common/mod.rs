@@ -1235,6 +1235,9 @@ enum SilentMode {
     /// list, and hold the connection. The last frame answers each later
     /// connection.
     Answer(Vec<Vec<u8>>),
+    /// Answer as [`SilentMode::Answer`] once for each frame. Then remove
+    /// the socket file and stop.
+    AnswerThenGone(Vec<Vec<u8>>),
 }
 
 #[allow(dead_code)]
@@ -1263,6 +1266,14 @@ impl SilentService {
         Self::start(data_dir, SilentMode::Answer(frames))
     }
 
+    /// Bind the socket of `data_dir` and answer connection `n` with the
+    /// frame `n` of `frames`. After the last frame, remove the socket
+    /// file and stop. A later connect then finds no Service.
+    pub fn answering_then_gone(data_dir: &Path, frames: Vec<Vec<u8>>) -> Self {
+        assert!(!frames.is_empty(), "one frame at least");
+        Self::start(data_dir, SilentMode::AnswerThenGone(frames))
+    }
+
     fn start(data_dir: &Path, mode: SilentMode) -> Self {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1271,6 +1282,7 @@ impl SilentService {
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let socket = path.clone();
         let thread = std::thread::spawn(move || {
             let mut held = Vec::new();
             let mut accepted = 0usize;
@@ -1282,7 +1294,7 @@ impl SilentService {
                 match &mode {
                     SilentMode::Hold => held.push(stream),
                     SilentMode::Close => drop(stream),
-                    SilentMode::Answer(frames) => {
+                    SilentMode::Answer(frames) | SilentMode::AnswerThenGone(frames) => {
                         let frame = &frames[accepted.min(frames.len() - 1)];
                         accepted += 1;
                         let _ = stream.set_nonblocking(false);
@@ -1295,9 +1307,20 @@ impl SilentService {
                             }
                         }
                         held.push(stream);
+                        if matches!(mode, SilentMode::AnswerThenGone(_)) && accepted == frames.len()
+                        {
+                            let _ = std::fs::remove_file(&socket);
+                            break;
+                        }
                     }
                 }
             }
+            // The held connections stay open until the test drops the
+            // fixture.
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(held);
         });
         Self {
             stop,

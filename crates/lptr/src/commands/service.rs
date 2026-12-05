@@ -9,8 +9,8 @@ use lptr::client::{self, ClientError};
 use lptr::i18n::Catalog;
 use lptr::service_manager::logs::{self, LogsArgs, LogsOutcome};
 use lptr::service_manager::{
-    self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
-    Preflight, SessionCommand,
+    self, CountDoubt, HostCondition, IoOperation, LastExit, LingerState, ManagedSessions, Manager,
+    ManagerError, ManagerStatus, Preflight, SessionCommand,
 };
 use lptr_ipc::{
     CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
@@ -35,6 +35,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
+    if let Err(code) = refuse_ending_install(cat, manager.as_ref(), &preflight, data_dir, force) {
+        return code;
+    }
     match install_and_wait(cat, manager.as_ref(), &preflight, data_dir, force, true) {
         Ok(_) => {
             // The Service is installed and runs, so the upgrade step of the
@@ -46,24 +49,19 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
 }
 
-/// The install of `service install` up to the first `service_info`
-/// answer. The answer is that `service_info` result, or the exit code of
-/// a failed install.
+/// The session rule of `service install`.
 ///
 /// A reinstall that ends the session holder follows the session rule.
 /// On Linux, that is the move from the old unit form to the holder
 /// units. An install that makes the move also refuses a held holder lock
 /// without `force`. A session count of the Service lifts that refusal.
-/// With `print`, the lines of the file and of the Service go to stdout.
-/// The warnings and the errors go to stderr in each case.
-fn install_and_wait(
+fn refuse_ending_install(
     cat: &Catalog,
     manager: &dyn Manager,
     preflight: &Preflight,
     data_dir: &Path,
     force: bool,
-    print: bool,
-) -> Result<ServiceInfoResult, i32> {
+) -> Result<(), i32> {
     // A first install has no Service of the manager to end. A Service
     // that runs by hand refuses the install as a foreground Service.
     let mut counted = false;
@@ -75,6 +73,24 @@ fn install_and_wait(
     if !counted {
         refuse_running_holder(cat, manager, data_dir, force)?;
     }
+    Ok(())
+}
+
+/// The install of `service install` up to the first `service_info`
+/// answer. The answer is that `service_info` result, or the exit code of
+/// a failed install.
+///
+/// The caller runs the session rule first. With `print`, the lines of
+/// the file and of the Service go to stdout. The warnings and the errors
+/// go to stderr in each case.
+fn install_and_wait(
+    cat: &Catalog,
+    manager: &dyn Manager,
+    preflight: &Preflight,
+    data_dir: &Path,
+    force: bool,
+    print: bool,
+) -> Result<ServiceInfoResult, i32> {
     let report = manager
         .install(preflight, force)
         .map_err(|error| install_refusal(cat, manager, &error))?;
@@ -152,13 +168,16 @@ impl UpgradeReason {
 /// `lptr service upgrade [--json]`: move the installed Service and its
 /// session holder to the build at the unit path.
 ///
-/// The checks run in this order, and the first that holds ends the
+/// One read of the Service holds the whole proof, see
+/// [`service_manager::managed_sessions`]. It runs before any change. The
+/// checks then run in this order, and the first that holds ends the
 /// command with exit 0 and no change:
 ///
 /// 1. No unit file or plist exists.
-/// 2. A Service answers, and its process is not the main process of the
-///    unit. No second Service starts. The kernel names the process of the
-///    answer, so a main process of the manager alone is no proof.
+/// 2. A process that is not the main process of the unit took the
+///    connection. That Service runs outside the manager, and the step
+///    counts none of its sessions. The kernel names the process, so a
+///    main process of the manager alone is no proof.
 /// 3. The unit path names another file than the running program.
 /// 4. The Service, the holder, and the unit text are of this build. The
 ///    unit text is the text of each file that the install writes. No
@@ -166,14 +185,16 @@ impl UpgradeReason {
 ///    current.
 ///
 /// Else the reinstall of `service install` runs with no `--force`, and
-/// the unit path stays. The holder step then moves the holder in place.
-/// A check of the new binary that refuses the saved state keeps the old
-/// holder with every session. The command then exits 1, as it does for
-/// each other end where the holder did not move.
+/// the unit path stays. The reinstall needs a proven count or no
+/// Service. The holder step then moves the holder in place. A check of
+/// the new binary that refuses the saved state keeps the old holder with
+/// every session. The command then exits 1, as it does for each other
+/// end where the holder did not move.
 ///
-/// An unknown session count is not zero. Before the step it refuses with
-/// `sessions_unknown`. After the step it prints the error line and exits
-/// 1, with no JSON on stdout.
+/// An unknown session count is not zero. The command then prints the
+/// error line with the cause and exits 1, with no JSON on stdout. That
+/// holds before the step and after it. The count after the step takes
+/// the same proof.
 pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -183,20 +204,33 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
-    let answer = service_manager::probe_service_process(data_dir);
-    let info = answer.as_ref().map(|(info, _)| info);
-    let before = info.and_then(|info| info.build.clone());
-    let unchanged = |reason: UpgradeReason, line: String| {
-        if json {
-            // An unknown count is not zero. Before the step it refuses.
-            let sessions = match service_manager::terminal_session_count(data_dir) {
-                Ok(sessions) => sessions,
-                Err(error) => return report_error(cat, &error),
-            };
-            print_upgrade_json(reason, before.as_deref(), before.as_deref(), sessions);
-        } else {
-            println!("{line}");
+    // With no unit, the manager names no main process. Each answer then
+    // comes from outside the manager.
+    let status = if preflight.is_installed() {
+        match manager.status() {
+            Ok(status) => Some(status),
+            Err(error) => return report_error(cat, &error),
         }
+    } else {
+        None
+    };
+    // This read holds the whole proof. No call below changes a unit file,
+    // a unit, or a process before it gave a count or no Service.
+    let main = status.as_ref().and_then(|status| status.pid);
+    let read = service_manager::managed_sessions(data_dir, main);
+    let unchanged = |reason: UpgradeReason, line: String| {
+        if !json {
+            println!("{line}");
+            return 0;
+        }
+        // A Service outside the manager gets no count and no build.
+        let (before, sessions) = match &read {
+            ManagedSessions::Counted { info, sessions } => (info.build.as_deref(), Some(*sessions)),
+            ManagedSessions::NoService => (None, Some(0)),
+            ManagedSessions::Unknown(CountDoubt::OtherProcess) => (None, None),
+            ManagedSessions::Unknown(doubt) => return report_doubt(cat, *doubt),
+        };
+        print_upgrade_json(reason, before, before, sessions);
         0
     };
     if !preflight.is_installed() {
@@ -205,16 +239,7 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
             cat.get("msg-service-upgrade-not-installed"),
         );
     }
-    let status = match manager.status() {
-        Ok(status) => status,
-        Err(error) => return report_error(cat, &error),
-    };
-    // The step counts sessions and changes units only for the Service
-    // of the manager.
-    if answer
-        .as_ref()
-        .is_some_and(|(_, pid)| !is_main_process(*pid, status.pid))
-    {
+    if matches!(read, ManagedSessions::Unknown(CountDoubt::OtherProcess)) {
         return unchanged(
             UpgradeReason::OutsideManager,
             cat.get("msg-service-upgrade-outside-manager"),
@@ -222,8 +247,8 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     }
     // A unit that the manager has not loaded gives no start path. The
     // file then names it.
-    let unit_binary = match status.binary.as_ref() {
-        Some(binary) => Some(binary.path.clone()),
+    let unit_binary = match status.and_then(|status| status.binary) {
+        Some(binary) => Some(binary.path),
         None => installed_program(manager.as_ref(), preflight.path()),
     };
     let unit_binary = match unit_binary {
@@ -245,10 +270,18 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Err(error) => return report_error(cat, &error),
     };
     // A running holder whose build the Service does not know is not
-    // current. No holder at all is current.
-    let holder_current = match info.and_then(|info| info.holder_build.as_deref()) {
-        Some(holder) => holder == lptr_build::BUILD,
-        None => !service_manager::holder_lock_held(data_dir),
+    // current. No holder at all is current. An unproven count proves no
+    // build.
+    let (before, holder_current) = match &read {
+        ManagedSessions::Counted { info, .. } => (
+            info.build.clone(),
+            match info.holder_build.as_deref() {
+                Some(holder) => holder == lptr_build::BUILD,
+                None => !service_manager::holder_lock_held(data_dir),
+            },
+        ),
+        ManagedSessions::NoService => (None, true),
+        ManagedSessions::Unknown(_) => (None, false),
     };
     let text_current = manager.install_files().is_ok_and(|files| {
         files
@@ -261,6 +294,16 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
             cat.get1("msg-service-upgrade-current", "build", lptr_build::BUILD),
         );
     }
+    // The reinstall changes units, so it needs a proven count. Open
+    // sessions refuse a reinstall that ends the holder.
+    let sessions = match read {
+        ManagedSessions::Counted { sessions, .. } => sessions,
+        ManagedSessions::NoService => 0,
+        ManagedSessions::Unknown(doubt) => return report_doubt(cat, doubt),
+    };
+    if sessions > 0 && manager.ends_sessions(SessionCommand::Install) {
+        return report_error(cat, &ManagerError::SessionsOpen { count: sessions });
+    }
     let after = match install_and_wait(cat, manager.as_ref(), &preflight, data_dir, false, false) {
         Ok(info) => info.build,
         Err(code) => return code,
@@ -271,19 +314,24 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
             return EXIT_CODE_ERROR;
         }
     }
-    // The count of the Service names each session that lives after the
-    // step. An unknown count is not zero: the error line goes to stderr,
-    // and stdout holds no JSON.
-    let sessions = match service_manager::terminal_session_count(data_dir) {
-        Ok(sessions) => sessions,
+    // The count after the step takes the same proof, with the main
+    // process of the restarted unit. An unknown count is not zero: the
+    // error line goes to stderr, and stdout holds no JSON.
+    let main = match manager.status() {
+        Ok(status) => status.pid,
         Err(error) => return report_error(cat, &error),
+    };
+    let sessions = match service_manager::managed_sessions(data_dir, main) {
+        ManagedSessions::Counted { sessions, .. } => sessions,
+        ManagedSessions::NoService => 0,
+        ManagedSessions::Unknown(doubt) => return report_doubt(cat, doubt),
     };
     if json {
         print_upgrade_json(
             UpgradeReason::Upgraded,
             before.as_deref(),
             after.as_deref(),
-            sessions,
+            Some(sessions),
         );
     } else {
         let unknown = cat.service_value_unknown();
@@ -317,12 +365,6 @@ fn installed_program(manager: &dyn Manager, path: &Path) -> Option<std::path::Pa
     }
 }
 
-/// True when the process that answered IPC is the main process of the
-/// unit. Both IDs must be known and equal.
-fn is_main_process(answered: Option<u32>, main: Option<u32>) -> bool {
-    matches!((answered, main), (Some(answered), Some(main)) if answered == main)
-}
-
 /// True when `path` names the file of the running program: both files
 /// have one device number and one file number. A path that names no
 /// file gives false.
@@ -339,12 +381,13 @@ fn names_running_program(path: &Path) -> bool {
 
 /// Print the JSON result of `service upgrade`. The result holds the
 /// action, the reason, the two builds, and the session count after the
-/// step.
+/// step. A Service outside the manager gets no count: `sessions` is then
+/// `null`.
 fn print_upgrade_json(
     reason: UpgradeReason,
     before: Option<&str>,
     after: Option<&str>,
-    sessions: usize,
+    sessions: Option<usize>,
 ) {
     let action = if reason == UpgradeReason::Upgraded {
         "upgraded"
@@ -870,6 +913,27 @@ fn manager_for(cat: &Catalog, data_dir: &Path) -> Result<Box<dyn Manager>, i32> 
 /// Print one error line and return the exit code 1.
 fn report_error(cat: &Catalog, error: &ManagerError) -> i32 {
     eprint_error(cat, &error_text(cat, error));
+    EXIT_CODE_ERROR
+}
+
+/// Print the error line of a session count that the step cannot prove,
+/// and return the exit code 1. The line names the cause.
+fn report_doubt(cat: &Catalog, doubt: CountDoubt) -> i32 {
+    let cause = match doubt {
+        CountDoubt::OtherProcess => cat.get("service-count-doubt-other-process"),
+        CountDoubt::NoCredential => cat.get("service-count-doubt-no-credential"),
+        CountDoubt::NoAnswer => cat.get1(
+            "service-count-doubt-no-answer",
+            "secs",
+            &service_manager::SESSION_COUNT_WAIT.as_secs().to_string(),
+        ),
+        CountDoubt::HolderLock => cat.get("service-count-doubt-holder-lock"),
+        CountDoubt::HolderState => cat.get("service-count-doubt-holder-state"),
+    };
+    eprint_error(
+        cat,
+        &cat.get1("error-service-upgrade-count-unknown", "cause", &cause),
+    );
     EXIT_CODE_ERROR
 }
 

@@ -180,7 +180,7 @@ fn holder_and_parent(data_dir: &Path) -> (i32, Option<i32>) {
 /// `--force` it records `enable` then `restart`. The holder stays the
 /// child of the Service in both runs.
 ///
-/// Falsification: let `terminal_session_count` give 0 for every answer.
+/// Falsification: let `answered_session_count` give 0 for every answer.
 /// The first exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_warns_with_sessions_and_forces() {
@@ -465,10 +465,10 @@ fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
 /// reaches that case.
 ///
 /// Falsification: give 0 for a read that times out in
-/// `terminal_session_count`. The first exit code assertion goes RED.
+/// `answered_session_count`. The first exit code assertion goes RED.
 /// Map every connect error to `NoService` in `connect_outcome`. The
 /// full backlog assertion goes RED. Give 0 for an IPC error or for a
-/// decode error in `terminal_session_count`. The assertion of that case
+/// decode error in `answered_session_count`. The assertion of that case
 /// goes RED.
 #[test]
 fn an_uncertain_session_count_refuses_without_force() {
@@ -506,7 +506,7 @@ fn an_uncertain_session_count_refuses_without_force() {
         );
     }
     assert_eq!(
-        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
+        lptr::service_manager::answered_session_count(data.path()).map_err(|error| error.code()),
         Err("sessions_unknown"),
         "the silent Service gives the code sessions_unknown"
     );
@@ -561,7 +561,7 @@ fn an_uncertain_session_count_refuses_without_force() {
             SilentService::answering(data.path(), undecodable.clone())
         };
         assert_eq!(
-            lptr::service_manager::terminal_session_count(data.path())
+            lptr::service_manager::answered_session_count(data.path())
                 .map_err(|error| error.code()),
             Err("sessions_unknown"),
             "{case} gives the code sessions_unknown"
@@ -587,7 +587,7 @@ fn an_uncertain_session_count_refuses_without_force() {
     // `EAGAIN`. It is reachable, so the count is uncertain.
     let busy = FullBacklogService::listen(data.path());
     assert_eq!(
-        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
+        lptr::service_manager::answered_session_count(data.path()).map_err(|error| error.code()),
         Err("sessions_unknown"),
         "a full backlog gives the code sessions_unknown"
     );
@@ -611,9 +611,9 @@ fn an_uncertain_session_count_refuses_without_force() {
     let stale = std::os::unix::net::UnixListener::bind(data.path().join("lptr.sock")).unwrap();
     drop(stale);
     assert_eq!(
-        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
-        Ok(0),
-        "a refused connection counts as zero sessions"
+        lptr::service_manager::answered_session_count(data.path()).map_err(|error| error.code()),
+        Ok(None),
+        "a refused connection reads as no Service"
     );
     fs::remove_file(data.path().join("lptr.sock")).unwrap();
 
@@ -1121,8 +1121,8 @@ async fn uninstall_with_sessions_needs_force() {
 /// One terminal session and one Agent session of the fake agent run on
 /// the Target. `service uninstall` refuses with the count 2.
 ///
-/// Falsification: count the kind `terminal` alone in
-/// `terminal_session_count`. The count is then 1, and the assertion goes
+/// Falsification: count the kind `terminal` alone in `list_count`. The
+/// count is then 1, and the assertion goes
 /// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_guard_counts_agent_sessions() {

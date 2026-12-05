@@ -2594,6 +2594,12 @@ const PACKAGING_KEYS: &[&str] = &[
     "msg-service-other-build-notice",
     "service-holder-line",
     "service-binary-missing-line",
+    "error-service-upgrade-count-unknown",
+    "service-count-doubt-other-process",
+    "service-count-doubt-no-credential",
+    "service-count-doubt-no-answer",
+    "service-count-doubt-holder-lock",
+    "service-count-doubt-holder-state",
 ];
 
 /// Every packaging key exists in English. Each other launch locale holds

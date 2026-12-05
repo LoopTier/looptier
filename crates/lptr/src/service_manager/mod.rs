@@ -943,31 +943,6 @@ pub fn probe_service(data_dir: &Path) -> Option<ServiceInfoResult> {
     answer
 }
 
-/// One `service_info` probe of the Service of `data_dir`, with the
-/// process ID of the Service that answered.
-///
-/// `None` means no Service answered within [`PROBE_TIMEOUT`]. The process
-/// ID comes from the kernel credentials of the connection, not from the
-/// answer. A Service of an older build thus gives it too. The ID is
-/// `None` when the kernel names no process.
-pub fn probe_service_process(data_dir: &Path) -> Option<(ServiceInfoResult, Option<u32>)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let answer = runtime.block_on(async {
-        let call = crate::client::call_simple_with_peer(data_dir, lptr_ipc::CMD_SERVICE_INFO);
-        match tokio::time::timeout(PROBE_TIMEOUT, call).await {
-            Ok(Ok((Some(body), pid))) => lptr_ipc::decode_body::<ServiceInfoResult>(&body)
-                .ok()
-                .map(|info| (info, pid)),
-            _ => None,
-        }
-    });
-    runtime.shutdown_background();
-    answer
-}
-
 /// One `service_info` read with no bound of its own. The caller bounds it.
 async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     match crate::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO).await {
@@ -976,37 +951,14 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     }
 }
 
-/// The number of open sessions of the Point of `data_dir`.
-///
-/// The count comes from the holder mirror of the Service, read with
-/// `process_list` for every kind. It takes the rows of the kinds
-/// `terminal` and `agent`. A terminal session and an Agent session are
-/// each one row without a `session` field. The hidden session of an
-/// ephemeral exec child is such a row as well. The count takes those
-/// rows. An exec child inside a session carries that session and is left
-/// out.
-///
-/// A Service that is not reachable has no sessions: no socket, or a
-/// refused connection, gives zero. [`answered_session_count`] tells that
-/// case apart from a count of zero. A reachable Service that gives no
-/// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
-/// an IPC error, or a decode error therefore gives
-/// [`ManagerError::SessionsUnknown`]. So does a list whose holder state
-/// reads `needs_restart`. That holder failed its `hello`, so the mirror
-/// cannot list its sessions. While a holder holds the holder lock, a list
-/// with another state than `running` gives the same error. A Service of
-/// an older build sends no state. A mirror that did not reach the holder
-/// reads `absent`. Neither list counts the sessions of that holder.
-pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
-    answered_session_count(data_dir).map(|count| count.unwrap_or(0))
-}
-
 /// The number of open sessions of the Point of `data_dir`, as the Service
 /// answered it.
 ///
 /// The answer is `None` when no Service is reachable: no socket, or a
-/// refused connection. Every other case reads as
-/// [`terminal_session_count`] describes.
+/// refused connection. A reachable Service that gives no usable count
+/// within [`SESSION_COUNT_WAIT`] is uncertain. A timeout, an IPC error,
+/// or a decode error therefore gives [`ManagerError::SessionsUnknown`].
+/// So does a list that `list_count` refuses.
 pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1017,35 +969,166 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
             .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
         match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
-            Ok(Ok(Some(body))) => {
-                let list = lptr_ipc::decode_body::<ProcessListResult>(&body)
-                    .map_err(|_| ManagerError::SessionsUnknown)?;
-                // A holder whose `hello` failed holds sessions that the
-                // mirror cannot list. Its empty list is no count.
-                if list.holder_state.as_deref() == Some(HOLDER_NEEDS_RESTART) {
-                    return Err(ManagerError::SessionsUnknown);
-                }
-                // The list of a mirror that does not follow the holder is
-                // no count while a holder runs.
-                if list.holder_state.as_deref() != Some(HOLDER_RUNNING)
-                    && holder_lock_held(data_dir)
-                {
-                    return Err(ManagerError::SessionsUnknown);
-                }
-                Ok(Some(
-                    list.processes
-                        .iter()
-                        .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
-                        .filter(|process| process.session.is_none())
-                        .count(),
-                ))
-            }
+            Ok(Ok(Some(body))) => list_count(&body, data_dir)
+                .map(Some)
+                .ok_or(ManagerError::SessionsUnknown),
             Ok(Err(crate::client::ClientError::NoService)) => Ok(None),
             _ => Err(ManagerError::SessionsUnknown),
         }
     });
     runtime.shutdown_background();
     count
+}
+
+/// The count of open sessions in one `process_list` answer, or `None`
+/// when the answer permits no count.
+///
+/// The count takes the rows of the kinds `terminal` and `agent`. A
+/// terminal session and an Agent session are each one row without a
+/// `session` field. The hidden session of an ephemeral exec child is such
+/// a row as well. An exec child inside a session carries that session and
+/// is left out.
+///
+/// A body that does not decode permits no count. Nor does a list whose
+/// holder state reads `needs_restart`: that holder failed its `hello`, so
+/// the mirror cannot list its sessions. While a holder holds the holder
+/// lock, a list with another state than `running` permits no count. A
+/// Service of an older build sends no state. A mirror that did not reach
+/// the holder reads `absent`. Neither list counts the sessions of that
+/// holder.
+fn list_count(body: &[u8], data_dir: &Path) -> Option<usize> {
+    let list = lptr_ipc::decode_body::<ProcessListResult>(body).ok()?;
+    if list.holder_state.as_deref() == Some(HOLDER_NEEDS_RESTART) {
+        return None;
+    }
+    if list.holder_state.as_deref() != Some(HOLDER_RUNNING) && holder_lock_held(data_dir) {
+        return None;
+    }
+    Some(
+        list.processes
+            .iter()
+            .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
+            .filter(|process| process.session.is_none())
+            .count(),
+    )
+}
+
+/// What one read of the managed Service proves about its sessions.
+#[derive(Debug)]
+pub enum ManagedSessions {
+    /// The main process of the unit gave both answers, and the list
+    /// permits a count.
+    Counted {
+        /// The `service_info` answer.
+        info: ServiceInfoResult,
+        /// The count of open sessions in the list.
+        sessions: usize,
+    },
+    /// No Service is reachable, and no holder holds the holder lock.
+    NoService,
+    /// The read proves no count. The doubt names the cause.
+    Unknown(CountDoubt),
+}
+
+/// Why a read of the managed Service proves no session count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountDoubt {
+    /// A process that is not the main process of the unit took the
+    /// connection. That Service runs outside the manager.
+    OtherProcess,
+    /// The kernel named no process for the connection.
+    NoCredential,
+    /// A read failed, gave no body that decodes, or passed its bound.
+    NoAnswer,
+    /// No Service is reachable, and a holder holds the holder lock.
+    HolderLock,
+    /// The list of the Service permits no count of the holder sessions.
+    HolderState,
+}
+
+/// Read the sessions of the managed Service of `data_dir`, with the proof
+/// that the answers came from its main process.
+///
+/// `main` is the main process that the manager names. The call reads
+/// `service_info`, then `process_list`, each on a connection of its own.
+/// Each connection must have a peer with the process ID `main`. A peer
+/// with another ID ends the read at once: no list of that Service is
+/// read. Each read has its bound: [`PROBE_TIMEOUT`] and
+/// [`SESSION_COUNT_WAIT`]. The answer is [`ManagedSessions::Counted`]
+/// only when both reads pass and the list permits a count.
+pub fn managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSessions {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ManagedSessions::Unknown(CountDoubt::NoAnswer);
+    };
+    let read = runtime.block_on(read_managed_sessions(data_dir, main));
+    runtime.shutdown_background();
+    read
+}
+
+/// The reads of [`managed_sessions`] on the current runtime.
+async fn read_managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSessions {
+    let doubt = ManagedSessions::Unknown;
+    let info = match main_process_call(
+        data_dir,
+        main,
+        lptr_ipc::CMD_SERVICE_INFO,
+        &[],
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(body)) => body,
+        Ok(None) if holder_lock_held(data_dir) => return doubt(CountDoubt::HolderLock),
+        Ok(None) => return ManagedSessions::NoService,
+        Err(cause) => return doubt(cause),
+    };
+    let Ok(info) = lptr_ipc::decode_body::<ServiceInfoResult>(&info) else {
+        return doubt(CountDoubt::NoAnswer);
+    };
+    let Ok(params) = lptr_ipc::encode_body(&ProcessListParams { kind: None }) else {
+        return doubt(CountDoubt::NoAnswer);
+    };
+    let list = lptr_ipc::CMD_PROCESS_LIST;
+    match main_process_call(data_dir, main, list, &params, SESSION_COUNT_WAIT).await {
+        Ok(Some(body)) => match list_count(&body, data_dir) {
+            Some(sessions) => ManagedSessions::Counted { info, sessions },
+            None => doubt(CountDoubt::HolderState),
+        },
+        // The Service went away between the two reads.
+        Ok(None) => doubt(CountDoubt::NoAnswer),
+        Err(cause) => doubt(cause),
+    }
+}
+
+/// One call whose answer must come from the main process `main`.
+///
+/// The answer is the result body. `None` means that no Service is
+/// reachable: no socket, or a refused connection. The connect has the
+/// bound of the client, and the exchange has `bound`.
+async fn main_process_call(
+    data_dir: &Path,
+    main: Option<u32>,
+    cmd: &str,
+    params: &[u8],
+    bound: Duration,
+) -> Result<Option<Vec<u8>>, CountDoubt> {
+    use crate::client::ClientError;
+    let (pid, body) = match crate::client::call_with_peer(data_dir, cmd, params, bound).await {
+        Ok(answer) => answer,
+        Err(ClientError::NoService) => return Ok(None),
+        Err(_) => return Err(CountDoubt::NoAnswer),
+    };
+    let pid = pid.ok_or(CountDoubt::NoCredential)?;
+    if main != Some(pid) {
+        return Err(CountDoubt::OtherProcess);
+    }
+    match body {
+        Ok(Some(body)) => Ok(Some(body)),
+        _ => Err(CountDoubt::NoAnswer),
+    }
 }
 
 /// The holder state word of a holder whose `hello` failed.
