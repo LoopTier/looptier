@@ -4269,28 +4269,50 @@ fn upgrade_with_equal_builds_changes_nothing() {
 }
 
 /// With no unit file, the step says that no Service is installed and
-/// exits 0. It runs the manager check alone.
+/// exits 0. It runs the manager check alone. The JSON result names no
+/// count and no build.
+///
+/// The second case holds the holder lock, and no Service answers. A probe
+/// would read an unknown count there. The step reads no count, so each
+/// form gives the same result.
 ///
 /// Wrong product: a step that installs when no unit exists. The record
+/// assertion goes RED. A step that probes the Service first counts zero
+/// sessions in the first case, and refuses in the second case. The JSON
 /// assertion goes RED.
 #[test]
 fn upgrade_with_no_unit_changes_nothing() {
+    use lptr_cap_terminal::holder::socket::lock_path;
     let case = Case::new();
-    let tools = FakeTools::builder().write();
-    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout, "no service is installed; nothing changed\n");
-    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
-    assert!(!case.unit_path().exists(), "no write");
+    for held in [false, true] {
+        let lock = fs::File::create(lock_path(case.data_dir())).unwrap();
+        if held {
+            lock.try_lock().expect("the test holds the holder lock");
+        }
+        let tools = FakeTools::builder().write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+        assert_eq!(code, Some(0), "held {held}: {stderr}");
+        assert_eq!(stdout, "no service is installed; nothing changed\n");
+        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+        assert!(!case.unit_path().exists(), "no write");
 
-    let (code, stdout, _) = run_upgrade(&case, &tools, &["--json"]);
-    assert_eq!(code, Some(0));
-    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
-    assert_eq!(json["action"], "none");
-    assert_eq!(json["reason"], "not_installed");
-    assert_eq!(json["before"], serde_json::Value::Null, "no build is null");
-    assert_eq!(json["after"], serde_json::Value::Null, "no build is null");
-    assert_eq!(json["sessions"], 0);
+        let tools = FakeTools::builder().write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, &["--json"]);
+        assert_eq!(code, Some(0), "held {held}: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "action": "none",
+                "reason": "not_installed",
+                "before": null,
+                "after": null,
+                "sessions": null,
+            }),
+            "held {held}"
+        );
+        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+    }
 }
 
 /// A Service that answers while the manager runs no main process runs

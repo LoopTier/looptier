@@ -173,7 +173,8 @@ impl UpgradeReason {
 /// checks then run in this order, and the first that holds ends the
 /// command with exit 0 and no change:
 ///
-/// 1. No unit file or plist exists.
+/// 1. No unit file or plist exists. This check runs before each probe,
+///    and its result names no count.
 /// 2. A process that is not the main process of the unit took the
 ///    connection. That Service runs outside the manager, and the step
 ///    counts none of its sessions. The kernel names the process, so a
@@ -204,19 +205,23 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
-    // With no unit, the manager names no main process. Each answer then
-    // comes from outside the manager.
-    let status = if preflight.is_installed() {
-        match manager.status() {
-            Ok(status) => Some(status),
-            Err(error) => return report_error(cat, &error),
+    // With no unit, the step reads nothing more. The result names no
+    // count and no build.
+    if !preflight.is_installed() {
+        if json {
+            print_upgrade_json(UpgradeReason::NotInstalled, None, None, None);
+        } else {
+            println!("{}", cat.get("msg-service-upgrade-not-installed"));
         }
-    } else {
-        None
+        return 0;
+    }
+    let status = match manager.status() {
+        Ok(status) => status,
+        Err(error) => return report_error(cat, &error),
     };
     // This read holds the whole proof. No call below changes a unit file,
     // a unit, or a process before it gave a count or no Service.
-    let main = status.as_ref().and_then(|status| status.pid);
+    let main = status.pid;
     let read = service_manager::managed_sessions(data_dir, main);
     let unchanged = |reason: UpgradeReason, line: String| {
         if !json {
@@ -233,12 +238,6 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         print_upgrade_json(reason, before, before, sessions);
         0
     };
-    if !preflight.is_installed() {
-        return unchanged(
-            UpgradeReason::NotInstalled,
-            cat.get("msg-service-upgrade-not-installed"),
-        );
-    }
     if matches!(read, ManagedSessions::Unknown(CountDoubt::OtherProcess)) {
         return unchanged(
             UpgradeReason::OutsideManager,
@@ -247,7 +246,7 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     }
     // A unit that the manager has not loaded gives no start path. The
     // file then names it.
-    let unit_binary = match status.and_then(|status| status.binary) {
+    let unit_binary = match status.binary {
         Some(binary) => Some(binary.path),
         None => installed_program(manager.as_ref(), preflight.path()),
     };
