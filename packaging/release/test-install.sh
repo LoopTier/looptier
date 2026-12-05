@@ -946,8 +946,9 @@ good_install_case() {
         why="$shell: the stand-in curl did not run two times"
         return 1
     fi
-    # The time limits of each download, and no limit of the total time.
-    if [ "$(grep -c -F -e '--connect-timeout 30 --speed-limit 1024 --speed-time 60' \
+    # The time limits of each download, and no limit of the total time. The
+    # next option ends the last value, so 600 does not match 60.
+    if [ "$(grep -c -F -e '--connect-timeout 30 --speed-limit 1024 --speed-time 60 --output ' \
         "$fakebin/curl-args")" -ne 2 ] || grep -q -e '--max-time' -e ' -m ' "$fakebin/curl-args"; then
         why="$shell: the curl calls have other time limits: $(tr '\n' ' ' <"$fakebin/curl-args")"
         return 1
