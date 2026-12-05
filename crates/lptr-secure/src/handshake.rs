@@ -358,7 +358,7 @@ const ANSWER_LINGER: Duration = Duration::from_secs(2);
 /// The listener keeps its write side open: an overlay stream closes both
 /// sides when one side ends. Each failure of this step ends it: the
 /// answer is advice only. A read that is always ready never yields to
-/// the time bound, so the read loop also checks the end time itself.
+/// the time bound. So the read loop also checks the end time itself.
 async fn answer_version<S>(
     stream: &mut S,
     deadline: Instant,
@@ -1901,8 +1901,8 @@ mod tests {
     /// preamble. The read loop of the listener of version 4 then never
     /// yields to its time bound. The listener must still end after two
     /// seconds. The case uses its own limit of 2.5 s, not the constant
-    /// of the listener. The listener runs on a thread of its own, so a
-    /// loop with no end fails the case at that limit.
+    /// of the listener. The listener runs on a thread of its own. A loop
+    /// with no end thus fails the case at that limit.
     ///
     /// Falsification: remove the check of the end time in the read loop
     /// of `answer_version`. The loop then never ends, and the case goes
