@@ -4378,6 +4378,49 @@ fn upgrade_beside_a_service_of_another_folder_changes_nothing() {
     assert_eq!(unit_texts(&case), before, "no write");
 }
 
+/// A main process that gives no answer is no proof of "no Service".
+///
+/// The manager runs a Service of the old unit form for data directory A.
+/// Its main process serves A with one session. The step runs for the
+/// empty data directory B, where nothing answers. The count is then not
+/// known. Each run prints the error line with the cause and exits 1.
+/// Stdout stays empty. No call stops a unit, and no unit file changes.
+///
+/// Wrong product: a step that reads a failed connect as no Service. It
+/// counts zero sessions and stops `lptr.service`, and the record
+/// assertion goes RED.
+#[test]
+fn upgrade_for_another_folder_of_the_main_process_exits_1() {
+    let case = Case::new();
+    let folder_a = TempDir::new().unwrap();
+    case.write_unit_for(&lptr_bin(), folder_a.path());
+    let _service = SilentService::answering(
+        folder_a.path(),
+        upgrade_answer_with_a_session("0.1.0+aaaaaaaaa"),
+    );
+    let before = unit_texts(&case);
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        let records = tools.records();
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert_eq!(stderr, NO_ANSWER_LINE, "{args:?}");
+        assert!(!changes_a_unit(&records), "{args:?}: {records:?}");
+        assert!(
+            !records.iter().any(|line| line.contains("stop")),
+            "{args:?}: no stop call: {records:?}"
+        );
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+    }
+}
+
+/// The error line of a count that no answer proves.
+const NO_ANSWER_LINE: &str =
+    "error: the session count is not known: the service gave no usable answer within 2 seconds\n";
+
 /// An unknown session count is not zero.
 ///
 /// Before the step, the Service, the holder, and the units are current,
@@ -4756,8 +4799,9 @@ fn upgrade_after_a_silent_first_read_changes_nothing() {
 /// The Service unit holds an older text, so the step runs the reinstall.
 /// The test holds the holder lock. The Service gives its five answers up
 /// to a `holder_restart` that passes. Then it exits, and no Service
-/// answers. Each run prints the error line with the cause and exits 1.
-/// Stdout holds no result.
+/// answers. After the restart, the manager names no main process. Each
+/// run prints the error line with the cause and exits 1. Stdout holds no
+/// result.
 ///
 /// Wrong product: a step that reads no Service after the step as zero
 /// sessions. It prints the result and exits 0, and the exit code
@@ -4775,6 +4819,7 @@ fn upgrade_with_no_service_after_the_step_and_a_held_lock_exits_1() {
         let _service = SilentService::answering_then_gone(case.data_dir(), vec![answer.clone(); 5]);
         let tools = FakeTools::builder()
             .show(&running_show(&lptr_bin()))
+            .show_after_restart("ActiveState=activating\nSubState=auto-restart\nMainPID=0\n")
             .write();
         let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
         assert_eq!(code, Some(1), "{args:?}: {stderr}");

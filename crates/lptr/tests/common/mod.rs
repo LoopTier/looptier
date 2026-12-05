@@ -1402,7 +1402,9 @@ impl Drop for FullBacklogService {
 /// joins its arguments with `|` and matches each complete list of the
 /// manager table. Each argument and the count of arguments must match.
 /// `show` permits two property sets: the active state of the foreground
-/// check and the full set of the status read. An argument list outside
+/// check and the full set of the status read. With
+/// [`FakeToolsBuilder::show_after_restart`], `restart lptr.service`
+/// replaces the `show` answer. An argument list outside
 /// the table fails with exit 2 and a stderr line, as the real tool
 /// would. The `journalctl` script prints two JSON lines and
 /// exits with the code of the builder. The `launchctl` script keeps the
@@ -1423,6 +1425,9 @@ pub struct FakeToolsBuilder {
     state: Option<String>,
     /// The output of `show`.
     show: String,
+    /// The output of `show` after `restart lptr.service`; `None` keeps
+    /// `show`.
+    restart_show: Option<String>,
     /// The answer of `show-user -p Linger`.
     linger: bool,
     /// The `systemctl` argument lists that fail, with the exit code and
@@ -1741,6 +1746,13 @@ impl FakeToolsBuilder {
         self
     }
 
+    /// The property lines of `show` after the first `restart
+    /// lptr.service`. A new main process of the unit then shows.
+    pub fn show_after_restart(mut self, properties: &str) -> Self {
+        self.restart_show = Some(properties.to_string());
+        self
+    }
+
     /// The answer of `loginctl`: `--no-ask-password enable-linger`
     /// fails with the polkit refusal text and the readback prints
     /// `Linger=no` when `linger` is false. The script accepts the linger
@@ -1863,7 +1875,12 @@ impl FakeToolsBuilder {
         let record_text = record.display();
         if let Some(state) = &self.state {
             let state_exit = if state == "running" { 0 } else { 1 };
-            let show = self.show.replace('\'', "'\\''");
+            let show = show_path(dir.path());
+            std::fs::write(&show, format!("{}\n", self.show)).expect("write the show answer");
+            let after = show_path(dir.path()).with_extension("after");
+            if let Some(text) = &self.restart_show {
+                std::fs::write(&after, format!("{text}\n")).expect("write the second answer");
+            }
             let failing: String = self
                 .failing
                 .iter()
@@ -1901,7 +1918,9 @@ impl FakeToolsBuilder {
                      \"--user|is-active|lptr-holder.socket\") word=inactive; \
                      if [ -e '{socket_active}' ]; then word=$(cat '{socket_active}'); fi; \
                      echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
-                     \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"{show_active}\"|\"{show_status}\") cat '{show}'; exit 0 ;;\n\
+                     \"--user|restart|lptr.service\") \
+                     if [ -e '{after}' ]; then mv '{after}' '{show}'; fi; exit 0 ;;\n\
                      \"--user|stop|lptr-holder.service\") printf inactive > '{holder_active}'; exit 0 ;;\n\
                      \"--user|stop|lptr-holder.socket\") printf inactive > '{socket_active}'; exit 0 ;;\n\
                      \"--user|enable|--now|lptr-holder.socket\"|\"--user|start|lptr-holder.socket\") \
@@ -1913,7 +1932,6 @@ impl FakeToolsBuilder {
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
                      \"--user|enable|lptr.service\"|\
-                     \"--user|restart|lptr.service\"|\
                      \"--user|stop|lptr.service\"|\
                      \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
@@ -1921,6 +1939,8 @@ impl FakeToolsBuilder {
                      esac\n",
                     show_active = SHOW_FORMS[0],
                     show_status = SHOW_FORMS[1],
+                    show = show.display(),
+                    after = after.display(),
                     holder_active = holder_active_path(dir.path()).display(),
                     socket_active = holder_socket_active_path(dir.path()).display(),
                 ),
@@ -1970,6 +1990,11 @@ impl FakeToolsBuilder {
         }
         FakeTools { dir, record }
     }
+}
+
+/// The file of the `show` answer of the fake `systemctl` in `dir`.
+fn show_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("show")
 }
 
 /// The file of the presence records of [`FakeToolsBuilder::watch_file`].
@@ -2146,6 +2171,7 @@ impl FakeTools {
                    SubState=running\nMainPID=4242\nNRestarts=0\nExecMainCode=0\n\
                    ExecMainStatus=0\n"
                 .to_string(),
+            restart_show: None,
             linger: true,
             failing: Vec::new(),
             journalctl_exit: Some(0),

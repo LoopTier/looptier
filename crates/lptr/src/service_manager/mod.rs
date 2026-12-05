@@ -1035,7 +1035,8 @@ pub enum ManagedSessions {
         /// The count of open sessions in the list.
         sessions: usize,
     },
-    /// No Service is reachable, and no holder holds the holder lock.
+    /// The manager names no main process, no Service is reachable, and
+    /// no holder holds the holder lock.
     NoService,
     /// The read proves no count. The doubt names the cause.
     Unknown(CountDoubt),
@@ -1066,7 +1067,9 @@ pub enum CountDoubt {
 /// with another ID ends the read at once: no list of that Service is
 /// read. Each read has its bound: [`PROBE_TIMEOUT`] and
 /// [`SESSION_COUNT_WAIT`]. The answer is [`ManagedSessions::Counted`]
-/// only when both reads pass and the list permits a count.
+/// only when both reads pass and the list permits a count. The answer is
+/// [`ManagedSessions::NoService`] only when `main` is `None`, nothing
+/// answers, and the holder lock is free.
 pub fn managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSessions {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1092,6 +1095,9 @@ async fn read_managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSes
     .await
     {
         Ok(Some(body)) => body,
+        // A main process that gives no answer can serve another data
+        // directory. That is no proof of "no Service".
+        Ok(None) if main.is_some() => return doubt(CountDoubt::NoAnswer),
         Ok(None) if holder_lock_held(data_dir) => return doubt(CountDoubt::HolderLock),
         Ok(None) => return ManagedSessions::NoService,
         Err(cause) => return doubt(cause),
