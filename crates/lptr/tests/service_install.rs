@@ -4771,11 +4771,15 @@ fn upgrade_after_a_silent_first_read_changes_nothing() {
     use common::holders::alive;
     let case = Case::new();
     case.write_unit(&lptr_bin());
-    let mut main = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .expect("the main process starts");
-    let main_pid = i32::try_from(main.id()).expect("a process ID fits");
+    // The guard ends the main process on a panic too.
+    let main = common::services::Guard::new(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("the main process starts"),
+    );
+    let main_pid = main.pid().expect("the main process runs");
+    let main_id = u32::try_from(main_pid).expect("a process ID fits");
     let before = unit_texts(&case);
     for args in [&[][..], &["--json"][..]] {
         let _service = SilentService::answering_each(
@@ -4783,7 +4787,7 @@ fn upgrade_after_a_silent_first_read_changes_nothing() {
             vec![Vec::new(), upgrade_answer("0.1.0+aaaaaaaaa", None)],
         );
         let tools = FakeTools::builder()
-            .show(&running_show_with_pid(&lptr_bin(), main.id()))
+            .show(&running_show_with_pid(&lptr_bin(), main_id))
             .write();
         let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
         let records = tools.records();
@@ -4811,8 +4815,6 @@ fn upgrade_after_a_silent_first_read_changes_nothing() {
         assert_eq!(unit_texts(&case), before, "{args:?}: no write");
         assert!(alive(main_pid), "{args:?}: the main process runs on");
     }
-    let _ = main.kill();
-    let _ = main.wait();
 }
 
 /// No Service after the step, while a holder holds the holder lock, is
