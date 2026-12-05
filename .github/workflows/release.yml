@@ -4,7 +4,8 @@
 # manual start starts it. The job "check" compares the tag with the
 # workspace version and the change log, and it tests the check scripts.
 # The job "build" gets protoc and Rust at pinned versions, builds lptr
-# for each target, and checks the file. This form uploads nothing.
+# for each of the five targets, and checks the file. This form uploads
+# nothing.
 #
 # No step puts a value of the event into a shell line directly. A step
 # takes such a value through "env:" and quotes it. The test script
@@ -47,6 +48,9 @@ jobs:
       # One entry for each target. "os" selects the floor check. "starts"
       # tells that the runner can start the file. "protoc_asset" names the
       # protoc archive for the runner, and "protoc_sha256" is its SHA-256.
+      # protoc runs on the runner, so the armv7 build takes the protoc of
+      # the x86_64 runner. A macOS entry names its minimum macOS in
+      # "macos_floor" and the variable of the Go of its image in "go_root".
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -55,6 +59,34 @@ jobs:
             starts: true
             protoc_asset: protoc-28.3-linux-x86_64.zip
             protoc_sha256: 0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            os: linux
+            starts: true
+            protoc_asset: protoc-28.3-linux-aarch_64.zip
+            protoc_sha256: 1de522032a8b194002fe35cab86d747848238b5e4de4f99648372079f5b46f9a
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-22.04
+            os: linux
+            starts: false
+            protoc_asset: protoc-28.3-linux-x86_64.zip
+            protoc_sha256: 0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+            starts: true
+            protoc_asset: protoc-28.3-osx-aarch_64.zip
+            protoc_sha256: 92ceefda6a7293ec014e6ecac82d64719357145cb6fc2865badadeb5e62c0431
+            macos_floor: "13.0"
+            go_root: GOROOT_1_26_ARM64
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+            starts: true
+            protoc_asset: protoc-28.3-osx-x86_64.zip
+            protoc_sha256: 97fe5d442090b4dbc23cd1384fb9b444fa1dc6e67d15bb5e1fe4de0da7638b20
+            macos_floor: "13.0"
+            go_root: GOROOT_1_26_X64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -91,9 +123,32 @@ jobs:
           unzip -q "$dir/$PROTOC_ASSET" 'bin/*' 'include/*' -d "$dir"
           printf 'PROTOC=%s\n' "$dir/bin/protoc" >>"$GITHUB_ENV"
       - name: Install Rust
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update --target "$TARGET"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUST_VERSION" >>"$GITHUB_ENV"
+      # The macOS images put no go on the PATH. Each image writes the line
+      # "export <variable>=<folder>" for each cached Go into ~/.bashrc, and
+      # a step reads no ~/.bashrc. So the step takes the folder from its
+      # environment, or else from that line. The build gets the minimum
+      # macOS in MACOSX_DEPLOYMENT_TARGET.
+      - name: Prepare the macOS build
+        if: matrix.os == 'macos'
+        env:
+          GO_ROOT_VARIABLE: ${{ matrix.go_root }}
+          MACOS_FLOOR: ${{ matrix.macos_floor }}
+        run: |
+          go_root=${!GO_ROOT_VARIABLE}
+          if [ -z "$go_root" ] && [ -f "$HOME/.bashrc" ]; then
+            go_root=$(sed -n "s/^export $GO_ROOT_VARIABLE=//p" "$HOME/.bashrc" | tail -n 1)
+          fi
+          if [ -z "$go_root" ] || [ ! -x "$go_root/bin/go" ]; then
+            printf 'the image has no Go in %s: "%s"\n' "$GO_ROOT_VARIABLE" "$go_root" >&2
+            exit 1
+          fi
+          printf '%s\n' "$go_root/bin" >>"$GITHUB_PATH"
+          printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$MACOS_FLOOR" >>"$GITHUB_ENV"
       # The build script of lptr-transport sets GOTOOLCHAIN from the go.mod
       # file of the libtailscale submodule: the toolchain line, else the go
       # line. This step reads the same lines and shows that Go version. It
@@ -145,6 +200,22 @@ jobs:
             awk_line=$(awk -W version 2>&1 </dev/null | sed -e '/^awk: warning/d' | head -n 1) || true
           fi
           printf 'awk: %s: %s\n' "$awk_file" "$awk_line"
+      # The armv7 file is a cross build on an x86_64 runner. Rust and the
+      # C code of the build use the cross compiler. HOST_CC keeps the C code
+      # of the build scripts on the compiler of the runner. The build script
+      # of lptr-transport runs "go build" with the environment of cargo, so
+      # Go gets its target and its C compiler from these variables.
+      - name: Install the armv7 cross compiler
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-arm-linux-gnueabihf
+          printf '%s\n' \
+            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+            CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
+            HOST_CC=gcc \
+            CC=arm-linux-gnueabihf-gcc \
+            GOOS=linux GOARCH=arm GOARM=7 >>"$GITHUB_ENV"
       - name: Build lptr
         env:
           TARGET: ${{ matrix.target }}
@@ -158,6 +229,12 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: packaging/release/glibc-floor.sh 2.35 "target/$TARGET/release/lptr"
+      - name: Check the minimum macOS
+        if: matrix.os == 'macos'
+        env:
+          MACOS_FLOOR: ${{ matrix.macos_floor }}
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/macos-floor.sh "$MACOS_FLOOR" "target/$TARGET/release/lptr"
       - name: Compare the version line with the tag
         if: matrix.starts
         env:
