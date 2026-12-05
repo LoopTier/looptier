@@ -1439,15 +1439,36 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
 }
 
 # No line other than a comment line names "secrets": no job reads a
-# secret, and no job passes "secrets: inherit". A step that reads a
-# secret through a script that it calls is not seen.
+# secret, and no job passes "secrets: inherit". Only the job release
+# names the token of the run, as "github.token" or "GITHUB_TOKEN", in
+# any letter case. awk prints each line that breaks one of these rules.
+# A job name is a line with 2 spaces in the jobs block. The reader does
+# not see another form of the expression. It also does not see a script
+# that a step calls and that reads a secret or the token.
 read_secrets() {
     found=$(awk '
-        /^[[:space:]]*#/ { next }
-        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ { print FNR ": " $0 }
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
+        indent == 2 && in_jobs {
+            job = $0
+            sub(/^[[:space:]]*/, "", job)
+            sub(/:.*$/, "", job)
+            gsub(/["'\'']/, "", job)
+            sub(/[[:space:]]+$/, "", job)
+        }
+        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ { print FNR ": " $0; next }
+        job == "release" { next }
+        {
+            line = tolower($0)
+            if (line ~ /(^|[^[:alnum:]_.])github\.token([^[:alnum:]_]|$)/ ||
+                line ~ /(^|[^[:alnum:]_])github_token([^[:alnum:]_]|$)/) {
+                print FNR ": " $0
+            }
+        }
     ' "$1")
     if [ -n "$found" ]; then
-        why="$1: these lines name a secret: $(printf '%s' "$found" | tr '\n' ' ')"
+        why="$1: these lines name a secret, or the token outside the job release: $(printf '%s' "$found" | tr '\n' ' ')"
         return 1
     fi
 }
@@ -1636,13 +1657,16 @@ the_build_matrix_has_the_five_targets_and_their_runners() {
     check_reader read_targets workflow-good.yml "$dir/target-sixth.yml" "$dir/target-runner.yml"
 }
 
-no_job_reads_a_secret() {
+no_job_reads_a_secret_and_only_release_reads_the_token() {
     # The text ${{ ... }} is a workflow expression. The shell must not
     # expand it, so it stays in single quotes.
     # shellcheck disable=SC2016
     variant secret-env.yml '^    steps:$' '      - run: printf x\n        env:\n          TOKEN: ${{ secrets.TAP_TOKEN }}' &&
-        variant secret-inherit.yml '^  check:$' '    secrets: inherit' || return 1
-    check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml"
+        variant secret-inherit.yml '^  check:$' '    secrets: inherit' &&
+        variant token-build.yml '^      - uses: ./local-action$' '      - run: printf x\n        env:\n          GH_TOKEN: ${{ github.token }}' &&
+        variant token-attest.yml '^  attest:$' '    env:\n      GITHUB_TOKEN: ${{ env.TOKEN }}' || return 1
+    check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml" \
+        "$dir/token-build.yml" "$dir/token-attest.yml"
 }
 
 only_attest_and_release_have_a_write_permission() {
@@ -1725,7 +1749,7 @@ no_job_runs_after_a_failed_check
 each_outside_action_has_a_commit_pin
 each_download_has_a_sha256_check
 the_build_matrix_has_the_five_targets_and_their_runners
-no_job_reads_a_secret
+no_job_reads_a_secret_and_only_release_reads_the_token
 only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
 "
