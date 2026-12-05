@@ -1458,19 +1458,32 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
     fi
 }
 
-# No line other than a comment line names "secrets": no job reads a
-# secret, and no job passes "secrets: inherit". Only the job release
-# names the token of the run, in any letter case. The reader sees three
-# forms: "github.token", "GITHUB_TOKEN", and the index form
-# "github['token']" with either quote. awk prints each line that breaks
-# one of these rules. A job name is a line with 2 spaces in the jobs
-# block. The reader does not see other forms of the expression, such as
-# "toJSON(github)" or an index that a function builds. It also does not
-# see a script that a step calls and that reads a secret or the token.
+# Only the job sign-macos names a secret. It names the five signing
+# secrets, each one time, and each in the "env:" block of a step:
+#   <NAME>: ${{ secrets.<NAME> }}
+# with 10 spaces before it, below "env:" with 8 spaces. No line of a run
+# block names a secret. No line names TAP_DEPLOY_KEY. No job passes
+# "secrets: inherit". Only the job release names the token of the run,
+# in any letter case. The reader sees three forms of the token:
+# "github.token", "GITHUB_TOKEN", and the index form "github['token']"
+# with either quote. awk prints each line that breaks one of these
+# rules, and each signing secret that is not named one time. A job name
+# is a line with 2 spaces in the jobs block. The reader does not see
+# other forms of the expression, such as "toJSON(github)" or an index
+# that a function builds. It also does not see a script that a step
+# calls and that reads a secret or the token.
 read_secrets() {
     found=$(awk '
+        BEGIN {
+            n = split("MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID", signing, " ")
+            for (i = 1; i <= n; i++) {
+                wanted[signing[i]] = 1
+            }
+        }
         /^[[:space:]]*(#|$)/ { next }
         { indent = match($0, /[^ ]/) - 1 }
+        in_run && indent <= run_indent { in_run = 0 }
+        in_env && indent <= 8 { in_env = 0 }
         indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
         indent == 2 && in_jobs {
             job = $0
@@ -1479,7 +1492,32 @@ read_secrets() {
             gsub(/["'\'']/, "", job)
             sub(/[[:space:]]+$/, "", job)
         }
-        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ { print FNR ": " $0; next }
+        !in_run && /^[[:space:]]*(-[[:space:]]+)?["'\'']?run["'\'']?[[:space:]]*:/ {
+            in_run = 1
+            key = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", key)
+            run_indent = length($0) - length(key)
+        }
+        !in_run && job == "sign-macos" && $0 ~ /^        env:[[:space:]]*$/ { in_env = 1; next }
+        /TAP_DEPLOY_KEY/ { print FNR ": " $0; next }
+        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ {
+            line = $0
+            if (!in_run && in_env && job == "sign-macos" &&
+                match(line, /^          [A-Z0-9_]+: \$\{\{ secrets\.[A-Z0-9_]+ \}\}$/)) {
+                name = line
+                sub(/^ +/, "", name)
+                sub(/:.*$/, "", name)
+                ref = line
+                sub(/^.*secrets\./, "", ref)
+                sub(/ .*$/, "", ref)
+                if (name == ref && (name in wanted)) {
+                    seen[name]++
+                    next
+                }
+            }
+            print FNR ": " $0
+            next
+        }
         job == "release" { next }
         {
             line = tolower($0)
@@ -1489,9 +1527,16 @@ read_secrets() {
                 print FNR ": " $0
             }
         }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (seen[signing[i]] != 1) {
+                    print "the env blocks of the steps of sign-macos name the secret " signing[i] " " seen[signing[i]] + 0 " times, not 1 time"
+                }
+            }
+        }
     ' "$1")
     if [ -n "$found" ]; then
-        why="$1: these lines name a secret, or the token outside the job release: $(printf '%s' "$found" | tr '\n' ' ')"
+        why="$1: these lines name a secret or the token in a wrong place: $(printf '%s' "$found" | tr '\n' ' ')"
         return 1
     fi
 }
@@ -1870,7 +1915,7 @@ the_build_matrix_has_the_five_targets_and_their_runners() {
         "$dir/target-nested.yml"
 }
 
-no_job_reads_a_secret_and_only_release_reads_the_token() {
+only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token() {
     # The text ${{ ... }} is a workflow expression. The shell must not
     # expand it, so it stays in single quotes.
     # shellcheck disable=SC2016
@@ -1878,9 +1923,15 @@ no_job_reads_a_secret_and_only_release_reads_the_token() {
         variant secret-inherit.yml '^  check:$' '    secrets: inherit' &&
         variant token-build.yml '^      - uses: ./local-action$' '      - run: printf x\n        env:\n          GH_TOKEN: ${{ github.token }}' &&
         variant token-attest.yml '^  attest:$' '    env:\n      GITHUB_TOKEN: ${{ env.TOKEN }}' &&
-        variant token-index.yml '^      contents: read$' '    env:\n      GH_TOKEN: ${{ github['"'"'token'"'"'] }}' || return 1
+        variant token-index.yml '^      contents: read$' '    env:\n      GH_TOKEN: ${{ github['"'"'token'"'"'] }}' &&
+        variant_replace secret-in-run.yml '^        run: packaging/release/sign-macos.sh notarize' '        run: packaging/release/sign-macos.sh notarize "${{ secrets.NOTARY_KEY_ID }}"' &&
+        variant secret-job-env.yml '^  sign-macos:$' '    env:\n      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}' &&
+        variant secret-twice.yml '^          MACOS_CERTIFICATE_PASSWORD:' '          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}' &&
+        variant_replace secret-missing.yml '^          NOTARY_ISSUER_ID:' '          NOTARY_ISSUER_ID: none' &&
+        variant tap-key.yml '^          NOTARY_ISSUER_ID:' '          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}' || return 1
     check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml" \
-        "$dir/token-build.yml" "$dir/token-attest.yml" "$dir/token-index.yml"
+        "$dir/token-build.yml" "$dir/token-attest.yml" "$dir/token-index.yml" "$dir/secret-in-run.yml" \
+        "$dir/secret-job-env.yml" "$dir/secret-twice.yml" "$dir/secret-missing.yml" "$dir/tap-key.yml"
 }
 
 only_attest_and_release_have_a_write_permission() {
@@ -1993,7 +2044,7 @@ no_job_runs_after_a_failed_check
 each_outside_action_has_a_commit_pin
 each_download_has_a_sha256_check
 the_build_matrix_has_the_five_targets_and_their_runners
-no_job_reads_a_secret_and_only_release_reads_the_token
+only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token
 only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
 the_release_job_drafts_uploads_and_publishes_in_order

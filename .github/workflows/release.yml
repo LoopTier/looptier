@@ -5,7 +5,9 @@
 # workspace version and the change log, and it tests the check scripts.
 # The job "build" gets protoc and Rust at pinned versions. It builds lptr
 # for each of the five targets and checks the file. It keeps the file as
-# an artifact of the run. The job "package" makes the five archives,
+# an artifact of the run. The job "sign-macos" signs each macOS file and
+# sends it to the notary service. It keeps the signed file as a new
+# artifact. The job "package" makes the five archives,
 # install.sh, the Homebrew formula, SHA256SUMS, and the release text. It
 # keeps these files as an artifact of the run. The job "attest" downloads that artifact.
 # It makes a build provenance attestation for each archive, and it
@@ -47,6 +49,8 @@ jobs:
         run: packaging/release/test-release-checks.sh
       - name: Test the package script
         run: packaging/release/test-package.sh
+      - name: Test the signing script
+        run: packaging/release/test-sign-macos.sh
 
   build:
     needs: [check]
@@ -264,6 +268,82 @@ jobs:
           name: lptr-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/lptr
           if-no-files-found: error
+
+  # The job signs the lptr file of each macOS target, sends it to the
+  # notary service, and checks the signature. It is the only job that
+  # reads the five signing secrets. Each secret reaches only the one step
+  # that uses it, through "env:". No step prints a secret, and no step
+  # runs "set -x". The script packaging/release/sign-macos.sh holds the
+  # commands. The keychain lives under RUNNER_TEMP. The last step deletes
+  # the keychain and the key files, also after a failed step. The arm64
+  # runner cannot start the x86_64 file, so only the arm64 file starts in
+  # the check. The signed file goes into the artifact
+  # "signed-lptr-<target>".
+  sign-macos:
+    needs: [build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            starts: true
+          - target: x86_64-apple-darwin
+            starts: false
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A download by pattern puts the artifact into the folder
+      # unsigned/lptr-<target>.
+      - name: Download the lptr file of the target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lptr-${{ matrix.target }}
+          path: unsigned
+          merge-multiple: false
+      - name: Make the temporary keychain
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: packaging/release/sign-macos.sh keychain "$RUNNER_TEMP/sign.keychain"
+      - name: Sign lptr
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir signed
+          cp "unsigned/lptr-$TARGET/lptr" signed/lptr
+          packaging/release/sign-macos.sh sign "$RUNNER_TEMP/sign.keychain" signed/lptr
+      - name: Send lptr to the notary service
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/release/sign-macos.sh notarize "$RUNNER_TEMP" signed/lptr
+      - name: Check the signature
+        env:
+          STARTS: ${{ matrix.starts }}
+        run: packaging/release/sign-macos.sh check signed/lptr "$STARTS"
+      - name: Upload the signed lptr file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-lptr-${{ matrix.target }}
+          path: signed/lptr
+          if-no-files-found: error
+      # The step runs also after a failed or a cancelled step. It deletes
+      # the keychain first and then removes the key files. A failed
+      # delete fails the step after the rm.
+      - name: Delete the keychain and the key files
+        if: always()
+        run: |
+          status=0
+          security delete-keychain "$RUNNER_TEMP/sign.keychain" || status=1
+          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+          exit "$status"
 
   # The job starts the native lptr, which holds the code of each
   # dependency. So it holds only a read of the tree, for the checkout.
