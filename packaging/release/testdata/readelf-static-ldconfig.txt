@@ -1,0 +1,6 @@
+# The output of "readelf -V -W -- /usr/sbin/ldconfig", recorded on 2026-12-05.
+# readelf: GNU readelf (GNU Binutils for Debian) 2.44, Debian 13, x86_64.
+# /usr/sbin/ldconfig: libc-bin 2.41-12+deb13u5 of Debian 13, a static-pie file.
+# The test fake drops each line that starts with "#".
+
+No version information found in this file.

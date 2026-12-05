@@ -1,11 +1,16 @@
 #!/bin/sh
 # Test the check scripts of the release workflow.
 #
-# Usage: test-release-checks.sh
+# Usage: test-release-checks.sh [<lptr file>]
 #
 # Each test prints one line: "pass <test>", "FAIL <test>: <cause>", or
 # "skip <test>: <reason>". A skipped test did not run, and it is not a
 # pass. The last line gives the three counts.
+#
+# Two glibc tests need a Linux lptr file that needs a glibc above 2.35.
+# The argument names it, or else the variable RELEASE_CHECKS_LPTR. With
+# neither, the two tests skip. The other tests read recorded tool output
+# from the folder testdata. Each file there names its tool and version.
 #
 # Exit codes:
 #   0  no test failed
@@ -13,10 +18,11 @@
 #   2  a usage error, or the script cannot make its temporary folder
 set -u
 
-if [ "$#" -ne 0 ]; then
-    echo "usage: test-release-checks.sh" >&2
+if [ "$#" -gt 1 ]; then
+    echo "usage: test-release-checks.sh [<lptr file>]" >&2
     exit 2
 fi
+lptr_file=${1:-${RELEASE_CHECKS_LPTR:-}}
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -28,6 +34,18 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# A fake tool prints a recorded file of testdata. The last argument names
+# that file; the fake drops its comment lines. The scripts under test take
+# the fake from the variables READELF and OTOOL.
+testdata=$here/testdata
+fake=$work/fake-tool
+cat >"$fake" <<'EOF'
+#!/bin/sh
+for last in "$@"; do :; done
+grep -v '^#' "$last"
+EOF
+chmod +x "$fake" || { echo "test-release-checks: cannot make $fake" >&2; exit 2; }
 
 # Run one command. Keep its exit status in $status, and its output in
 # $dir/out and $dir/err. The command never stops this script.
@@ -232,6 +250,108 @@ check_tag_usage_errors_exit_2() {
         has_err "[workspace.package]" "no [workspace.package] version"
 }
 
+# The highest GLIBC_ version of a file, by an own read: sort with one
+# numeric key for each part.
+measured_glibc() {
+    LC_ALL=C readelf -V -W -- "$1" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' |
+        LC_ALL=C sort -u -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1
+}
+
+# The lptr file, or a skip reason. The file must need a glibc above 2.35.
+lptr_measured() {
+    if [ -z "$lptr_file" ]; then
+        skip_because "no lptr file: give it as the argument or in RELEASE_CHECKS_LPTR"
+        return 1
+    fi
+    if [ ! -f "$lptr_file" ]; then
+        skip_because "the lptr file $lptr_file does not exist"
+        return 1
+    fi
+    measured=$(measured_glibc "$lptr_file")
+    if [ -z "$measured" ]; then
+        skip_because "readelf shows no glibc version in $lptr_file"
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$measured" 2.35 | LC_ALL=C sort -t . -k 1,1n -k 2,2n | tail -n 1)" = 2.35 ]; then
+        skip_because "$lptr_file needs glibc $measured, not a version above 2.35"
+        return 1
+    fi
+}
+
+a_file_above_the_floor_fails() {
+    lptr_measured || return 0
+    run "$here/glibc-floor.sh" 2.35 "$lptr_file"
+    want 1 "floor 2.35 on $lptr_file" &&
+        has_out "needs glibc $measured" "floor 2.35 on $lptr_file" &&
+        has_err "above the floor 2.35" "floor 2.35 on $lptr_file"
+}
+
+a_file_at_the_floor_passes() {
+    lptr_measured || return 0
+    run "$here/glibc-floor.sh" "$measured" "$lptr_file"
+    want 0 "floor $measured on $lptr_file" &&
+        has_out "needs glibc $measured" "floor $measured on $lptr_file"
+}
+
+# The recorded file needs GLIBC_2.34 at most. It also names GLIBC_2.4,
+# which a text compare takes as higher.
+the_glibc_compare_is_numeric() {
+    true_file=$testdata/readelf-coreutils-true.txt
+    for case in 2.4:1 2.33:1 2.34:0 2.34.0:0 2.35:0 3:0; do
+        floor=${case%:*}
+        run env READELF="$fake" "$here/glibc-floor.sh" "$floor" "$true_file"
+        want "${case#*:}" "floor $floor" &&
+            has_out "needs glibc 2.34" "floor $floor" || return 1
+    done
+}
+
+a_file_with_no_glibc_version_fails() {
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.35 "$testdata/readelf-static-ldconfig.txt"
+    want 1 "static file" &&
+        has_err "name no glibc version" "static file"
+}
+
+every_file_is_checked() {
+    true_file=$testdata/readelf-coreutils-true.txt
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.35 "$testdata/readelf-static-ldconfig.txt" "$true_file"
+    want 1 "static file, then true" &&
+        has_out "$true_file needs glibc 2.34" "static file, then true" || return 1
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.35 "$dir/absent" "$true_file"
+    want 2 "missing file, then true" &&
+        has_out "$true_file needs glibc 2.34" "missing file, then true" || return 1
+    run env READELF="$fake" "$here/glibc-floor.sh" 2.30 "$true_file" "$testdata/readelf-static-ldconfig.txt"
+    want 1 "true above the floor, then static file" &&
+        has_err "name no glibc version" "true above the floor, then static file"
+}
+
+a_file_that_readelf_cannot_read_is_refused() {
+    if ! command -v readelf >/dev/null 2>&1; then
+        skip_because "this host has no readelf"
+        return 0
+    fi
+    printf 'not an ELF file\n' >"$dir/text"
+    run "$here/glibc-floor.sh" 2.35 "$dir/text"
+    want 2 "a text file" &&
+        has_err "cannot read" "a text file" || return 1
+    run env READELF=false "$here/glibc-floor.sh" 2.35 "$testdata/readelf-coreutils-true.txt"
+    want 2 "a readelf that fails"
+}
+
+glibc_floor_usage_errors_exit_2() {
+    true_file=$testdata/readelf-coreutils-true.txt
+    run "$here/glibc-floor.sh"
+    want 2 "no argument" || return 1
+    run "$here/glibc-floor.sh" 2.35
+    want 2 "no file" || return 1
+    for floor in 2.x v2.35 2. .35 ""; do
+        run env READELF="$fake" "$here/glibc-floor.sh" "$floor" "$true_file"
+        want 2 "floor '$floor'" || return 1
+    done
+    run env READELF="$fake" "$here/glibc-floor.sh" "2.35
+3" "$true_file"
+    want 2 "a floor with a newline"
+}
+
 # The workflow must start on a tag push only. The test reads the top-level
 # "on:" block in its block form: one key "push" with one key "tags", and
 # only the tag pattern v*.
@@ -273,6 +393,13 @@ an_empty_changelog_section_fails
 the_section_text_prints_on_request
 the_tree_version_has_a_tag_and_a_section
 check_tag_usage_errors_exit_2
+a_file_above_the_floor_fails
+a_file_at_the_floor_passes
+the_glibc_compare_is_numeric
+a_file_with_no_glibc_version_fails
+every_file_is_checked
+a_file_that_readelf_cannot_read_is_refused
+glibc_floor_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 "
 
