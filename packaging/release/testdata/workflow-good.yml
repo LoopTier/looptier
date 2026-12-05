@@ -10,8 +10,10 @@
 # permission. Only the job sign-macos reads a secret: the five signing
 # secrets, each in the env of one step. Only the job release makes a
 # release. The job release reads the release list with one gh api call.
-# The job package needs sign-macos, and sign-macos needs build. No line
-# holds a YAML anchor or alias.
+# The job package needs sign-macos, and sign-macos needs build. In
+# sign-macos, the cleanup step comes directly after the notarize step,
+# and the check step comes after the cleanup step. No line holds a YAML
+# anchor or alias.
 name: release
 
 on:
@@ -75,6 +77,12 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: packaging/release/sign-macos.sh notarize "$RUNNER_TEMP" signed/lptr
+      - name: Delete the keychain and the key files
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign.keychain"
+          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+      - run: packaging/release/sign-macos.sh check signed/lptr true
   package:
     needs:
       - build

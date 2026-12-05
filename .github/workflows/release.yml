@@ -274,11 +274,13 @@ jobs:
   # reads the five signing secrets. Each secret reaches only the one step
   # that uses it, through "env:". No step prints a secret, and no step
   # runs "set -x". The script packaging/release/sign-macos.sh holds the
-  # commands. The keychain lives under RUNNER_TEMP. The last step deletes
-  # the keychain and the key files, also after a failed step. The arm64
-  # runner cannot start the x86_64 file, so only the arm64 file starts in
-  # the check. The signed file goes into the artifact
-  # "signed-lptr-<target>".
+  # commands. The keychain lives under RUNNER_TEMP. The step after the
+  # notarize step deletes the keychain and the key files, also after a
+  # failed step. The check and the upload come after it. So no file of
+  # the build starts while the job holds a credential. The check only
+  # reads the signature, so it needs no keychain. The arm64 runner cannot
+  # start the x86_64 file, so only the arm64 file starts in the check.
+  # The signed file goes into the artifact "signed-lptr-<target>".
   sign-macos:
     needs: [build]
     strategy:
@@ -324,6 +326,17 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: packaging/release/sign-macos.sh notarize "$RUNNER_TEMP" signed/lptr
+      # The step runs also after a failed or a cancelled step. It deletes
+      # the keychain first and then removes the key files. A failed
+      # delete fails the step after the rm. Then the check and the upload
+      # do not run.
+      - name: Delete the keychain and the key files
+        if: always()
+        run: |
+          status=0
+          security delete-keychain "$RUNNER_TEMP/sign.keychain" || status=1
+          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+          exit "$status"
       - name: Check the signature
         env:
           STARTS: ${{ matrix.starts }}
@@ -334,16 +347,6 @@ jobs:
           name: signed-lptr-${{ matrix.target }}
           path: signed/lptr
           if-no-files-found: error
-      # The step runs also after a failed or a cancelled step. It deletes
-      # the keychain first and then removes the key files. A failed
-      # delete fails the step after the rm.
-      - name: Delete the keychain and the key files
-        if: always()
-        run: |
-          status=0
-          security delete-keychain "$RUNNER_TEMP/sign.keychain" || status=1
-          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
-          exit "$status"
 
   # The job starts the native lptr, which holds the code of each
   # dependency. So it holds only a read of the tree, for the checkout. It

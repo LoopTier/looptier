@@ -1857,6 +1857,55 @@ read_sign_needs() {
     fi
 }
 
+# The steps of the job sign-macos. A step starts at a "- " line with 6
+# spaces below "steps:" of the job. The notarize step runs
+# "sign-macos.sh notarize", and the check step runs "sign-macos.sh
+# check". The check step starts lptr. The cleanup step runs "security
+# delete-keychain". awk prints a line for each break of these rules:
+#   - the job has one notarize step, one cleanup step, and one check step;
+#   - the cleanup step comes directly after the notarize step;
+#   - the check step comes after the cleanup step;
+#   - no line of the cleanup step or of a later step names a secret.
+# The reader skips comment lines. It does not see a start of lptr in
+# another form. An example is a step that runs the file by its path.
+read_sign_steps() {
+    found=$(awk '
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        in_jobs && indent == 2 { job = $0; sub(/^ +/, "", job); sub(/:.*$/, "", job); in_steps = 0; next }
+        job != "sign-macos" { next }
+        indent == 4 { in_steps = ($0 ~ /^    steps:[[:space:]]*$/); next }
+        !in_steps { next }
+        /^      -[[:space:]]/ { step++ }
+        /sign-macos\.sh[[:space:]]+notarize([[:space:]]|$)/ { notarizes++; notarize = step }
+        /security[[:space:]]+delete-keychain([[:space:]]|$)/ { cleanups++; cleanup = step }
+        /sign-macos\.sh[[:space:]]+check([[:space:]]|$)/ { checks++; check = step }
+        /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ { secret_nr[++secrets] = FNR; secret_step[secrets] = step }
+        END {
+            if (notarizes != 1 || cleanups != 1 || checks != 1) {
+                print "the job sign-macos has " notarizes + 0 " notarize, " cleanups + 0 " cleanup, and " checks + 0 " check lines, not one of each"
+                exit
+            }
+            if (cleanup != notarize + 1) {
+                print "the cleanup step is step " cleanup ", not the step directly after the notarize step " notarize
+            }
+            if (check <= cleanup) {
+                print "the check step " check " starts lptr before the cleanup step " cleanup
+            }
+            for (i = 1; i <= secrets; i++) {
+                if (secret_step[i] >= cleanup) {
+                    print secret_nr[i] ": the step " secret_step[i] " names a secret at or after the cleanup step " cleanup
+                }
+            }
+        }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: the steps of the job sign-macos break these rules: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # The workspace reader of the secrets reads a subset of YAML. It cannot
 # place a line with an anchor or an alias in a value place, also inside
 # a quoted value. So no line other than a comment line has ": &x",
@@ -2042,6 +2091,24 @@ the_package_job_needs_the_signed_files() {
     check_reader read_sign_needs workflow-good.yml "$dir/package-no-sign.yml" "$dir/sign-no-build.yml"
 }
 
+no_file_of_the_build_starts_while_the_job_holds_a_credential() {
+    check_line='      - run: packaging/release/sign-macos.sh check signed/lptr true'
+    # The variant puts the check step before the cleanup step, the order
+    # of the earlier workflow.
+    awk -v check="$check_line" '
+        $0 == check { next }
+        /^      - name: Delete the keychain/ { print check }
+        { print }
+    ' "$testdata/workflow-good.yml" >"$dir/sign-check-first.yml" || return 1
+    # The text ${{ ... }} is a workflow expression. The shell must not
+    # expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    variant sign-secret-after.yml '^      - run: packaging/release/sign-macos.sh check' '        env:\n          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}' &&
+        variant sign-step-between.yml '^        run: packaging/release/sign-macos.sh notarize' '      - run: "true"' || return 1
+    check_reader read_sign_steps workflow-good.yml "$dir/sign-check-first.yml" "$dir/sign-secret-after.yml" \
+        "$dir/sign-step-between.yml"
+}
+
 the_workflow_has_no_anchor_and_no_alias() {
     variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
         variant yaml-alias.yml '^  build:$' '    env: *shared' &&
@@ -2117,6 +2184,7 @@ only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
 the_release_job_drafts_uploads_and_publishes_in_order
 the_package_job_needs_the_signed_files
+no_file_of_the_build_starts_while_the_job_holds_a_credential
 the_workflow_has_no_anchor_and_no_alias
 "
 
