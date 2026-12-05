@@ -812,34 +812,59 @@ no_shell_file_is_edited() {
     each_shell no_shell_file_case
 }
 
+# Run the cut copy in $cdir/cut.sh with the argument --version 9.8.6. The
+# copy must run nothing: no request, no file below the home, no temporary
+# file, and no start of the stand-in. $1 names the copy.
+cut_runs_nothing() {
+    script=$cdir/cut.sh
+    run_install --version 9.8.6
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+        why="$1 did not end in 60 s"
+        return 1
+    fi
+    if [ -n "$(ls -A "$home")" ]; then
+        why="$1 wrote $(cd "$home" && find . | tr '\n' ' ')"
+        return 1
+    fi
+    tmp_empty "$1" && not_run "$1" && no_request "$1"
+}
+
 cut_copy_case() {
     make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    # A cut at each line end.
     total=$(grep -c '' "$rendered")
     n=1
     while [ "$n" -lt "$total" ]; do
         head -n "$n" "$rendered" >"$cdir/cut.sh" || return 1
-        script=$cdir/cut.sh
-        run_install
-        if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-            why="the copy of $n lines did not end in 60 s"
-            return 1
-        fi
-        if [ -n "$(ls -A "$home")" ]; then
-            why="the copy of $n lines wrote $(cd "$home" && find . | tr '\n' ' ')"
-            return 1
-        fi
-        tmp_empty "the copy of $n lines" && not_run "the copy of $n lines" &&
-            no_request "the copy of $n lines" || return 1
+        cut_runs_nothing "the copy of $n lines" || return 1
         n=$((n + 1))
     done
-    # The whole copy downloads and installs.
-    script=$rendered
-    run_install
-    installed "the whole copy" || return 1
-    if ! grep -F -q -e " /$name/v9.8.7/SHA256SUMS" "$server_log"; then
-        why="the whole copy made no request"
-        return 1
-    fi
+    # A cut at each byte of the last 200 bytes. A copy without only the
+    # last line end holds each command, so the test starts at 2 bytes.
+    size=$(wc -c <"$rendered")
+    k=2
+    while [ "$k" -le 200 ]; do
+        head -c "$((size - k))" "$rendered" >"$cdir/cut.sh" || return 1
+        cut_runs_nothing "the copy without its last $k bytes" || return 1
+        k=$((k + 1))
+    done
+    # The whole copy, and the copy without only its last line end, download
+    # and install.
+    for kind in whole no-last-line-end; do
+        rm -rf "$home" && mkdir "$home" || return 1
+        if [ "$kind" = whole ]; then
+            script=$rendered
+        else
+            head -c "$((size - 1))" "$rendered" >"$cdir/cut.sh" || return 1
+            script=$cdir/cut.sh
+        fi
+        run_install
+        installed "the copy $kind" || return 1
+        if ! grep -F -q -e " /$name/v9.8.7/SHA256SUMS" "$server_log"; then
+            why="the copy $kind made no request"
+            return 1
+        fi
+    done
 }
 
 a_cut_copy_runs_nothing() {

@@ -33,10 +33,13 @@
 #          bytes.
 #   other  the exit code of "lptr service upgrade" after the install
 #
-# All code is in functions, and the last line calls main. So a copy that the
-# download cut short defines functions only, or it has a syntax error. It
-# runs nothing.
+# All code is in one { ... } group. The call of main is the last command of
+# the group, and the closing brace is the last line of the file. A shell
+# reads the full group before it runs a command of it. So a copy that the
+# download cut short has a syntax error, and it runs nothing. A copy without
+# only the last line end holds each command, so it runs as the full copy.
 
+{
 # Print one reason line and stop with exit 1. The exit trap removes the
 # temporary files.
 stop() {
@@ -480,3 +483,4 @@ main() {
 }
 
 main "$@"
+}
