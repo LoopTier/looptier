@@ -1460,11 +1460,13 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
 
 # No line other than a comment line names "secrets": no job reads a
 # secret, and no job passes "secrets: inherit". Only the job release
-# names the token of the run, as "github.token" or "GITHUB_TOKEN", in
-# any letter case. awk prints each line that breaks one of these rules.
-# A job name is a line with 2 spaces in the jobs block. The reader does
-# not see another form of the expression. It also does not see a script
-# that a step calls and that reads a secret or the token.
+# names the token of the run, in any letter case. The reader sees three
+# forms: "github.token", "GITHUB_TOKEN", and the index form
+# "github['token']" with either quote. awk prints each line that breaks
+# one of these rules. A job name is a line with 2 spaces in the jobs
+# block. The reader does not see other forms of the expression, such as
+# "toJSON(github)" or an index that a function builds. It also does not
+# see a script that a step calls and that reads a secret or the token.
 read_secrets() {
     found=$(awk '
         /^[[:space:]]*(#|$)/ { next }
@@ -1482,6 +1484,7 @@ read_secrets() {
         {
             line = tolower($0)
             if (line ~ /(^|[^[:alnum:]_.])github\.token([^[:alnum:]_]|$)/ ||
+                line ~ /(^|[^[:alnum:]_.])github[[:space:]]*\[[[:space:]]*["'\'']token["'\''][[:space:]]*\]/ ||
                 line ~ /(^|[^[:alnum:]_])github_token([^[:alnum:]_]|$)/) {
                 print FNR ": " $0
             }
@@ -1559,16 +1562,19 @@ attest id-token write" ]; then
 }
 
 # Only the job release makes, uploads, or publishes a release, and no
-# job uses an action for it. Outside that job, awk prints each line with
-# "gh release", an address of the release API, or uploads.github.com. It
+# job uses an action for it. awk joins a line that ends with "\" with the
+# next line. Outside the job release, it prints each line with "gh
+# release", uploads.github.com, or a path "repos/<any>/releases". So it
+# sees a curl call on "$GITHUB_API_URL/repos/<repository>/releases". It
 # also prints a "gh api" line that holds the word "releases". It skips
 # comment lines. In the job release, a "gh api" line must be the one
 # read of the release list, in exactly this form:
 #   tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
 # Each other "gh api" line there is printed, so a call that writes fails.
 # In each job, awk prints each action whose name holds "release". A job
-# name is a line with 2 spaces in the jobs block. A release by a script
-# that a step calls is not seen.
+# name is a line with 2 spaces in the jobs block. The reader does not see
+# a release by a script that a step calls. It also does not see an
+# address that a shell builds from parts, such as "$url/releases".
 read_release_steps() {
     # The text is a shell line of the workflow. The shell must not expand
     # it, so it stays in single quotes.
@@ -1576,6 +1582,17 @@ read_release_steps() {
     read_call='tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '"'"'.[].tag_name'"'"')'
     found=$(awk -v read_call="$read_call" '
         /^[[:space:]]*(#|$)/ { next }
+        pending != "" {
+            text = $0
+            sub(/^[[:space:]]+/, "", text)
+            $0 = pending " " text
+            pending = ""
+        }
+        /\\$/ {
+            pending = $0
+            sub(/[[:space:]]*\\$/, "", pending)
+            next
+        }
         { indent = match($0, /[^ ]/) - 1 }
         indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
         indent == 2 && in_jobs {
@@ -1586,7 +1603,7 @@ read_release_steps() {
             sub(/[[:space:]]+$/, "", job)
         }
         job != "release" && (/gh[[:space:]]+release/ || /uploads\.github\.com/ ||
-            /api\.github\.com\/repos\/[^[:space:]]*\/releases/ || (/gh[[:space:]]+api/ && /releases/)) {
+            /repos\/[^[:space:]]*\/releases/ || (/gh[[:space:]]+api/ && /releases/)) {
             print FNR ": " $0
             next
         }
@@ -1860,9 +1877,10 @@ no_job_reads_a_secret_and_only_release_reads_the_token() {
     variant secret-env.yml '^    steps:$' '      - run: printf x\n        env:\n          TOKEN: ${{ secrets.TAP_TOKEN }}' &&
         variant secret-inherit.yml '^  check:$' '    secrets: inherit' &&
         variant token-build.yml '^      - uses: ./local-action$' '      - run: printf x\n        env:\n          GH_TOKEN: ${{ github.token }}' &&
-        variant token-attest.yml '^  attest:$' '    env:\n      GITHUB_TOKEN: ${{ env.TOKEN }}' || return 1
+        variant token-attest.yml '^  attest:$' '    env:\n      GITHUB_TOKEN: ${{ env.TOKEN }}' &&
+        variant token-index.yml '^      contents: read$' '    env:\n      GH_TOKEN: ${{ github['"'"'token'"'"'] }}' || return 1
     check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml" \
-        "$dir/token-build.yml" "$dir/token-attest.yml"
+        "$dir/token-build.yml" "$dir/token-attest.yml" "$dir/token-index.yml"
 }
 
 only_attest_and_release_have_a_write_permission() {
@@ -1886,11 +1904,14 @@ only_the_release_job_makes_a_release() {
         variant release-gh-api.yml '^    steps:$' '      - run: gh api -X POST repos/{owner}/{repo}/releases -f tag_name=v1.0.0' &&
         variant release-in-attest.yml '^  attest:$' '    env:\n      NOTE: gh release edit v1.0.0 --draft=false' &&
         variant release-api-write.yml '^          tags=' '          gh api --method POST "repos/$GH_REPO/releases" -f tag_name="$TAG"' &&
+        variant release-gh-api-split.yml '^    steps:$' '      - run: |\n          gh api --method POST \\\n            "repos/$GITHUB_REPOSITORY/releases"' &&
+        variant release-curl.yml '^    steps:$' '      - run: curl -X POST "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases"' &&
         variant_replace release-read-write.yml '^          tags=' '          tags=$(gh api --paginate --method POST "repos/$GH_REPO/releases?per_page=100" --jq '"'"'.[].tag_name'"'"')' ||
         return 1
     check_reader read_release_steps workflow-good.yml "$dir/release-gh.yml" "$dir/release-action.yml" \
         "$dir/release-api.yml" "$dir/release-gh-api.yml" "$dir/release-in-attest.yml" \
-        "$dir/release-api-write.yml" "$dir/release-read-write.yml"
+        "$dir/release-api-write.yml" "$dir/release-read-write.yml" "$dir/release-gh-api-split.yml" \
+        "$dir/release-curl.yml"
 }
 
 the_release_job_drafts_uploads_and_publishes_in_order() {

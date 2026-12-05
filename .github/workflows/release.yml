@@ -408,6 +408,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          gh --version
           tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           # The list goes to grep as a here-string, not through a pipe.
           # With a pipe, grep -q can exit at the first match before
