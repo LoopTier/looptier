@@ -409,8 +409,8 @@ fn lan_unsafe_stored_address_never_reaches_the_paths_table() {
 /// The in-process Points of the wire version cases.
 ///
 /// Each Point runs a Service inside the test process. Its listener
-/// takes the version rule of one wire version, so a case meets a Point
-/// of another release with the code of this release. The listener
+/// takes the version rule of one wire version. A case thus meets a
+/// Point of another release with the code of this release. The listener
 /// counts each connection that reaches it. No DNS-SD daemon takes part:
 /// a seeded discovery entry names the loopback port of the peer.
 mod wire {
