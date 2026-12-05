@@ -1613,9 +1613,9 @@ attest id-token write" ]; then
 # sees a curl call on "$GITHUB_API_URL/repos/<repository>/releases". It
 # also prints a "gh api" line that holds the word "releases". It skips
 # comment lines. In the job release, a "gh api" line must be the one
-# read of the release list, in exactly this form:
+# read of the release list. This line gives its exact form:
 #   tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
-# Each other "gh api" line there is printed, so a call that writes fails.
+# Each other "gh api" line there is printed. So a call that writes fails.
 # In each job, awk prints each action whose name holds "release". A job
 # name is a line with 2 spaces in the jobs block. The reader does not see
 # a release by a script that a step calls. It also does not see an
@@ -1684,9 +1684,9 @@ read_release_steps() {
 #   - only the edit line holds --draft=false;
 #   - no line of the jobs attest and release has the key "if" or
 #     "continue-on-error", outside a run block;
-#   - the step of the create and the step of the edit each hold the line
-#     '*-rc.*) set -- --prerelease --latest=false ;;' one time, and no
-#     other step holds it;
+#   - the create step and the edit step each hold the line
+#     '*-rc.*) set -- --prerelease --latest=false ;;' one time. No other
+#     step holds it;
 #   - the create line and the edit line pass "$@".
 # A step starts at a "- " line with 6 spaces below "steps:" of the job.
 # The reader does not see a call in a script that a step runs. It also

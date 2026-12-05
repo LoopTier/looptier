@@ -69,12 +69,13 @@ has_err() {
 # "good" prints the page, and "empty-fish" prints no fish script.
 # "man-fails" exits 3 for "man". It adds the line "start <arguments>" to
 # the side files $dir/lptr-names and $dir/lptr-values. Then it adds the
-# name of each variable of its start environment to lptr-names, and the
-# whole entry of HOME, LC_ALL, and PATH to lptr-values, in byte order.
+# name of each variable of its start environment to lptr-names. It adds
+# the whole entry of HOME, LC_ALL, and PATH to lptr-values. Both lists
+# are in byte order.
 # /proc/<pid>/environ holds the environment that the start gave, before
 # the shell adds a variable. A NUL byte ends each entry of that file. So
 # the split at the NUL byte keeps a line break of a value inside its
-# entry, and no part of another value reaches a side file.
+# entry. No part of another value reaches a side file.
 write_lptr() {
     cat >"$1" <<EOF
 #!/bin/sh

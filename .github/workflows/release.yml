@@ -349,7 +349,7 @@ jobs:
   # dependency. So it holds only a read of the tree, for the checkout. It
   # takes the three Linux files from the build artifacts and the two
   # macOS files from the signed artifacts. package.sh copies each file
-  # into its archive with no change of a byte, so the signature stays the
+  # into its archive with no change of a byte. So the signature stays the
   # last change of a macOS file.
   package:
     needs: [build, sign-macos]
