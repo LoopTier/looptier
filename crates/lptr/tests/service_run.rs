@@ -302,16 +302,20 @@ fn no_private_key_in_service_output() {
 /// The service rejects a version 1 preamble and stays up.
 ///
 /// The listener reads the preamble before any TLS byte. A version 1
-/// preamble closes the connection at once, and the service counts the
-/// refusal.
+/// preamble gets the version answer in place of TLS. The listener then
+/// closes the connection, and the service counts the refusal. The
+/// Service stays away from the discovery daemon, so the case advertises
+/// nothing on the local network.
 ///
 /// Falsification: drop the `parse_preamble` check in `accept`
-/// (lptr-secure). The listener then waits for TLS bytes that never come,
-/// no refusal is counted, and the summary assertion goes RED.
+/// (lptr-secure). The listener then waits for TLS bytes that never come.
+/// No answer comes, and the read of the answer goes RED.
 #[test]
 fn rejects_version_one_preamble_and_stays_up() {
     let tmp = TempDir::new().unwrap();
-    let svc = ServiceProcess::start(tmp.path());
+    let svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
 
     // Connect and send the version 1 preamble of the retired channel.
     let mut probe =
@@ -322,16 +326,27 @@ fn rejects_version_one_preamble_and_stays_up() {
     use std::io::Write;
     probe.write_all(&v1_preamble).unwrap();
 
-    // The listener must send no byte before it closes the connection.
+    // The listener sends the version answer in place of any TLS byte.
+    // It ends the stream when the dialer closes, or after 2 seconds. The
+    // bound stays under the handshake deadline of 10 seconds.
     use std::io::Read;
     probe
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
-    let mut answer = [0u8; 1];
-    let read = probe.read(&mut answer);
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the listener must send the version answer");
+    assert_eq!(
+        lptr_proto::parse_version_answer(&answer).expect("the answer must parse"),
+        lptr_proto::PROTOCOL_VERSION,
+        "the answer names the version of the listener"
+    );
+    let mut rest = [0u8; 1];
+    let read = probe.read(&mut rest);
     assert!(
-        matches!(read, Ok(0)) || read.is_err(),
-        "the listener must send no TLS byte, got: {read:?}"
+        matches!(read, Ok(0)),
+        "the listener must close after the answer, before any TLS byte, got: {read:?}"
     );
     drop(probe);
 
