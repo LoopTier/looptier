@@ -84,3 +84,6 @@ func noteRouteDroppedLine() {}
 
 // holdTunnelDial does nothing without the test hooks.
 func holdTunnelDial() {}
+
+// holdTunnelAccept does nothing without the test hooks.
+func holdTunnelAccept() {}

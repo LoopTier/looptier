@@ -298,3 +298,42 @@ func TailcatTestDialHoldWait(boundMs C.int) C.int {
 func TailcatTestDialHoldRelease() C.int {
 	return tunnelDialHold.release()
 }
+
+// tunnelAcceptHold holds one accept after the read of the client key.
+//
+// A test of a drop beside an accept holds the accept there. The drop
+// then runs before the accept adds its connection.
+var tunnelAcceptHold testHold
+
+// holdTunnelAccept holds one accept until the test releases it.
+func holdTunnelAccept() {
+	tunnelAcceptHold.enter(0)
+}
+
+// TailcatTestAcceptHoldArm holds the next accept after the read of
+// the client key.
+//
+//export TailcatTestAcceptHoldArm
+func TailcatTestAcceptHoldArm() C.int {
+	return tunnelAcceptHold.arm(0)
+}
+
+// TailcatTestAcceptHoldWait waits until the armed accept enters the
+// hold.
+//
+// It returns 1 when the accept arrived inside boundMs milliseconds,
+// and 0 when it did not.
+//
+//export TailcatTestAcceptHoldWait
+func TailcatTestAcceptHoldWait(boundMs C.int) C.int {
+	return tunnelAcceptHold.wait(boundMs)
+}
+
+// TailcatTestAcceptHoldRelease lets the held accept go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TailcatTestAcceptHoldRelease
+func TailcatTestAcceptHoldRelease() C.int {
+	return tunnelAcceptHold.release()
+}

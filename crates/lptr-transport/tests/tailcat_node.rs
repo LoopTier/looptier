@@ -164,6 +164,10 @@ unsafe extern "C" {
     fn TailcatTestDialHoldArm() -> c_int;
     fn TailcatTestDialHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestDialHoldRelease() -> c_int;
+    fn TsnetTrackedConnCount() -> c_int;
+    fn TailcatTestAcceptHoldArm() -> c_int;
+    fn TailcatTestAcceptHoldWait(bound_ms: c_int) -> c_int;
+    fn TailcatTestAcceptHoldRelease() -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -931,6 +935,29 @@ fn stream_of(fd: c_int) -> tokio::net::UnixStream {
     tokio::net::UnixStream::from_std(std_stream).expect("the stream must join the runtime")
 }
 
+/// Give whether the client and the server each name a direct path.
+///
+/// The client and the server run on one host, so a direct path forms
+/// after some time.
+fn direct_path(server: c_int, client: c_int) -> bool {
+    let path = client_path(client).expect("the path");
+    let rows = server_status(server).expect("the status");
+    path["endpoint"].as_str().is_some_and(|e| !e.is_empty())
+        && rows[0]["addr"].as_str().is_some_and(|a| !a.is_empty())
+}
+
+/// Join the thread `handle` inside `bound`. Fail the test when the
+/// thread does not end or when it panics.
+fn join_within<T>(handle: std::thread::JoinHandle<T>, bound: Duration, what: &str) -> T {
+    assert!(
+        wait_until(bound, || handle.is_finished()),
+        "{what} must end inside {bound:?}"
+    );
+    handle
+        .join()
+        .unwrap_or_else(|_| panic!("{what} must not panic"))
+}
+
 /// Wait until `ready` answers true, or until the bound passes.
 fn wait_until(bound: Duration, ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + bound;
@@ -1666,6 +1693,65 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         assert_eq!(client_path(handle).map_err(|(rc, _)| rc), Err(EBADF));
         assert_eq!(client_close(handle), EBADF);
     }
+}
+
+/// An accept refuses a connection whose key left the allow list.
+///
+/// The accept stands in a hold after it read the key of the client.
+/// The test waits for the direct path of the client: over that path,
+/// the bytes of an open connection still pass after a drop. The test
+/// then empties the allow list and drops the key. After the release,
+/// the accept must not add the connection. It gives an error, and it
+/// closes the connection: its record ends. An accept that added the
+/// connection after the drop would keep a connection that the drop did
+/// not end.
+///
+/// The client end gives no observation. After the drop, the server
+/// sends nothing to the client, so the end of the stream does not
+/// reach it.
+#[test]
+fn lan_tailscale_tunnel_an_accept_after_a_drop_refuses_the_connection() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let client_key = admit_new_client(server);
+    let public_key = key_public(&client_key).expect("the public key");
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestAcceptHoldArm() }, 0);
+    let accepting = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) = dial_args_ok(&token, &client_key);
+    // SAFETY: the call takes one number.
+    let held = unsafe { TailcatTestAcceptHoldWait(HOLD_WAIT_MS) } == 1;
+    let direct = wait_until(ACCEPT_WAIT, || direct_path(server, client));
+    // The held accept has no record yet. The record of the dial is in
+    // the count.
+    let records = tracked_conns();
+    allow_keys(server, &[]);
+    let dropped = server_drop(server, &public_key);
+    // SAFETY: the call takes no argument.
+    assert_eq!(unsafe { TailcatTestAcceptHoldRelease() }, 0);
+    assert!(held, "the accept must reach the hold after its key read");
+    assert!(direct, "the client and the server must find a direct path");
+    assert_eq!(dropped, Ok(true), "the drop of a connected client");
+    let accepted = join_within(accepting, ACCEPT_WAIT, "the accept");
+    assert_eq!(
+        accepted.map(|(fd, key)| (fd >= 0, key)),
+        Err("code -1: looptier: the client left the allow list".to_owned()),
+        "an accept after the drop of its key must refuse the connection"
+    );
+    assert!(
+        wait_until(ACCEPT_WAIT, || tracked_conns() == records),
+        "the accept must close the refused connection: {} records, {records} before",
+        tracked_conns()
+    );
+    close_fd(conn);
+    assert_eq!(client_close(client), 0);
+    assert_eq!(server_close(server), 0);
+}
+
+/// Give the count of the connection records of the overlay.
+fn tracked_conns() -> c_int {
+    // SAFETY: the call takes no argument and reads one count.
+    unsafe { TsnetTrackedConnCount() }
 }
 
 /// A failed call leaves no server, no client, no descriptor, and no

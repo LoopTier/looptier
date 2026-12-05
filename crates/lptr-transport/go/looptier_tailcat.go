@@ -169,11 +169,20 @@ func (s *tailcatServer) allows(k key.NodePublic) bool {
 // k. It removes the ids of the connections that ended. The list
 // therefore holds the open connections only.
 //
+// The add runs under the lock of the allow list. keepConn refuses a
+// key that the list does not hold, and it then returns false. The
+// caller closes that connection. A drop of the key reads the list of
+// connections under the same lock. So the connection is in the list
+// before the drop reads it, or the call refuses it.
+//
 // The lock order is the mutex of the server, then the mutex of the
 // connection table.
-func (s *tailcatServer) keepConn(k key.NodePublic, id uint64) {
+func (s *tailcatServer) keepConn(k key.NodePublic, id uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.allow[k] {
+		return false
+	}
 	if s.conns == nil {
 		s.conns = map[key.NodePublic][]uint64{}
 	}
@@ -186,6 +195,7 @@ func (s *tailcatServer) keepConn(k key.NodePublic, id uint64) {
 	}
 	trackedConns.mu.Unlock()
 	s.conns[k] = append(live, id)
+	return true
 }
 
 // closeConns ends each accepted connection of the client k.
@@ -717,6 +727,11 @@ func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc 
 // accept. The call then closes the accepted connection, so the client
 // reads the end of file. A failed call leaves no descriptor.
 //
+// The call adds the connection to the list of its key under the lock
+// of the allow list. It returns -1 for a key that the list does not
+// hold at that point, and it closes the connection. A drop of the key
+// therefore ends each connection that an accept gives.
+//
 //export TailcatServerAccept
 func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
@@ -763,6 +778,9 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	if !ok {
 		return failTailcat(errOut, errLen, errors.New("looptier: the connection names no client"))
 	}
+	// The test build can hold the accept here, after the read of the
+	// key and before the add of the connection.
+	holdTunnelAccept()
 	if !writeCText(keyOut, keyLen, k.String()) {
 		return C.ERANGE
 	}
@@ -775,7 +793,11 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	}
 	fd = *connOut
 	tunnelHandOff(handOffAccept)
-	s.keepConn(k, id)
+	if !s.keepConn(k, id) {
+		// A drop of the key can run between the read of the key and
+		// this point. The roll-back closes the connection.
+		return failTailcat(errOut, errLen, errors.New("looptier: the client left the allow list"))
+	}
 	done = true
 	return 0
 }
