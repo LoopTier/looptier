@@ -1376,9 +1376,13 @@ fn lan_tailscale_tunnel_server_start_token_and_close() {
 /// allow, the dial reaches the listener of the server. The accept
 /// gives the public key of the client. The bytes pass both ways. A
 /// dial to another port fails. A new allow list keeps a connected
-/// client. The status has one row of the client. The path of the
-/// client names a direct address or a relay. A drop ends the
-/// tunnel, and a second drop finds no client. After the close, and
+/// client. The status has one row of the client, with an address and
+/// the region code. The path of the client is direct or relayed, never
+/// both. A drop ends the tunnel and the accepted connection, and the
+/// old connection passes no bytes. A second drop finds no client. The
+/// close of a second client ends its connection. After the close of
+/// the server, a dial of the old token gets no answer. The route holds
+/// a line of the server and a line of a client. After the close, and
 /// with a wrong handle, each call gives EBADF.
 #[test]
 fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
@@ -1449,17 +1453,44 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         "a new allow list keeps a connected client"
     );
 
+    // The client and the server run on one host, so a direct path
+    // forms. The wait ends when both sides name it.
+    let direct = || {
+        let path = client_path(client).expect("the path");
+        let rows = server_status(server).expect("the status");
+        path["endpoint"].as_str().is_some_and(|e| !e.is_empty())
+            && rows[0]["addr"].as_str().is_some_and(|a| !a.is_empty())
+    };
+    assert!(
+        wait_until(ACCEPT_WAIT, direct),
+        "the client and the server must find a direct path"
+    );
     for _ in 0..2 {
         let rows = server_status(server).expect("the status");
         let rows = rows.as_array().expect("the status is a list");
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["key"], public_key.as_str());
-        assert!(
-            rows[0]["addr"] != "" || rows[0]["relay"] == "test",
-            "{rows:?}"
+        let row = &rows[0];
+        assert_eq!(row["key"].as_str(), Some(public_key.as_str()), "{row}");
+        let addr = row["addr"]
+            .as_str()
+            .expect("the address of a row is a text");
+        addr.parse::<std::net::SocketAddr>()
+            .unwrap_or_else(|e| panic!("the address of a row is an address: {e}: {row}"));
+        assert_eq!(
+            row["relay"].as_str(),
+            Some("test"),
+            "the relay of a row is the region code: {row}"
         );
         let path = client_path(client).expect("the path");
-        assert!(path["endpoint"] != "" || path["relay"] != "", "{path}");
+        let endpoint = path["endpoint"].as_str().expect("the endpoint is a text");
+        let relay = path["relay"].as_str().expect("the relay is a text");
+        assert!(
+            endpoint.is_empty() != relay.is_empty(),
+            "a path is direct or relayed, never both and never neither: {path}"
+        );
+        endpoint
+            .parse::<std::net::SocketAddr>()
+            .unwrap_or_else(|e| panic!("the endpoint of a direct path is an address: {e}: {path}"));
         assert!(
             path["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0),
             "{path}"
@@ -1478,6 +1509,16 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         let (rc, e) = server_allow(server, list).expect_err("a bad list must fail");
         assert_eq!(rc, -1, "{list}: {e}");
     }
+    // The library keeps the session of a direct path after the drop.
+    // The drop call therefore ends the accepted connection itself.
+    assert!(
+        reads_eof(peer, ACCEPT_WAIT),
+        "the drop must end the accepted connection of the client"
+    );
+    assert!(
+        !echo_round(conn, peer, b"gone"),
+        "the connection of a dropped client must pass no bytes"
+    );
     let dropped = dial(OTHER_PORT, REFUSED_DIAL_BOUND_MS);
     assert!(
         dropped.is_err(),
@@ -1488,6 +1529,37 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
     assert_eq!(client_close(client), EBADF, "a second close");
     close_fd(conn);
     close_fd(peer);
+
+    // The close of a client ends its open connection.
+    let (second_key, _) = new_keys();
+    allow_keys(
+        server,
+        &[&key_public(&second_key).expect("the second public key")],
+    );
+    let accepted = std::thread::spawn(move || accept_tunnel(server));
+    let (second_conn, second) = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&second_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: server,
+    })
+    .expect("a second admitted client must reach the server");
+    let (second_peer, _) = accepted
+        .join()
+        .expect("the accept thread")
+        .expect("the accept");
+    assert!(
+        echo_round(second_conn, second_peer, b"two"),
+        "the bytes must pass"
+    );
+    assert_eq!(client_close(second), 0);
+    assert!(
+        reads_eof(second_conn, ACCEPT_WAIT),
+        "the close of a client must end its connection"
+    );
+    close_fd(second_conn);
+    close_fd(second_peer);
     let blocked = std::thread::spawn(move || accept_tunnel(server));
     assert!(
         wait_until(ACCEPT_WAIT, || running_calls(server) == 1),
@@ -1499,13 +1571,34 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         "the close must end a blocked accept"
     );
     assert!(blocked.join().expect("the accept thread").is_err());
+
+    // The close of the server ends its engine. A client of the old token
+    // then gets no answer, and its dial ends at its bound.
+    let (late_key, _) = new_keys();
+    let dialing = Instant::now();
+    let late = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&late_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: SHORT_DIAL_BOUND_MS,
+        log_server: 0,
+    })
+    .expect_err("a dial of a closed server must fail");
+    let took = dialing.elapsed();
+    assert!(
+        took >= Duration::from_millis(SHORT_DIAL_BOUND_MS as u64) && took < SHORT_DIAL_LIMIT,
+        "a closed server must not answer; the dial took {took:?}: {late}"
+    );
+
     let route = lines
         .join()
         .expect("the reader of the route must not panic");
-    assert!(
-        !route.is_empty(),
-        "the server and its client must log through the route"
-    );
+    for source in ["tunnel server: ", "tunnel client: "] {
+        assert!(
+            route.iter().any(|line| line.starts_with(source)),
+            "the route must carry a line of each source; no line starts with {source:?}: {route:?}"
+        );
+    }
     for handle in WRONG_HANDLES.into_iter().chain([server]) {
         assert_eq!(server_allow(handle, "[]").map_err(|(rc, _)| rc), Err(EBADF));
         assert_eq!(

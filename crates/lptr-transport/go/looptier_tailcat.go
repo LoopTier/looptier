@@ -16,7 +16,8 @@
 // same form (trackDialedConn of go/looptier_dial.go).
 //
 // The log lines of a server and of its clients go to the log route of
-// the server. They pass the bridge of go/looptier_logs.go. The bridge
+// the server. A line of the server starts with "tunnel server: ", and a
+// line of a client starts with "tunnel client: ". They pass the bridge of go/looptier_logs.go. The bridge
 // drops each line that holds a key or a token. The library also
 // writes some lines through the standard Go logger. The init function
 // of this file sends that logger to the same bridge.
@@ -47,6 +48,7 @@ import (
 	"github.com/tailscale/tailcat"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
 )
 
 // tailcatMapFailed is the return code of a server start whose fetch of
@@ -147,6 +149,9 @@ type tailcatServer struct {
 
 	mu    sync.Mutex
 	allow map[key.NodePublic]bool
+	// conns holds the record ids of the connections that the accept
+	// gave, by the key of the client. A drop of the client closes them.
+	conns map[key.NodePublic][]uint64
 	ln    net.Listener
 	// lnShut is true after the close ended the listener. A listen call
 	// that runs beside the close then opens no listener.
@@ -158,6 +163,49 @@ func (s *tailcatServer) allows(k key.NodePublic) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.allow[k]
+}
+
+// keepConn adds the record id of one accepted connection of the client
+// k. It removes the ids of the connections that ended, so the list
+// stays as long as the count of the open connections.
+//
+// The lock order is the mutex of the server, then the mutex of the
+// connection table.
+func (s *tailcatServer) keepConn(k key.NodePublic, id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conns == nil {
+		s.conns = map[key.NodePublic][]uint64{}
+	}
+	live := s.conns[k][:0]
+	trackedConns.mu.Lock()
+	for _, old := range s.conns[k] {
+		if trackedConns.m[old] != nil {
+			live = append(live, old)
+		}
+	}
+	trackedConns.mu.Unlock()
+	s.conns[k] = append(live, id)
+}
+
+// closeConns ends each accepted connection of the client k.
+//
+// The end of a record closes its Go end and its tunnel connection. The
+// host program then reads the end of file on its own end, and a write
+// of it fails.
+func (s *tailcatServer) closeConns(k key.NodePublic) {
+	s.mu.Lock()
+	ids := s.conns[k]
+	delete(s.conns, k)
+	s.mu.Unlock()
+	for _, id := range ids {
+		trackedConns.mu.Lock()
+		c := trackedConns.m[id]
+		trackedConns.mu.Unlock()
+		if c != nil {
+			c.cleanup()
+		}
+	}
 }
 
 // tailcatClient is one tunnel client and the secrets of its token.
@@ -440,7 +488,7 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 		return failTailcat(errOut, errLen, errors.New("looptier: the pre-shared key is not valid"))
 	}
 	ts := &tailcatServer{route: route, allow: map[key.NodePublic]bool{}}
-	srv = &tailcat.Server{Key: k, PresharedKey: p, Logf: route.logf, AllowClient: ts.allows}
+	srv = &tailcat.Server{Key: k, PresharedKey: p, Logf: logger.WithPrefix(route.logf, "tunnel server: "), AllowClient: ts.allows}
 	raw := k.Raw32()
 	ts.secrets = [][]byte{raw[:], p[:]}
 	if region != nil {
@@ -573,8 +621,13 @@ func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc
 // TailcatServerDrop ends the tunnel of one client of a server.
 //
 // pub is the text of the public key of the client. droppedOut gets 1
-// when the client was connected, and 0 when it was not. An open
-// connection of the client gets no error; the host program closes it.
+// when the client was connected, and 0 when it was not.
+//
+// The call also closes each connection of the client that an accept of
+// the server gave. The library ends no open connection of a dropped
+// client by itself. Over a direct path, the bytes of such a connection
+// still pass after the drop. The host program reads the end of file on
+// its end of each closed connection.
 //
 // It returns 0 on success, EBADF for an unknown handle, and -1 for a
 // key text that is not valid.
@@ -601,6 +654,7 @@ func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, 
 	if s.srv.DisconnectClient(k) {
 		*droppedOut = 1
 	}
+	s.closeConns(k)
 	return 0
 }
 
@@ -705,11 +759,13 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	// The step closes the connection on its own failure.
 	tracked := conn
 	conn = nil
-	if _, err := trackDialedConn(tracked, connOut); err != nil {
+	id, err := trackDialedConn(tracked, connOut)
+	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
 	fd = *connOut
 	tunnelHandOff(handOffAccept)
+	s.keepConn(k, id)
 	done = true
 	return 0
 }
@@ -856,7 +912,7 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 	if s := tailcatServerOf(logServer); s != nil {
 		route = s.route
 	}
-	c = &tailcat.Client{Server: addr, Key: k, Logf: route.logf}
+	c = &tailcat.Client{Server: addr, Key: k, Logf: logger.WithPrefix(route.logf, "tunnel client: ")}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	conn, err := c.DialTCPPort(ctx, uint16(port))
