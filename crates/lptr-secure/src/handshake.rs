@@ -1944,6 +1944,111 @@ mod tests {
         );
     }
 
+    /// A stream that sends the written bytes only at a flush, as a
+    /// buffered writer does.
+    struct SendsAtFlush {
+        /// The transport.
+        inner: tokio::io::DuplexStream,
+        /// The written bytes that wait for a flush.
+        held: Vec<u8>,
+    }
+
+    impl AsyncRead for SendsAtFlush {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for SendsAtFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().held.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while !this.held.is_empty() {
+                let sent = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.held))?;
+                if sent == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                this.held.drain(..sent);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// The listener flushes its answer.
+    ///
+    /// The listener of version 4 answers through a stream that sends the
+    /// written bytes only at a flush. The dialer must get the eight bytes
+    /// of the answer inside one second, while the listener still reads.
+    ///
+    /// Falsification: remove the flush after the write of the answer in
+    /// `answer_version`. The answer then stays in the stream, and the
+    /// read of the dialer goes RED at its bound.
+    #[tokio::test]
+    async fn a_stream_that_sends_at_a_flush_gets_the_answer() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let stream = SendsAtFlush {
+            inner: server_io,
+            held: Vec::new(),
+        };
+        let listen = tokio::spawn(async move { accept_of(stream, &configs, 4, None).await });
+
+        client_io
+            .write_all(&build_preamble(DialKind::Linked))
+            .await
+            .expect("the preamble write must pass");
+        client_io
+            .write_all(&CLIENT_HELLO_STAND_IN)
+            .await
+            .expect("the TLS bytes must go out");
+        let mut received = [0u8; VERSION_ANSWER_LEN];
+        timeout(Duration::from_secs(1), client_io.read_exact(&mut received))
+            .await
+            .expect("the dialer must get the answer inside one second")
+            .expect("the read must get the eight bytes of the answer");
+        assert_eq!(received, build_version_answer(4), "the answer of version 4");
+        assert!(
+            !listen.is_finished(),
+            "the listener must wait for the close of the dialer"
+        );
+        drop(client_io);
+
+        let error = listen_error_of(
+            timeout(Duration::from_secs(1), listen)
+                .await
+                .expect("the listener must close when the dialer closes")
+                .expect("the listen task must finish"),
+            "the listener must refuse the other version",
+        );
+        assert!(
+            matches!(
+                error,
+                SecureError::PeerRefused {
+                    reason: RefusalReason::ProtocolVersionRequired
+                }
+            ),
+            "the listener keeps the version refusal: {error:?}"
+        );
+    }
+
     /// A wrong magic gets no answer.
     ///
     /// The eight bytes carry another version, but not the magic. The
