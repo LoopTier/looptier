@@ -177,6 +177,7 @@ unsafe extern "C" {
     fn TailcatTestAcceptHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestAcceptHoldRelease() -> c_int;
     fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
+    fn TailcatTestFailNextDrops(count: c_int);
     fn TailcatTestClientPing(
         client: c_int,
         timeout_ms: c_int,
@@ -3389,6 +3390,95 @@ fn lan_tailscale_tunnel_a_watch_result_after_the_close_is_dropped() {
         "a check after the close must publish nothing: {:?}",
         node.state_sync()
     );
+}
+
+/// A peer list with a bad client key changes nothing.
+///
+/// B dials A. A then gets a list without B and with an entry whose
+/// client key is not valid. The allow call refuses the list. A still
+/// lists B, the connection of B still passes bytes, and B dials A again.
+#[test]
+fn lan_tailscale_tunnel_a_refused_peer_list_keeps_the_old_entries() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        let mut conn = accepted.conn;
+        let (other, _) = new_keys();
+        let mut bad = entry_of(&b, "c", &other, &other);
+        bad.client_key = "nodekey:zz".to_owned();
+        assert!(
+            a.set_peers(vec![bad]).is_err(),
+            "a bad client key must fail"
+        );
+        let peers = a.peers_sync();
+        assert_eq!(peers.len(), 1, "a must keep its entry: {peers:?}");
+        assert_eq!(peers[0].address, b.address(), "a must keep the entry of b");
+        assert!(
+            pass(&mut dialed, &mut conn, b"kept").await,
+            "the connection of b must pass bytes"
+        );
+        let (_again, _accepted) = connect(&a, &b).await;
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// One failed drop stops no other drop. A later call drops the key
+/// again.
+///
+/// B and C dial A. The test build fails the next drop. A then removes
+/// both. The call fails, and the connection of the other key ends. A
+/// second call drops the failed key, and its connection ends too.
+#[test]
+fn lan_tailscale_tunnel_a_failed_drop_stops_no_other_drop() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    let c = start_node(&region);
+    let (b_out, _) = new_keys();
+    let (c_out, _) = new_keys();
+    let (a_out, _) = new_keys();
+    a.set_peers(vec![
+        entry_of(&b, "b", &b_out, &a_out),
+        entry_of(&c, "c", &c_out, &a_out),
+    ])
+    .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+    c.set_peers(vec![entry_of(&a, "a", &a_out, &c_out)])
+        .expect("the peers of c must set");
+    rt.block_on(async {
+        let (_from_b, in_b) = connect(&a, &b).await;
+        let (_from_c, in_c) = connect(&a, &c).await;
+        let mut ins = [in_b.conn, in_c.conn];
+        // SAFETY: the call takes one number.
+        unsafe { TailcatTestFailNextDrops(1) };
+        assert!(
+            a.set_peers(Vec::new()).is_err(),
+            "a failed drop must fail the call"
+        );
+        let mut open = Vec::new();
+        for (index, conn) in ins.iter_mut().enumerate() {
+            if !ends(conn, LINE_WAIT).await {
+                open.push(index);
+            }
+        }
+        assert_eq!(open.len(), 1, "the other drop must end its connection");
+        a.set_peers(Vec::new())
+            .expect("a later call must drop the failed key");
+        assert!(
+            ends(&mut ins[open[0]], LINE_WAIT).await,
+            "the later drop must end the other connection"
+        );
+        a.close().await;
+        b.close().await;
+        c.close().await;
+    });
 }
 
 /// `set_peers` drops a removed Point, and the node closes its tunnels.

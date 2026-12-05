@@ -88,5 +88,8 @@ func holdTunnelDial() {}
 // holdTunnelAccept does nothing without the test hooks.
 func holdTunnelAccept() {}
 
+// tunnelDropFails gives false without the test hooks.
+func tunnelDropFails() bool { return false }
+
 // noteCloseWait does nothing without the test hooks.
 func noteCloseWait(_ int32) {}

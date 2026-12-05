@@ -505,3 +505,30 @@ func TailcatTestWaitingCloses() C.int {
 func TailcatTestGoroutines() C.int {
 	return C.int(runtime.NumGoroutine())
 }
+
+// failingDrops counts the next drops that fail.
+var failingDrops atomic.Int32
+
+// tunnelDropFails reports whether the test failed this drop. Each call
+// takes one of the armed failures.
+func tunnelDropFails() bool {
+	for {
+		n := failingDrops.Load()
+		if n <= 0 {
+			return false
+		}
+		if failingDrops.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
+}
+
+// TailcatTestFailNextDrops fails the next count drops, before each one
+// changes anything.
+//
+// A test of a failed drop beside other drops arms one failure.
+//
+//export TailcatTestFailNextDrops
+func TailcatTestFailNextDrops(count C.int) {
+	failingDrops.Store(int32(count))
+}

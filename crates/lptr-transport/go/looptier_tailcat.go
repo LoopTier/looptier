@@ -730,6 +730,10 @@ func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, 
 	if err := k.UnmarshalText([]byte(C.GoString(pub))); err != nil {
 		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the client key: %w", err))
 	}
+	// The test build can fail a drop here, before it changes anything.
+	if tunnelDropFails() {
+		return failTailcat(errOut, errLen, errors.New("looptier: the test hook failed the drop"))
+	}
 	*droppedOut = 0
 	if s.srv.DisconnectClient(k) {
 		*droppedOut = 1

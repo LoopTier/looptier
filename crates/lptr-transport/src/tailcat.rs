@@ -286,6 +286,10 @@ struct Inner {
     peers: Vec<PeerEntry>,
     /// The client keys on the allow list, without the check key.
     allowed: BTreeSet<String>,
+    /// The client keys of removed entries whose drop did not pass yet.
+    /// A later call of `set_peers` tries them again. The close of the
+    /// server ends them all.
+    owed_drops: BTreeSet<String>,
     /// The path of each tunnel out, by the tunnel address of the peer.
     out_paths: HashMap<String, PathRow>,
     /// The path of each tunnel in, by the client key of the peer.
@@ -713,7 +717,7 @@ impl TailcatNode {
         // A failed step after the start closes the server through the
         // drop of the node.
         let node = node?;
-        node.allow_current()?;
+        node.allow_list(&BTreeSet::new())?;
         node.open_listener(DEFAULT_PORT)?;
         node.start_accept()?;
         node.start_watch();
@@ -767,6 +771,7 @@ impl TailcatNode {
                     port: None,
                     peers: Vec::new(),
                     allowed: BTreeSet::new(),
+                    owed_drops: BTreeSet::new(),
                     out_paths: HashMap::new(),
                     in_paths: HashMap::new(),
                     state: StackState::Joining,
@@ -798,13 +803,20 @@ impl TailcatNode {
 
     /// Set the peer entries of the node.
     ///
-    /// The call sets the allow list first. It then drops the client of
-    /// each removed entry, and the export closes each connection of
-    /// that client. The node also closes the tunnel client of a removed
-    /// entry, and of an entry with a new token or a new own client key.
-    /// A connection of such an entry then reads the end of the stream,
-    /// which is a normal close. An entry with the same token and the
-    /// same own client key keeps its client and its connections.
+    /// The call gives the new allow list to the server first. A failed
+    /// list changes nothing: the call then gives the error, and the old
+    /// entries, clients, and connections stay. The call then changes
+    /// the entries. It closes the tunnel client of a removed entry, and
+    /// of an entry with a new token or a new own client key. It drops
+    /// the client key of each removed entry, and the export closes each
+    /// connection of that key. A connection of such an entry then reads
+    /// the end of the stream, which is a normal close. An entry with the
+    /// same token and the same own client key keeps its client and its
+    /// connections.
+    ///
+    /// A failed drop stops no other drop and no client close. The call
+    /// then gives the first error, and it keeps the failed drop. A later
+    /// call tries it again, unless the key is back on the list.
     pub fn set_peers(&self, entries: Vec<TailcatPeer>) -> Result<(), TransportError> {
         let _serial = lock(&self.shared.peers_call);
         let mut peers = Vec::with_capacity(entries.len());
@@ -821,12 +833,18 @@ impl TailcatNode {
         }
         let allowed: BTreeSet<String> = peers.iter().map(|p| p.client_key.clone()).collect();
         let addresses: BTreeSet<String> = peers.iter().map(|p| p.address.clone()).collect();
-        let (removed, stale_clients) = {
+        if self.is_closed() {
+            return Err(closed_error("set the peers"));
+        }
+        self.allow_list(&allowed)?;
+        let (owed, stale_clients) = {
             let mut inner = lock(&self.shared.inner);
             if inner.closed {
                 return Err(closed_error("set the peers"));
             }
             let removed: Vec<String> = inner.allowed.difference(&allowed).cloned().collect();
+            inner.owed_drops.extend(removed);
+            inner.owed_drops.retain(|key| !allowed.contains(key));
             let mut stale = Vec::new();
             for old in &mut inner.peers {
                 let Some(handle) = old.client.take() else {
@@ -845,27 +863,30 @@ impl TailcatNode {
             inner
                 .out_paths
                 .retain(|address, _| addresses.contains(address));
-            (removed, stale)
+            (std::mem::take(&mut inner.owed_drops), stale)
         };
-        self.allow_current()?;
-        for key in removed {
-            self.drop_client(&key)?;
-        }
         for handle in stale_clients {
             close_client(handle);
         }
-        Ok(())
+        let mut first_error = None;
+        let mut failed = BTreeSet::new();
+        for key in owed {
+            if let Err(e) = self.drop_client(&key) {
+                first_error.get_or_insert(e);
+                failed.insert(key);
+            }
+        }
+        lock(&self.shared.inner).owed_drops.extend(failed);
+        first_error.map_or(Ok(()), Err)
     }
 
-    /// Give the allow list of the node to the server: the check key and
-    /// the client key of each entry.
-    fn allow_current(&self) -> Result<(), TransportError> {
-        let list = {
-            let inner = lock(&self.shared.inner);
-            let mut keys: Vec<&str> = inner.allowed.iter().map(String::as_str).collect();
-            keys.push(&self.shared.check_public);
-            serde_json::to_string(&keys).map_err(|e| io_error("the allow list", e.to_string()))?
-        };
+    /// Give an allow list to the server: the check key and the client
+    /// keys `allowed`.
+    fn allow_list(&self, allowed: &BTreeSet<String>) -> Result<(), TransportError> {
+        let mut keys: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        keys.push(&self.shared.check_public);
+        let list =
+            serde_json::to_string(&keys).map_err(|e| io_error("the allow list", e.to_string()))?;
         let list = c_text(&list, "the allow list")?;
         let server = self.shared.server;
         // SAFETY: the list ends with a NUL byte. The buffer is writable
