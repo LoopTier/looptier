@@ -1890,6 +1890,7 @@ impl FakeToolsBuilder {
                      holder_word() {{ if [ -e '{holder_active}' ]; then cat '{holder_active}'; else echo inactive; fi; }}\n\
                      socket_word() {{ if [ -e '{socket_active}' ]; then cat '{socket_active}'; else echo inactive; fi; }}\n\
                      refuse() {{ echo 'Job for lptr-holder.socket failed: its service is active.' >&2; exit 1; }}\n\
+                     holder_running() {{ word=$(holder_word); [ \"$word\" != inactive ] && [ \"$word\" != failed ]; }}\n\
                      IFS='|'\n\
                      case \"$*\" in\n\
                      {failing}\
@@ -1904,10 +1905,10 @@ impl FakeToolsBuilder {
                      \"--user|stop|lptr-holder.service\") printf inactive > '{holder_active}'; exit 0 ;;\n\
                      \"--user|stop|lptr-holder.socket\") printf inactive > '{socket_active}'; exit 0 ;;\n\
                      \"--user|enable|--now|lptr-holder.socket\"|\"--user|start|lptr-holder.socket\") \
-                     if [ \"$(holder_word)\" = active ] && [ \"$(socket_word)\" != active ]; then refuse; fi; \
+                     if holder_running && [ \"$(socket_word)\" != active ]; then refuse; fi; \
                      printf active > '{socket_active}'; exit 0 ;;\n\
                      \"--user|restart|lptr-holder.socket\") \
-                     if [ \"$(holder_word)\" = active ]; then refuse; fi; \
+                     if holder_running; then refuse; fi; \
                      printf active > '{socket_active}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
@@ -2162,9 +2163,10 @@ impl FakeTools {
     ///
     /// The fake keeps the states as systemd does. A stop of a holder unit
     /// makes it `inactive`. A start of the socket unit makes it `active`.
-    /// While the service reads `active`, the fake refuses each restart of
-    /// the socket unit. It also refuses a start of an inactive socket unit. It then
-    /// exits 1, as systemd refuses such a start.
+    /// The product reads each word but `inactive` and `failed` as active.
+    /// While the service reads such a word, the fake refuses each restart
+    /// of the socket unit. It also refuses a start of an inactive socket
+    /// unit. It then exits 1, as systemd refuses such a start.
     pub fn set_holder_active(&self, word: &str) {
         std::fs::write(holder_active_path(self.dir.path()), word)
             .expect("the state file of the holder service");

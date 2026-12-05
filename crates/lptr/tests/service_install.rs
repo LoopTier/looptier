@@ -5179,6 +5179,38 @@ fn a_failure_after_the_socket_stop_tries_one_start() {
     }
 }
 
+/// The fake manager refuses a start of the socket unit in each state of
+/// the holder service that the product reads as active. Those are all
+/// words but `inactive` and `failed`.
+///
+/// Wrong fake: a refusal for the word `active` alone. The start in
+/// `activating` then passes, and the assertion goes RED.
+#[test]
+fn the_fake_manager_refuses_a_start_in_each_active_state() {
+    for (word, refused) in [
+        ("active", true),
+        ("activating", true),
+        ("deactivating", true),
+        ("inactive", false),
+        ("failed", false),
+    ] {
+        let tools = FakeTools::builder().write();
+        tools.set_holder_active(word);
+        for args in [
+            &["--user", "start", "lptr-holder.socket"][..],
+            &["--user", "restart", "lptr-holder.socket"][..],
+        ] {
+            let status = std::process::Command::new("systemctl")
+                .args(args)
+                .env("PATH", tools.path_env(false))
+                .output()
+                .unwrap()
+                .status;
+            assert_eq!(!status.success(), refused, "{word}: {args:?}");
+        }
+    }
+}
+
 /// The move from the old unit form asks for the state of the socket unit
 /// before any signal. An active socket unit means that systemd is the
 /// peer of the holder socket, so the move sends no signal.
