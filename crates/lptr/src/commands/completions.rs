@@ -42,7 +42,7 @@ impl CompletionShell {
 ///
 /// The script holds each visible command, subcommand, and option of the
 /// parser, and no hidden one. A failed write to stdout is ignored, as at
-/// the other lines of `lptr`: a reader that left ends the output.
+/// the other lines of `lptr`. A reader that left thus ends the output.
 pub fn print_script(shell: CompletionShell, parser: &Command) {
     let mut visible = visible_copy(parser);
     let name = parser.get_name().to_owned();

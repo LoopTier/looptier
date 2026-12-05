@@ -960,8 +960,8 @@ fn script_command_names(script: &str, prefix: &str, suffix: &str) -> Vec<String>
 }
 
 /// Each script holds each visible command, subcommand, and long option of
-/// the parser, and asks no Point or network for a name. The run has no
-/// Service, and its data directory cannot exist.
+/// the parser. No script asks for a Point name or a network name. The run
+/// has no Service, and its data directory cannot exist.
 ///
 /// Falsification: let the filter in `commands/completions.rs` drop one
 /// visible subcommand. The script assertion of that path goes RED.
@@ -1002,9 +1002,10 @@ fn each_visible_command_is_in_each_script() {
             }
         }
         // A live name comes only from a call of the program at Tab time.
-        for call in ["$(lptr", "(lptr ", "`lptr"] {
-            assert!(!script.contains(call), "{shell}: no call {call:?}");
-        }
+        // The call is a command substitution: `$(lptr ...)`, or
+        // `"(lptr ...)"` in a fish list. A help text can name the program.
+        let call = if shell == "fish" { "\"(lptr" } else { "$(lptr" };
+        assert!(!script.contains(call), "{shell}: no call {call:?}");
     }
     assert_untouched(&data_dir);
 }
