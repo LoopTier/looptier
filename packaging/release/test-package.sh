@@ -356,7 +356,12 @@ the_native_lptr_starts_with_a_clean_environment() {
     done)
     got=$(cat "$dir/lptr-env")
     if [ "$got" != "$expected" ]; then
-        why="the starts of the native lptr got: $(printf '%s' "$got" | tr '\n' ';')"
+        # The environment of a test can hold a token. So the message shows
+        # the value of HOME, PATH, and LC_ALL only, and the name of each
+        # other variable.
+        names=$(printf '%s\n' "$got" | sed -E -e '/^start /b' -e '/^(HOME|PATH|LC_ALL)=/b' \
+            -e '/^[A-Za-z_][A-Za-z0-9_]*=/{s/=.*$//;b' -e '}' -e 's/.*/<a line of a value>/')
+        why="the starts of the native lptr got: $(printf '%s' "$names" | tr '\n' ';')"
         return 1
     fi
 }
