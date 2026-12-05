@@ -256,6 +256,8 @@ struct PeerEntry {
     /// The handle of the tunnel client of the entry, after its first
     /// dial. The entry owns it.
     client: Option<c_int>,
+    /// True after a dial on `client` passed.
+    passed: bool,
 }
 
 impl PeerEntry {
@@ -829,6 +831,7 @@ impl TailcatNode {
                 client_key: entry.client_key,
                 own_client_key: entry.own_client_key,
                 client: None,
+                passed: false,
             });
         }
         let allowed: BTreeSet<String> = peers.iter().map(|p| p.client_key.clone()).collect();
@@ -854,7 +857,10 @@ impl TailcatNode {
                     .iter_mut()
                     .find(|new| new.client.is_none() && new.same_dial(old))
                 {
-                    Some(new) => new.client = Some(handle),
+                    Some(new) => {
+                        new.client = Some(handle);
+                        new.passed = old.passed;
+                    }
                     None => stale.push(handle),
                 }
             }
@@ -1463,6 +1469,13 @@ impl NetworkStack for TailcatNode {
     /// time. A dial gives up after [`DIAL_BOUND`]. A dial whose entry
     /// left or changed before its end gives an error, and it keeps no
     /// connection.
+    ///
+    /// A failed dial on a client that passed a dial before closes that
+    /// client, and the next dial of the entry makes a new one. The far
+    /// server can restart with the same keys. It then has no record of
+    /// the client, and the client does not register again. The close
+    /// also ends each open connection of the old client. The failed
+    /// dial keeps its error.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
         let addr = addr.to_string();
         let shared = Arc::clone(&self.shared);
@@ -1493,16 +1506,31 @@ impl NetworkStack for TailcatNode {
                 // The owner of the descriptor closes it when the caller
                 // dropped the dial before its end.
                 let dialed = client_dial(client, port);
-                let owned = {
-                    let inner = lock(&shared.inner);
+                let (owned, broken) = {
+                    let mut inner = lock(&shared.inner);
                     if inner.closed {
                         // The close of the node ran beside the dial.
                         return Err(closed_error("dial"));
                     }
-                    inner
+                    match inner
                         .peers
-                        .iter()
-                        .any(|p| p.address == addr && p.client == Some(client))
+                        .iter_mut()
+                        .find(|p| p.address == addr && p.client == Some(client))
+                    {
+                        None => (false, false),
+                        Some(peer) if dialed.is_ok() => {
+                            peer.passed = true;
+                            (true, false)
+                        }
+                        Some(peer) if peer.passed => {
+                            // The entry gives up its client. The next
+                            // dial makes a new one.
+                            peer.client = None;
+                            peer.passed = false;
+                            (true, true)
+                        }
+                        Some(_) => (true, false),
+                    }
                 };
                 if !owned {
                     // A removal or a change of the entry ran beside the
@@ -1513,6 +1541,9 @@ impl NetworkStack for TailcatNode {
                         "dial",
                         format!("the peer {addr} was removed during the dial"),
                     ));
+                }
+                if broken {
+                    close_client(client);
                 }
                 dialed
             })

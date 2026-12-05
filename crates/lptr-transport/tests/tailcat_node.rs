@@ -3932,6 +3932,253 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
     );
 }
 
+/// The result of one dial or one ping of the restart test: the time of
+/// the call, and the error text of a failure.
+type Timed = (Duration, Result<(), String>);
+
+/// Start a tunnel server with the keys `key` and `psk` on `region`, and
+/// open its listener on `OTHER_PORT`. Give the handle and the token.
+fn start_keyed_server(region: &str, key: &str, psk: &str) -> (c_int, String) {
+    let (server, _) = try_server_start(&StartArgs {
+        key: Some(key),
+        psk: Some(psk),
+        region: Some(region),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the tunnel server must start: code {rc}: {e}"));
+    server_listen(server, c_int::from(OTHER_PORT))
+        .unwrap_or_else(|(rc, e)| panic!("the listener must open: code {rc}: {e}"));
+    let token = server_token(server)
+        .unwrap_or_else(|(rc, e)| panic!("the token must come: code {rc}: {e}"));
+    (server, token)
+}
+
+/// Accept each connection of `server` on a thread, until the close of
+/// the server. The channel gives the descriptor of each one.
+fn accept_each(
+    server: c_int,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<c_int>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        while let Ok((fd, _)) = accept_tunnel(server) {
+            if tx.send(fd).is_err() {
+                close_fd(fd);
+            }
+        }
+    });
+    (thread, rx)
+}
+
+/// Dial `OTHER_PORT` through `client`, and pass bytes when the dial
+/// passes. Give the time of the dial and its result.
+fn timed_dial(client: c_int, accepted: &std::sync::mpsc::Receiver<c_int>) -> Timed {
+    let started = Instant::now();
+    let dialed = client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS);
+    let took = started.elapsed();
+    let conn = match dialed {
+        Ok(conn) => conn,
+        Err(e) => return (took, Err(e)),
+    };
+    let passed = match accepted.recv_timeout(ACCEPT_WAIT) {
+        Ok(peer) => {
+            let echoed = echo_round(conn, peer, b"restart");
+            close_fd(peer);
+            echoed
+        }
+        Err(_) => false,
+    };
+    close_fd(conn);
+    if passed {
+        (took, Ok(()))
+    } else {
+        (took, Err("the connection passed no bytes".to_owned()))
+    }
+}
+
+/// The steps of one run of the restart test.
+struct RestartRun {
+    first: Timed,
+    ping: Option<Timed>,
+    /// The count of the clients that the restarted server lists before
+    /// the dial after the restart.
+    listed: usize,
+    after: Timed,
+    next: Timed,
+}
+
+/// The wait of the restart test for a client in the status of the
+/// restarted server.
+const LIST_WAIT: Duration = Duration::from_secs(3);
+
+/// Give the count of the clients that the server lists.
+fn listed_clients(server: c_int) -> usize {
+    server_status(server)
+        .ok()
+        .and_then(|rows| rows.as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+
+/// One run of the restart test. With `ping`, the old client pings its
+/// server once before its dial after the restart.
+///
+/// One client dials a server once. The server closes, and it starts
+/// again with the same keys, so its token stays. The old client then
+/// dials two times in a row.
+fn restart_run(region: &str, ping: bool) -> RestartRun {
+    let (key, psk) = new_keys();
+    let (server, token) = start_keyed_server(region, &key, &psk);
+    let client_key = admit_new_client(server);
+    let public = key_public(&client_key).expect("the public key");
+    let client = new_client(&token, Some(&client_key), 0).expect("the client");
+    let (accepting, accepted) = accept_each(server);
+    let first = timed_dial(client, &accepted);
+    assert_eq!(server_close(server), 0);
+    join_within(accepting, CLOSE_WAIT, "the first accept thread");
+
+    let (again, again_token) = start_keyed_server(region, &key, &psk);
+    assert_eq!(
+        again_token, token,
+        "a start with the same keys keeps the token"
+    );
+    allow_keys(again, &[&public]);
+    let (accepting, accepted) = accept_each(again);
+    let ping = ping.then(|| client_ping(client, TUNNEL_DIAL_BOUND_MS));
+    wait_until(LIST_WAIT, || listed_clients(again) > 0);
+    let listed = listed_clients(again);
+    let after = timed_dial(client, &accepted);
+    let next = timed_dial(client, &accepted);
+    assert_eq!(client_close(client), 0);
+    assert_eq!(server_close(again), 0);
+    join_within(accepting, CLOSE_WAIT, "the second accept thread");
+    RestartRun {
+        first,
+        ping,
+        listed,
+        after,
+        next,
+    }
+}
+
+/// A live client and a restart of its server with the same keys.
+///
+/// The test records the dials of the old client after the restart:
+/// with no ping first, and with one ping first. The library sends its
+/// sign to the server at the first dial of a client only. A ping of a
+/// live client sends the sign one time and does not wait for the
+/// answer. The restarted server therefore never learns the old client,
+/// and each dial of it fails at its bound. The node closes such a
+/// client after a failed dial.
+#[test]
+fn lan_tailscale_tunnel_a_live_client_after_a_restart_of_its_server() {
+    let region = start_test_relay();
+    for ping in [false, true] {
+        let run = restart_run(&region, ping);
+        println!(
+            "ping first: {ping}; first dial {:?}; ping {:?}; clients of the restarted server {}; \
+             dial after the restart {:?}; next dial {:?}",
+            run.first, run.ping, run.listed, run.after, run.next
+        );
+        assert!(run.first.1.is_ok(), "the first dial: {:?}", run.first);
+        assert!(
+            run.after.1.is_err() && run.next.1.is_err(),
+            "the old client does not dial a restarted server: {:?} {:?}",
+            run.after,
+            run.next
+        );
+    }
+}
+
+/// The count of dials of the near node after the restart of its peer.
+///
+/// The first dial on the old client can fail at its bound. The next
+/// dial makes a new client.
+const RESTART_DIALS: usize = 2;
+
+/// The longest time of the dials after a restart of the peer: one
+/// failed dial at its bound and one dial of a new client.
+const RESTART_DIALS_LIMIT: Duration = Duration::from_secs(40);
+
+/// A node dials a peer again after the peer restarted with the same
+/// keys, with no restart of the near node.
+///
+/// B dials A once, so the entry of B holds a client. A then closes, and
+/// a new node starts with the same keys and the same token. The new
+/// node takes the entry of B again. B keeps its node and its entry. A
+/// dial of B must pass inside two dials, and its connection must pass
+/// bytes.
+#[test]
+fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (node_key, psk) = new_keys();
+    let (check_key, _) = new_keys();
+    let config = || TailcatConfig {
+        node_key: node_key.clone().into(),
+        psk: psk.clone().into(),
+        check_key: check_key.clone().into(),
+        relay: TailcatRelay::Region(region.clone()),
+    };
+    let a = TailcatNode::start(&config()).unwrap_or_else(|e| panic!("the node must start: {e}"));
+    let b = start_node(&region);
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    a.set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+        .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+    rt.block_on(async {
+        let (first, accepted) = connect(&a, &b).await;
+        drop((first, accepted));
+        let token = a.token();
+        a.close().await;
+        drop(a);
+        let again =
+            TailcatNode::start(&config()).unwrap_or_else(|e| panic!("the node must start: {e}"));
+        assert_eq!(*again.token(), *token, "the same keys give the same token");
+        again
+            .set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+            .expect("the peers of the new node must set");
+        let started = Instant::now();
+        let mut results = Vec::new();
+        let mut passed = None;
+        for _ in 0..RESTART_DIALS {
+            let dialing = Instant::now();
+            let dialed = b.dial(again.address(), DEFAULT_PORT).await;
+            results.push((
+                dialing.elapsed(),
+                dialed.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+            ));
+            if let Ok(conn) = dialed {
+                passed = Some(conn);
+                break;
+            }
+        }
+        let took = started.elapsed();
+        println!("dials after the restart: {results:?} in {took:?}");
+        let mut dialed = passed.unwrap_or_else(|| {
+            panic!("a dial must pass after the restart of the peer: {results:?}")
+        });
+        let accepted = tokio::time::timeout(ACCEPT_WAIT, again.listen(DEFAULT_PORT))
+            .await
+            .expect("the accept must end")
+            .expect("the accept");
+        let mut conn = accepted.conn;
+        assert!(
+            pass(&mut dialed, &mut conn, b"again").await,
+            "the connection after the restart must pass bytes"
+        );
+        assert!(
+            took < RESTART_DIALS_LIMIT,
+            "the dials after the restart must end inside {RESTART_DIALS_LIMIT:?}: {took:?}"
+        );
+        again.close().await;
+        b.close().await;
+    });
+}
+
 /// The wait between two reads of the counts of [`settled_counts`].
 const SETTLE_STEP: Duration = Duration::from_secs(1);
 
