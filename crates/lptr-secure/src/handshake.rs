@@ -305,11 +305,13 @@ const ANSWER_LINGER: Duration = Duration::from_secs(2);
 
 /// Send the version answer to a dialer of another wire version.
 ///
-/// The listener logs the answer, writes it, and ends its write side. The
-/// dialer wrote its TLS bytes before it reads. So the listener then reads to
-/// the end of the stream, for [`ANSWER_LINGER`] at most, before it closes.
+/// The listener logs the answer, writes it, and flushes it. The dialer
+/// wrote its TLS bytes before it reads. So the listener then reads to the
+/// end of the stream, for [`ANSWER_LINGER`] at most, before it closes.
 /// A close with unread bytes could send a reset that passes the answer.
-/// Each failure of this step ends it: the answer is advice only.
+/// The listener keeps its write side open: an overlay stream closes both
+/// sides when one side ends. Each failure of this step ends it: the
+/// answer is advice only.
 async fn answer_version<S>(
     stream: &mut S,
     deadline: Instant,
@@ -329,7 +331,7 @@ async fn answer_version<S>(
     let answer = build_version_answer(ours);
     let sent = timeout_at(deadline, async {
         stream.write_all(&answer).await?;
-        stream.shutdown().await
+        stream.flush().await
     })
     .await;
     if !matches!(sent, Ok(Ok(()))) {
@@ -1484,11 +1486,11 @@ mod tests {
         client_io.write_all(&v1).await.expect("the write must pass");
         client_io.flush().await.expect("the flush must pass");
 
-        // The listener sends the answer and no TLS byte, then ends its
-        // write side.
-        let mut received = Vec::new();
+        // The listener sends the answer and no TLS byte. It then waits
+        // for the close of the dialer.
+        let mut received = [0u8; VERSION_ANSWER_LEN];
         client_io
-            .read_to_end(&mut received)
+            .read_exact(&mut received)
             .await
             .expect("the read must finish");
         assert_eq!(received, build_version_answer(PROTOCOL_VERSION));
@@ -1528,9 +1530,9 @@ mod tests {
     ///
     /// The dialer writes its preamble of version 5 and its first TLS bytes,
     /// as a real dialer does. The listener of version 4 writes `"LPTR"`,
-    /// the byte 4, and three zero bytes, and ends its write side. It keeps
-    /// reading, so the unread bytes of the dialer cause no reset, and it
-    /// closes when the dialer closes. It writes one `warn` line with the
+    /// the byte 4, and three zero bytes, and keeps its write side open. It
+    /// keeps reading, so the unread bytes of the dialer cause no reset, and
+    /// it closes when the dialer closes. It writes one `warn` line with the
     /// address and both versions, and no key.
     ///
     /// Falsification: return the refusal in `accept_of` before the call of
@@ -1564,15 +1566,15 @@ mod tests {
             .write_all(&CLIENT_HELLO_STAND_IN)
             .await
             .expect("the TLS bytes must go out");
-        let mut received = Vec::new();
+        let mut received = [0u8; VERSION_ANSWER_LEN];
         client_io
-            .read_to_end(&mut received)
+            .read_exact(&mut received)
             .await
-            .expect("the read must reach the end of the stream");
+            .expect("the read must get the eight bytes of the answer");
         assert_eq!(
             received,
             [0x4C, 0x50, 0x54, 0x52, 0x04, 0x00, 0x00, 0x00],
-            "the listener writes the answer of version 4 and ends its write side"
+            "the listener writes the answer of version 4"
         );
 
         // The listener still reads, so a later byte of the dialer lands.
@@ -1620,11 +1622,122 @@ mod tests {
         );
     }
 
+    /// A stream that closes both sides on `shutdown`, as an overlay
+    /// stream does.
+    ///
+    /// The close drops the transport. The far end then reads the bytes
+    /// that were already written, and each later write of the far end
+    /// fails.
+    struct BothSidesClose(Option<tokio::io::DuplexStream>);
+
+    impl AsyncRead for BothSidesClose {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.get_mut().0.as_mut() {
+                Some(inner) => Pin::new(inner).poll_read(cx, buf),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for BothSidesClose {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.get_mut().0.as_mut() {
+                Some(inner) => Pin::new(inner).poll_write(cx, buf),
+                None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut().0.as_mut() {
+                Some(inner) => Pin::new(inner).poll_flush(cx),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().0 = None;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A stream that closes both sides on `shutdown` keeps the answer and
+    /// the read.
+    ///
+    /// The listener of version 4 answers through a stream that closes both
+    /// sides on `shutdown`, as the overlay streams do. The dialer gets the
+    /// eight bytes. The listener still reads the later bytes of the dialer,
+    /// more than the buffer holds. It closes when the dialer closes.
+    ///
+    /// Falsification: call `shutdown` after the answer in
+    /// `answer_version`. The stream then closes both sides. The later write
+    /// of the dialer fails, and the case goes RED.
+    #[tokio::test]
+    async fn a_stream_that_closes_both_sides_keeps_the_answer_and_the_read() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move {
+            accept_of(BothSidesClose(Some(server_io)), &configs, 4, None).await
+        });
+
+        client_io
+            .write_all(&build_preamble(DialKind::Linked))
+            .await
+            .expect("the preamble write must pass");
+        let mut received = [0u8; VERSION_ANSWER_LEN];
+        client_io
+            .read_exact(&mut received)
+            .await
+            .expect("the dialer must get the eight bytes of the answer");
+        assert_eq!(received, build_version_answer(4), "the answer of version 4");
+
+        // The bytes pass the buffer only when the listener reads them.
+        let later = vec![0x16u8; 3 * DUPLEX_SIZE];
+        timeout(Duration::from_secs(1), client_io.write_all(&later))
+            .await
+            .expect("the listener must read the later bytes")
+            .expect("the later write must pass");
+        assert!(
+            !listen.is_finished(),
+            "the listener must wait for the close of the dialer"
+        );
+        drop(client_io);
+
+        let error = listen_error_of(
+            timeout(Duration::from_secs(1), listen)
+                .await
+                .expect("the listener must close when the dialer closes")
+                .expect("the listen task must finish"),
+            "the listener must refuse the other version",
+        );
+        assert!(
+            matches!(
+                error,
+                SecureError::PeerRefused {
+                    reason: RefusalReason::ProtocolVersionRequired
+                }
+            ),
+            "the listener keeps the version refusal: {error:?}"
+        );
+    }
+
     /// A listener holds a silent dialer for two seconds at most.
+    ///
+    /// The case compares the wait with its own value of 2 s, not with the
+    /// constant of the listener.
     ///
     /// Falsification: remove the time bound of the read in
     /// `answer_version`. The listener then waits for the handshake bound,
-    /// and the elapsed time goes RED.
+    /// and the elapsed time goes RED. Set `ANSWER_LINGER` to 3 s. The
+    /// elapsed time goes RED too.
     #[tokio::test(start_paused = true)]
     async fn the_answer_read_ends_after_two_seconds() {
         let listener = Party::new();
@@ -1639,8 +1752,9 @@ mod tests {
 
         let result = listen.await.expect("the listen task must finish");
         let elapsed = started.elapsed();
+        let two_seconds = Duration::from_secs(2);
         assert!(
-            elapsed >= ANSWER_LINGER && elapsed < ANSWER_LINGER + Duration::from_millis(100),
+            elapsed >= two_seconds && elapsed < two_seconds + Duration::from_millis(100),
             "the listener closes after two seconds: {elapsed:?}"
         );
         listen_error_of(result, "the listener must refuse the other version");

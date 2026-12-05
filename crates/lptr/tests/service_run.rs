@@ -383,12 +383,12 @@ fn rejects_version_three_preamble_and_logs_the_word() {
     use std::io::Write;
     probe.write_all(&v3_preamble).unwrap();
 
-    // The listener sends the version answer in place of any TLS byte,
-    // and then ends the stream. The bound stays under the handshake
-    // deadline of 10 seconds.
+    // The listener sends the version answer in place of any TLS byte.
+    // It ends the stream when the dialer closes, or after 2 seconds. The
+    // bound stays under the handshake deadline of 10 seconds.
     use std::io::Read;
     probe
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
     let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
     probe

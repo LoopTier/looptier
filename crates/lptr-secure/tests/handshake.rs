@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
-use lptr_proto::{MAGIC, PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble, build_version_answer};
+use lptr_proto::{
+    MAGIC, PREAMBLE_LEN, PROTOCOL_VERSION, VERSION_ANSWER_LEN, build_preamble, build_version_answer,
+};
 use lptr_secure::config::client_config;
 use lptr_secure::handshake::{SAS_MATERIAL_LEN, connect};
 use lptr_secure::mux::Mux;
@@ -1444,20 +1446,26 @@ async fn refuse_preamble_at(preamble: &[u8; PREAMBLE_LEN], version: u8) -> Secur
         .expect("the write must pass");
     client_io.flush().await.expect("the flush must pass");
 
-    // The listener ends its write side, or closes the stream.
-    let mut received = Vec::new();
-    client_io
-        .read_to_end(&mut received)
-        .await
-        .expect("the read must finish");
+    // A version answer comes in place of TLS, and the listener then waits
+    // for the close of the dialer. Each other refusal closes the stream.
     let answered = preamble[0..4] == MAGIC && preamble[4] != version;
     if answered {
+        let mut received = [0u8; VERSION_ANSWER_LEN];
+        client_io
+            .read_exact(&mut received)
+            .await
+            .expect("the read must get the answer");
         assert_eq!(
             received,
             build_version_answer(version),
             "the listener sends the version answer and no TLS byte"
         );
     } else {
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must finish");
         assert!(received.is_empty(), "the listener must send no TLS byte");
     }
     // The dialer closes, so the listener ends its read of the stream.
