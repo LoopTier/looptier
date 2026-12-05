@@ -21,7 +21,7 @@ if [ "$#" -ne 1 ]; then
 fi
 binary=$1
 if [ ! -f "$binary" ] || [ ! -r "$binary" ]; then
-    echo "hook-scan: cannot read $binary" >&2
+    printf 'hook-scan: cannot read %s\n' "$binary" >&2
     exit 2
 fi
 
@@ -133,15 +133,15 @@ set -e
 case $status in
     0) ;;
     1)
-        echo "hook-scan: $binary holds none of the $count test hook names"
+        printf 'hook-scan: %s holds none of the %s test hook names\n' "$binary" "$count"
         exit 0
         ;;
     *)
-        echo "hook-scan: cannot read $binary" >&2
+        printf 'hook-scan: cannot read %s\n' "$binary" >&2
         exit 2
         ;;
 esac
 printf '%s\n' "$found" | LC_ALL=C sort -u | while IFS= read -r name; do
-    echo "hook-scan: $binary holds the test hook name $name" >&2
+    printf 'hook-scan: %s holds the test hook name %s\n' "$binary" "$name" >&2
 done
 exit 1

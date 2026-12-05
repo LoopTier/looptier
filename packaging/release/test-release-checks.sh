@@ -518,6 +518,22 @@ macos_floor_usage_errors_exit_2() {
 sum_a=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 sum_b=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 
+# The hook scan prints each path whole. The echo of dash would cut a
+# line at the "\c" of the path.
+hook_scan_prints_a_path_with_a_backslash_whole() {
+    printf 'no hook name here\n' >"$dir/clean\\c"
+    run "$here/hook-scan.sh" "$dir/clean\\c"
+    want 0 "a file with no hook name" &&
+        has_out "clean\\c holds none of the" "a file with no hook name" || return 1
+    printf 'text LPTR_TEST_WARM text\n' >"$dir/hook\\c"
+    run "$here/hook-scan.sh" "$dir/hook\\c"
+    want 1 "a file with a hook name" &&
+        has_err "hook\\c holds the test hook name LPTR_TEST_WARM" "a file with a hook name" || return 1
+    run "$here/hook-scan.sh" "$dir/absent\\c"
+    want 2 "an absent file" &&
+        has_err "cannot read $dir/absent\\c" "an absent file"
+}
+
 write_template() {
     cat >"$dir/template" <<'EOF'
 version="@VERSION@"
@@ -879,6 +895,7 @@ a_file_of_another_platform_fails
 a_file_that_is_not_mach_o_is_refused
 every_mac_file_is_checked
 macos_floor_usage_errors_exit_2
+hook_scan_prints_a_path_with_a_backslash_whole
 render_writes_the_version_and_the_checksums
 a_template_with_no_placeholder_fails
 a_checksum_with_no_placeholder_fails
