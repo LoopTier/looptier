@@ -598,7 +598,8 @@ fn rejects_bad_tls_probe_stays_up() {
 /// A device of version 4 dials the real service. The listener reads the
 /// preamble, refuses its version with the released word, and closes the
 /// connection. It sends the version answer and no TLS byte, and it keeps
-/// serving.
+/// serving. The Service stays away from the discovery daemon, so the case
+/// advertises nothing on the local network.
 ///
 /// Falsification: accept version 4 next to 5 in `parse_preamble`
 /// (`lptr-proto`). The listener then waits for a TLS hello, no refusal
@@ -606,7 +607,9 @@ fn rejects_bad_tls_probe_stays_up() {
 #[test]
 fn a_version_four_preamble_is_refused() {
     let tmp = TempDir::new().unwrap();
-    let mut svc = ServiceProcess::start(tmp.path());
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
     let mut probe =
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
     probe
