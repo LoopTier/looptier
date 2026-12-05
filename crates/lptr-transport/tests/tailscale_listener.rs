@@ -1511,6 +1511,73 @@ fn a_log_line_of_a_node_holds_no_nul_byte() {
     );
 }
 
+// SAFETY: `tailscale_new` and `TsnetCloseAlways` are exports of the
+// archive that take no pointer. `TsnetSetLogFDTracked` takes a node and
+// a descriptor that it owns after a success. `TsnetTestNodeLogLine`
+// reads `n` bytes at `text`.
+unsafe extern "C" {
+    fn tailscale_new() -> std::os::raw::c_int;
+    fn TsnetSetLogFDTracked(
+        sd: std::os::raw::c_int,
+        fd: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+    fn TsnetTestNodeLogLine(
+        sd: std::os::raw::c_int,
+        text: *const std::os::raw::c_char,
+        n: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+    fn TsnetCloseAlways(sd: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
+/// A line through the installed log route of a node holds no NUL
+/// byte.
+///
+/// The test makes a node and installs its log route on a pipe. It
+/// writes one line with a NUL byte through the logger that the node
+/// holds. The close of the node closes the route, and the read end
+/// sees the end of file. The read must hold the escaped line and no
+/// NUL byte.
+///
+/// Falsification: let the install give the node a writer without the
+/// escape. The read then holds a NUL byte.
+#[test]
+fn a_line_through_the_route_of_a_node_holds_no_nul_byte() {
+    // SAFETY: the call takes no argument and makes one node.
+    let sd = unsafe { tailscale_new() };
+    let (read, write) = pipe_pair();
+    // SAFETY: the node exists, and the write end moves to the node.
+    assert_eq!(unsafe { TsnetSetLogFDTracked(sd, write) }, 0);
+    let line = b"[v\0JSON]1{\"Hostinfo\":{}}";
+    // SAFETY: the pointer names `line.len()` readable bytes.
+    let rc = unsafe { TsnetTestNodeLogLine(sd, line.as_ptr().cast(), line.len() as i32) };
+    assert_eq!(rc, 0, "the line must pass the route of the node");
+    // SAFETY: the call takes one number.
+    assert_eq!(unsafe { TsnetCloseAlways(sd) }, 0, "the node must close");
+    let reading = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        // SAFETY: the read end is open, and this thread owns it.
+        let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(read) };
+        std::io::Read::read_to_end(&mut file, &mut text).map(|_| text)
+    });
+    assert!(
+        wait_until(CLEANUP_WAIT, || reading.is_finished()),
+        "the close of the node must close its log route"
+    );
+    let text = reading
+        .join()
+        .expect("the reader must not panic")
+        .expect("the pipe must read");
+    assert!(
+        !text.contains(&0),
+        "the route of a node must write no NUL byte: {text:?}"
+    );
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.lines().any(|l| l == "[v\\x00JSON]1{\"Hostinfo\":{}}"),
+        "the route must write the escaped line: {text}"
+    );
+}
+
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`
 // takes no argument, and it reads a peer set of its own.
 unsafe extern "C" {

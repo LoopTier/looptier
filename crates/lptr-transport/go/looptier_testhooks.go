@@ -1547,6 +1547,36 @@ func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 	return 0
 }
 
+// TsnetTestNodeLogLine writes one line through the logger of the node
+// sd.
+//
+// TsnetSetLogFDTracked installs the log route of a node as its logger.
+// This call writes through that installed logger, so a test sees the
+// real route of a node, not a copy of its writer. text holds n bytes,
+// and they can hold a NUL byte.
+//
+// It returns 0 on success, EBADF for an unknown node, and -1 for a null
+// text or a count below zero.
+//
+//export TsnetTestNodeLogLine
+func TsnetTestNodeLogLine(sd C.int, text *C.char, n C.int) C.int {
+	if text == nil || n < 0 {
+		return -1
+	}
+	servers.mu.Lock()
+	s := servers.m[sd]
+	var logf func(string, ...any)
+	if s != nil {
+		logf = s.s.Logf
+	}
+	servers.mu.Unlock()
+	if logf == nil {
+		return C.EBADF
+	}
+	logf("%s", C.GoBytes(unsafe.Pointer(text), n))
+	return 0
+}
+
 // logFileCloses counts the log files that the overlay closed.
 var logFileCloses atomic.Int64
 
