@@ -22,7 +22,8 @@ use std::os::raw::{c_char, c_int};
 use std::time::{Duration, Instant};
 
 use lptr_transport::DEFAULT_PORT;
-use lptr_transport::stack::NetworkStack;
+use lptr_transport::stack::{NetworkStack, OverlayAccept};
+use lptr_transport::tailcat::{TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay};
 use lptr_transport::tailscale::{TailscaleNode, server_closes};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -2781,4 +2782,130 @@ fn debug_lines_child() {
     }
     close_fd(conn);
     close_fd(peer);
+}
+
+/// Build the config of a node on the relay region `region`, with new
+/// keys.
+fn node_config(region: &str) -> TailcatConfig {
+    let (node_key, psk) = new_keys();
+    let (check_key, _) = new_keys();
+    TailcatConfig {
+        node_key: node_key.into(),
+        psk: psk.into(),
+        check_key: check_key.into(),
+        relay: TailcatRelay::Region(region.to_owned()),
+    }
+}
+
+/// Start a node on the relay region `region`, with new keys.
+fn start_node(region: &str) -> TailcatNode {
+    TailcatNode::start(&node_config(region)).unwrap_or_else(|e| panic!("the node must start: {e}"))
+}
+
+/// The entry of the node `node` for a peer list.
+///
+/// `their_client_key` is the private client key that the node uses to
+/// dial the owner of the list. `own_client_key` is the private client
+/// key of the owner of the list for the node.
+fn entry_of(
+    node: &TailcatNode,
+    name: &str,
+    their_client_key: &str,
+    own_client_key: &str,
+) -> TailcatPeer {
+    TailcatPeer {
+        name: name.to_owned(),
+        token: node.token(),
+        client_key: key_public(their_client_key).expect("the public key"),
+        own_client_key: own_client_key.to_owned().into(),
+    }
+}
+
+/// Give each of two nodes the entry of the other.
+fn link_nodes(a: &TailcatNode, b: &TailcatNode) {
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    a.set_peers(vec![entry_of(b, "b", &b_out, &a_out)])
+        .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+}
+
+/// A runtime for the node tests.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime must build")
+}
+
+/// One connection of `b` to `a`, and the accepted end of `a`.
+async fn connect(
+    a: &TailcatNode,
+    b: &TailcatNode,
+) -> (Box<dyn lptr_transport::Connection>, OverlayAccept) {
+    let (accepted, dialed) = tokio::join!(
+        tokio::time::timeout(ACCEPT_WAIT, a.listen(DEFAULT_PORT)),
+        tokio::time::timeout(ACCEPT_WAIT, b.dial(a.address(), DEFAULT_PORT)),
+    );
+    let accepted = accepted
+        .expect("the accept must end inside its bound")
+        .unwrap_or_else(|e| panic!("a must accept: {e}"));
+    let dialed = dialed
+        .expect("the dial must end inside its bound")
+        .unwrap_or_else(|e| panic!("b must reach a: {e}"));
+    (dialed, accepted)
+}
+
+/// Send `bytes` on `from`, and read the same count on `to`.
+async fn pass(
+    from: &mut (impl AsyncWrite + Unpin + ?Sized),
+    to: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
+    bytes: &[u8],
+) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; bytes.len()];
+    let round = async {
+        from.write_all(bytes).await?;
+        to.read_exact(&mut buf).await
+    };
+    matches!(tokio::time::timeout(LINE_WAIT, round).await, Ok(Ok(_))) && buf == bytes
+}
+
+/// Give whether a read of `conn` gives the end of the stream inside
+/// `bound`.
+async fn ends(conn: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized), bound: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 64];
+    matches!(
+        tokio::time::timeout(bound, conn.read(&mut buf)).await,
+        Ok(Ok(0))
+    )
+}
+
+/// Two nodes in one process pass bytes both ways.
+///
+/// Each node gets the entry of the other. The node B dials the tunnel
+/// address of A with the token of A, and A accepts. The accept names
+/// the tunnel address of B.
+#[test]
+fn lan_tailscale_tunnel_two_nodes_pass_bytes_both_ways() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        assert_eq!(
+            accepted.peer_address.as_deref(),
+            Some(b.address()),
+            "the accept names the tunnel address of the peer"
+        );
+        let mut conn = accepted.conn;
+        assert!(pass(&mut dialed, &mut conn, b"out").await, "b to a");
+        assert!(pass(&mut conn, &mut dialed, b"back").await, "a to b");
+        a.close().await;
+        b.close().await;
+    });
 }

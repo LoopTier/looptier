@@ -25,6 +25,8 @@ pub mod dnssd;
 pub mod local;
 pub mod stack;
 
+#[cfg(feature = "net-tailcat")]
+pub mod tailcat;
 #[cfg(feature = "net-tailscale")]
 pub mod tailscale;
 

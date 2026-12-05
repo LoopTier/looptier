@@ -3275,7 +3275,10 @@ fn bound_ms(bound: std::time::Duration) -> c_int {
 /// The buffer holds the key and one NUL byte at its end. A key with a
 /// NUL byte gives the error of `context`. A `CString` would leave its
 /// bytes in freed memory, so a key never takes that form.
-fn key_buffer(key: &str, context: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, TransportError> {
+pub(crate) fn key_buffer(
+    key: &str,
+    context: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, TransportError> {
     let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(key.len() + 1));
     buffer.extend_from_slice(key.as_bytes());
     if buffer.contains(&0) {
