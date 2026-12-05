@@ -337,3 +337,23 @@ func TailcatTestAcceptHoldWait(boundMs C.int) C.int {
 func TailcatTestAcceptHoldRelease() C.int {
 	return tunnelAcceptHold.release()
 }
+
+// waitingCloses counts the closes that wait for the calls of their
+// handle.
+var waitingCloses atomic.Int32
+
+// noteCloseWait adds delta to the count of the waiting closes.
+func noteCloseWait(delta int32) {
+	waitingCloses.Add(delta)
+}
+
+// TailcatTestWaitingCloses gives the count of the closes that wait
+// for the calls of their handle now.
+//
+// A test of the close reads the count before it checks that the close
+// did not return. The count shows that the close reached its wait.
+//
+//export TailcatTestWaitingCloses
+func TailcatTestWaitingCloses() C.int {
+	return C.int(waitingCloses.Load())
+}

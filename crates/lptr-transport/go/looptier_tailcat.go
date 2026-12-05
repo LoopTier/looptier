@@ -121,6 +121,9 @@ func (g *callGate) shut() bool {
 
 // wait waits until no call of the handle runs.
 func (g *callGate) wait() {
+	// The test build counts the closes inside this wait.
+	noteCloseWait(1)
+	defer noteCloseWait(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.idle.L == nil {

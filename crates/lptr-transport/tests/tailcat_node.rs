@@ -165,6 +165,7 @@ unsafe extern "C" {
     fn TailcatTestDialHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestDialHoldRelease() -> c_int;
     fn TsnetTrackedConnCount() -> c_int;
+    fn TailcatTestWaitingCloses() -> c_int;
     fn TailcatTestAcceptHoldArm() -> c_int;
     fn TailcatTestAcceptHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestAcceptHoldRelease() -> c_int;
@@ -221,12 +222,6 @@ const ACCEPT_WAIT: Duration = Duration::from_secs(20);
 
 /// The wait for a held call to enter its hold, in milliseconds.
 const HOLD_WAIT_MS: c_int = 10_000;
-
-/// The time that a close must still wait while a call of its handle
-/// runs.
-///
-/// A close without the wait returns in a few milliseconds.
-const CLOSE_HOLD: Duration = Duration::from_millis(500);
 
 /// The count of echo lines on each stream.
 const LINES: usize = 15;
@@ -1791,6 +1786,13 @@ fn lan_tailscale_tunnel_an_accept_after_a_drop_refuses_the_connection() {
     assert_eq!(server_close(server), 0);
 }
 
+/// Give the count of the closes that wait for the calls of their
+/// handle now.
+fn waiting_closes() -> c_int {
+    // SAFETY: the call takes no argument and reads one count.
+    unsafe { TailcatTestWaitingCloses() }
+}
+
 /// Give the count of the connection records of the overlay.
 fn tracked_conns() -> c_int {
     // SAFETY: the call takes no argument and reads one count.
@@ -2256,7 +2258,10 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
             == Err(EBADF)),
         "a server in close must refuse a new call"
     );
-    std::thread::sleep(CLOSE_HOLD);
+    assert!(
+        wait_until(CLOSE_WAIT, || waiting_closes() == 1),
+        "the close must reach its wait for the call that runs"
+    );
     assert!(
         !closing.is_finished(),
         "the close must wait for the call that runs"
