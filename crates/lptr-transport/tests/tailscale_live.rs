@@ -340,9 +340,9 @@ enum Reuse {
 /// second forwarded connection.
 ///
 /// The hook gives EAGAIN when another descriptor holds the number.
-/// That code alone means a taken number. Each other code that is not
-/// zero is a failed step of the product or of the hook, and the test
-/// fails at once.
+/// That code alone means a taken number. Each other code above or
+/// below zero is a failed step of the product or of the hook. The test
+/// then fails at once.
 fn reuse_number(ld: std::os::raw::c_int) -> Reuse {
     let mut peer_fd = -1;
     let mut id = 0;

@@ -234,6 +234,18 @@ func removeLogSecrets(secrets ...[]byte) {
 // The function reads each text form of each secret. It also reads the
 // content of each quoted text of the line, because a %q verb writes
 // bytes with escapes.
+//
+// The scrub has four limits. It does not see:
+//
+//   - a hex form with spaces between the bytes, as the verb "% x"
+//     writes it;
+//   - a part of a secret, such as a prefix or a short form;
+//   - a secret that one call writes in two parts, each in its own
+//     line or its own write;
+//   - a line from before the registration of the secret.
+//
+// The library writes none of these forms today. A new log line of the
+// library that holds a secret in such a form passes the scrub.
 func holdsLogSecret(text string) bool {
 	logSecrets.mu.Lock()
 	defer logSecrets.mu.Unlock()
@@ -300,14 +312,14 @@ const routeQueueLines = 64
 // again. A dropped line is no error.
 const routeSendBound = 100 * time.Millisecond
 
-// routeCloseBound is the longest time that a close of a route waits
-// for its writer to write the lines of the queue.
+// routeCloseBound is the longest wait of a route close for its writer.
+// In that time, the writer writes the lines of the queue.
 const routeCloseBound = time.Second
 
 // logRoute is the log file of one tunnel server.
 //
 // A log line never blocks the tunnel. A call of the route puts the
-// line into a queue, and one writer goroutine writes the queue to the
+// line into a queue. One writer goroutine writes the queue to the
 // file. The route therefore holds no lock during a write to the pipe.
 //
 // A nil route discards each line. The route takes no line after its
@@ -331,8 +343,8 @@ type logRoute struct {
 // after the call.
 //
 // The route puts the descriptor into the non-blocking mode. The file
-// then joins the poller of the runtime, and the close of the file ends
-// a write that waits for a full pipe.
+// then joins the poller of the runtime. The close of the file then
+// ends a write that waits for a full pipe.
 func newLogRoute(fd C.int) *logRoute {
 	if fd < 0 {
 		return nil

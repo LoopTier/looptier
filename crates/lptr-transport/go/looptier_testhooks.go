@@ -1551,12 +1551,12 @@ func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 // sd.
 //
 // TsnetSetLogFDTracked installs the log route of a node as its logger.
-// This call writes through that installed logger, so a test sees the
-// real route of a node, not a copy of its writer. text holds n bytes,
-// and they can hold a NUL byte.
+// This call writes through that installed logger. A test therefore
+// sees the real route of a node, not a copy of its writer. text holds
+// n bytes, and they can hold a NUL byte.
 //
-// It returns 0 on success, EBADF for an unknown node, and -1 for a null
-// text or a count below zero.
+// It returns 0 on success, and EBADF for an unknown node. It returns
+// -1 for a null text or a count below zero.
 //
 //export TsnetTestNodeLogLine
 func TsnetTestNodeLogLine(sd C.int, text *C.char, n C.int) C.int {

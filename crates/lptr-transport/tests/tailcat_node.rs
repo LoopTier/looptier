@@ -1266,7 +1266,7 @@ fn tunnel_keys_are_new_and_give_one_public_key() {
 /// facts of the token. A second server with the same keys gives the
 /// same token. A relay with the certificate flag and the port zero
 /// gives the flag and the port 443. A start without a region fetches
-/// the relay map from a server that closes each connection, and it
+/// the relay map from a server that closes each connection. That start
 /// gets its own code. After the close, and
 /// with a wrong handle, each call of a server gives EBADF.
 #[test]
@@ -2086,13 +2086,14 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
     assert_eq!(closing.join().expect("the close thread must not panic"), 0);
 }
 
-/// The scrub list counts the owners of a secret, removes it with its
-/// last owner, reads each text form, and takes the secrets of a dial.
+/// The scrub list counts the owners of a secret, and it reads each
+/// text form. It removes a secret with its last owner. It takes the
+/// secrets of a dial.
 ///
 /// Two servers share one pre-shared key. The close of the first one
-/// keeps the key in the list, and the close of the second one removes
-/// it. While a server runs, the list holds the lower-case and the
-/// upper-case hex form, and the base64 forms of both alphabets. A dial
+/// keeps the key in the list. The close of the second one removes it.
+/// While a server runs, the list holds both hex forms of the key. It
+/// also holds the base64 forms of both alphabets. A dial
 /// of a token whose server closed adds the secrets of the token and of
 /// the client key. The test holds the dial and reads the list. After
 /// the failed dial, the list holds none of them.

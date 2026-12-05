@@ -75,8 +75,8 @@ const tailcatStartBound = 30 * time.Second
 // gate at its end. The close marks the gate first. The gate then
 // refuses each new call, and the call answers EBADF. The close ends
 // each blocked call, and it waits for the calls that still run. The
-// close removes the secrets of the handle last, so a late log line of
-// a running call still passes the scrub.
+// close removes the secrets of the handle last. A late log line of a
+// running call therefore still passes the scrub.
 //
 // The mutex covers each field.
 type callGate struct {
@@ -166,8 +166,8 @@ func (s *tailcatServer) allows(k key.NodePublic) bool {
 }
 
 // keepConn adds the record id of one accepted connection of the client
-// k. It removes the ids of the connections that ended, so the list
-// stays as long as the count of the open connections.
+// k. It removes the ids of the connections that ended. The list
+// therefore holds the open connections only.
 //
 // The lock order is the mutex of the server, then the mutex of the
 // connection table.
@@ -386,6 +386,9 @@ func parseNodeKey(text *C.char) (key.NodePrivate, error) {
 // The text of the node key goes into keyOut, and the text of the
 // pre-shared key into pskOut. A client key needs the node key only.
 //
+// The caller owns each buffer. The caller clears the buffers of the
+// keys when it no longer needs them.
+//
 // It returns 0 on success, and ERANGE when a buffer is too short.
 //
 //export TailcatNewKeys
@@ -409,6 +412,10 @@ func TailcatNewKeys(keyOut *C.char, keyLen C.int, pskOut *C.char, pskLen C.int, 
 //
 // An allow list and a path offer name a client by its public key. The
 // text of the public key goes into pubOut.
+//
+// The caller owns each buffer. The call copies the private key, and it
+// keeps no pointer of the caller. The caller clears the buffer of the
+// private key when it no longer needs it.
 //
 // It returns 0 on success, and ERANGE when the buffer is too short. It
 // returns -1 for a key text that is not valid.
@@ -549,6 +556,9 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 }
 
 // TailcatServerToken gives the token of a server.
+//
+// The caller owns the buffer. The caller clears the buffer of the
+// token when it no longer needs it.
 //
 // It returns 0 on success, EBADF for an unknown handle, and ERANGE
 // when the buffer is too short.
@@ -891,7 +901,7 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 	}
 	addLogSecrets(secrets...)
 	// The roll-back frees what the call made, on each error path and
-	// after a panic, until the client goes to the table.
+	// after a panic. It stops when the client goes to the table.
 	var c *tailcat.Client
 	fd := C.int(-1)
 	done := false
@@ -1035,6 +1045,10 @@ type tailcatTokenInfo struct {
 // reads 443. The token does not carry the number of its region. The flag insecure_for_tests is true
 // when a relay server of the token skips the check of its
 // certificate. The answer holds no pre-shared key.
+//
+// The caller owns each buffer. The call copies the token, and it keeps
+// no pointer of the caller. The caller clears the buffer of the token
+// when it no longer needs it.
 //
 // It returns 0 on success, and ERANGE when the buffer is too short. It
 // returns -1 for a token that is not valid.

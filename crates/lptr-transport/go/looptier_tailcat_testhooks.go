@@ -176,8 +176,8 @@ func TailcatTestCallHoldRelease() C.int {
 // that run now.
 //
 // The handle names a server or a client. A test of a blocked call
-// reads the count, so it knows that the call is inside its gate before
-// it closes the handle.
+// reads the count before it closes the handle. The count shows that
+// the call is inside its gate.
 //
 // It returns -1 for a handle that names nothing.
 //
