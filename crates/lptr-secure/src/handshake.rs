@@ -26,7 +26,7 @@ use lptr_proto::{
 };
 use rustls::{AlertDescription, CertificateError, ClientConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::{Duration, Instant, timeout, timeout_at};
+use tokio::time::{Duration, Instant, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
 use crate::config::{ServerConfigs, require_alpn_v2, server_name};
@@ -311,7 +311,8 @@ const ANSWER_LINGER: Duration = Duration::from_secs(2);
 /// A close with unread bytes could send a reset that passes the answer.
 /// The listener keeps its write side open: an overlay stream closes both
 /// sides when one side ends. Each failure of this step ends it: the
-/// answer is advice only.
+/// answer is advice only. A read that is always ready never yields to
+/// the time bound, so the read loop also checks the end time itself.
 async fn answer_version<S>(
     stream: &mut S,
     deadline: Instant,
@@ -337,9 +338,12 @@ async fn answer_version<S>(
     if !matches!(sent, Ok(Ok(()))) {
         return;
     }
-    let _ = timeout(ANSWER_LINGER, async {
+    let end = Instant::now() + ANSWER_LINGER;
+    let _ = timeout_at(end, async {
         let mut sink = [0u8; 512];
-        while matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {}
+        while Instant::now() < end
+            && matches!(stream.read(&mut sink).await, Ok(read) if read > 0)
+        {}
     })
     .await;
 }
@@ -703,6 +707,7 @@ mod tests {
     use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
     use rustls::version::TLS13;
     use tokio::io::duplex;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::config::{client_config, server_config};
@@ -1765,6 +1770,103 @@ mod tests {
             .await
             .expect("the read must reach the end of the stream");
         assert_eq!(received, build_version_answer(4));
+    }
+
+    /// A stream whose reads are always ready.
+    ///
+    /// The first reads give the preamble. Each later read gives bytes at
+    /// once and never returns `Pending`. Each write passes at once.
+    struct AlwaysReady {
+        /// The preamble of the dialer.
+        preamble: [u8; PREAMBLE_LEN],
+        /// The count of preamble bytes that the reads gave.
+        given: usize,
+    }
+
+    impl AsyncRead for AlwaysReady {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.given < PREAMBLE_LEN {
+                let count = (PREAMBLE_LEN - this.given).min(buf.remaining());
+                buf.put_slice(&this.preamble[this.given..this.given + count]);
+                this.given += count;
+            } else {
+                let count = buf.remaining().min(CLIENT_HELLO_STAND_IN.len());
+                buf.put_slice(&CLIENT_HELLO_STAND_IN[..count]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for AlwaysReady {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Reads that are always ready end after two seconds too.
+    ///
+    /// The dialer of version 5 sends bytes with no pause after its
+    /// preamble. The read loop of the listener of version 4 then never
+    /// yields to its time bound. The listener must still end after two
+    /// seconds. The case uses its own limit of 2.5 s, not the constant
+    /// of the listener. The listener runs on a thread of its own, so a
+    /// loop with no end fails the case at that limit.
+    ///
+    /// Falsification: remove the check of the end time in the read loop
+    /// of `answer_version`. The loop then never ends, and the case goes
+    /// RED at its limit.
+    #[test]
+    fn reads_that_are_always_ready_end_after_two_seconds() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let stream = AlwaysReady {
+            preamble: build_preamble(DialKind::Linked),
+            given: 0,
+        };
+        let (done, ended) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("the runtime must build");
+            let result = runtime.block_on(accept_of(stream, &configs, 4, None));
+            let refused = matches!(
+                result,
+                Err(SecureError::PeerRefused {
+                    reason: RefusalReason::ProtocolVersionRequired
+                })
+            );
+            let _ = done.send(refused);
+        });
+
+        let two_seconds = Duration::from_secs(2);
+        let refused = ended
+            .recv_timeout(two_seconds + Duration::from_millis(500))
+            .expect("the listener must end inside 2.5 s");
+        let elapsed = started.elapsed();
+        assert!(refused, "the listener refuses the other version");
+        assert!(
+            elapsed >= two_seconds,
+            "the listener reads until the end time: {elapsed:?}"
+        );
     }
 
     /// A wrong magic gets no answer.
