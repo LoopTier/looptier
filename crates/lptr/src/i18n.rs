@@ -1321,6 +1321,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "service-count-doubt-holder-state",
     "msg-completions-help",
     "msg-completions-shell-help",
+    "error-peer-version",
 ];
 
 /// The catalog key of a parameter error.
