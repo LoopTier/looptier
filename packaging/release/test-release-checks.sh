@@ -1453,8 +1453,9 @@ read_secrets() {
 }
 
 # The top level has the permission "contents: read" only. The job attest
-# has exactly the three permissions of the attestation. No other job has
-# a permission with the value write or write-all. awk prints
+# has exactly the three permissions of the attestation. The job release
+# has exactly "contents: write". No other job has a permission with the
+# value write or write-all. awk prints
 # "<owner> <key> <value>" for each permission, with the owner "top" for
 # the top level, and "<owner> = <value>" for a value on the key line.
 read_permissions() {
@@ -1494,7 +1495,8 @@ read_permissions() {
     ' "$1" | LC_ALL=C sort)
     top=$(printf '%s\n' "$perms" | grep '^top ')
     attest=$(printf '%s\n' "$perms" | grep '^attest ')
-    others=$(printf '%s\n' "$perms" | grep -v -e '^top ' -e '^attest ' | grep -i 'write')
+    release=$(printf '%s\n' "$perms" | grep '^release ')
+    others=$(printf '%s\n' "$perms" | grep -v -e '^top ' -e '^attest ' -e '^release ' | grep -i 'write')
     if [ "$top" != "top contents read" ]; then
         why="$1: the top-level permissions are not contents: read only: $(printf '%s' "$top" | tr '\n' ';')"
         return 1
@@ -1505,20 +1507,35 @@ attest id-token write" ]; then
         why="$1: the permissions of the job attest are: $(printf '%s' "$attest" | tr '\n' ';')"
         return 1
     fi
+    if [ "$release" != "release contents write" ]; then
+        why="$1: the permissions of the job release are: $(printf '%s' "$release" | tr '\n' ';')"
+        return 1
+    fi
     if [ -n "$others" ]; then
-        why="$1: another job than attest has a write permission: $(printf '%s' "$others" | tr '\n' ';')"
+        why="$1: another job than attest and release has a write permission: $(printf '%s' "$others" | tr '\n' ';')"
         return 1
     fi
 }
 
-# No job makes, publishes, or uploads a release. awk prints each line
-# other than a comment line with "gh release", an address of the
-# release API or of uploads.github.com, or an action whose name holds
-# "release". A release by a script that a step calls is not seen.
+# Only the job release makes, uploads, or publishes a release, and no
+# job uses an action for it. Outside that job, awk prints each line with
+# "gh release", an address of the release API, or uploads.github.com. It
+# skips comment lines. In each job, it prints each action whose name holds
+# "release". A job name is a line with 2 spaces in the jobs block. A
+# release by a script that a step calls is not seen.
 read_release_steps() {
     found=$(awk '
-        /^[[:space:]]*#/ { next }
-        /gh[[:space:]]+release/ || /uploads\.github\.com/ || /api\.github\.com\/repos\/[^[:space:]]*\/releases/ {
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
+        indent == 2 && in_jobs {
+            job = $0
+            sub(/^[[:space:]]*/, "", job)
+            sub(/:.*$/, "", job)
+            gsub(/["'\'']/, "", job)
+            sub(/[[:space:]]+$/, "", job)
+        }
+        job != "release" && (/gh[[:space:]]+release/ || /uploads\.github\.com/ || /api\.github\.com\/repos\/[^[:space:]]*\/releases/) {
             print FNR ": " $0
             next
         }
@@ -1628,7 +1645,7 @@ no_job_reads_a_secret() {
     check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml"
 }
 
-only_the_attest_job_has_a_write_permission() {
+only_attest_and_release_have_a_write_permission() {
     variant perm-build.yml '^  build:$' '    permissions:\n      contents: write' &&
         variant perm-top.yml '^permissions:$' '  packages: write' &&
         variant perm-all.yml '^  check:$' '    permissions: write-all' &&
@@ -1638,7 +1655,7 @@ only_the_attest_job_has_a_write_permission() {
         "$dir/perm-all.yml" "$dir/perm-package.yml" "$dir/perm-attest.yml"
 }
 
-no_job_makes_or_uploads_a_release() {
+only_the_release_job_makes_a_release() {
     variant release-gh.yml '^    steps:$' '      - run: gh release upload v1.0.0 lptr.tar.gz' &&
         variant release-action.yml '^    steps:$' '      - uses: softprops/action-gh-release@0123456789abcdef0123456789abcdef01234567' &&
         variant release-api.yml '^    steps:$' '      - run: curl -X POST https://uploads.github.com/repos/o/r/releases/1/assets' || return 1
@@ -1709,8 +1726,8 @@ each_outside_action_has_a_commit_pin
 each_download_has_a_sha256_check
 the_build_matrix_has_the_five_targets_and_their_runners
 no_job_reads_a_secret
-only_the_attest_job_has_a_write_permission
-no_job_makes_or_uploads_a_release
+only_attest_and_release_have_a_write_permission
+only_the_release_job_makes_a_release
 "
 
 passed=0

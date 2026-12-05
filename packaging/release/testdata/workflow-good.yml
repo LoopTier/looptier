@@ -6,8 +6,9 @@
 # status function does not break the gate. The run block that fetches a
 # file with curl checks its SHA-256. The build matrix names the five
 # targets with their runners, one entry with its keys in another order
-# and with quotes. Only the job attest has a write permission, and no
-# job reads a secret or makes a release.
+# and with quotes. Only the jobs attest and release have a write
+# permission. No job reads a secret, and only the job release makes a
+# release.
 name: release
 
 on:
@@ -75,5 +76,14 @@ jobs:
     needs: attest
     if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
-      - run: true
+      - name: Make, fill, and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --draft --notes-file text.md
+          gh release upload "$TAG" release/*
+          gh release edit "$TAG" --draft=false

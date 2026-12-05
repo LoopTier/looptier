@@ -9,7 +9,8 @@
 # install.sh, the Homebrew formula, SHA256SUMS, and the release text. It
 # keeps these files as an artifact of the run. The job "attest" downloads that artifact.
 # It makes a build provenance attestation for each archive, and it
-# starts no file of the build. No job uploads a release.
+# starts no file of the build. The job "release" makes the release as a
+# draft, uploads the files of the folder release, and then publishes it.
 #
 # No step puts a value of the event into a shell line directly. A step
 # takes such a value through "env:" and quotes it. The test script
@@ -351,3 +352,85 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: release-files/release/lptr-*.tar.gz
+
+  # The job makes the release. It is the only job with a write of the
+  # tree, and it needs attest. It checks no source out, and it runs no
+  # script of the tree. gh reads the token from GH_TOKEN and the
+  # repository from GH_REPO. The order is draft, upload, and publish. So
+  # a failed step leaves a draft at most, and no published release.
+  release:
+    needs: [attest]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      # The folder release must hold the five archives, install.sh, and
+      # SHA256SUMS, and no other file. Each checksum must match. A wrong
+      # download stops the job before a release exists.
+      - name: Check the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          want=$(
+            for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
+              aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
+              printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"
+            done
+            printf '%s\n' install.sh SHA256SUMS
+          )
+          want=$(printf '%s\n' "$want" | LC_ALL=C sort)
+          got=$(find release-files/release -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort)
+          if [ "$got" != "$want" ]; then
+            printf 'the folder release holds other files:\n%s\n' "$got" >&2
+            exit 1
+          fi
+          (cd release-files/release && sha256sum --check --strict SHA256SUMS)
+          if [ ! -s release-files/release-text.md ]; then
+            echo "the release text is missing or empty" >&2
+            exit 1
+          fi
+      # A release of the tag can exist from an earlier run. The job then
+      # stops and changes no release. A person deletes a draft by hand.
+      - name: Make the release as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --json isDraft >/dev/null; then
+            printf 'a release of the tag %s exists; delete a draft with "gh release delete %s --yes"\n' \
+              "$TAG" "$TAG" >&2
+            exit 1
+          fi
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file release-files/release-text.md "$@"
+      - name: Upload the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" release-files/release/*
+      # A tag with "-rc." gives a pre-release that is not the latest
+      # release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release edit "$TAG" --draft=false "$@"
