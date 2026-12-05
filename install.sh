@@ -8,9 +8,11 @@
 # The script selects the release archive of this system and processor. It
 # downloads the archive and the checksum file SHA256SUMS of the version into
 # a new temporary folder. It checks the SHA-256 value of the archive before it
-# unpacks the archive or runs a part of it. It puts lptr into the install
-# folder with one rename, and it writes the completion scripts and the manual
-# page below the home. It then runs "lptr service upgrade" of the new file.
+# unpacks the archive or runs a part of it. It unpacks lptr, the manual page,
+# and the three completion scripts, and it starts "lptr --version" one time.
+# It puts lptr into the install folder with one rename, and it copies the
+# completion scripts and the manual page below the home. It then runs
+# "lptr service upgrade" of the new file.
 # The script needs no root right and no compiler. It edits no shell file.
 #
 # With no option, the script installs the version that it holds. The release
@@ -273,37 +275,40 @@ verify() {
     fi
 }
 
-# Unpack lptr only. The archive holds one folder, and lptr is in it. The
-# folder name and lptr must be plain names. Set new_bin.
+# Unpack the files of the install. The archive holds one top folder with the
+# name of the archive, and each name in the archive is below that folder. The
+# script unpacks only the five members that it installs, and each one must be
+# a plain file. Set unpacked and new_bin.
 unpack() {
     if ! tar -tzf "$work/$archive" >"$work/list"; then
         stop "cannot read the archive $archive"
     fi
-    folder=
+    folder=lptr-$version-$target
     while IFS= read -r entry || [ -n "$entry" ]; do
-        top=${entry%%/*}
-        if [ -z "$folder" ]; then
-            folder=$top
-        fi
-        if [ -z "$top" ] || [ "$top" != "$folder" ]; then
-            stop "the archive $archive holds another name than one folder"
-        fi
+        case $entry in
+            */../* | */..) stop "the archive $archive holds a name outside the folder $folder" ;;
+            "$folder" | "$folder"/*) ;;
+            *) stop "the archive $archive holds a name outside the folder $folder" ;;
+        esac
     done <"$work/list"
-    case $folder in
-        '' | . | .. | -* | *[!A-Za-z0-9._-]*)
-            stop "the archive $archive holds no folder with a plain name"
-            ;;
-    esac
-    if ! grep -F -x -q -e "$folder/lptr" "$work/list"; then
-        stop "the archive $archive holds no $folder/lptr"
+    members='lptr lptr.1 completions/lptr.bash completions/lptr.fish completions/_lptr'
+    for member in $members; do
+        if ! grep -F -x -q -e "$folder/$member" "$work/list"; then
+            stop "the archive $archive holds no $folder/$member"
+        fi
+    done
+    if ! mkdir "$work/unpack" || ! tar -xzf "$work/$archive" -C "$work/unpack" \
+        "$folder/lptr" "$folder/lptr.1" "$folder/completions/lptr.bash" \
+        "$folder/completions/lptr.fish" "$folder/completions/_lptr"; then
+        stop "cannot unpack the files of the archive $archive"
     fi
-    if ! mkdir "$work/unpack" || ! tar -xzf "$work/$archive" -C "$work/unpack" "$folder/lptr"; then
-        stop "cannot unpack lptr from the archive $archive"
-    fi
-    new_bin=$work/unpack/$folder/lptr
-    if [ -L "$new_bin" ] || [ ! -f "$new_bin" ]; then
-        stop "lptr in the archive $archive is not a plain file"
-    fi
+    unpacked=$work/unpack/$folder
+    for member in $members; do
+        if [ -L "$unpacked/$member" ] || [ ! -f "$unpacked/$member" ]; then
+            stop "$member in the archive $archive is not a plain file"
+        fi
+    done
+    new_bin=$unpacked/lptr
     if ! chmod 755 "$new_bin"; then
         stop "cannot make lptr executable"
     fi
@@ -316,20 +321,6 @@ unpack() {
 check_runs() {
     if ! "$new_bin" --version <&- >/dev/null 2>&1; then
         stop "the new lptr does not run on this system; the script installs nothing"
-    fi
-}
-
-# Write the completion scripts and the manual page with the new lptr into
-# the temporary folder. This also shows that the file runs on this system,
-# before the script replaces an installed lptr.
-make_extras() {
-    for shell_name in bash zsh fish; do
-        if ! "$new_bin" completions "$shell_name" >"$work/completion.$shell_name" </dev/null; then
-            stop "the new lptr does not run on this system; the script installs nothing"
-        fi
-    done
-    if ! "$new_bin" man >"$work/lptr.1" </dev/null; then
-        stop "the new lptr cannot write its manual page; the script installs nothing"
     fi
 }
 
@@ -356,21 +347,22 @@ place() {
     fi
 }
 
-# Copy the completion scripts and the manual page to temporary files in
-# their folders. The manual page needs an install folder with the name bin.
+# Copy the completion scripts and the manual page of the archive to
+# temporary files in their folders. The manual page needs an install folder
+# with the name bin.
 place_extras() {
     bash_dir=$data_dir/bash-completion/completions
     fish_dir=$data_dir/fish/vendor_completions.d
     zsh_dir=$data_dir/zsh/site-functions
-    if ! part_bash=$(stage_file "$work/completion.bash" "$bash_dir" 644); then
+    if ! part_bash=$(stage_file "$unpacked/completions/lptr.bash" "$bash_dir" 644); then
         part_bash=
         stop "cannot write the bash completion script in the folder $bash_dir"
     fi
-    if ! part_fish=$(stage_file "$work/completion.fish" "$fish_dir" 644); then
+    if ! part_fish=$(stage_file "$unpacked/completions/lptr.fish" "$fish_dir" 644); then
         part_fish=
         stop "cannot write the fish completion script in the folder $fish_dir"
     fi
-    if ! part_zsh=$(stage_file "$work/completion.zsh" "$zsh_dir" 644); then
+    if ! part_zsh=$(stage_file "$unpacked/completions/_lptr" "$zsh_dir" 644); then
         part_zsh=
         stop "cannot write the zsh completion script in the folder $zsh_dir"
     fi
@@ -378,7 +370,7 @@ place_extras() {
     case $install_dir in
         */bin)
             man_dir=${install_dir%/bin}/share/man/man1
-            if ! part_man=$(stage_file "$work/lptr.1" "$man_dir" 644); then
+            if ! part_man=$(stage_file "$unpacked/lptr.1" "$man_dir" 644); then
                 part_man=
                 stop "cannot write the manual page in the folder $man_dir"
             fi
@@ -469,7 +461,6 @@ main() {
     verify
     unpack
     check_runs
-    make_extras
     place
     place_extras
     rename_into_place

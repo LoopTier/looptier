@@ -64,6 +64,9 @@ a_redirect_to_http_is_refused
 an_http_address_is_refused
 a_checksum_file_without_one_good_line_stops
 an_archive_of_another_form_stops
+a_missing_member_stops
+a_member_that_is_a_link_or_another_kind_stops
+a_member_outside_the_folder_stops
 a_missing_tool_stops
 a_temporary_folder_that_cannot_be_made_stops
 a_folder_that_cannot_be_written_stops
@@ -376,10 +379,11 @@ make_toolbin() {
 
 # Write the release <version> of <target> into the served folder $name.
 # The kind gives the form of the archive: plain, two-folders, dotdot,
-# symlink, no-lptr, dash-folder, or not-gzip. The stand-in records its
+# inner-dotdot, dot-prefix, symlink, no-lptr, dash-folder, not-gzip,
+# missing:<member>, link:<member>, or fifo:<member>. A member is a path
+# below the top folder, such as completions/_lptr. The stand-in records its
 # arguments in $args_log. Its exit code for "service" comes from
-# STANDIN_EXIT, and STANDIN_FAIL makes "--version", "completions", or "man"
-# fail.
+# STANDIN_EXIT, and STANDIN_FAIL=version makes "--version" fail.
 make_release() {
     r_version=$1
     r_target=$2
@@ -403,14 +407,6 @@ case \${1:-} in
 esac
 printf '%s\n' "\$*" >>'$args_log'
 case \${1:-} in
-    completions)
-        [ "\${STANDIN_FAIL:-}" != completions ] || exit 1
-        echo "# The \$2 completion of the stand-in"
-        ;;
-    man)
-        [ "\${STANDIN_FAIL:-}" != man ] || exit 1
-        echo '.TH LPTR 1'
-        ;;
     service)
         echo "stand-in: service \$2"
         exit "\${STANDIN_EXIT:-0}"
@@ -451,7 +447,25 @@ EOF
         dash-folder)
             tar --transform="s,^$r_folder,-lptr," -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder"
             ;;
+        inner-dotdot)
+            printf 'x\n' >"$r_stage/outside" &&
+                tar --transform="s,^outside\$,$r_folder/../outside," -czf "$r_dir/$r_archive" \
+                    -C "$r_stage" "$r_folder" outside 2>/dev/null
+            ;;
+        dot-prefix) tar -czf "$r_dir/$r_archive" -C "$r_stage" "./$r_folder" ;;
         not-gzip) printf 'not an archive\n' >"$r_dir/$r_archive" ;;
+        missing:*)
+            rm "$r_stage/$r_folder/${r_kind#*:}" && tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder"
+            ;;
+        link:*)
+            rm "$r_stage/$r_folder/${r_kind#*:}" &&
+                ln -s "$r_stage/$r_folder/LICENSE-MIT" "$r_stage/$r_folder/${r_kind#*:}" &&
+                tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder"
+            ;;
+        fifo:*)
+            rm "$r_stage/$r_folder/${r_kind#*:}" && mkfifo "$r_stage/$r_folder/${r_kind#*:}" &&
+                tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder"
+            ;;
     esac || { why="cannot make the archive $r_archive ($r_kind)"; return 1; }
     sum=$(sha256sum <"$r_dir/$r_archive") || return 1
     printf '%s  %s\n' "${sum%% *}" "$r_archive" >>"$r_dir/SHA256SUMS"
@@ -619,11 +633,14 @@ installed() {
         why="$1: lptr is not executable"
         return 1
     fi
-    if ! grep -F -q -e '# The bash completion of the stand-in' \
-        "$home/.local/share/bash-completion/completions/lptr"; then
-        why="$1: the bash script is not the output of the new lptr"
-        return 1
-    fi
+    for file in "bash completion:.local/share/bash-completion/completions/lptr" \
+        "fish completion:.local/share/fish/vendor_completions.d/lptr.fish" \
+        "zsh completion:.local/share/zsh/site-functions/_lptr" "manual page:.local/share/man/man1/lptr.1"; do
+        if ! grep -F -q -e "The ${file%%:*} of the archive of" "$home/${file#*:}"; then
+            why="$1: ${file#*:} is not the ${file%%:*} of the archive"
+            return 1
+        fi
+    done
     tmp_empty "$1"
 }
 
@@ -815,8 +832,7 @@ good_install_case() {
     installed "$shell" &&
         has_out "Installed lptr 9.8.7 at $home/.local/bin/lptr" "$shell" &&
         has_out "stand-in: service upgrade" "$shell" || return 1
-    printf '%s\n' "--version stdin=closed" "completions bash" "completions zsh" "completions fish" "man" \
-        "service upgrade" >"$cdir/args-expected"
+    printf '%s\n' "--version stdin=closed" "service upgrade" >"$cdir/args-expected"
     if ! cmp -s "$cdir/args-expected" "$args_log"; then
         why="$shell: the stand-in got other calls: $(tr '\n' ' ' <"$args_log")"
         return 1
@@ -859,6 +875,10 @@ each_system_case() {
         installed "$case" || return 1
         if ! grep -F -q -e "# The stand-in lptr of $target." "$home/.local/bin/lptr"; then
             why="$case: the installed lptr is not the file of $target"
+            return 1
+        fi
+        if ! grep -F -q -e "of the archive of $target" "$home/.local/share/zsh/site-functions/_lptr"; then
+            why="$case: the zsh completion is not the file of $target"
             return 1
         fi
     done
@@ -1023,11 +1043,11 @@ a_checksum_file_without_one_good_line_stops() {
 }
 
 archive_form_case() {
-    for case in "two-folders:holds another name than one folder" \
-        "dotdot:holds another name than one folder" \
+    for case in "two-folders:holds a name outside the folder" \
+        "dotdot:holds a name outside the folder" \
         "symlink:is not a plain file" \
         "no-lptr:holds no lptr-9.8.7-x86_64-unknown-linux-gnu/lptr" \
-        "dash-folder:holds no folder with a plain name" \
+        "dash-folder:holds a name outside the folder lptr-9.8.7-x86_64-unknown-linux-gnu" \
         "not-gzip:cannot read the archive"; do
         rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
         make_release 9.8.7 x86_64-unknown-linux-gnu "${case%%:*}" || return 1
@@ -1039,6 +1059,63 @@ archive_form_case() {
 
 an_archive_of_another_form_stops() {
     each_shell archive_form_case
+}
+
+# The members that the script installs, below the top folder.
+members="lptr lptr.1 completions/lptr.bash completions/lptr.fish completions/_lptr"
+
+# Each kind in $1 for each member: the script stops before a run of the
+# stand-in, and the home does not change.
+member_kind_case() {
+    for kind in $1; do
+        for member in $members; do
+            case $kind in
+                missing) expected="holds no lptr-9.8.7-x86_64-unknown-linux-gnu/$member" ;;
+                *) expected="$member in the archive lptr-9.8.7-x86_64-unknown-linux-gnu.tar.gz is not a plain file" ;;
+            esac
+            rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
+            make_release 9.8.7 x86_64-unknown-linux-gnu "$kind:$member" || return 1
+            keep_home
+            run_install
+            stopped "$expected" "$kind $member" && one_err_line "$kind $member" || return 1
+        done
+    done
+}
+
+missing_member_case() {
+    member_kind_case missing
+}
+
+a_missing_member_stops() {
+    each_shell missing_member_case
+}
+
+other_kind_case() {
+    member_kind_case "link fifo"
+}
+
+a_member_that_is_a_link_or_another_kind_stops() {
+    each_shell other_kind_case
+}
+
+outside_case() {
+    for kind in two-folders dotdot inner-dotdot dot-prefix dash-folder; do
+        rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
+        make_release 9.8.7 x86_64-unknown-linux-gnu "$kind" || return 1
+        keep_home
+        run_install
+        stopped "holds a name outside the folder lptr-9.8.7-x86_64-unknown-linux-gnu" "$kind" || return 1
+        # GNU tar adds its own line for a name with "../" when it lists the
+        # archive.
+        case $kind in
+            dotdot | inner-dotdot) ;;
+            *) one_err_line "$kind" || return 1 ;;
+        esac
+    done
+}
+
+a_member_outside_the_folder_stops() {
+    each_shell outside_case
 }
 
 missing_tool_case() {
@@ -1124,24 +1201,13 @@ broken_program_case() {
     make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
     mkdir -p "$home/.local/bin" && printf 'the bytes of an installed lptr\n' >"$home/.local/bin/lptr" ||
         return 1
-    for case in "version:does not run on this system" "completions:does not run on this system" \
-        "man:cannot write its manual page"; do
-        x_standin_fail=${case%%:*}
-        rm -f "$args_log"
-        keep_home
-        run_install
-        want 1 "$x_standin_fail" && has_err "${case#*:}" "$x_standin_fail" &&
-            one_err_line "$x_standin_fail" && home_same "$x_standin_fail" &&
-            tmp_empty "$x_standin_fail" || return 1
-        if grep -F -q -e service "$args_log"; then
-            why="$x_standin_fail: the upgrade step ran"
-            return 1
-        fi
-    done
     # A failed start of --version stops the script before each other call.
     x_standin_fail=version
     rm -f "$args_log"
+    keep_home
     run_install
+    want 1 version && has_err "does not run on this system" version && one_err_line version &&
+        home_same version && tmp_empty version || return 1
     printf '%s\n' "--version stdin=closed" >"$cdir/args-expected"
     if ! cmp -s "$cdir/args-expected" "$args_log"; then
         why="version: the stand-in got other calls: $(tr '\n' ' ' <"$args_log")"
