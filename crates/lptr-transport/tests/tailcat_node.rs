@@ -721,11 +721,21 @@ fn key_hex(text: &str, prefix: &str) -> String {
 }
 
 /// Open a pipe. Give the read end and the raw write end.
+///
+/// macOS has no `pipe2`, so the helper sets the close-on-exec flag of
+/// each end with `fcntl`. The flag keeps the ends out of the child run
+/// of the debug line test.
 fn log_pipe() -> (OwnedFd, c_int) {
     let mut fds = [0 as c_int; 2];
     // SAFETY: the array holds two writable numbers.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
     assert_eq!(rc, 0, "the pipe must open");
+    for fd in fds {
+        // SAFETY: the pipe gave this open descriptor. The call sets one
+        // flag of it.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(rc, 0, "the close-on-exec flag must set");
+    }
     // SAFETY: the pipe gave this descriptor, and nothing else owns it.
     let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     (read, fds[1])
