@@ -806,8 +806,8 @@ impl TailcatNode {
     /// The call gives the new allow list to the server first. A failed
     /// list changes nothing: the call then gives the error, and the old
     /// entries, clients, and connections stay. The call then changes
-    /// the entries. It closes the tunnel client of a removed entry, and
-    /// of an entry with a new token or a new own client key. It drops
+    /// the entries. It closes the tunnel client of a removed entry. It
+    /// also closes the client of an entry with a new token or key. It drops
     /// the client key of each removed entry, and the export closes each
     /// connection of that key. A connection of such an entry then reads
     /// the end of the stream, which is a normal close. An entry with the
@@ -944,8 +944,8 @@ impl TailcatNode {
     /// that connection at once. The check then closes its client.
     ///
     /// One lock lets one check run at a time, for this call and for the
-    /// watch thread. The server knows one tunnel for each client key,
-    /// so two clients of the check key at one time do not both pass.
+    /// watch thread. The server knows one tunnel for each client key.
+    /// Two clients of the check key at one time therefore fail.
     pub fn check_relay(&self) -> Result<(), TransportError> {
         check_relay(&self.shared)
     }
@@ -1457,8 +1457,8 @@ impl NetworkStack for TailcatNode {
 
     /// Dial the peer entry with the tunnel address `addr`.
     ///
-    /// The first dial of an entry makes its tunnel client, with the
-    /// saved token and the own client key of the entry. Each later dial
+    /// The first dial of an entry makes its tunnel client. The client
+    /// uses the saved token and the own client key of the entry. Each later dial
     /// uses the same client. Many dials to one entry can run at one
     /// time. A dial gives up after [`DIAL_BOUND`]. A dial whose entry
     /// left or changed before its end gives an error, and it keeps no

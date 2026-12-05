@@ -584,8 +584,8 @@ var trackedConns struct {
 // The flag SOCK_CLOEXEC belongs to Linux, and the Go syscall package
 // declares no such name on macOS. The portable form therefore makes
 // the pair without a flag, and then sets the flag with fcntl. The two
-// steps stand under the read side of syscall.ForkLock, so a fork of
-// the Go runtime cannot run between them. The Go standard library
+// steps stand under the read side of syscall.ForkLock. A fork of the
+// Go runtime therefore cannot run between them. The Go standard library
 // uses the same form in net.sysSocket.
 func socketpairCloseOnExec() ([2]int, error) {
 	syscall.ForkLock.RLock()

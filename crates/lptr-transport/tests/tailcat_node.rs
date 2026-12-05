@@ -3665,8 +3665,8 @@ fn lan_tailscale_tunnel_failed_relay_checks_name_their_cause() {
     let started = Instant::now();
     let refused = on_port(silent_listener_port());
     let unreachable = on_port(closed_port);
-    // The first check of each node ends at its bound of 15 s, and the
-    // second one ends 5 s after it at the earliest. One failed check
+    // The first check of each node ends at its bound of 15 s. The
+    // second check ends 5 s later at the earliest. One failed check
     // changes no state.
     std::thread::sleep(ONE_FAILURE_AT.saturating_sub(started.elapsed()));
     for node in [&refused, &unreachable] {
@@ -3691,8 +3691,8 @@ fn lan_tailscale_tunnel_failed_relay_checks_name_their_cause() {
     );
 }
 
-/// A time after the end of the first failed check of a node, and
-/// before the end of the second one.
+/// A time between the end of the first failed check of a node and the
+/// end of its second check.
 const ONE_FAILURE_AT: Duration = Duration::from_secs(25);
 
 /// The wait for the cause of two failed relay checks. Each check ends
@@ -3950,7 +3950,7 @@ fn child_fds() -> Vec<c_int> {
 }
 
 /// The descriptor of a dialed tunnel connection and of an accepted one
-/// carries the close-on-exec flag, and a child process holds neither.
+/// carries the close-on-exec flag. A child process holds neither.
 #[test]
 fn lan_tailscale_tunnel_connection_descriptors_stay_out_of_a_child_process() {
     let region = start_test_relay();
@@ -3982,9 +3982,9 @@ fn lan_tailscale_tunnel_connection_descriptors_stay_out_of_a_child_process() {
 /// The `Debug` text and the error texts of a node hold no key and no
 /// token.
 ///
-/// The test reads the text of a node, and the error of a dial to an
-/// unknown address, of a bad peer list, of a bad token, of a start with
-/// a key text that is not valid, and of a check after the close.
+/// The test reads the `Debug` text of a node and five error texts. The
+/// errors come from a dial to an unknown address, a bad client key, a
+/// bad token, a bad node key, and a check after the close.
 #[test]
 fn lan_tailscale_tunnel_node_texts_hold_no_secret() {
     let region = start_test_relay();

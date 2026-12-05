@@ -11,14 +11,14 @@
 // build without that feature links no Tailcat code.
 //
 // The file holds one call for each step of the tunnel. A server and a
-// client each have a handle. One client carries many dials. A connection reaches the host program as
-// the C end of a socket pair. A connection of the tsnet node has the
+// client each have a handle. One client carries many dials. A
+// connection reaches the host program as the C end of a socket pair. A connection of the tsnet node has the
 // same form (trackDialedConn of go/looptier_dial.go).
 //
 // The log lines of a server and of its clients go to the log route of
 // the server. A line of the server starts with "tunnel server: ", and a
-// line of a client starts with "tunnel client: ". They pass the bridge of go/looptier_logs.go. The bridge
-// drops each line that holds a key or a token. The library also
+// line of a client starts with "tunnel client: ". They pass the bridge
+// of go/looptier_logs.go. The bridge drops each line that holds a key or a token. The library also
 // writes some lines through the standard Go logger. The init function
 // of this file sends that logger to the same bridge.
 //
@@ -958,9 +958,9 @@ func TailcatServerClose(h C.int) (rc C.int) {
 // clears the buffers of the token and the key when it no longer needs
 // them.
 //
-// It returns 0 on success. It returns -1 for a null clientOut, for a
-// key text that is not valid, and for a token that is not valid, with
-// the error text in errOut. A failed call leaves no client and no
+// It returns 0 on success. It returns -1 for a null clientOut, a key
+// text that is not valid, and a token that is not valid. The error
+// text then goes to errOut. A failed call leaves no client and no
 // secret in the scrub list.
 //
 //export TailcatClientNew
@@ -1027,8 +1027,8 @@ func TailcatClientNew(token, nodeKey *C.char, logServer C.int, clientOut *C.int,
 //
 // It returns 0 on success, and EBADF for an unknown handle and for a
 // client in close. It returns -1 for a failed dial, with the error
-// text in errOut. It returns -1 for a null connOut, a port out of
-// range, and a bound of zero or less, before it dials. A failed call
+// text in errOut. It returns -1 before the dial for a null connOut,
+// a bad port, and a bound of zero or less. A failed call
 // leaves no descriptor.
 //
 //export TailcatClientDial

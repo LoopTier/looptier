@@ -1626,7 +1626,7 @@ fn child_fds() -> Vec<c_int> {
 }
 
 /// The descriptor of an accepted connection and of a dialed connection
-/// carries the close-on-exec flag, and a child process holds neither.
+/// carries the close-on-exec flag. A child process holds neither.
 ///
 /// The overlay makes the socket set of each connection, and the accept
 /// receives its own copy of the descriptor. Without the flag, each
