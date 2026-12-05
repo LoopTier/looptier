@@ -63,6 +63,10 @@ esac
 EOF
     cat >>"$dir/bin/codesign" <<'EOF'
 case $1 in
+    --force | --timestamp)
+        for last in "$@"; do :; done
+        ls -l "$last" | cut -c 1-10 >"$state/sign-mode"
+        ;;
     -vvv) exit "$(cat "$state/verify-exit" 2>/dev/null || echo 0)" ;;
     -dvv) cat "$state/info" >&2 ;;
     -d) cat "$state/entitlements" 2>/dev/null ;;
@@ -216,10 +220,15 @@ the_signature_uses_the_one_identity_and_no_entitlement() {
     write_stand_ins || return 1
     printf '  2) %s "Developer ID Installer: Test Name (TEAMID1234)"\n' \
         FEDCBA9876543210FEDCBA9876543210FEDCBA98 >>"$dir/state/identities"
+    chmod 600 "$dir/signed/lptr" || return 1
     sign "$script" sign "$dir/work/sign.keychain" "$dir/signed/lptr"
     want 0 "sign" || return 1
     same_calls "security find-identity -v -p codesigning <dir>/work/sign.keychain
-codesign --timestamp --options=runtime -s $hash -v <dir>/signed/lptr" "sign"
+codesign --force --timestamp --options=runtime -s $hash -v <dir>/signed/lptr" "sign" || return 1
+    if [ "$(cat "$dir/state/sign-mode")" != "-rwxr-xr-x" ]; then
+        why="the file had the mode $(cat "$dir/state/sign-mode") at the signature, not -rwxr-xr-x"
+        return 1
+    fi
 }
 
 no_identity_or_two_identities_stop_the_signature() {

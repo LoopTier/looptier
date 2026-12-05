@@ -14,8 +14,9 @@
 # the keychain, and the command removes it after the import.
 #
 # "sign" finds the one identity "Developer ID Application" in <keychain>.
-# It signs <file> with the hardened runtime and a secure timestamp. It
-# gives no entitlement.
+# It gives <file> the mode 755. It signs <file> with the hardened runtime
+# and a secure timestamp, and it replaces an earlier signature. It gives
+# no entitlement.
 #
 # "notarize" writes the notary key into <work folder>/notary-key.p8. It
 # makes a ZIP archive of the folder of <file> and sends it to the notary
@@ -109,7 +110,10 @@ do_keychain() {
 do_sign() {
     [ "$#" -eq 2 ] || usage
     hash=$(identity_of "$1") || exit 1
-    codesign --timestamp --options=runtime -s "$hash" -v "$2" || fail "codesign failed for $2"
+    # The file is executable before the signature and the ZIP archive.
+    chmod 755 "$2" || fail "cannot make $2 executable"
+    # Without --force, codesign does not replace an earlier signature.
+    codesign --force --timestamp --options=runtime -s "$hash" -v "$2" || fail "codesign failed for $2"
 }
 
 # Print the one submission ID of the notarytool output in the file $1.
