@@ -53,7 +53,7 @@ stop() {
 # The exit trap calls this function, so shellcheck sees no caller.
 # shellcheck disable=SC2317
 cleanup() {
-    for leftover in "$part_bin" "$part_bash" "$part_fish" "$part_zsh" "$part_man"; do
+    for leftover in "$staged" "$part_bin" "$part_bash" "$part_fish" "$part_zsh" "$part_man"; do
         if [ -n "$leftover" ]; then
             rm -f -- "$leftover"
         fi
@@ -350,26 +350,27 @@ check_runs() {
 }
 
 # Copy the file $1 to a new temporary file in the folder $2, with the mode
-# $3. Print the path of the temporary file. The caller renames it later.
+# $3. The function runs in the main shell. It sets staged to the path of the
+# temporary file before the copy starts, so the exit trap can remove the
+# file. The caller moves the path to its own variable and renames the file
+# later.
 stage_file() {
+    staged=
     if ! mkdir -p -- "$2"; then
         return 1
     fi
     staged=$(mktemp "$2/.lptr-install.XXXXXX") || return 1
-    if ! cp -- "$1" "$staged" || ! chmod "$3" "$staged"; then
-        rm -f -- "$staged"
-        return 1
-    fi
-    printf '%s\n' "$staged"
+    cp -- "$1" "$staged" && chmod "$3" "$staged"
 }
 
 # Copy lptr to a temporary file in the install folder. rename_into_place
 # moves it to its name later, with one rename.
 place() {
-    if ! part_bin=$(stage_file "$new_bin" "$install_dir" 755); then
-        part_bin=
+    if ! stage_file "$new_bin" "$install_dir" 755; then
         stop "cannot write lptr in the folder $install_dir"
     fi
+    part_bin=$staged
+    staged=
 }
 
 # Copy the completion scripts and the manual page of the archive to
@@ -379,26 +380,30 @@ place_extras() {
     bash_dir=$data_dir/bash-completion/completions
     fish_dir=$data_dir/fish/vendor_completions.d
     zsh_dir=$data_dir/zsh/site-functions
-    if ! part_bash=$(stage_file "$unpacked/completions/lptr.bash" "$bash_dir" 644); then
-        part_bash=
+    if ! stage_file "$unpacked/completions/lptr.bash" "$bash_dir" 644; then
         stop "cannot write the bash completion script in the folder $bash_dir"
     fi
-    if ! part_fish=$(stage_file "$unpacked/completions/lptr.fish" "$fish_dir" 644); then
-        part_fish=
+    part_bash=$staged
+    staged=
+    if ! stage_file "$unpacked/completions/lptr.fish" "$fish_dir" 644; then
         stop "cannot write the fish completion script in the folder $fish_dir"
     fi
-    if ! part_zsh=$(stage_file "$unpacked/completions/_lptr" "$zsh_dir" 644); then
-        part_zsh=
+    part_fish=$staged
+    staged=
+    if ! stage_file "$unpacked/completions/_lptr" "$zsh_dir" 644; then
         stop "cannot write the zsh completion script in the folder $zsh_dir"
     fi
+    part_zsh=$staged
+    staged=
     man_dir=
     case $install_dir in
         */bin)
             man_dir=${install_dir%/bin}/share/man/man1
-            if ! part_man=$(stage_file "$unpacked/lptr.1" "$man_dir" 644); then
-                part_man=
+            if ! stage_file "$unpacked/lptr.1" "$man_dir" 644; then
                 stop "cannot write the manual page in the folder $man_dir"
             fi
+            part_man=$staged
+            staged=
             ;;
     esac
 }
@@ -460,6 +465,7 @@ main() {
     nl='
 '
     work=
+    staged=
     part_bin=
     part_bash=
     part_fish=

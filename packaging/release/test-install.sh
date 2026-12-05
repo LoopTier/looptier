@@ -76,6 +76,7 @@ a_new_program_that_does_not_run_stops
 the_exit_code_of_the_upgrade_step_is_kept
 the_folder_variables_are_kept
 a_signal_removes_the_temporary_files
+a_signal_during_the_copy_leaves_no_temporary_file
 a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive
 a_word_size_that_cannot_be_read_stops
 "
@@ -250,6 +251,8 @@ rendered=$script
 
 dash_path=$(command -v dash)
 bash_path=$(command -v bash)
+cp_path=$(command -v cp)
+sleep_path=$(command -v sleep)
 
 # Make a new case folder for the shell $shell. Set the folders, the
 # address, and the default fakes: Linux, x86_64, glibc 2.41, 64-bit programs.
@@ -1367,13 +1370,9 @@ the_folder_variables_are_kept() {
     each_shell folder_variables_case
 }
 
-# TERM to the process group during the download: the shell and curl end,
-# and the trap removes the temporary folder.
-signal_case() {
-    name=slow-$name
-    base=https://127.0.0.1:$tls_port/$name
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
-    keep_home
+# Start install.sh under $shell_path in its own process group. Set
+# group_pid.
+start_group() {
     setsid env -i "HOME=$home" "TMPDIR=$tmp" "PATH=$fakebin:$PATH" \
         "CURL_CA_BUNDLE=$work/cert.pem" "LPTR_INSTALL_BASE_URL=$base" \
         "$shell_path" -s <"$script" >"$cdir/out" 2>"$cdir/err" &
@@ -1384,6 +1383,29 @@ signal_case() {
         end_group
         return 1
     fi
+}
+
+# Wait up to 20 s for the end of the group run, and keep its exit code in
+# $status. $1 names the signal.
+group_ended() {
+    if ! wait_for 200 ended "$group_pid"; then
+        why="the install run did not end in 20 s after $1"
+        end_group
+        return 1
+    fi
+    wait "$group_pid"
+    status=$?
+    group_pid=
+}
+
+# TERM to the process group during the download: the shell and curl end,
+# and the trap removes the temporary folder.
+signal_case() {
+    name=slow-$name
+    base=https://127.0.0.1:$tls_port/$name
+    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    keep_home
+    start_group || return 1
     if ! wait_for 200 grep -F -q -e "GET /$name/v9.8.7/lptr-" "$server_log"; then
         why="the download did not start in 20 s"
         end_group
@@ -1395,19 +1417,62 @@ signal_case() {
         return 1
     fi
     kill -s TERM -- "-$group_pid"
-    if ! wait_for 200 ended "$group_pid"; then
-        why="the install run did not end in 20 s after TERM"
-        end_group
-        return 1
-    fi
-    wait "$group_pid"
-    status=$?
-    group_pid=
+    group_ended TERM || return 1
     want 143 "TERM" && home_same "TERM" && tmp_empty "TERM" && not_run "TERM"
 }
 
 a_signal_removes_the_temporary_files() {
     each_shell signal_case
+}
+
+# No temporary file beside a target stays below the home.
+no_part_file() {
+    left=$(find "$home" -name '.lptr-install.*')
+    if [ -n "$left" ]; then
+        why="$1: a temporary file stays: $(printf '%s' "$left" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# Write a stand-in cp that marks its start, waits 30 s, and then copies.
+write_slow_cp() {
+    cat >"$fakebin/cp" <<EOF
+#!/bin/sh
+: >'$cdir/cp-started'
+'$sleep_path' 30
+exec '$cp_path' "\$@"
+EOF
+    chmod 755 "$fakebin/cp"
+}
+
+# Start the group run with the slow cp, and wait until the copy of lptr
+# runs and its temporary file exists.
+start_slow_copy() {
+    make_release 9.8.7 x86_64-unknown-linux-gnu && write_slow_cp && start_group || return 1
+    if ! wait_for 200 test -e "$cdir/cp-started"; then
+        why="the copy did not start in 20 s"
+        end_group
+        return 1
+    fi
+    if [ -z "$(find "$home" -name '.lptr-install.*')" ]; then
+        why="no temporary file beside the target during the copy"
+        end_group
+        return 1
+    fi
+}
+
+# TERM to the process group during the copy: the trap removes the
+# temporary file beside the target.
+copy_signal_case() {
+    start_slow_copy || return 1
+    kill -s TERM -- "-$group_pid"
+    group_ended TERM || return 1
+    want 143 "TERM during the copy" && no_part_file "TERM during the copy" &&
+        tmp_empty "TERM during the copy"
+}
+
+a_signal_during_the_copy_leaves_no_temporary_file() {
+    each_shell copy_signal_case
 }
 
 # A 64-bit kernel names aarch64 also under a system of 32-bit programs.
