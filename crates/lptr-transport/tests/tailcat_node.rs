@@ -1985,6 +1985,27 @@ fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
     assert!(no_conn_text.contains("no out value"), "{no_conn_text}");
     assert_eq!(no_key, ERANGE, "an accept with a null key buffer");
 
+    // A null out value of the drop.
+    let public_c = c_text(&key_public(&client_key).expect("the public key"));
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the key ends with a NUL byte. The out value is null on
+    // purpose. The buffer is writable and carries its true length.
+    let rc = unsafe {
+        TailcatServerDrop(
+            server,
+            public_c.as_ptr(),
+            std::ptr::null_mut(),
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, -1, "a drop with a null out value must fail");
+    assert!(
+        text_of(&err).contains("no out value for the drop"),
+        "{}",
+        text_of(&err)
+    );
+
     // A short key buffer: the accept closes the connection.
     let short = std::thread::spawn(move || {
         let mut conn: c_int = -1;
