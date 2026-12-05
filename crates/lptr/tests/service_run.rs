@@ -429,6 +429,58 @@ fn rejects_version_three_preamble_and_logs_the_word() {
     );
 }
 
+/// The line of a version answer names the address of the dialer.
+///
+/// A device of version 4 dials the real service from a loopback port.
+/// The listener sends the version answer and writes one `warn` line. The
+/// line names both versions and the address of that port. The Service
+/// stays away from the discovery daemon, so the case advertises nothing
+/// on the local network.
+///
+/// Falsification: call `accept` in place of `accept_from` in the Local
+/// accept of `service run`. The line then names the address `unknown`,
+/// and the assertion on the address goes RED.
+#[test]
+fn the_version_answer_line_names_the_dialer_address() {
+    let tmp = TempDir::new().unwrap();
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    let dialer = probe.local_addr().expect("the probe has a local address");
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("the read bound must apply");
+    use std::io::{Read, Write};
+    let mut preamble = lptr_proto::build_preamble(lptr_proto::DialKind::Linked);
+    preamble[4] = 4;
+    probe
+        .write_all(&preamble)
+        .expect("the preamble must go out");
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the service must send the version answer");
+    drop(probe);
+
+    let line = svc
+        .wait_for_log_line(
+            "inbound dial of another wire version",
+            std::time::Duration::from_secs(10),
+        )
+        .expect("the service must log the version answer");
+    assert!(
+        line.contains("ours 5, theirs 4"),
+        "the line names both versions: {line}"
+    );
+    assert!(
+        line.contains(&format!("(address {dialer})")),
+        "the line names the address {dialer} of the dialer: {line}"
+    );
+    assert!(svc.is_alive(), "the service keeps serving");
+}
+
 /// The service rejects a version 2 preamble and stays up.
 ///
 /// The service advertises through DNS-SD, so the test carries the LAN
