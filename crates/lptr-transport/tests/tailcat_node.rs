@@ -3010,6 +3010,169 @@ fn lan_tailscale_tunnel_a_node_close_ends_each_handle() {
     });
 }
 
+/// The longest time of a dial to a peer whose client already lives.
+///
+/// The tunnel server knows one tunnel for each client key. A second
+/// client of the same key gets no answer, or it waits 5 s for the
+/// second handshake. One client for each peer needs no new handshake.
+const QUICK_DIAL: Duration = Duration::from_secs(2);
+
+/// The longest time of two first dials to one peer at one time. The
+/// first dial starts the engine of the client.
+const FIRST_DIALS_LIMIT: Duration = Duration::from_secs(3);
+
+/// A second dial to one peer while the first connection lives passes
+/// at once, and both streams pass bytes.
+#[test]
+fn lan_tailscale_tunnel_a_second_dial_beside_a_live_one_passes() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut first, accepted) = connect(&a, &b).await;
+        let mut first_in = accepted.conn;
+        assert!(
+            pass(&mut first, &mut first_in, b"one").await,
+            "the first stream"
+        );
+        let started = Instant::now();
+        let (mut second, accepted) = connect(&a, &b).await;
+        let took = started.elapsed();
+        let mut second_in = accepted.conn;
+        assert!(
+            took < QUICK_DIAL,
+            "a second dial to one peer must end inside {QUICK_DIAL:?}: {took:?}"
+        );
+        assert!(
+            pass(&mut first, &mut first_in, b"first").await,
+            "the first stream must pass bytes beside the second"
+        );
+        assert!(
+            pass(&mut second, &mut second_in, b"second").await,
+            "the second stream must pass bytes"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A dial at once after the close of a connection to one peer passes
+/// at once.
+#[test]
+fn lan_tailscale_tunnel_a_redial_after_a_close_passes_at_once() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut first, accepted) = connect(&a, &b).await;
+        let mut first_in = accepted.conn;
+        assert!(
+            pass(&mut first, &mut first_in, b"one").await,
+            "the first stream"
+        );
+        drop(first);
+        drop(first_in);
+        let started = Instant::now();
+        let (mut again, accepted) = connect(&a, &b).await;
+        let took = started.elapsed();
+        let mut again_in = accepted.conn;
+        assert!(
+            took < QUICK_DIAL,
+            "a redial after a close must end inside {QUICK_DIAL:?}: {took:?}"
+        );
+        assert!(
+            pass(&mut again, &mut again_in, b"again").await,
+            "the new stream must pass bytes"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// Two dials to one peer at one time both pass.
+#[test]
+fn lan_tailscale_tunnel_two_dials_to_one_peer_at_one_time_both_pass() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let started = Instant::now();
+        let (in_one, in_two, out_one, out_two) = tokio::join!(
+            tokio::time::timeout(ACCEPT_WAIT, a.listen(DEFAULT_PORT)),
+            tokio::time::timeout(ACCEPT_WAIT, a.listen(DEFAULT_PORT)),
+            tokio::time::timeout(ACCEPT_WAIT, b.dial(a.address(), DEFAULT_PORT)),
+            tokio::time::timeout(ACCEPT_WAIT, b.dial(a.address(), DEFAULT_PORT)),
+        );
+        let took = started.elapsed();
+        let mut out_one = out_one
+            .expect("the first dial must end")
+            .unwrap_or_else(|e| panic!("the first dial must pass: {e}"));
+        let mut out_two = out_two
+            .expect("the second dial must end")
+            .unwrap_or_else(|e| panic!("the second dial must pass: {e}"));
+        let in_one = in_one.expect("an accept must end").expect("an accept");
+        let in_two = in_two.expect("an accept must end").expect("an accept");
+        assert!(
+            took < FIRST_DIALS_LIMIT,
+            "two dials at one time must end inside {FIRST_DIALS_LIMIT:?}: {took:?}"
+        );
+        // The two accepts can take the two connections in either order.
+        // Each dialed stream sends its own mark, and the test reads one
+        // mark on each accepted stream.
+        out_one.write_all(b"1").await.expect("a write");
+        out_two.write_all(b"2").await.expect("a write");
+        let mut marks = Vec::new();
+        for mut conn in [in_one.conn, in_two.conn] {
+            use tokio::io::AsyncReadExt;
+            let mut mark = [0u8; 1];
+            tokio::time::timeout(LINE_WAIT, conn.read_exact(&mut mark))
+                .await
+                .expect("a mark must arrive")
+                .expect("a mark");
+            marks.push(mark[0]);
+        }
+        marks.sort_unstable();
+        assert_eq!(marks, b"12", "each stream must pass its bytes");
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// Two relay checks at one time both pass.
+///
+/// The tunnel server knows one tunnel for each client key. Two clients
+/// of the check key at one time do not both pass. One lock lets one
+/// check run at a time.
+#[test]
+fn lan_tailscale_tunnel_two_relay_checks_at_one_time_both_pass() {
+    let region = start_test_relay();
+    let node = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || node.state_sync() == StackState::Joined),
+        "the first relay check must pass"
+    );
+    let started = Instant::now();
+    let (one, two) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| node.check_relay());
+        let two = scope.spawn(|| node.check_relay());
+        (
+            one.join().expect("the first check must not panic"),
+            two.join().expect("the second check must not panic"),
+        )
+    });
+    let took = started.elapsed();
+    assert!(
+        one.is_ok() && two.is_ok(),
+        "both checks must pass after {took:?}: {one:?}, {two:?}"
+    );
+}
+
 /// `set_peers` drops a removed Point, and the node closes its tunnels.
 ///
 /// B dials A. A then removes B: its allow list loses the client key of
@@ -3173,7 +3336,7 @@ const CHECK_CYCLES: usize = 500;
 /// The test reads the three counts after the first check, runs 500
 /// checks, and waits until each count falls back.
 #[test]
-#[ignore = "open: the fourth check in a row with one check key ends at its 15 s bound"]
+#[ignore = "open: each check in a row waits 5 s for the second handshake of the check key"]
 fn lan_tailscale_tunnel_five_hundred_relay_checks_leave_nothing() {
     let region = start_test_relay();
     let node = start_node(&region);

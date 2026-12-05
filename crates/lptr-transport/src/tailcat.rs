@@ -3,9 +3,12 @@
 //!
 //! The Tailcat library joins the Go archive of the Tailscale stack. The
 //! exports of `go/looptier_tailcat.go` wrap its tunnel server and its
-//! tunnel client. [`TailcatNode`] owns one server and each client that
-//! a dial of the node made. A dial makes a new tunnel client, and the
-//! client lives as long as its connection.
+//! tunnel client. [`TailcatNode`] owns one server and one tunnel client
+//! for each peer entry. The tunnel server of a peer knows one tunnel
+//! for each client key. The node therefore makes the client of an
+//! entry at its first dial, and each later dial to that entry uses the
+//! same client. The removal of the entry and the close of the node end
+//! the client and each connection of it.
 //!
 //! The tunnel server admits a tunnel client by its public key. The
 //! allow list holds the client key of each linked Point and the check
@@ -243,13 +246,27 @@ pub struct TailcatPeer {
     pub own_client_key: Zeroizing<String>,
 }
 
-/// One peer entry of the node, with its tunnel address.
+/// One peer entry of the node, with its tunnel address and its tunnel
+/// client.
 struct PeerEntry {
     name: String,
     address: String,
     token: Zeroizing<String>,
     client_key: String,
     own_client_key: Zeroizing<String>,
+    /// The handle of the tunnel client of the entry, after its first
+    /// dial. The entry owns it.
+    client: Option<c_int>,
+}
+
+impl PeerEntry {
+    /// Give whether `other` dials with the same token and the same own
+    /// client key. Such an entry can keep the client of this one.
+    fn same_dial(&self, other: &PeerEntry) -> bool {
+        self.address == other.address
+            && *self.token == *other.token
+            && *self.own_client_key == *other.own_client_key
+    }
 }
 
 /// The path of one tunnel, as the watch thread read it last.
@@ -266,9 +283,6 @@ struct Inner {
     closed: bool,
     /// The port of the listener, after the first listen.
     port: Option<u16>,
-    /// The live tunnel clients of the dials, with the tunnel address of
-    /// the peer of each one.
-    clients: HashMap<c_int, String>,
     /// The peer entries, in the order of the Service.
     peers: Vec<PeerEntry>,
     /// The client keys on the allow list, without the check key.
@@ -294,6 +308,8 @@ struct Shared {
     inner: Mutex<Inner>,
     /// Serializes the calls of `set_peers`.
     peers_call: Mutex<()>,
+    /// Lets one relay check run at a time.
+    check_call: Mutex<()>,
     /// The stop of the watch thread. The close takes it.
     stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// The connections that the accept thread took, with the client
@@ -316,10 +332,11 @@ impl Drop for Shared {
     }
 }
 
-/// One Tailcat node: a tunnel server and the clients of its dials.
+/// One Tailcat node: a tunnel server and one tunnel client for each
+/// peer entry.
 ///
-/// The node owns its server handle and each client handle of its
-/// dials. The close of the node closes each one. A call beside the
+/// The node owns its server handle and the client handle of each
+/// entry. The close of the node closes each one. A call beside the
 /// close gets the refusal of the export, and the node gives it as an
 /// error. A closed node never starts again: a new node replaces it.
 pub struct TailcatNode {
@@ -706,7 +723,6 @@ impl TailcatNode {
                 inner: Mutex::new(Inner {
                     closed: false,
                     port: None,
-                    clients: HashMap::new(),
                     peers: Vec::new(),
                     allowed: BTreeSet::new(),
                     out_paths: HashMap::new(),
@@ -714,6 +730,7 @@ impl TailcatNode {
                     state: StackState::Joining,
                 }),
                 peers_call: Mutex::new(()),
+                check_call: Mutex::new(()),
                 stop: Mutex::new(None),
                 accepted: Mutex::new(None),
             }),
@@ -740,10 +757,11 @@ impl TailcatNode {
     ///
     /// The call sets the allow list first. It then drops the client of
     /// each removed entry, and the export closes each connection of
-    /// that client. The node also closes each tunnel
-    /// client of its dials to a removed entry. A connection of a
-    /// removed entry then reads the end of the stream, which is a
-    /// normal close.
+    /// that client. The node also closes the tunnel client of a removed
+    /// entry, and of an entry with a new token or a new own client key.
+    /// A connection of such an entry then reads the end of the stream,
+    /// which is a normal close. An entry with the same token and the
+    /// same own client key keeps its client and its connections.
     pub fn set_peers(&self, entries: Vec<TailcatPeer>) -> Result<(), TransportError> {
         let _serial = lock(&self.shared.peers_call);
         let mut peers = Vec::with_capacity(entries.len());
@@ -755,6 +773,7 @@ impl TailcatNode {
                 token: entry.token,
                 client_key: entry.client_key,
                 own_client_key: entry.own_client_key,
+                client: None,
             });
         }
         let allowed: BTreeSet<String> = peers.iter().map(|p| p.client_key.clone()).collect();
@@ -765,14 +784,18 @@ impl TailcatNode {
                 return Err(closed_error("set the peers"));
             }
             let removed: Vec<String> = inner.allowed.difference(&allowed).cloned().collect();
-            let stale: Vec<c_int> = inner
-                .clients
-                .iter()
-                .filter(|(_, address)| !addresses.contains(*address))
-                .map(|(handle, _)| *handle)
-                .collect();
-            for handle in &stale {
-                inner.clients.remove(handle);
+            let mut stale = Vec::new();
+            for old in &mut inner.peers {
+                let Some(handle) = old.client.take() else {
+                    continue;
+                };
+                match peers
+                    .iter_mut()
+                    .find(|new| new.client.is_none() && new.same_dial(old))
+                {
+                    Some(new) => new.client = Some(handle),
+                    None => stale.push(handle),
+                }
             }
             inner.allowed = allowed;
             inner.peers = peers;
@@ -855,6 +878,10 @@ impl TailcatNode {
     /// server through the own token. The bound is [`DIAL_BOUND`]. The
     /// server admits the check key, and the accept of the node closes
     /// that connection at once. The check then closes its client.
+    ///
+    /// One lock lets one check run at a time, for this call and for the
+    /// watch thread. The server knows one tunnel for each client key,
+    /// so two clients of the check key at one time do not both pass.
     pub fn check_relay(&self) -> Result<(), TransportError> {
         check_relay(&self.shared)
     }
@@ -1015,6 +1042,7 @@ fn accept_loop(
 ///
 /// See [`TailcatNode::check_relay`].
 fn check_relay(shared: &Shared) -> Result<(), TransportError> {
+    let _one = lock(&shared.check_call);
     if shared.closed.load(Ordering::Acquire) {
         return Err(closed_error("the relay check"));
     }
@@ -1142,9 +1170,9 @@ fn read_paths(shared: &Shared) {
     let clients: Vec<(c_int, String)> = {
         let inner = lock(&shared.inner);
         inner
-            .clients
+            .peers
             .iter()
-            .map(|(handle, address)| (*handle, address.clone()))
+            .filter_map(|peer| peer.client.map(|handle| (handle, peer.address.clone())))
             .collect()
     };
     let mut out_paths = HashMap::new();
@@ -1181,82 +1209,13 @@ fn read_paths(shared: &Shared) {
     inner.out_paths = out_paths;
 }
 
-/// The connection of one dial, with the tunnel client that carries it.
-///
-/// The drop of the connection closes its client, unless the close of
-/// the node or `set_peers` took the client first.
-struct TunnelStream {
-    #[cfg(unix)]
-    stream: tokio::net::UnixStream,
-    #[cfg(not(unix))]
-    stream: tokio::net::TcpStream,
-    client: c_int,
-    shared: Arc<Shared>,
-}
-
-impl Drop for TunnelStream {
-    fn drop(&mut self) {
-        let owned = lock(&self.shared.inner)
-            .clients
-            .remove(&self.client)
-            .is_some();
-        if !owned {
-            return;
-        }
-        let client = self.client;
-        // The close of a client ends its engine, and it can take some
-        // time. A drop on a worker of the runtime must not wait for it.
-        let spawned = std::thread::Builder::new()
-            .name("tailcat-client-close".to_string())
-            .stack_size(THREAD_STACK)
-            .spawn(move || close_client(client));
-        if spawned.is_err() {
-            close_client(client);
-        }
-    }
-}
-
-impl tokio::io::AsyncRead for TunnelStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for TunnelStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
 /// Close each handle of the node.
 ///
 /// The close marks the node first, under the lock of its state. A dial
-/// that ends after the mark closes its own client. The close then ends
-/// the watch thread and the server. The close of the server ends a
+/// that ends after the mark closes its own connection. The close then
+/// ends the watch thread and the server. The close of the server ends a
 /// blocked accept, and it waits for the calls that still run. The close
-/// then closes each client of the dials.
+/// then closes the client of each entry.
 fn close_all(shared: &Shared) {
     let clients: Vec<c_int> = {
         let mut inner = lock(&shared.inner);
@@ -1265,7 +1224,11 @@ fn close_all(shared: &Shared) {
         }
         inner.closed = true;
         shared.closed.store(true, Ordering::Release);
-        inner.clients.drain().map(|(handle, _)| handle).collect()
+        inner
+            .peers
+            .iter_mut()
+            .filter_map(|peer| peer.client.take())
+            .collect()
     };
     drop(lock(&shared.stop).take());
     // SAFETY: the handle comes from the start of the node. A second
@@ -1319,59 +1282,48 @@ impl NetworkStack for TailcatNode {
 
     /// Dial the peer entry with the tunnel address `addr`.
     ///
-    /// The dial makes a new tunnel client with the saved token and the
-    /// own client key of the entry. It gives up after [`DIAL_BOUND`].
+    /// The first dial of an entry makes its tunnel client, with the
+    /// saved token and the own client key of the entry. Each later dial
+    /// uses the same client. Many dials to one entry can run at one
+    /// time. A dial gives up after [`DIAL_BOUND`].
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
         let addr = addr.to_string();
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
-            let dialed =
-                tokio::task::spawn_blocking(move || {
-                    let (token, key) =
-                        {
-                            let inner = lock(&shared.inner);
-                            if inner.closed {
-                                return Err(closed_error("dial"));
-                            }
-                            let peer = inner.peers.iter().find(|p| p.address == addr).ok_or_else(
-                                || io_error("dial", format!("no peer has the address {addr}")),
-                            )?;
-                            (peer.token.clone(), peer.own_client_key.clone())
-                        };
-                    let (fd, client) = dial_token(&token, &key, port, shared.server)?;
-                    let kept = {
-                        let mut inner = lock(&shared.inner);
-                        let open = !inner.closed;
-                        if open {
-                            inner.clients.insert(client, addr);
-                        }
-                        open
-                    };
-                    if kept {
-                        return Ok((fd, client, shared));
+            let dialed = tokio::task::spawn_blocking(move || {
+                let client = {
+                    let mut inner = lock(&shared.inner);
+                    if inner.closed {
+                        return Err(closed_error("dial"));
                     }
+                    let peer = inner
+                        .peers
+                        .iter_mut()
+                        .find(|p| p.address == addr)
+                        .ok_or_else(|| {
+                            io_error("dial", format!("no peer has the address {addr}"))
+                        })?;
+                    match peer.client {
+                        Some(handle) => handle,
+                        None => {
+                            let handle =
+                                new_client(&peer.token, &peer.own_client_key, shared.server)?;
+                            peer.client = Some(handle);
+                            handle
+                        }
+                    }
+                };
+                let fd = client_dial(client, port)?;
+                if lock(&shared.inner).closed {
                     // The close of the node ran beside the dial.
                     close_fd(fd);
-                    close_client(client);
-                    Err(closed_error("dial"))
-                })
-                .await
-                .map_err(|e| io_error("dial join", e.to_string()))?;
-            let (fd, client, shared) = dialed?;
-            let stream = match stream_of(fd) {
-                Ok(stream) => stream,
-                Err(e) => {
-                    if lock(&shared.inner).clients.remove(&client).is_some() {
-                        close_client(client);
-                    }
-                    return Err(e);
+                    return Err(closed_error("dial"));
                 }
-            };
-            Ok(Box::new(TunnelStream {
-                stream,
-                client,
-                shared,
-            }) as Box<dyn Connection>)
+                Ok(fd)
+            })
+            .await
+            .map_err(|e| io_error("dial join", e.to_string()))?;
+            Ok(Box::new(stream_of(dialed?)?) as Box<dyn Connection>)
         })
     }
 
