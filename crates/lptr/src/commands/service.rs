@@ -195,7 +195,7 @@ impl UpgradeReason {
 /// An unknown session count is not zero. A reading that changes nothing
 /// needs no count: it exits 0, and its JSON result names no count. Each
 /// other end with an unknown count prints the error line with the cause
-/// and exits 1, with no JSON on stdout. That holds before the step and
+/// and exits 1. Stdout then holds no JSON. That holds before the step and
 /// after it. The count after the step takes the same proof.
 pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {

@@ -5207,7 +5207,7 @@ fn upgrade_takes_no_force_option() {
 ///
 /// The manager names the test process as the main process, and no Service
 /// answers. The count is thus not known. The reading changes nothing, so
-/// it needs no count: the JSON form exits 0 and names no count and no
+/// it needs no count. The JSON form exits 0 and names no count and no
 /// build.
 ///
 /// Wrong product: a step with no identity check. It then reads the other
