@@ -1609,13 +1609,13 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
     );
     assert!(blocked.join().expect("the accept thread").is_err());
 
-    // The close of the server ends its engine. A client of the old token
-    // then gets no answer, and its dial ends at its bound.
-    let (late_key, _) = new_keys();
+    // The close of the server ends its engine. An admitted client of the
+    // old token then gets no answer, and its dial ends at its bound. An
+    // engine that still ran would refuse the port at once.
     let dialing = Instant::now();
     let late = try_dial(&DialArgs {
         token: &token,
-        key: Some(&late_key),
+        key: Some(&second_key),
         port: c_int::from(OTHER_PORT),
         bound_ms: SHORT_DIAL_BOUND_MS,
         log_server: 0,
@@ -1783,35 +1783,47 @@ fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
             "the dial must keep no secret"
         );
     }
-    let mut key_out = vec![0u8; TEXT_BUFFER];
-    let mut err = vec![0u8; TEXT_BUFFER];
-    // SAFETY: the out value is null on purpose. The buffers are
-    // writable and carry their true length.
-    let rc = unsafe {
-        TailcatServerAccept(
-            server,
-            std::ptr::null_mut(),
-            key_out.as_mut_ptr().cast(),
-            TEXT_BUFFER as c_int,
-            err.as_mut_ptr().cast(),
-            TEXT_BUFFER as c_int,
-        )
-    };
-    assert_eq!(rc, -1, "an accept with a null descriptor out value");
-    assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
-    // SAFETY: the key buffer is null on purpose. The out value and the
-    // error buffer are writable.
-    let rc = unsafe {
-        TailcatServerAccept(
-            server,
-            &mut out,
-            std::ptr::null_mut(),
-            0,
-            err.as_mut_ptr().cast(),
-            TEXT_BUFFER as c_int,
-        )
-    };
-    assert_eq!(rc, ERANGE, "an accept with a null key buffer");
+    // Each null out value must fail before the accept waits for a
+    // client. A thread keeps the test from a wait without end.
+    let null_outs = std::thread::spawn(move || {
+        let mut key_out = vec![0u8; TEXT_BUFFER];
+        let mut err = vec![0u8; TEXT_BUFFER];
+        // SAFETY: the out value is null on purpose. The buffers are
+        // writable and carry their true length.
+        let no_conn = unsafe {
+            TailcatServerAccept(
+                server,
+                std::ptr::null_mut(),
+                key_out.as_mut_ptr().cast(),
+                TEXT_BUFFER as c_int,
+                err.as_mut_ptr().cast(),
+                TEXT_BUFFER as c_int,
+            )
+        };
+        let no_conn_text = text_of(&err);
+        let mut out: c_int = -1;
+        // SAFETY: the key buffer is null on purpose. The out value and
+        // the error buffer are writable.
+        let no_key = unsafe {
+            TailcatServerAccept(
+                server,
+                &mut out,
+                std::ptr::null_mut(),
+                0,
+                err.as_mut_ptr().cast(),
+                TEXT_BUFFER as c_int,
+            )
+        };
+        (no_conn, no_conn_text, no_key)
+    });
+    assert!(
+        wait_until(CLOSE_WAIT, || null_outs.is_finished()),
+        "an accept with a null out value must return before it waits"
+    );
+    let (no_conn, no_conn_text, no_key) = null_outs.join().expect("the accept thread");
+    assert_eq!(no_conn, -1, "an accept with a null descriptor out value");
+    assert!(no_conn_text.contains("no out value"), "{no_conn_text}");
+    assert_eq!(no_key, ERANGE, "an accept with a null key buffer");
 
     // A short key buffer: the accept closes the connection.
     let short = std::thread::spawn(move || {
