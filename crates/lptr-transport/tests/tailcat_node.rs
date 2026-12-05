@@ -178,6 +178,7 @@ unsafe extern "C" {
     fn TailcatTestAcceptHoldRelease() -> c_int;
     fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
     fn TailcatTestFailNextDrops(count: c_int);
+    fn TailcatTestKeptConns(server: c_int, key: *const c_char) -> c_int;
     fn TailcatTestClientPing(
         client: c_int,
         timeout_ms: c_int,
@@ -4051,4 +4052,50 @@ fn lan_tailscale_tunnel_node_texts_hold_no_secret() {
         }
     }
     rt.block_on(peer.close());
+}
+
+/// The count of connections in a row of the prune test.
+const PRUNE_ROUNDS: usize = 5;
+
+/// A server keeps the ids of the open connections of a key only.
+///
+/// One client dials five connections, one after the other. Each one
+/// ends before the next one starts. A sixth connection then makes the
+/// server prune its list: the list of the key holds one id.
+#[test]
+fn lan_tailscale_tunnel_a_server_keeps_the_open_connections_of_a_key_only() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let key = admit_new_client(server);
+    let public = c_text(&key_public(&key).expect("the public key"));
+    let client = new_client(&token, Some(&key), 0).expect("the client");
+    let base = tracked_conns();
+    let mut open = None;
+    for round in 0..=PRUNE_ROUNDS {
+        let accepting = std::thread::spawn(move || accept_tunnel(server));
+        let conn = client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS)
+            .unwrap_or_else(|e| panic!("dial {round} must pass: {e}"));
+        let (peer, _) =
+            join_within(accepting, ACCEPT_WAIT, "the accept thread").expect("the accept");
+        if round == PRUNE_ROUNDS {
+            open = Some((conn, peer));
+            break;
+        }
+        close_fd(conn);
+        close_fd(peer);
+        assert!(
+            wait_until(CLOSE_WAIT, || tracked_conns() <= base),
+            "connection {round} must end: {} records of {base}",
+            tracked_conns()
+        );
+    }
+    // SAFETY: the key ends with a NUL byte. The call only reads it.
+    let kept = unsafe { TailcatTestKeptConns(server, public.as_ptr()) };
+    if let Some((conn, peer)) = open {
+        close_fd(conn);
+        close_fd(peer);
+    }
+    assert_eq!(client_close(client), 0);
+    assert_eq!(server_close(server), 0);
+    assert_eq!(kept, 1, "the server must keep the open connection only");
 }

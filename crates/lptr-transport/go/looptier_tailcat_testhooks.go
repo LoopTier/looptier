@@ -532,3 +532,27 @@ func tunnelDropFails() bool {
 func TailcatTestFailNextDrops(count C.int) {
 	failingDrops.Store(int32(count))
 }
+
+// TailcatTestKeptConns gives the count of the connection ids that a
+// server keeps for the client key pub.
+//
+// A test of the prune of the list reads the count after some
+// connections of the key ended.
+//
+// It returns -1 for an unknown handle and for a key text that is not
+// valid.
+//
+//export TailcatTestKeptConns
+func TailcatTestKeptConns(h C.int, pub *C.char) C.int {
+	s := tailcatServerOf(h)
+	if s == nil || pub == nil {
+		return -1
+	}
+	var k key.NodePublic
+	if err := k.UnmarshalText([]byte(C.GoString(pub))); err != nil {
+		return -1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return C.int(len(s.conns[k]))
+}
