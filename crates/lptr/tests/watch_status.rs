@@ -647,7 +647,7 @@ async fn silent_stays_open() {
 /// no final, and the lost line assertion goes RED. Let the relay skip two
 /// adjacent events. The prefix assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn error_final_reasons() {
+async fn lan_error_final_reasons() {
     // The removal of the watched Point.
     let fixture = Fixture::start(1).await;
     let controller = fixture.controllers[0].dir();

@@ -461,7 +461,7 @@ async fn slow_client() {
 /// `end_error` (`lptr-daemon/src/clipboard.rs`). The revoke assertion
 /// goes RED as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ends() {
+async fn lan_ends() {
     let sink = LogSink::install();
     let fixture = Fixture::start(2).await;
     let fake = fake_clipboard(&fixture.target);
