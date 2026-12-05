@@ -57,7 +57,10 @@ EOF
     cat >>"$dir/bin/security" <<'EOF'
 case $1 in
     create-keychain) : >"$4" ;;
-    import) cp "$2" "$state/imported" && ls -l "$2" | cut -c 1-10 >"$state/imported-mode" ;;
+    import)
+        cp "$2" "$state/imported" && ls -l "$2" | cut -c 1-10 >"$state/imported-mode"
+        exit "$(cat "$state/import-exit" 2>/dev/null || echo 0)"
+        ;;
     find-identity) cat "$state/identities" ;;
 esac
 EOF
@@ -216,6 +219,27 @@ a_missing_certificate_secret_stops_the_keychain() {
     no_secret_output "an empty certificate"
 }
 
+a_failed_import_removes_the_certificate_file() {
+    write_stand_ins || return 1
+    echo 1 >"$dir/state/import-exit"
+    keychain_env "$script" keychain "$dir/work/sign.keychain"
+    want 1 "a failed import" || return 1
+    has_err "security import failed" || return 1
+    if [ "$(cat "$dir/state/imported")" != "$p12_text" ]; then
+        why="the import did not get the decoded secret"
+        return 1
+    fi
+    if [ -e "$dir/work/certificate.p12" ]; then
+        why="the .p12 file stays after a failed import"
+        return 1
+    fi
+    if grep -q 'set-key-partition-list' "$dir/calls"; then
+        why="the keychain command went on after a failed import"
+        return 1
+    fi
+    no_secret_output "a failed import"
+}
+
 the_signature_uses_the_one_identity_and_no_entitlement() {
     write_stand_ins || return 1
     printf '  2) %s "Developer ID Installer: Test Name (TEAMID1234)"\n' \
@@ -363,6 +387,20 @@ a_signature_with_no_secure_timestamp_or_runtime_fails() {
 }
 
 # The property list is a test text. It is not recorded tool output.
+# The authority line is a test text. It is not recorded tool output.
+a_signature_with_another_authority_fails() {
+    write_stand_ins || return 1
+    sed 's/^Authority=Developer ID Application: /Authority=Test Authority: /' "$dir/state/info" >"$dir/state/info.new" &&
+        mv "$dir/state/info.new" "$dir/state/info" || return 1
+    sign "$script" check "$dir/signed/lptr" true
+    want 1 "another authority" || return 1
+    has_err "has no authority Developer ID Application" || return 1
+    if grep -q -F 'lptr 0.1.0' "$dir/out"; then
+        why="the file started after a check that failed"
+        return 1
+    fi
+}
+
 a_signature_with_an_entitlement_fails() {
     write_stand_ins || return 1
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0">' '<dict>' \
@@ -393,6 +431,7 @@ sign_macos_usage_errors_exit_2() {
 tests="
 the_keychain_gets_the_certificate_and_loses_the_file
 a_missing_certificate_secret_stops_the_keychain
+a_failed_import_removes_the_certificate_file
 the_signature_uses_the_one_identity_and_no_entitlement
 no_identity_or_two_identities_stop_the_signature
 an_accepted_submission_passes_and_reads_its_log
@@ -401,6 +440,7 @@ no_submission_id_or_two_ids_fail
 a_missing_notary_secret_stops_the_submission
 the_check_reads_the_signature_and_records_spctl
 a_signature_with_no_secure_timestamp_or_runtime_fails
+a_signature_with_another_authority_fails
 a_signature_with_an_entitlement_fails
 sign_macos_usage_errors_exit_2
 "
