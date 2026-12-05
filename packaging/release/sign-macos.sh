@@ -24,7 +24,8 @@
 # NOTARY_KEY_ID, and NOTARY_ISSUER_ID. The status of the log must be
 # Accepted.
 #
-# "check" checks the signature of <file>. When <starts> is true, it also
+# "check" checks the signature of <file>. A file with an entitlement
+# fails the check. When <starts> is true, it also
 # starts the file with --version. The answer of spctl is recorded, and it
 # does not fail the check.
 #
@@ -188,9 +189,17 @@ do_check() {
     if ! printf '%s\n' "$info" | grep -E -q '^CodeDirectory .*flags=[^ ]*[(,]runtime[),]'; then
         fail "$file has no hardened runtime: codesign -dvv shows no runtime flag"
     fi
-    echo "the entitlements of $file (recorded; the signature gives none):"
-    codesign -d --entitlements :- "$file" || fail "codesign -d --entitlements failed for $file"
-    echo
+    # The entitlement read writes nothing for a file with no entitlement
+    # data. The word "end" marks a read that passed. The shell drops a NUL
+    # byte, so an output of NUL bytes only stays unseen.
+    if ! entitlements=$(codesign -d --entitlements :- "$file" && echo end); then
+        fail "codesign -d --entitlements failed for $file"
+    fi
+    if [ "$entitlements" != end ]; then
+        printf '%s\n' "${entitlements%end}"
+        fail "$file has entitlements: codesign -d --entitlements :- wrote output"
+    fi
+    echo "$file has no entitlement"
     spctl -vvv --assess --type exec "$file"
     echo "spctl exit $? (recorded; it does not fail the check)"
     if [ "$2" = true ]; then

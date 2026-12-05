@@ -65,6 +65,7 @@ EOF
 case $1 in
     -vvv) exit "$(cat "$state/verify-exit" 2>/dev/null || echo 0)" ;;
     -dvv) cat "$state/info" >&2 ;;
+    -d) cat "$state/entitlements" 2>/dev/null ;;
 esac
 exit 0
 EOF
@@ -352,6 +353,24 @@ a_signature_with_no_secure_timestamp_or_runtime_fails() {
     has_err "codesign -vvv --deep --strict failed" || return 1
 }
 
+# The property list is a test text. It is not recorded tool output.
+a_signature_with_an_entitlement_fails() {
+    write_stand_ins || return 1
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0">' '<dict>' \
+        '<key>test.entitlement</key>' '<true/>' '</dict>' '</plist>' >"$dir/state/entitlements"
+    sign "$script" check "$dir/signed/lptr" true
+    want 1 "an entitlement" || return 1
+    has_err "has entitlements: codesign -d --entitlements :- wrote output" || return 1
+    if ! grep -q -F '<key>test.entitlement</key>' "$dir/out" || grep -q -F 'lptr 0.1.0' "$dir/out"; then
+        why="the output does not show the entitlements, or the file started"
+        return 1
+    fi
+    printf '\n' >"$dir/state/entitlements"
+    sign "$script" check "$dir/signed/lptr" false
+    want 1 "a line break only" || return 1
+    has_err "has entitlements" || return 1
+}
+
 sign_macos_usage_errors_exit_2() {
     write_stand_ins || return 1
     for args in "" "keychain" "sign one" "notarize one" "check one" "check one maybe" "other one two"; do
@@ -373,6 +392,7 @@ no_submission_id_or_two_ids_fail
 a_missing_notary_secret_stops_the_submission
 the_check_reads_the_signature_and_records_spctl
 a_signature_with_no_secure_timestamp_or_runtime_fails
+a_signature_with_an_entitlement_fails
 sign_macos_usage_errors_exit_2
 "
 
