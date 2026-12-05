@@ -140,7 +140,17 @@ detect_target() {
         Linux)
             case $cpu in
                 x86_64) target=x86_64-unknown-linux-gnu ;;
-                aarch64) target=aarch64-unknown-linux-gnu ;;
+                aarch64)
+                    # A 64-bit kernel can run a system of 32-bit programs.
+                    # uname then names aarch64, but only the armv7 file
+                    # runs. getconf of the system gives the word size of its
+                    # programs.
+                    case $(getconf LONG_BIT 2>/dev/null) in
+                        64) target=aarch64-unknown-linux-gnu ;;
+                        32) target=armv7-unknown-linux-gnueabihf ;;
+                        *) stop "the script cannot tell if the programs of this system are 32-bit or 64-bit: getconf LONG_BIT gives no 32 or 64" ;;
+                    esac
+                    ;;
                 armv7l) target=armv7-unknown-linux-gnueabihf ;;
                 *) stop "no release archive exists for the processor $cpu on Linux" ;;
             esac

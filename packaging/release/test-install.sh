@@ -13,7 +13,7 @@
 #
 # Each run of install.sh gets a new home folder, a new TMPDIR, the address
 # variable LPTR_INSTALL_BASE_URL, and the test certificate in
-# CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, and sysctl programs come first
+# CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, sysctl, and getconf programs come first
 # on PATH. Each archive has the layout of a release archive: one top folder
 # with the name of the archive, a stand-in program for lptr, the manual
 # page, the license files, and the three completion scripts in the folder
@@ -35,6 +35,8 @@
 #            testdata/ldd-version-musl.txt, written by hand.
 #   sw_vers  "26.6.1" of the same Mac; the other values are test values.
 #   sysctl   the line "hw.optional.arm64: 1", written by hand.
+#   getconf  "64" for LONG_BIT of the same Debian 13 host (getconf of glibc
+#            2.41). "32" and the other values are test values.
 #
 # Each test prints one line: "pass <test>" or "FAIL <test>: <cause>". The
 # last line gives the counts.
@@ -74,6 +76,8 @@ a_new_program_that_does_not_run_stops
 the_exit_code_of_the_upgrade_step_is_kept
 the_folder_variables_are_kept
 a_signal_removes_the_temporary_files
+a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive
+a_word_size_that_cannot_be_read_stops
 "
 
 selected=$all_tests
@@ -248,7 +252,7 @@ dash_path=$(command -v dash)
 bash_path=$(command -v bash)
 
 # Make a new case folder for the shell $shell. Set the folders, the
-# address, and the default fakes: Linux, x86_64, glibc 2.41.
+# address, and the default fakes: Linux, x86_64, glibc 2.41, 64-bit programs.
 new_case() {
     cdir=$dir/$shell
     home=$cdir/home
@@ -274,7 +278,8 @@ new_case() {
         set_uname Linux x86_64 &&
         set_ldd_version 2.41 &&
         set_sw_vers 26.6.1 &&
-        set_rosetta no
+        set_rosetta no &&
+        set_long_bit 64
 }
 
 # Write the fake programs. Each one reads its answer from a file beside
@@ -322,7 +327,14 @@ fi
 echo "sysctl: unknown oid '${1:-}'" >&2
 exit 1
 EOF
-    chmod 755 "$fakebin/uname" "$fakebin/ldd" "$fakebin/sw_vers" "$fakebin/sysctl" ||
+    cat >"$fakebin/getconf" <<'EOF'
+#!/bin/sh
+here=${0%/*}
+[ "${1:-}" = LONG_BIT ] && [ -f "$here/long-bit" ] || exit 1
+IFS= read -r value <"$here/long-bit"
+printf '%s\n' "$value"
+EOF
+    chmod 755 "$fakebin/uname" "$fakebin/ldd" "$fakebin/sw_vers" "$fakebin/sysctl" "$fakebin/getconf" ||
         { why="cannot make the fakes"; return 1; }
 }
 
@@ -350,6 +362,15 @@ set_sw_vers() {
         rm -f "$fakebin/sw-vers"
     else
         printf '%s\n' "$1" >"$fakebin/sw-vers"
+    fi
+}
+
+# The answer of getconf LONG_BIT. An empty value makes getconf fail.
+set_long_bit() {
+    if [ -z "$1" ]; then
+        rm -f "$fakebin/long-bit"
+    else
+        printf '%s\n' "$1" >"$fakebin/long-bit"
     fi
 }
 
@@ -1324,6 +1345,54 @@ signal_case() {
 
 a_signal_removes_the_temporary_files() {
     each_shell signal_case
+}
+
+# A 64-bit kernel names aarch64 also under a system of 32-bit programs.
+word_size_case() {
+    for target in aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
+        make_release 9.8.7 "$target" || return 1
+    done
+    for case in 32:armv7-unknown-linux-gnueabihf 64:aarch64-unknown-linux-gnu; do
+        rm -rf "$home" && mkdir "$home" || return 1
+        set_uname Linux aarch64 && set_long_bit "${case%%:*}" || return 1
+        run_install
+        installed "aarch64 with $case" || return 1
+        if ! grep -F -q -e "# The stand-in lptr of ${case#*:}." "$home/.local/bin/lptr"; then
+            why="aarch64 with $case: the installed lptr is not the file of ${case#*:}"
+            return 1
+        fi
+    done
+}
+
+a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive() {
+    each_shell word_size_case
+}
+
+no_word_size_case() {
+    make_release 9.8.7 aarch64-unknown-linux-gnu && make_release 9.8.7 armv7-unknown-linux-gnueabihf ||
+        return 1
+    set_uname Linux aarch64 || return 1
+    for value in "" 16 "64 bit" x; do
+        set_long_bit "$value" || return 1
+        keep_home
+        run_install
+        stopped "cannot tell if the programs of this system are 32-bit or 64-bit" "getconf '$value'" &&
+            one_err_line "getconf '$value'" && no_request "getconf '$value'" || return 1
+    done
+    # No getconf on PATH.
+    make_toolbin && x_path=$toolbin && rm "$fakebin/getconf" || return 1
+    keep_home
+    run_install
+    stopped "cannot tell if the programs of this system are 32-bit or 64-bit" "no getconf" &&
+        one_err_line "no getconf" && no_request "no getconf" || return 1
+    # Another processor does not need getconf.
+    set_uname Linux x86_64 && make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    run_install
+    installed "x86_64 with no getconf"
+}
+
+a_word_size_that_cannot_be_read_stops() {
+    each_shell no_word_size_case
 }
 
 passed=0
