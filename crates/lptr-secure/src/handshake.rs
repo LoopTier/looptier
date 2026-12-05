@@ -14,7 +14,7 @@
 //! finds the answer in the first byte that it reads after its preamble.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -200,7 +200,7 @@ where
 ///
 /// A preamble with the magic and another version gets the version answer
 /// first. The log line of that answer names the address as `unknown`;
-/// [`accept_from`] names it.
+/// [`accept_from`] and [`accept_from_ip`] name it.
 pub async fn accept<S>(
     stream: S,
     configs: &ServerConfigs,
@@ -223,7 +223,53 @@ pub async fn accept_from<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_of(stream, configs, PROTOCOL_VERSION, Some(address)).await
+    accept_of(
+        stream,
+        configs,
+        PROTOCOL_VERSION,
+        Some(DialerAddress::Socket(address)),
+    )
+    .await
+}
+
+/// Accept a connection from a known address with no port.
+///
+/// The call runs [`accept`]. The log line of a version answer names
+/// `address`, the address of the dialer. An overlay accept knows such an
+/// address.
+pub async fn accept_from_ip<S>(
+    stream: S,
+    configs: &ServerConfigs,
+    address: IpAddr,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_of(
+        stream,
+        configs,
+        PROTOCOL_VERSION,
+        Some(DialerAddress::Ip(address)),
+    )
+    .await
+}
+
+/// The address of a dialer, as the listener knows it.
+#[derive(Clone, Copy, Debug)]
+enum DialerAddress {
+    /// An address with a port, from a Local accept.
+    Socket(SocketAddr),
+    /// An address with no port, from an overlay accept.
+    Ip(IpAddr),
+}
+
+impl std::fmt::Display for DialerAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(address) => std::fmt::Display::fmt(address, f),
+            Self::Ip(address) => std::fmt::Display::fmt(address, f),
+        }
+    }
 }
 
 /// Accept a connection as a listener of another protocol version. Test use only.
@@ -251,7 +297,7 @@ async fn accept_of<S>(
     stream: S,
     configs: &ServerConfigs,
     version: u8,
-    address: Option<SocketAddr>,
+    address: Option<DialerAddress>,
 ) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -318,7 +364,7 @@ async fn answer_version<S>(
     deadline: Instant,
     ours: u8,
     theirs: u8,
-    address: Option<SocketAddr>,
+    address: Option<DialerAddress>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -341,9 +387,8 @@ async fn answer_version<S>(
     let end = Instant::now() + ANSWER_LINGER;
     let _ = timeout_at(end, async {
         let mut sink = [0u8; 512];
-        while Instant::now() < end
-            && matches!(stream.read(&mut sink).await, Ok(read) if read > 0)
-        {}
+        while Instant::now() < end && matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {
+        }
     })
     .await;
 }
@@ -1558,10 +1603,15 @@ mod tests {
         let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
 
         let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen =
-            tokio::spawn(
-                async move { accept_of(server_io, &configs, 4, Some(dialer_address())).await },
-            );
+        let listen = tokio::spawn(async move {
+            accept_of(
+                server_io,
+                &configs,
+                4,
+                Some(DialerAddress::Socket(dialer_address())),
+            )
+            .await
+        });
 
         client_io
             .write_all(&build_preamble(DialKind::Linked))
@@ -1885,10 +1935,15 @@ mod tests {
         let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
 
         let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen =
-            tokio::spawn(
-                async move { accept_of(server_io, &configs, 4, Some(dialer_address())).await },
-            );
+        let listen = tokio::spawn(async move {
+            accept_of(
+                server_io,
+                &configs,
+                4,
+                Some(DialerAddress::Socket(dialer_address())),
+            )
+            .await
+        });
         let wrong: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x51, 0x05, 0x02, 0x00, 0x00];
         client_io
             .write_all(&wrong)

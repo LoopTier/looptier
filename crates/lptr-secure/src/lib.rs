@@ -30,7 +30,7 @@ pub use config::{
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use handshake::accept_as_version;
-pub use handshake::{HandshakeOutcome, accept, accept_from, connect};
+pub use handshake::{HandshakeOutcome, accept, accept_from, accept_from_ip, connect};
 /// The stream adapter that refuses every key refresh. Test use only.
 #[cfg(any(test, feature = "test-util"))]
 pub use keyupdate::NoTrafficKeys;

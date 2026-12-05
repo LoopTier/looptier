@@ -3580,7 +3580,18 @@ impl Daemon {
 
                 tokio::spawn(async move {
                     // The preamble of the dialer selects the policy.
-                    let result = lptr_secure::accept(conn, configs.as_ref()).await;
+                    // The log line of a version answer names the
+                    // overlay address of the dialer, when the stack
+                    // names one.
+                    let address = peer_address
+                        .as_deref()
+                        .and_then(|address| address.parse::<std::net::IpAddr>().ok());
+                    let result = match address {
+                        Some(address) => {
+                            lptr_secure::accept_from_ip(conn, configs.as_ref(), address).await
+                        }
+                        None => lptr_secure::accept(conn, configs.as_ref()).await,
+                    };
 
                     // Release the pre-handshake permit now that the
                     // handshake resolved. The established session must
