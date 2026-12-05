@@ -3281,6 +3281,50 @@ fn lan_tailscale_tunnel_a_dropped_listen_loses_no_connection() {
     });
 }
 
+/// The count of connections that wait in the accept queue of the
+/// queue test.
+const QUEUED_CONNS: usize = 3;
+
+/// The close of a node closes each connection that waits in its accept
+/// queue, also while the node value lives.
+///
+/// B dials A three times, and A has no listen call. The connections
+/// wait in the queue of A. After the close of A, the drop of the node
+/// value must close no more descriptor.
+#[test]
+fn lan_tailscale_tunnel_a_node_close_closes_its_queued_connections() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    let dialed = rt.block_on(async {
+        let mut dialed = Vec::new();
+        for _ in 0..QUEUED_CONNS {
+            let conn = tokio::time::timeout(ACCEPT_WAIT, b.dial(a.address(), DEFAULT_PORT))
+                .await
+                .expect("the dial must end")
+                .unwrap_or_else(|e| panic!("b must reach a: {e}"));
+            dialed.push(conn);
+        }
+        // The accept thread of A puts each connection into the queue.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a.close().await;
+        dialed
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let closed = open_fds();
+    drop(a);
+    let fell = wait_until(Duration::from_secs(3), || open_fds() < closed);
+    assert!(
+        !fell,
+        "the close must close each queued connection; the drop closed more: {} < {closed}",
+        open_fds()
+    );
+    drop(dialed);
+    rt.block_on(b.close());
+}
+
 /// `set_peers` drops a removed Point, and the node closes its tunnels.
 ///
 /// B dials A. A then removes B: its allow list loses the client key of

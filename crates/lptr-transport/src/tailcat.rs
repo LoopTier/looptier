@@ -1255,7 +1255,8 @@ fn read_paths(shared: &Shared) {
 /// that ends after the mark closes its own connection. The close then
 /// ends the watch thread and the server. The close of the server ends a
 /// blocked accept, and it waits for the calls that still run. The close
-/// then closes the client of each entry.
+/// then closes each connection of the accept queue and the client of
+/// each entry.
 fn close_all(shared: &Shared) {
     let clients: Vec<c_int> = {
         let mut inner = lock(&shared.inner);
@@ -1274,6 +1275,10 @@ fn close_all(shared: &Shared) {
     // SAFETY: the handle comes from the start of the node. A second
     // close answers EBADF.
     unsafe { TailcatServerClose(shared.server) };
+    // The accept thread ends at the close of the server. Each connection
+    // that still waits in the queue closes here, with the queue. A later
+    // connection of the thread finds no queue and closes too.
+    drop(lock(&shared.accepted).take());
     shared.accept_ready.notify_waiters();
     for client in clients {
         close_client(client);
