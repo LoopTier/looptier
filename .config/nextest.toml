@@ -48,8 +48,8 @@ filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transp
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
-# A test with the `lan_tailscale_` prefix that hangs ends at its stop
-# time, so one hang does not stop the whole run. The slowest test of
+# A hung test with the `lan_tailscale_` prefix ends at its stop time.
+# One hang then does not stop the whole run. The slowest test of
 # the group took 38 s in the gate of 2026-12-05. The stop comes after
 # three periods of 60 s: more than three times that test. No other
 # override sets this value, so the place of this section is free. The

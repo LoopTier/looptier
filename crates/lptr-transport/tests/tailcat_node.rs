@@ -1278,7 +1278,7 @@ fn lan_tailscale_tunnel_calls_refuse_bad_input_and_keep_the_dial_bound() {
     assert!(bad_token.contains("the token"), "{bad_token}");
 
     // A relay region on a local listener that accepts each connection
-    // and gives no answer: the server starts, and no client reaches it.
+    // and gives no answer. The server starts, and no client reaches it.
     let mut dead: serde_json::Value =
         serde_json::from_str(&region).expect("the region of the test relay is JSON");
     dead["Nodes"][0]["HostName"] = serde_json::json!("127.0.0.1");
@@ -1758,7 +1758,7 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
 /// An accept refuses a connection whose key left the allow list.
 ///
 /// The accept stands in a hold after it read the key of the client.
-/// The test waits for the direct path of the client: over that path,
+/// The test waits for the direct path of the client. Over that path,
 /// the bytes of an open connection still pass after a drop. The test
 /// then empties the allow list and drops the key. After the release,
 /// the accept must not add the connection. It gives an error, and it
@@ -2164,7 +2164,7 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
     let mut seen = Vec::new();
     while !seen.contains(&marker) && Instant::now() < deadline {
         route_line(server, &marker);
-        // The deadline stands inside the loop too: a reader that gets
+        // The deadline stands inside the loop too. A reader that gets
         // a line each 100 ms must not keep the loop past it.
         while Instant::now() < deadline
             && let Ok(line) = rx.recv_timeout(Duration::from_millis(100))
@@ -2230,7 +2230,7 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
 /// The test closes the read end of the log pipe. The next write of the
 /// route then fails. The route must drop each later line at once and
 /// count it. A route without the mark of the failed writer puts the
-/// lines into its queue: the count stays until the queue is full.
+/// lines into its queue. The count then stays until the queue is full.
 #[test]
 fn lan_tailscale_tunnel_a_route_with_a_failed_writer_drops_each_line() {
     let region = start_test_relay();
@@ -2356,8 +2356,8 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
 ///
 /// A token call stands in the hold of its gate, and the close of the
 /// server starts beside it. Each later call of the handle must answer
-/// EBADF and not wait: the drop, the address, the allow list, and the
-/// status. A call that entered no gate would run on the server in
+/// EBADF and not wait. The calls are the drop, the address, the allow
+/// list, and the status. A call that entered no gate would run on the server in
 /// close.
 #[test]
 fn lan_tailscale_tunnel_calls_beside_a_close_give_ebadf() {

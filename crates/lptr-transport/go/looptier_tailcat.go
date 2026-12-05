@@ -786,8 +786,8 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	if !ok {
 		return failTailcat(errOut, errLen, errors.New("looptier: the connection names no client"))
 	}
-	// The test build can hold the accept here, after the read of the
-	// key and before the add of the connection.
+	// The test build can hold the accept here. The key is read, and
+	// the connection is not added yet.
 	holdTunnelAccept()
 	if !writeCText(keyOut, keyLen, k.String()) {
 		return C.ERANGE

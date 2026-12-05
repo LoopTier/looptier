@@ -847,7 +847,7 @@ impl TailcatNode {
     /// Run one relay check, and give its result.
     ///
     /// A new tunnel client with the check key dials the own tunnel
-    /// server through the own token, with the bound [`DIAL_BOUND`]. The
+    /// server through the own token. The bound is [`DIAL_BOUND`]. The
     /// server admits the check key, and the accept of the node closes
     /// that connection at once. The check then closes its client.
     pub fn check_relay(&self) -> Result<(), TransportError> {
@@ -857,10 +857,10 @@ impl TailcatNode {
     /// Start the accept thread of the node.
     ///
     /// The thread takes each connection of the listener. It closes a
-    /// connection of the check key at once, so a relay check needs no
-    /// listen call of the Service. It puts each other connection into a
-    /// queue of [`ACCEPT_QUEUE`] places, and it closes a connection that
-    /// finds the queue full. The thread ends at the close of the server.
+    /// connection of the check key at once. A relay check then needs no
+    /// listen call of the Service. The thread puts each other
+    /// connection into a queue of [`ACCEPT_QUEUE`] places. It closes a
+    /// connection that finds the queue full. The thread ends at the close of the server.
     fn start_accept(&self) -> Result<(), TransportError> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(ACCEPT_QUEUE);
         *lock(&self.shared.accepted) = Some(receiver);
@@ -942,9 +942,9 @@ fn dial_token(
 
 /// The body of the accept thread. See [`TailcatNode::start_accept`].
 ///
-/// A failed accept of one connection (a key that left the allow list,
-/// a connection that names no client) costs a short wait, and the
-/// thread goes on. EBADF names a server in close: the thread ends.
+/// A failed accept of one connection costs a short wait, and the
+/// thread goes on. Examples are a key that left the allow list and a
+/// connection that names no client. EBADF names a server in close: the thread ends.
 fn accept_loop(
     server: c_int,
     check_public: &str,
