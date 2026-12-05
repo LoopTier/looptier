@@ -1561,7 +1561,8 @@ attest id-token write" ]; then
 # Only the job release makes, uploads, or publishes a release, and no
 # job uses an action for it. Outside that job, awk prints each line with
 # "gh release", an address of the release API, or uploads.github.com. It
-# skips comment lines. In each job, it prints each action whose name holds
+# also prints a "gh api" line that holds the word "releases". It skips
+# comment lines. In each job, it prints each action whose name holds
 # "release". A job name is a line with 2 spaces in the jobs block. A
 # release by a script that a step calls is not seen.
 read_release_steps() {
@@ -1576,7 +1577,8 @@ read_release_steps() {
             gsub(/["'\'']/, "", job)
             sub(/[[:space:]]+$/, "", job)
         }
-        job != "release" && (/gh[[:space:]]+release/ || /uploads\.github\.com/ || /api\.github\.com\/repos\/[^[:space:]]*\/releases/) {
+        job != "release" && (/gh[[:space:]]+release/ || /uploads\.github\.com/ ||
+            /api\.github\.com\/repos\/[^[:space:]]*\/releases/ || (/gh[[:space:]]+api/ && /releases/)) {
             print FNR ": " $0
             next
         }
@@ -1709,17 +1711,20 @@ only_attest_and_release_have_a_write_permission() {
         variant perm-top.yml '^permissions:$' '  packages: write' &&
         variant perm-all.yml '^  check:$' '    permissions: write-all' &&
         variant perm-package.yml '^      contents: read$' '      id-token: write' &&
-        variant perm-attest.yml '^      id-token: write$' '      contents: read' || return 1
+        variant perm-attest.yml '^      id-token: write$' '      contents: read' &&
+        variant perm-release.yml '^      contents: write$' '      id-token: write' || return 1
     check_reader read_permissions workflow-good.yml "$dir/perm-build.yml" "$dir/perm-top.yml" \
-        "$dir/perm-all.yml" "$dir/perm-package.yml" "$dir/perm-attest.yml"
+        "$dir/perm-all.yml" "$dir/perm-package.yml" "$dir/perm-attest.yml" "$dir/perm-release.yml"
 }
 
 only_the_release_job_makes_a_release() {
     variant release-gh.yml '^    steps:$' '      - run: gh release upload v1.0.0 lptr.tar.gz' &&
         variant release-action.yml '^    steps:$' '      - uses: softprops/action-gh-release@0123456789abcdef0123456789abcdef01234567' &&
-        variant release-api.yml '^    steps:$' '      - run: curl -X POST https://uploads.github.com/repos/o/r/releases/1/assets' || return 1
+        variant release-api.yml '^    steps:$' '      - run: curl -X POST https://uploads.github.com/repos/o/r/releases/1/assets' &&
+        variant release-gh-api.yml '^    steps:$' '      - run: gh api -X POST repos/{owner}/{repo}/releases -f tag_name=v1.0.0' &&
+        variant release-in-attest.yml '^  attest:$' '    env:\n      NOTE: gh release edit v1.0.0 --draft=false' || return 1
     check_reader read_release_steps workflow-good.yml "$dir/release-gh.yml" "$dir/release-action.yml" \
-        "$dir/release-api.yml"
+        "$dir/release-api.yml" "$dir/release-gh-api.yml" "$dir/release-in-attest.yml"
 }
 
 tests="
