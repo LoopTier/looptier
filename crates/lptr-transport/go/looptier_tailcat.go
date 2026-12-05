@@ -11,7 +11,7 @@
 // build without that feature links no Tailcat code.
 //
 // The file holds one call for each step of the tunnel. A server and a
-// client each have a handle. A connection reaches the host program as
+// client each have a handle. One client carries many dials. A connection reaches the host program as
 // the C end of a socket pair. A connection of the tsnet node has the
 // same form (trackDialedConn of go/looptier_dial.go).
 //
@@ -221,15 +221,67 @@ func (s *tailcatServer) closeConns(k key.NodePublic) {
 	}
 }
 
-// tailcatClient is one tunnel client and the secrets of its token.
+// tailcatClient is one tunnel client, the secrets of its token, and
+// the connections of its dials.
 type tailcatClient struct {
 	c       *tailcat.Client
 	gate    callGate
 	secrets [][]byte
-	// ctx ends when the close of the client starts. A path call that
-	// runs beside the close then ends.
+	// ctx ends when the close of the client starts. A dial or a path
+	// call that runs beside the close then ends.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	mu sync.Mutex
+	// shut is true after the close took the connections. A dial that
+	// ends later gives its connection back.
+	shut bool
+	// conns holds the record ids of the connections of the dials. The
+	// close of the client ends them.
+	conns []uint64
+}
+
+// keepConn adds the record id of one dialed connection. It removes the
+// ids of the connections that ended. It returns false for a client in
+// close, and the caller then closes the connection.
+//
+// The lock order is the mutex of the client, then the mutex of the
+// connection table.
+func (c *tailcatClient) keepConn(id uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.shut {
+		return false
+	}
+	live := c.conns[:0]
+	trackedConns.mu.Lock()
+	for _, old := range c.conns {
+		if trackedConns.m[old] != nil {
+			live = append(live, old)
+		}
+	}
+	trackedConns.mu.Unlock()
+	c.conns = append(live, id)
+	return true
+}
+
+// closeConns marks the client shut, and it ends each connection of its
+// dials. The host program then reads the end of file on each of its
+// ends.
+func (c *tailcatClient) closeConns() {
+	c.mu.Lock()
+	c.shut = true
+	ids := c.conns
+	c.conns = nil
+	c.mu.Unlock()
+	for _, id := range ids {
+		trackedConns.mu.Lock()
+		conn := trackedConns.m[id]
+		trackedConns.mu.Unlock()
+		if conn != nil {
+			conn.cleanup()
+		}
+	}
 }
 
 // tailcatTable holds the servers and the clients of the tunnel, by
@@ -879,41 +931,42 @@ func TailcatServerClose(h C.int) (rc C.int) {
 	return 0
 }
 
-// TailcatDial makes a tunnel client for one token and dials one port
-// of its server.
+// TailcatClientNew makes one tunnel client for a token.
 //
 // nodeKey is the text of the private key of the client. A nil text
-// makes a new key. The dial gives up after timeoutMs milliseconds.
-// The log lines of the client go to the route of the server logServer.
-// A handle that names no server discards them. The C end of the socket
-// pair of the connection goes into connOut. The handle of the client
-// goes into clientOut. The client lives on after the call, because the
-// connection needs it.
+// makes a new key. The log lines of the client go to the route of the
+// server logServer. A handle that names no server discards them. The
+// handle of the client goes into clientOut.
+//
+// The call starts no engine and reaches no network. The first dial of
+// the client starts its engine and asks the server to admit it. The
+// client then lives until TailcatClientClose. Each dial of the client
+// is one TailcatClientDial call, and many dials can run at one time.
+// The server knows one tunnel for each client key. Therefore the
+// caller keeps one client for each key and each token.
+//
+// The call adds the token, its pre-shared key, and the client key to
+// the scrub list of the log bridge. The close of the client removes
+// them.
 //
 // The caller owns each text and each buffer. The call copies the token
 // and the key, and it keeps no pointer of the caller. The caller
 // clears the buffers of the token and the key when it no longer needs
 // them.
 //
-// It returns 0 on success. It returns -1 for a failed dial, with the
-// error text in errOut. It returns -1 for a null connOut or clientOut
-// before it makes a client. A failed call leaves no client, no
-// descriptor, and no secret in the scrub list.
+// It returns 0 on success. It returns -1 for a null clientOut, for a
+// key text that is not valid, and for a token that is not valid, with
+// the error text in errOut. A failed call leaves no client and no
+// secret in the scrub list.
 //
-//export TailcatDial
-func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connOut, clientOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+//export TailcatClientNew
+func TailcatClientNew(token, nodeKey *C.char, logServer C.int, clientOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	if connOut == nil || clientOut == nil {
-		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the connection or the client"))
+	if clientOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the client"))
 	}
 	if token == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no token"))
-	}
-	if port <= 0 || port > 65535 {
-		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the port %d is out of range", port))
-	}
-	if timeoutMs <= 0 {
-		return failTailcat(errOut, errLen, errors.New("looptier: a dial needs a bound"))
 	}
 	k, err := parseNodeKey(nodeKey)
 	if err != nil {
@@ -930,53 +983,104 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 		secrets = append(secrets, info.PresharedKey[:])
 	}
 	addLogSecrets(secrets...)
-	// The roll-back frees what the call made, on each error path and
-	// after a panic. It stops when the client goes to the table.
-	var c *tailcat.Client
-	fd := C.int(-1)
+	// The roll-back removes the secrets on a panic. It stops when the
+	// client goes to the table.
 	done := false
 	defer func() {
-		if done {
-			return
+		if !done {
+			removeLogSecrets(secrets...)
 		}
-		if fd >= 0 {
-			syscall.Close(int(fd))
-			*connOut = -1
-		}
-		if c != nil {
-			c.Close()
-		}
-		removeLogSecrets(secrets...)
 	}()
-	// The test build can hold the dial here, after the add of its
-	// secrets.
-	holdTunnelDial()
 	var route *logRoute
 	if s := tailcatServerOf(logServer); s != nil {
 		route = s.route
 	}
-	c = &tailcat.Client{Server: addr, Key: k, Logf: logger.WithPrefix(route.logf, "tunnel client: ")}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-	conn, err := c.DialTCPPort(ctx, uint16(port))
-	if err != nil {
-		return failTailcat(errOut, errLen, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &tailcatClient{
+		c:       &tailcat.Client{Server: addr, Key: k, Logf: logger.WithPrefix(route.logf, "tunnel client: ")},
+		secrets: secrets,
+		ctx:     ctx,
+		cancel:  cancel,
 	}
-	if _, err := trackDialedConn(conn, connOut); err != nil {
-		return failTailcat(errOut, errLen, err)
-	}
-	fd = *connOut
-	tunnelHandOff(handOffDial)
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
 	if tailcatTable.clients == nil {
 		tailcatTable.clients = map[C.int]*tailcatClient{}
 	}
 	h := newTailcatHandle()
-	clientCtx, clientCancel := context.WithCancel(context.Background())
-	tailcatTable.clients[h] = &tailcatClient{c: c, secrets: secrets, ctx: clientCtx, cancel: clientCancel}
+	tailcatTable.clients[h] = c
 	*clientOut = h
 	done = true
+	return 0
+}
+
+// TailcatClientDial dials one port of the server of a client.
+//
+// The dial gives up after timeoutMs milliseconds. The close of the
+// client ends the dial at once. The C end of the socket pair of the
+// connection goes into connOut. The connection belongs to the client:
+// the close of the client ends it.
+//
+// It returns 0 on success, and EBADF for an unknown handle and for a
+// client in close. It returns -1 for a failed dial, with the error
+// text in errOut. It returns -1 for a null connOut, a port out of
+// range, and a bound of zero or less, before it dials. A failed call
+// leaves no descriptor.
+//
+//export TailcatClientDial
+func TailcatClientDial(h C.int, port, timeoutMs C.int, connOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	// The test build can hold a dial that passed. The hold stands after
+	// the dial left the gate of its client, and before the dial returns.
+	passed := false
+	defer func() {
+		if passed {
+			holdTunnelDial()
+		}
+	}()
+	if connOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the connection"))
+	}
+	if port <= 0 || port > 65535 {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the port %d is out of range", port))
+	}
+	if timeoutMs <= 0 {
+		return failTailcat(errOut, errLen, errors.New("looptier: a dial needs a bound"))
+	}
+	c := enterClient(h)
+	if c == nil {
+		return C.EBADF
+	}
+	defer c.gate.leave()
+	// The roll-back closes the connection on each error path and after
+	// a panic, until the descriptor goes to the caller.
+	fd := C.int(-1)
+	defer func() {
+		if passed || fd < 0 {
+			return
+		}
+		// The close of the C end ends both copy goroutines, and they
+		// close the connection.
+		syscall.Close(int(fd))
+		*connOut = -1
+	}()
+	ctx, cancel := context.WithTimeout(c.ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	conn, err := c.c.DialTCPPort(ctx, uint16(port))
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	id, err := trackDialedConn(conn, connOut)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	fd = *connOut
+	tunnelHandOff(handOffDial)
+	if !c.keepConn(id) {
+		// The close of the client started beside the dial.
+		return C.EBADF
+	}
+	passed = true
 	return 0
 }
 
@@ -1025,8 +1129,9 @@ func TailcatClientPath(h C.int, timeoutMs C.int, out *C.char, outLen C.int, errO
 // TailcatClientClose ends a client and each connection of it.
 //
 // The close marks the handle first. Each later call of the handle then
-// returns EBADF. The close ends a path call that runs, and the engine
-// of the client. It waits for each call of the handle that still runs.
+// returns EBADF. The close ends a dial and a path call that run. It
+// ends each connection of the dials of the client, and the engine of
+// the client. It waits for each call of the handle that still runs.
 // It removes the secrets of the token from the scrub last.
 //
 // It returns 0, or EBADF for an unknown handle and for a handle that
@@ -1042,6 +1147,7 @@ func TailcatClientClose(h C.int) (rc C.int) {
 		return C.EBADF
 	}
 	c.cancel()
+	c.closeConns()
 	c.c.Close()
 	c.gate.wait()
 	tailcatTable.mu.Lock()

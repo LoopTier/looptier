@@ -397,9 +397,11 @@ func TailcatTestRouteLine(h C.int, text *C.char) C.int {
 	return 0
 }
 
-// tunnelDialHold holds one dial after the add of its secrets.
+// tunnelDialHold holds one dial that passed, after it left the gate of
+// its client.
 //
-// A test of the scrub list reads the list while the dial stands there.
+// A test of a removal beside a dial holds the dial there. The removal
+// then closes the client before the dial returns its connection.
 var tunnelDialHold testHold
 
 // holdTunnelDial holds one dial until the test releases it.
@@ -407,8 +409,8 @@ func holdTunnelDial() {
 	tunnelDialHold.enter(0)
 }
 
-// TailcatTestDialHoldArm holds the next dial after the add of its
-// secrets.
+// TailcatTestDialHoldArm holds the next dial that passes, before it
+// returns.
 //
 //export TailcatTestDialHoldArm
 func TailcatTestDialHoldArm() C.int {

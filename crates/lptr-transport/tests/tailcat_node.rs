@@ -125,14 +125,19 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TailcatServerClose(server: c_int) -> c_int;
-    fn TailcatDial(
+    fn TailcatClientNew(
         token: *const c_char,
         node_key: *const c_char,
+        log_server: c_int,
+        client_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatClientDial(
+        client: c_int,
         port: c_int,
         timeout_ms: c_int,
-        log_server: c_int,
         conn_out: *mut c_int,
-        client_out: *mut c_int,
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
@@ -530,32 +535,54 @@ struct DialArgs<'a> {
     log_server: c_int,
 }
 
-/// Dial through a new tunnel client. The call blocks.
-///
-/// It gives the descriptor of the connection and the client handle.
-fn try_dial(args: &DialArgs<'_>) -> Result<(c_int, c_int), String> {
-    let token = c_text(args.token);
-    let key = args.key.map(c_text);
-    let mut conn: c_int = -1;
+/// Make a tunnel client for a token. Give its handle.
+fn new_client(token: &str, key: Option<&str>, log_server: c_int) -> Result<c_int, String> {
+    let token = c_text(token);
+    let key = key.map(c_text);
     let mut client: c_int = 0;
     // SAFETY: the token and the key end with a NUL byte, or the key is
-    // null. The out values and the buffer are writable, and the buffer
+    // null. The out value and the buffer are writable, and the buffer
     // carries its true length.
     plain_call(|err, err_len| unsafe {
-        TailcatDial(
+        TailcatClientNew(
             token.as_ptr(),
             ptr_of(key.as_ref()),
-            args.port,
-            args.bound_ms,
-            args.log_server,
-            &mut conn,
+            log_server,
             &mut client,
             err,
             err_len,
         )
     })
-    .map(|()| (conn, client))
+    .map(|()| client)
     .map_err(|(rc, e)| format!("code {rc}: {e}"))
+}
+
+/// Dial one port through a live client. The call blocks. Give the
+/// descriptor of the connection.
+fn client_dial(client: c_int, port: c_int, bound_ms: c_int) -> Result<c_int, String> {
+    let mut conn: c_int = -1;
+    // SAFETY: the out value and the buffer are writable, and the buffer
+    // carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatClientDial(client, port, bound_ms, &mut conn, err, err_len)
+    })
+    .map(|()| conn)
+    .map_err(|(rc, e)| format!("code {rc}: {e}"))
+}
+
+/// Dial through a new tunnel client. The call blocks.
+///
+/// It gives the descriptor of the connection and the client handle. A
+/// failed dial closes its client.
+fn try_dial(args: &DialArgs<'_>) -> Result<(c_int, c_int), String> {
+    let client = new_client(args.token, args.key, args.log_server)?;
+    match client_dial(client, args.port, args.bound_ms) {
+        Ok(conn) => Ok((conn, client)),
+        Err(e) => {
+            client_close(client);
+            Err(e)
+        }
+    }
 }
 
 /// Dial `port` through a new tunnel client with the key `key`. The
@@ -1923,40 +1950,49 @@ fn lan_tailscale_tunnel_a_failed_call_leaves_nothing() {
         open_fds()
     );
 
-    // Null out values of the dial and the accept.
+    // Null out values of the client and the dial.
     let (server, token) = start_tunnel_server(&region, OTHER_PORT);
     let table = table_size();
     let client_key = admit_new_client(server);
     let (token_c, client_c) = (c_text(&token), c_text(&client_key));
-    let mut out: c_int = -1;
-    for (conn_out, client_out) in [
-        (&mut out as *mut c_int, std::ptr::null_mut()),
-        (std::ptr::null_mut(), &mut out as *mut c_int),
-    ] {
-        let mut err = vec![0u8; TEXT_BUFFER];
-        // SAFETY: the texts end with a NUL byte. One out value is null
-        // on purpose. The buffer is writable and carries its length.
-        let rc = unsafe {
-            TailcatDial(
-                token_c.as_ptr(),
-                client_c.as_ptr(),
-                c_int::from(OTHER_PORT),
-                TUNNEL_DIAL_BOUND_MS,
-                0,
-                conn_out,
-                client_out,
-                err.as_mut_ptr().cast(),
-                TEXT_BUFFER as c_int,
-            )
-        };
-        assert_eq!(rc, -1, "a dial with a null out value must fail");
-        assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
-        assert_eq!(table_size(), table, "the dial must keep no client");
-        assert!(
-            !scrub_drops(&key_hex(&client_key, "privkey:")),
-            "the dial must keep no secret"
-        );
-    }
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the texts end with a NUL byte. The out value is null on
+    // purpose. The buffer is writable and carries its true length.
+    let rc = unsafe {
+        TailcatClientNew(
+            token_c.as_ptr(),
+            client_c.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, -1, "a client with a null out value must fail");
+    assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
+    assert_eq!(table_size(), table, "the call must keep no client");
+    assert!(
+        !scrub_drops(&key_hex(&client_key, "privkey:")),
+        "the call must keep no secret"
+    );
+    let client = new_client(&token, Some(&client_key), 0).expect("the client");
+    let mut err = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the out value is null on purpose. The buffer is writable
+    // and carries its true length.
+    let rc = unsafe {
+        TailcatClientDial(
+            client,
+            c_int::from(OTHER_PORT),
+            TUNNEL_DIAL_BOUND_MS,
+            std::ptr::null_mut(),
+            err.as_mut_ptr().cast(),
+            TEXT_BUFFER as c_int,
+        )
+    };
+    assert_eq!(rc, -1, "a dial with a null out value must fail");
+    assert!(text_of(&err).contains("no out value"), "{}", text_of(&err));
+    assert_eq!(client_close(client), 0);
+    assert_eq!(table_size(), table, "the close must remove the client");
     // Each null out value must fail before the accept waits for a
     // client. A thread keeps the test from a wait without end.
     let null_outs = std::thread::spawn(move || {
@@ -2467,7 +2503,8 @@ fn lan_tailscale_tunnel_a_second_close_beside_a_close_gives_ebadf() {
 /// A drop closes each connection of its key, and no connection of
 /// another key.
 ///
-/// Key A dials two connections, and key B dials one. The test removes
+/// One client of key A dials two connections, and one client of key B
+/// dials one. The test removes
 /// A from the allow list and drops it. Both connections of A must read
 /// the end of the stream. The connection of B must still pass bytes.
 #[test]
@@ -2479,10 +2516,13 @@ fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
     let pub_a = key_public(&key_a).expect("the public key of a");
     let pub_b = key_public(&key_b).expect("the public key of b");
     allow_keys(server, &[&pub_a, &pub_b]);
+    let client_a = new_client(&token, Some(&key_a), 0).expect("the client of a");
+    let client_b = new_client(&token, Some(&key_b), 0).expect("the client of b");
     let mut pairs = Vec::new();
-    for key in [&key_a, &key_a, &key_b] {
+    for client in [client_a, client_a, client_b] {
         let accepted = std::thread::spawn(move || accept_tunnel(server));
-        let conn = dial_tunnel(&token, key, OTHER_PORT).expect("the dial");
+        let conn =
+            client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS).expect("the dial");
         let (peer, _) =
             join_within(accepted, ACCEPT_WAIT, "the accept thread").expect("the accept");
         assert!(echo_round(conn, peer, b"one"), "the bytes must pass");
@@ -2510,6 +2550,8 @@ fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
         close_fd(conn);
         close_fd(peer);
     }
+    assert_eq!(client_close(client_a), 0);
+    assert_eq!(client_close(client_b), 0);
     assert_eq!(server_close(server), 0);
 }
 
@@ -2547,16 +2589,16 @@ const PATH_CLOSE_LIMIT: Duration = Duration::from_secs(3);
 
 /// The scrub list counts the owners of a secret, and it reads each
 /// text form. It removes a secret with its last owner. It takes the
-/// secrets of a dial.
+/// secrets of a client.
 ///
 /// Two servers share one fixed pre-shared key. Its two base64 forms
 /// differ. The close of the first one
 /// keeps the key in the list. The close of the second one removes it.
 /// While a server runs, the list holds both hex forms of the key. It
-/// also holds the base64 forms of both alphabets. A dial
+/// also holds the base64 forms of both alphabets. A client
 /// of a token whose server closed adds the secrets of the token and of
-/// the client key. The test holds the dial and reads the list. After
-/// the failed dial, the list holds none of them.
+/// the client key. The test reads the list while the client lives.
+/// After the close of the client, the list holds none of them.
 #[test]
 fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
     let region = start_test_relay();
@@ -2620,42 +2662,31 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
 
     let (client, _) = new_keys();
     let client_hex = key_hex(&client, "privkey:");
-    // SAFETY: the call takes no argument.
-    assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
-    let dial_token = token.clone();
-    let dialing = std::thread::spawn(move || {
-        try_dial(&DialArgs {
-            token: &dial_token,
-            key: Some(&client),
-            port: c_int::from(PORT),
-            bound_ms: SHORT_DIAL_BOUND_MS,
-            log_server: 0,
-        })
-    });
-    // SAFETY: the call takes one number.
-    let held = unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) } == 1;
+    let handle = new_client(&token, Some(&client), 0).expect("a client of a closed server");
     let during = (
         scrub_drops(&token),
         scrub_drops(&line_of(&hex)),
         scrub_drops(&line_of(&client_hex)),
     );
-    // SAFETY: the call takes no argument.
-    assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
-    assert!(held, "the dial must reach the hold");
     assert_eq!(
         during,
         (true, true, true),
-        "a dial must add the token, its pre-shared key, and the client key"
+        "a client must add the token, its pre-shared key, and the client key"
     );
-    join_within(dialing, CLOSE_WAIT, "the dial thread")
+    client_dial(handle, c_int::from(PORT), SHORT_DIAL_BOUND_MS)
         .expect_err("a dial of a closed server must fail");
     assert!(
+        scrub_drops(&token),
+        "a failed dial keeps the secrets of its live client"
+    );
+    assert_eq!(client_close(handle), 0);
+    assert!(
         !scrub_drops(&token),
-        "the failed dial must remove the token"
+        "the close of the client must remove the token"
     );
     assert!(
         !scrub_drops(&line_of(&client_hex)),
-        "the failed dial must remove the client key"
+        "the close of the client must remove the client key"
     );
 }
 

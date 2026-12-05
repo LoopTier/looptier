@@ -109,14 +109,19 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TailcatServerClose(server: c_int) -> c_int;
-    fn TailcatDial(
+    fn TailcatClientNew(
         token: *const c_char,
         node_key: *const c_char,
+        log_server: c_int,
+        client_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+    fn TailcatClientDial(
+        client: c_int,
         port: c_int,
         timeout_ms: c_int,
-        log_server: c_int,
         conn_out: *mut c_int,
-        client_out: *mut c_int,
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
@@ -904,40 +909,69 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Make a tunnel client for a token and a client key, and give its
+/// handle.
+///
+/// The call starts no engine. The logs of the client go to the route
+/// of the server `log_server`.
+fn new_client(token: &str, key: &str, log_server: c_int) -> Result<c_int, TransportError> {
+    let token = key_buffer(token, "the token")?;
+    let key = key_buffer(key, "the client key")?;
+    let mut client: c_int = -1;
+    // SAFETY: both texts end with a NUL byte. The out value and the
+    // buffer are writable, and the buffer carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatClientNew(
+            token.as_ptr().cast(),
+            key.as_ptr().cast(),
+            log_server,
+            &mut client,
+            err,
+            err_len,
+        )
+    })
+    .map_err(|e| call_error("the tunnel client", e))?;
+    Ok(client)
+}
+
+/// Dial one port through a live tunnel client, and give the descriptor
+/// of the connection. The dial gives up after [`DIAL_BOUND`].
+fn client_dial(client: c_int, port: u16) -> Result<c_int, TransportError> {
+    let mut conn: c_int = -1;
+    // SAFETY: the out value and the buffer are writable, and the buffer
+    // carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatClientDial(
+            client,
+            c_int::from(port),
+            bound_ms(DIAL_BOUND),
+            &mut conn,
+            err,
+            err_len,
+        )
+    })
+    .map_err(|e| call_error("dial", e))?;
+    Ok(conn)
+}
+
 /// Dial one port of a token with a new tunnel client.
 ///
-/// It gives the descriptor and the handle of the client. The logs of
-/// the client go to the route of the server `log_server`.
+/// It gives the descriptor and the handle of the client. A failed dial
+/// closes its client.
 fn dial_token(
     token: &str,
     key: &str,
     port: u16,
     log_server: c_int,
 ) -> Result<(c_int, c_int), TransportError> {
-    let token = key_buffer(token, "the token")?;
-    let key = key_buffer(key, "the client key")?;
-    let mut conn: c_int = -1;
-    let mut client: c_int = -1;
-    let mut err = vec![0u8; ERROR_BYTES];
-    // SAFETY: both texts end with a NUL byte. The out values and the
-    // buffer are writable, and the buffer carries its true length.
-    let rc = unsafe {
-        TailcatDial(
-            token.as_ptr().cast(),
-            key.as_ptr().cast(),
-            c_int::from(port),
-            bound_ms(DIAL_BOUND),
-            log_server,
-            &mut conn,
-            &mut client,
-            err.as_mut_ptr().cast(),
-            c_len(&err),
-        )
-    };
-    if rc != 0 {
-        return Err(io_error("dial", text_of(&err)));
+    let client = new_client(token, key, log_server)?;
+    match client_dial(client, port) {
+        Ok(fd) => Ok((fd, client)),
+        Err(e) => {
+            close_client(client);
+            Err(e)
+        }
     }
-    Ok((conn, client))
 }
 
 /// The body of the accept thread. See [`TailcatNode::start_accept`].
