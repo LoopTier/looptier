@@ -1312,6 +1312,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-service-upgraded",
     "msg-service-other-build-notice",
     "error-service-upgrade-count-unknown",
+    "error-service-socket-not-started",
     "service-count-doubt-other-process",
     "service-count-doubt-no-credential",
     "service-count-doubt-no-answer",

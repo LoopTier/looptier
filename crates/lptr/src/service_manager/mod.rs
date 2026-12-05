@@ -110,6 +110,16 @@ pub enum ManagerError {
         /// The cause.
         detail: HolderUnitsDetail,
     },
+    /// A call failed after the stop of the holder socket unit, and the
+    /// one start try of that unit failed too. The code is the code of the
+    /// first failure.
+    #[error("{first}; the start of the holder socket unit failed too: {start}")]
+    SocketNotStarted {
+        /// The failure after the stop.
+        first: Box<ManagerError>,
+        /// The failure of the start try.
+        start: Box<ManagerError>,
+    },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
     Unsupported,
@@ -202,6 +212,7 @@ impl ManagerError {
             ManagerError::ManagerFailed { .. }
             | ManagerError::BootoutPastBound { .. }
             | ManagerError::HolderUnits { .. } => "manager_failed",
+            ManagerError::SocketNotStarted { first, .. } => first.code(),
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
             ManagerError::ToolMissing(_) => "tool_missing",

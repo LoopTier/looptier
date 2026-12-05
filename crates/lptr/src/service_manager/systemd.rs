@@ -312,20 +312,50 @@ impl Manager for Systemd {
         write_manager_file(&service_path, &self.holder_service.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
-        if socket_changed && holder_active && !keep_socket {
-            // The socket unit stops first, so no connect starts a holder
-            // in the gap. The stop of the service then ends the holder and
-            // its sessions. Both stops come before any start of the socket
-            // unit: systemd refuses that start while the service is active.
-            for unit in [HOLDER_SOCKET_UNIT, HOLDER_SERVICE_UNIT] {
-                self.runner.run_ok(SYSTEMCTL, &["--user", "stop", unit])?;
-            }
+        // The socket unit stops first, so no connect starts a holder in
+        // the gap. The stop of the service then ends the holder and its
+        // sessions. Both stops come before any start of the socket unit:
+        // systemd refuses that start while the service is active.
+        let socket_stopped = socket_changed && holder_active && !keep_socket;
+        if socket_stopped {
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SOCKET_UNIT])?;
         }
         // The socket unit starts here, after a forced stop too.
-        self.runner.run_ok(
-            SYSTEMCTL,
-            &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
-        )?;
+        let started = if socket_stopped {
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SERVICE_UNIT])
+                .map(drop)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            self.runner
+                .run_ok(
+                    SYSTEMCTL,
+                    &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
+                )
+                .map(drop)
+        });
+        if let Err(first) = started {
+            // A stopped socket unit takes one start try, so a connect can
+            // start a holder again. The error names a failed try too.
+            if !socket_stopped {
+                return Err(first);
+            }
+            return Err(
+                match self
+                    .runner
+                    .run_ok(SYSTEMCTL, &["--user", "start", HOLDER_SOCKET_UNIT])
+                {
+                    Ok(_) => first,
+                    Err(start) => ManagerError::SocketNotStarted {
+                        first: Box::new(first),
+                        start: Box::new(start),
+                    },
+                },
+            );
+        }
         if socket_changed && !holder_active {
             self.runner
                 .run_ok(SYSTEMCTL, &["--user", "restart", HOLDER_SOCKET_UNIT])?;

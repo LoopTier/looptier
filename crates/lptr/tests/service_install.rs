@@ -5111,6 +5111,74 @@ fn force_stops_the_socket_unit_first() {
     );
 }
 
+/// A call that fails after the stop of the socket unit gets one start
+/// try of the socket unit.
+///
+/// 1. The stop of `lptr-holder.service` fails. The service stays active,
+///    so the fake refuses the start try. The error line names the stop
+///    failure and the failed start try.
+/// 2. The stop passes, and `enable --now lptr-holder.socket` fails. The
+///    start try passes, so the socket unit runs again. The error line
+///    names the first failure alone.
+///
+/// Each install exits 1 and starts no Service.
+///
+/// Wrong product: no start try after the failure. The record of the
+/// start goes missing, and the record assertion goes RED.
+#[test]
+fn a_failure_after_the_socket_stop_tries_one_start() {
+    for (failing, start_fails) in [
+        ("--user stop lptr-holder.service", true),
+        ("--user enable --now lptr-holder.socket", false),
+    ] {
+        let case = Case::new();
+        case.write_units(&lptr_bin());
+        let socket_unit = case.unit_file("lptr-holder.socket");
+        let text = fs::read_to_string(&socket_unit).unwrap();
+        fs::write(&socket_unit, format!("{text}# changed\n")).unwrap();
+        let tools = FakeTools::builder().fail(failing, 1, "Job failed.").write();
+        tools.set_holder_active("active");
+        tools.set_holder_socket_active("active");
+        let output = case
+            .cmd(&tools, &lptr_bin())
+            .args(["service", "install", "--force"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{failing}: {stderr}");
+        let records = tools.records();
+        let after_stop: Vec<String> = records
+            .iter()
+            .skip_while(|line| **line != systemctl("stop lptr-holder.socket"))
+            .cloned()
+            .collect();
+        let mut expected = vec![
+            systemctl("stop lptr-holder.socket"),
+            systemctl("stop lptr-holder.service"),
+        ];
+        if !start_fails {
+            expected.push(systemctl("enable --now lptr-holder.socket"));
+        }
+        expected.push(systemctl("start lptr-holder.socket"));
+        assert_eq!(after_stop, expected, "{failing}: {records:?}");
+        let first = "error: systemctl exited with code 1: Job failed.";
+        let line = stderr.lines().find(|line| line.starts_with("error:"));
+        if start_fails {
+            let start = "systemctl exited with code 1: Job for lptr-holder.socket failed: its service is active.";
+            assert_eq!(
+                line,
+                Some(
+                    format!("{first}; the start of lptr-holder.socket after its stop failed too: {start}")
+                        .as_str()
+                ),
+                "{failing}: {stderr}"
+            );
+        } else {
+            assert_eq!(line, Some(first), "{failing}: {stderr}");
+        }
+    }
+}
+
 /// The move from the old unit form asks for the state of the socket unit
 /// before any signal. An active socket unit means that systemd is the
 /// peer of the holder socket, so the move sends no signal.

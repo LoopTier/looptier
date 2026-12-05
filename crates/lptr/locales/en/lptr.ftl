@@ -731,6 +731,7 @@ msg-service-upgraded =
         [one] the service moved from { $before } to { $after }; { $count } session lives
        *[other] the service moved from { $before } to { $after }; { $count } sessions live
     }
+error-service-socket-not-started = { $error }; the start of lptr-holder.socket after its stop failed too: { $start }
 error-service-upgrade-count-unknown = the session count is not known: { $cause }
 service-count-doubt-other-process = a process that is not the main process of the unit answered
 service-count-doubt-no-credential = the system named no process for the connection to the service

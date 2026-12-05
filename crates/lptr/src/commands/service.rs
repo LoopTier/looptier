@@ -964,6 +964,13 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
                 cat.get1("error-service-socket-path", "path", &path.to_string_lossy())
             }
         },
+        ManagerError::SocketNotStarted { first, start } => cat.get2(
+            "error-service-socket-not-started",
+            "error",
+            &error_text(cat, first),
+            "start",
+            &error_text(cat, start),
+        ),
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::NoHome => cat.error_service_no_home(),
         ManagerError::ToolMissing(tool) => cat.error_service_tool_missing(tool),
