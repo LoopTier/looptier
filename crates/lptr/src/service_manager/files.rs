@@ -165,15 +165,18 @@ impl HolderServiceUnit {
 /// `ExecStart=` line, with the quote rule of [`UnitFile::text`] undone.
 ///
 /// The reader knows only the form that [`UnitFile::text`] writes. That
-/// form has one `ExecStart=` line. A text with more than one such line
-/// gives `None`. An empty line resets the list in systemd, and the reader
-/// does not follow a reset. A word with a `%` or a `$` that is not
+/// form has one `ExecStart=` line. The reader counts each assignment
+/// whose key is `ExecStart` with the spaces around it removed, as systemd
+/// does. A count other than one gives `None`. An empty value resets the
+/// list in systemd, and the reader does not follow a reset. A word with a `%` or a `$` that is not
 /// doubled is not of that form. It gives `None`, and so does a quote that
 /// does not close.
 pub fn unit_program(text: &str) -> Option<PathBuf> {
     let mut values = text
         .lines()
-        .filter_map(|line| line.strip_prefix("ExecStart="));
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "ExecStart")
+        .map(|(_, value)| value.trim_start());
     let value = values.next()?;
     if values.next().is_some() {
         return None;
@@ -848,19 +851,24 @@ mod tests {
         assert_eq!(unit_program("[Service]\nType=exec\n"), None);
     }
 
-    /// A unit text with more than one `ExecStart=` line gives no path.
-    /// The three inputs are a reset line, two paths, and an empty first
-    /// line.
+    /// A unit text with more than one `ExecStart` assignment gives no path.
+    /// The inputs are a reset line, two paths, and an empty first line.
+    /// Three more inputs have spaces or a tab before the `=` sign of the
+    /// second assignment.
     ///
     /// Falsification: take the first `ExecStart=` line. The reset input
     /// and the input of two paths then give `/this/lptr`, and their
-    /// assertions go RED.
+    /// assertions go RED. Match the key by its prefix `ExecStart=`. The
+    /// inputs with a space or a tab then give `/this/lptr`.
     #[test]
     fn more_than_one_start_line_gives_no_path() {
         for text in [
             "ExecStart=/this/lptr service run\nExecStart=\nExecStart=/other/lptr service run\n",
             "ExecStart=/this/lptr service run\nExecStart=/other/lptr service run\n",
             "ExecStart=\nExecStart=/this/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart =\n",
+            "ExecStart=/this/lptr service run\nExecStart = /other/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart\t=/other/lptr service run\n",
         ] {
             assert_eq!(unit_program(text), None, "{text}");
         }
@@ -868,6 +876,11 @@ mod tests {
             unit_program("ExecStart=/this/lptr service run\n"),
             Some(PathBuf::from("/this/lptr")),
             "one line gives its path"
+        );
+        assert_eq!(
+            unit_program("ExecStart = /this/lptr service run\n"),
+            Some(PathBuf::from("/this/lptr")),
+            "spaces around the sign keep the one assignment"
         );
     }
 
