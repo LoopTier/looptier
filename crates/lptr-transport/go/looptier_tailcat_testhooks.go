@@ -506,6 +506,37 @@ func TailcatTestGoroutines() C.int {
 	return C.int(runtime.NumGoroutine())
 }
 
+// tunnelCalls records the allow calls and the drop calls of the
+// tunnel servers in their order. The mutex covers the slice.
+var tunnelCalls struct {
+	mu    sync.Mutex
+	calls []byte
+}
+
+// noteTunnelCall records one allow call ('a') or drop call ('d').
+func noteTunnelCall(kind byte) {
+	tunnelCalls.mu.Lock()
+	defer tunnelCalls.mu.Unlock()
+	tunnelCalls.calls = append(tunnelCalls.calls, kind)
+}
+
+// TailcatTestCallOrder gives the allow calls and the drop calls since
+// the last read, in their order, as a text: 'a' for an allow call and
+// 'd' for a drop call. The read clears the record.
+//
+// A test of the order of a peer list reads the record after the call.
+//
+// It returns 0 on success, and ERANGE when the buffer is too short.
+//
+//export TailcatTestCallOrder
+func TailcatTestCallOrder(out *C.char, outLen C.int) C.int {
+	tunnelCalls.mu.Lock()
+	calls := string(tunnelCalls.calls)
+	tunnelCalls.calls = nil
+	tunnelCalls.mu.Unlock()
+	return textOut(out, outLen, calls)
+}
+
 // failingDrops counts the next drops that fail.
 var failingDrops atomic.Int32
 

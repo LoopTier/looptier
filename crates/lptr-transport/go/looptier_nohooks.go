@@ -93,3 +93,6 @@ func tunnelDropFails() bool { return false }
 
 // noteCloseWait does nothing without the test hooks.
 func noteCloseWait(_ int32) {}
+
+// noteTunnelCall does nothing without the test hooks.
+func noteTunnelCall(_ byte) {}

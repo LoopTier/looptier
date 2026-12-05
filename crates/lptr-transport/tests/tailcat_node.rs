@@ -179,6 +179,7 @@ unsafe extern "C" {
     fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
     fn TailcatTestFailNextDrops(count: c_int);
     fn TailcatTestKeptConns(server: c_int, key: *const c_char) -> c_int;
+    fn TailcatTestCallOrder(out: *mut c_char, out_len: c_int) -> c_int;
     fn TailcatTestClientPing(
         client: c_int,
         timeout_ms: c_int,
@@ -3402,45 +3403,87 @@ fn lan_tailscale_tunnel_a_watch_result_after_the_close_is_dropped() {
 
 /// A peer list with a bad client key changes nothing.
 ///
-/// B dials A. A then gets a list without B and with an entry whose
-/// client key is not valid. The allow call refuses the list. A still
-/// lists B, the connection of B still passes bytes, and B dials A again.
+/// A and B dial each other, so A holds a client of its entry of B and
+/// an accepted connection of B. A then gets a list with the entry of
+/// another Point C, with another address, name, and key, and with one
+/// entry whose client key is not valid. The allow call refuses the
+/// list. A still lists B by its old name and address. Both connections
+/// still pass bytes. A dials B again at once on the old client. A new
+/// connection of B names the address of B, so A still holds the old
+/// client key of B.
 #[test]
 fn lan_tailscale_tunnel_a_refused_peer_list_keeps_the_old_entries() {
     let region = start_test_relay();
     let rt = runtime();
     let a = start_node(&region);
     let b = start_node(&region);
+    let c = start_node(&region);
     link_nodes(&a, &b);
     rt.block_on(async {
-        let (mut dialed, accepted) = connect(&a, &b).await;
-        let mut conn = accepted.conn;
-        let (other, _) = new_keys();
-        let mut bad = entry_of(&b, "c", &other, &other);
+        let (mut from_b, accepted) = connect(&a, &b).await;
+        let mut in_a = accepted.conn;
+        let (mut from_a, accepted) = connect(&b, &a).await;
+        let mut in_b = accepted.conn;
+        let (c_key, _) = new_keys();
+        let (own, _) = new_keys();
+        let replacement = entry_of(&c, "c", &c_key, &own);
+        let mut bad = entry_of(&c, "d", &own, &own);
         bad.client_key = "nodekey:zz".to_owned();
         assert!(
-            a.set_peers(vec![bad]).is_err(),
+            a.set_peers(vec![replacement, bad]).is_err(),
             "a bad client key must fail"
         );
         let peers = a.peers_sync();
         assert_eq!(peers.len(), 1, "a must keep its entry: {peers:?}");
+        assert_eq!(peers[0].name, "b", "a must keep the name of b");
         assert_eq!(peers[0].address, b.address(), "a must keep the entry of b");
         assert!(
-            pass(&mut dialed, &mut conn, b"kept").await,
-            "the connection of b must pass bytes"
+            pass(&mut from_b, &mut in_a, b"kept in").await,
+            "the connection of b to a must pass bytes"
         );
-        let (_again, _accepted) = connect(&a, &b).await;
+        assert!(
+            pass(&mut from_a, &mut in_b, b"kept out").await,
+            "the connection of a to b must pass bytes"
+        );
+        let started = Instant::now();
+        let (_again_out, _accepted) = connect(&b, &a).await;
+        let took = started.elapsed();
+        assert!(
+            took < QUICK_DIAL,
+            "a must dial b on its old client inside {QUICK_DIAL:?}: {took:?}"
+        );
+        let (_again_in, accepted) = connect(&a, &b).await;
+        assert_eq!(
+            accepted.peer_address.as_deref(),
+            Some(b.address()),
+            "a must keep the client key of b"
+        );
         a.close().await;
         b.close().await;
+        c.close().await;
     });
 }
 
+/// Give the allow calls and the drop calls of the tunnel servers since
+/// the last read, in their order: `a` for an allow call and `d` for a
+/// drop call. The read clears the record.
+fn call_order() -> String {
+    let mut out = vec![0u8; TEXT_BUFFER];
+    // SAFETY: the buffer is writable and carries its true length.
+    let rc = unsafe { TailcatTestCallOrder(out.as_mut_ptr().cast(), TEXT_BUFFER as c_int) };
+    assert_eq!(rc, 0, "the call order must read");
+    text_of(&out)
+}
+
 /// One failed drop stops no other drop. A later call drops the key
-/// again.
+/// again. Each call gives the allow list to the server before its
+/// drops.
 ///
 /// B and C dial A. The test build fails the next drop. A then removes
 /// both. The call fails, and the connection of the other key ends. A
-/// second call drops the failed key, and its connection ends too.
+/// second call drops the failed key, and its connection ends too. The
+/// test build records the allow calls and the drop calls of the server
+/// of A in their order.
 #[test]
 fn lan_tailscale_tunnel_a_failed_drop_stops_no_other_drop() {
     let region = start_test_relay();
@@ -3466,9 +3509,15 @@ fn lan_tailscale_tunnel_a_failed_drop_stops_no_other_drop() {
         let mut ins = [in_b.conn, in_c.conn];
         // SAFETY: the call takes one number.
         unsafe { TailcatTestFailNextDrops(1) };
+        call_order();
         assert!(
             a.set_peers(Vec::new()).is_err(),
             "a failed drop must fail the call"
+        );
+        assert_eq!(
+            call_order(),
+            "add",
+            "the call gives the allow list before its two drops"
         );
         let mut open = Vec::new();
         for (index, conn) in ins.iter_mut().enumerate() {
@@ -3479,6 +3528,11 @@ fn lan_tailscale_tunnel_a_failed_drop_stops_no_other_drop() {
         assert_eq!(open.len(), 1, "the other drop must end its connection");
         a.set_peers(Vec::new())
             .expect("a later call must drop the failed key");
+        assert_eq!(
+            call_order(),
+            "ad",
+            "the later call gives the allow list before its drop"
+        );
         assert!(
             ends(&mut ins[open[0]], LINE_WAIT).await,
             "the later drop must end the other connection"
