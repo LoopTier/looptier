@@ -1122,7 +1122,9 @@ const testReuseTries = 4096
 // far end goes to the caller: a read of that end reports the close of
 // the connection, and a write of it reaches the copy goroutine.
 func newTestConnPair() (net.Conn, C.int, error) {
-	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	// The pair carries the close-on-exec flag, as a connection of the
+	// tailnet does. A child process of a test then holds no end of it.
+	fds, err := socketpair()
 	if err != nil {
 		return nil, -1, err
 	}

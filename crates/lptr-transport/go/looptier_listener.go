@@ -142,10 +142,11 @@ func dupCloseOnExec(fd int) (int, error) {
 // host program the receive end of its socket pair.
 //
 // The function makes the socket pair the way the upstream TsnetListen
-// does. The host program can then poll the returned descriptor for a
-// waiting connection. The Go side keeps a duplicate of that end under
-// the table mutex. Every accept call works on a copy of that
-// duplicate.
+// does: both ends carry the close-on-exec flag (socketpair of the
+// upstream fd_linux.go and fd_other.go). The host program can then
+// poll the returned descriptor for a waiting connection. The Go side
+// keeps a duplicate of that end under the table mutex. Every accept
+// call works on a copy of that duplicate.
 //
 // A record with a nil listener carries no accept loop. The test hooks
 // of this crate build such a record.
@@ -154,7 +155,7 @@ func dupCloseOnExec(fd int) (int, error) {
 // failed socket pair or a failed duplicate. The caller closes the
 // listener on that path.
 func newTrackedListener(s *server, ln net.Listener, listenerOut *C.int) (*trackedListener, C.int) {
-	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	fds, err := socketpair()
 	if err != nil {
 		return nil, s.recErr(err)
 	}
@@ -333,7 +334,7 @@ func readFrameTail(fd int, rest []byte) error {
 		if ready == 0 {
 			return errShortFrame
 		}
-		n, oobn, flags, _, err := syscall.Recvmsg(fd, rest, oob, 0)
+		n, oobn, flags, _, err := syscall.Recvmsg(fd, rest, oob, acceptRecvFlags)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -577,27 +578,17 @@ var trackedConns struct {
 	byHostFd map[C.int]*trackedConn
 }
 
-// socketpairCloseOnExec makes one stream socket pair and marks both
-// ends close-on-exec.
+// acceptRecvFlags are the flags of each receive of the accept path.
 //
-// The flag keeps each end out of a child process of the host program.
-// The flag SOCK_CLOEXEC belongs to Linux, and the Go syscall package
-// declares no such name on macOS. The portable form therefore makes
-// the pair without a flag, and then sets the flag with fcntl. The two
-// steps stand under the read side of syscall.ForkLock. A fork of the
-// Go runtime therefore cannot run between them. The Go standard library
-// uses the same form in net.sysSocket.
-func socketpairCloseOnExec() ([2]int, error) {
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
-	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
-	if err != nil {
-		return fds, err
-	}
-	syscall.CloseOnExec(fds[0])
-	syscall.CloseOnExec(fds[1])
-	return fds, nil
-}
+// They are the upstream recvFlags without MSG_WAITALL. The accept
+// path reads a short record with its own bound, so a receive must not
+// wait for the whole record. On Linux the flags hold MSG_CMSG_CLOEXEC:
+// the receive call sets the close-on-exec flag on each received
+// descriptor. No moment then exists in which a child process of the
+// host program can take that descriptor. On macOS the flags are zero,
+// and closeOnExec of the upstream source sets the flag after the
+// receive.
+const acceptRecvFlags = recvFlags &^ syscall.MSG_WAITALL
 
 // newTrackedConn makes the socket pair of one connection of the node.
 //
@@ -624,7 +615,10 @@ func socketpairCloseOnExec() ([2]int, error) {
 // of the pair into connOut. It returns nil and the error of the failed
 // step otherwise. The caller closes netConn on that path.
 func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
-	fds, err := socketpairCloseOnExec()
+	// The upstream socketpair sets the close-on-exec flag on both ends.
+	// On Linux the call that makes the pair sets it. On macOS the flag
+	// follows the creation, under the read side of syscall.ForkLock.
+	fds, err := socketpair()
 	if err != nil {
 		return nil, err
 	}
@@ -963,7 +957,7 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 
 	var wire [connIDBytes]byte
 	buf := make([]byte, rightsBytes)
-	n, oobn, flags, _, err := syscall.Recvmsg(fd, wire[:], buf, 0)
+	n, oobn, flags, _, err := syscall.Recvmsg(fd, wire[:], buf, acceptRecvFlags)
 	if err != nil {
 		return l.recErr(err)
 	}
@@ -991,10 +985,9 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 		return l.recErr(refusal)
 	}
 	conn := received[0]
-	// A received descriptor carries no close-on-exec flag: the flag
-	// belongs to the descriptor, not to the socket. macOS has no
-	// receive flag for it, so the call sets the flag here.
-	syscall.CloseOnExec(conn)
+	// On Linux the receive set the close-on-exec flag, and the call
+	// does nothing. On macOS the flag follows the receive here.
+	closeOnExec(conn)
 
 	// The socket carries a stream, so the receive above can hold a
 	// part of the record. The rest of the record follows it.

@@ -1661,3 +1661,93 @@ fn connection_descriptors_stay_out_of_a_child_process() {
     );
     close_fd(ld);
 }
+
+/// The time of the child test beside the creation of connections.
+#[cfg(target_os = "linux")]
+const CHILD_RACE: Duration = Duration::from_secs(5);
+
+/// The count of the threads that start child processes in the child
+/// test beside the creation of connections.
+#[cfg(target_os = "linux")]
+const CHILD_STARTERS: usize = 2;
+
+/// Give the count of the sockets that one child process holds.
+///
+/// The child lists the links of its own descriptors. The link of a
+/// socket reads `socket:[N]`. The standard streams of the child are a
+/// pipe and the null device, so a socket of the child came from the
+/// test process.
+#[cfg(target_os = "linux")]
+fn child_sockets() -> usize {
+    let out = std::process::Command::new("ls")
+        .args(["-l", "/proc/self/fd/"])
+        .output()
+        .expect("the child process must run");
+    assert!(out.status.success(), "the child must list its descriptors");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("socket:["))
+        .count()
+}
+
+/// A child process that starts while the overlay makes or receives a
+/// connection descriptor holds no such descriptor.
+///
+/// The host program can start a child from any thread, and Rust takes
+/// no lock of the Go runtime for it. The call that makes or receives a
+/// descriptor must therefore set the close-on-exec flag itself. Two
+/// threads start child processes in a loop. The main thread opens and
+/// closes a listener record, an accepted connection, and a dialed
+/// connection in a loop beside them. Each child counts its sockets.
+///
+/// Falsification: make the socket pair first and set the flag after
+/// it. A child that starts between the two steps then holds a socket,
+/// and the test goes red.
+#[cfg(target_os = "linux")]
+#[test]
+fn connection_descriptors_stay_out_of_children_started_beside_their_creation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let base = child_sockets();
+    let stop = Arc::new(AtomicBool::new(false));
+    let starters: Vec<_> = (0..CHILD_STARTERS)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (mut most, mut children) = (0, 0);
+                while !stop.load(Ordering::Relaxed) {
+                    most = most.max(child_sockets());
+                    children += 1;
+                }
+                (most, children)
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + CHILD_RACE;
+    let mut rounds = 0;
+    while Instant::now() < deadline {
+        let ld = open_test_listener().expect("the listener record must open");
+        let accepted = open_test_conn(ld).expect("the accepted connection must open");
+        let conn = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+        let dialed = open_test_dial_conn().expect("the dialed connection must open");
+        for fd in [conn, accepted.peer_fd, dialed.host_fd, dialed.peer_fd] {
+            close_fd(fd);
+        }
+        assert_eq!(close_test_listener(ld), 0, "the retirement");
+        close_fd(ld);
+        rounds += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut most = 0;
+    let mut children = 0;
+    for starter in starters {
+        let (held, started) = starter.join().expect("the starter must not panic");
+        most = most.max(held);
+        children += started;
+    }
+    println!("{rounds} rounds, {children} children; sockets of a child: base {base}, most {most}");
+    assert!(rounds > 0 && children > 0, "the race must run");
+    assert!(
+        most <= base,
+        "a child started beside the creation of a connection held {most} sockets, base {base}"
+    );
+}
