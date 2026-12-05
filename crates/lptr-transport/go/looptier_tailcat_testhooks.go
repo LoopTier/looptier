@@ -138,7 +138,7 @@ func (l *relayListener) setDown(down bool) {
 }
 
 // relayAcceptHold holds one accept of a test relay after the read of
-// its down mark, and before the add of its connection.
+// its down mark. The add of its connection follows the hold.
 var relayAcceptHold testHold
 
 // TailcatTestRelayAcceptHoldArm holds the next accept of a test relay
@@ -562,8 +562,8 @@ func noteTunnelCall(kind byte) {
 }
 
 // TailcatTestCallOrder gives the allow calls and the drop calls since
-// the last read, in their order, as a text: 'a' for an allow call and
-// 'd' for a drop call. The read clears the record.
+// the last read, in their order, as a text. The text holds 'a' for an
+// allow call and 'd' for a drop call. The read clears the record.
 //
 // A test of the order of a peer list reads the record after the call.
 //

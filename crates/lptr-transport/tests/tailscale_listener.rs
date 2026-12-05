@@ -1675,7 +1675,7 @@ const CHILD_STARTERS: usize = 2;
 ///
 /// The child lists the links of its own descriptors. The link of a
 /// socket reads `socket:[N]`. The standard streams of the child are a
-/// pipe and the null device, so a socket of the child came from the
+/// pipe and the null device. So a socket of the child came from the
 /// test process.
 #[cfg(target_os = "linux")]
 fn child_sockets() -> usize {
@@ -1693,12 +1693,12 @@ fn child_sockets() -> usize {
 /// A child process that starts while the overlay makes or receives a
 /// connection descriptor holds no such descriptor.
 ///
-/// The host program can start a child from any thread, and Rust takes
-/// no lock of the Go runtime for it. The call that makes or receives a
+/// The host program can start a child from any thread. Rust takes no
+/// lock of the Go runtime for it. The call that makes or receives a
 /// descriptor must therefore set the close-on-exec flag itself. Two
-/// threads start child processes in a loop. The main thread opens and
-/// closes a listener record, an accepted connection, and a dialed
-/// connection in a loop beside them. Each child counts its sockets.
+/// threads start child processes in a loop. Beside them, the main
+/// thread opens a listener record, an accepted connection, and a
+/// dialed connection in a loop. It closes them again in each round. Each child counts its sockets.
 ///
 /// Falsification: make the socket pair first and set the flag after
 /// it. A child that starts between the two steps then holds a socket,

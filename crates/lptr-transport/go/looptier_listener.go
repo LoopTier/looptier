@@ -581,7 +581,7 @@ var trackedConns struct {
 // acceptRecvFlags are the flags of each receive of the accept path.
 //
 // They are the upstream recvFlags without MSG_WAITALL. The accept
-// path reads a short record with its own bound, so a receive must not
+// path reads a short record with its own bound. So a receive must not
 // wait for the whole record. On Linux the flags hold MSG_CMSG_CLOEXEC:
 // the receive call sets the close-on-exec flag on each received
 // descriptor. No moment then exists in which a child process of the

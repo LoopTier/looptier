@@ -1138,8 +1138,8 @@ func TailcatClientPath(h C.int, timeoutMs C.int, out *C.char, outLen C.int, errO
 // returns EBADF. The close ends a dial and a path call that run. It
 // ends each connection of the dials of the client, and the engine of
 // the client. It waits for each call of the handle that still runs.
-// It then ends the engine again: a first dial that ran beside the
-// close can start it after the first end. It removes the secrets of
+// It then ends the engine again. A first dial that ran beside the
+// close can start the engine after the first end. It removes the secrets of
 // the token from the scrub last.
 //
 // It returns 0, or EBADF for an unknown handle and for a handle that
@@ -1159,8 +1159,8 @@ func TailcatClientClose(h C.int) (rc C.int) {
 	c.c.Close()
 	c.gate.wait()
 	// A first dial that entered the gate before the mark can start the
-	// engine after the close above, which then found no engine. No
-	// call runs after the wait, so this close ends that engine.
+	// engine after the close above. That close then found no engine.
+	// No call runs after the wait, so this close ends that engine.
 	c.c.Close()
 	tailcatTable.mu.Lock()
 	delete(tailcatTable.clients, h)

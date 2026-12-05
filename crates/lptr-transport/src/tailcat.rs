@@ -1508,7 +1508,7 @@ impl NetworkStack for TailcatNode {
     /// connection.
     ///
     /// A failed dial on a client that passed a dial before closes that
-    /// client, and the next dial of the entry makes a new one. The far
+    /// client. The next dial of the entry makes a new one. The far
     /// server can restart with the same keys. It then has no record of
     /// the client, and the client does not register again. The close
     /// also ends each open connection of the old client. The failed
@@ -1739,7 +1739,7 @@ mod tests {
     const HELD_CHECKS: usize = 5;
 
     /// A cause check starts no resolver thread while an older one still
-    /// blocks, and it names the relay unreachable at once.
+    /// blocks. It names the relay unreachable at once.
     ///
     /// A stand-in resolution blocks until the test lets it go. Five
     /// cause checks then run. Only the first one starts a thread. After

@@ -3467,10 +3467,10 @@ fn lan_tailscale_tunnel_a_watch_result_after_the_close_is_dropped() {
 
 /// A peer list with a bad client key changes nothing.
 ///
-/// A and B dial each other, so A holds a client of its entry of B and
-/// an accepted connection of B. A then gets a list with the entry of
-/// another Point C, with another address, name, and key, and with one
-/// entry whose client key is not valid. The allow call refuses the
+/// A and B dial each other. A then holds a client of its entry of B,
+/// and an accepted connection of B. A then gets a list with two
+/// entries. One is the entry of another Point C, with another address,
+/// name, and key. The other entry has a client key that is not valid. The allow call refuses the
 /// list. A still lists B by its old name and address. Both connections
 /// still pass bytes. A dials B again at once on the old client. A new
 /// connection of B names the address of B, so A still holds the old
@@ -3529,8 +3529,8 @@ fn lan_tailscale_tunnel_a_refused_peer_list_keeps_the_old_entries() {
 }
 
 /// Give the allow calls and the drop calls of the tunnel servers since
-/// the last read, in their order: `a` for an allow call and `d` for a
-/// drop call. The read clears the record.
+/// the last read, in their order. The text holds `a` for an allow call
+/// and `d` for a drop call. The read clears the record.
 fn call_order() -> String {
     let mut out = vec![0u8; TEXT_BUFFER];
     // SAFETY: the buffer is writable and carries its true length.
@@ -3655,8 +3655,8 @@ fn lan_tailscale_tunnel_a_dial_after_the_removal_of_its_peer_fails() {
 /// A dial that ends after a new credential of its peer gives an error.
 ///
 /// The hold of the test build keeps a passed dial of B before its
-/// return. B then gets the entry of A with the same token, so the same
-/// address, and a new own client key. The entry then needs a new
+/// return. B then gets the entry of A with the same token and a new
+/// own client key. The address stays the same. The entry then needs a new
 /// client, so B closes the old one. After the release, the dial of the
 /// old client must fail.
 #[test]
@@ -3977,8 +3977,8 @@ const TAKE_DOWN_WAIT: Duration = Duration::from_millis(500);
 /// The take-down of the test relay ends a connection that its accept
 /// took beside the take-down.
 ///
-/// The hold of the test build keeps the accept of a new TCP connection
-/// after its read of the down mark. The take-down of the relay starts
+/// The hold of the test build keeps the accept of a new TCP connection.
+/// The hold stands after the read of the down mark. The take-down of the relay starts
 /// beside it. The test lets the accept go on, and the take-down ends.
 /// The connection must then read the end of the stream.
 #[test]
@@ -4153,8 +4153,8 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
     );
 }
 
-/// The result of one dial or one ping of the restart test: the time of
-/// the call, and the error text of a failure.
+/// The result of one dial or one ping of the restart test. It holds the
+/// time of the call and the error text of a failure.
 type Timed = (Duration, Result<(), String>);
 
 /// Start a tunnel server with the keys `key` and `psk` on `region`, and
@@ -4285,8 +4285,8 @@ fn restart_run(region: &str, ping: bool) -> RestartRun {
 
 /// A live client and a restart of its server with the same keys.
 ///
-/// The test records the dials of the old client after the restart:
-/// with no ping first, and with one ping first. The library sends its
+/// The test records the dials of the old client after the restart. One
+/// run has no ping first, and one run has one ping first. The library sends its
 /// sign to the server at the first dial of a client only. A ping of a
 /// live client sends the sign one time and does not wait for the
 /// answer. The restarted server therefore never learns the old client,
@@ -4318,12 +4318,12 @@ fn lan_tailscale_tunnel_a_live_client_after_a_restart_of_its_server() {
 /// dial makes a new client.
 const RESTART_DIALS: usize = 2;
 
-/// The longest time of the dials after a restart of the peer: one
-/// failed dial at its bound and one dial of a new client.
+/// The longest time of the dials after a restart of the peer. It holds
+/// one failed dial at its bound and one dial of a new client.
 const RESTART_DIALS_LIMIT: Duration = Duration::from_secs(40);
 
 /// A node dials a peer again after the peer restarted with the same
-/// keys, with no restart of the near node.
+/// keys. The near node does not restart.
 ///
 /// B dials A once, so the entry of B holds a client. A then closes, and
 /// a new node starts with the same keys and the same token. The new
