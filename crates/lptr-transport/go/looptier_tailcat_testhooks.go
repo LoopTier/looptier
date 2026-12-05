@@ -20,6 +20,7 @@ package main
 import "C"
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
@@ -28,7 +29,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
@@ -43,10 +46,87 @@ import (
 // region needs a number of its own.
 const testRelayRegionID = 900
 
-// testRelays keeps each test relay server, so the collector of the
-// runtime never takes one. A test relay lives until the process ends.
-// The mutex of tailcatTable covers the slice.
-var testRelays []*httptest.Server
+// testRelay is one test relay server and the listener under its TLS
+// layer.
+type testRelay struct {
+	hs *httptest.Server
+	ln *relayListener
+}
+
+// testRelays keeps each test relay server by its relay port, so the
+// collector of the runtime never takes one. A test relay lives until
+// the process ends. The mutex of tailcatTable covers the map.
+var testRelays map[int]*testRelay
+
+// relayListener is the TCP listener of a test relay server. A test can
+// take the relay down and bring it back.
+//
+// While the relay is down, the listener closes each new connection at
+// once. The take-down also closes each open connection of the relay.
+// The relay server then carries nothing, as a relay server that is
+// down. The port stays the same, so the relay comes back on the same
+// address.
+type relayListener struct {
+	net.Listener
+	down  atomic.Bool
+	mu    sync.Mutex
+	conns map[*relayConn]bool
+}
+
+// relayConn is one connection of a relay listener.
+type relayConn struct {
+	net.Conn
+	l *relayListener
+}
+
+// Close closes the connection and forgets it.
+func (c *relayConn) Close() error {
+	c.l.mu.Lock()
+	delete(c.l.conns, c)
+	c.l.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// Accept gives the next connection. It closes each connection that
+// comes while the relay is down.
+func (l *relayListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.down.Load() {
+			conn.Close()
+			continue
+		}
+		c := &relayConn{Conn: conn, l: l}
+		l.mu.Lock()
+		if l.conns == nil {
+			l.conns = map[*relayConn]bool{}
+		}
+		l.conns[c] = true
+		l.mu.Unlock()
+		return c, nil
+	}
+}
+
+// setDown takes the relay down or brings it back. The take-down closes
+// each open connection.
+func (l *relayListener) setDown(down bool) {
+	l.down.Store(down)
+	if !down {
+		return
+	}
+	l.mu.Lock()
+	open := make([]*relayConn, 0, len(l.conns))
+	for c := range l.conns {
+		open = append(open, c)
+	}
+	l.mu.Unlock()
+	for _, c := range open {
+		c.Close()
+	}
+}
 
 // TailcatTestRelayStart starts one relay server and one STUN server on
 // the loopback address.
@@ -64,6 +144,8 @@ func TailcatTestRelayStart(regionOut *C.char, regionLen C.int, errOut *C.char, e
 	defer recoverTailcat(&rc, errOut, errLen)
 	d := derpserver.New(key.NewNode(), logger.Discard)
 	hs := httptest.NewUnstartedServer(derpserver.Handler(d))
+	ln := &relayListener{Listener: hs.Listener}
+	hs.Listener = ln
 	// The relay protocol upgrades an HTTP/1.1 connection. HTTP/2 stays
 	// off, as on a relay server of the library.
 	hs.Config.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
@@ -107,8 +189,60 @@ func TailcatTestRelayStart(regionOut *C.char, regionLen C.int, errOut *C.char, e
 		return C.ERANGE
 	}
 	tailcatTable.mu.Lock()
-	testRelays = append(testRelays, hs)
+	if testRelays == nil {
+		testRelays = map[int]*testRelay{}
+	}
+	testRelays[region.Nodes[0].DERPPort] = &testRelay{hs: hs, ln: ln}
 	tailcatTable.mu.Unlock()
+	return 0
+}
+
+// TailcatTestRelaySetDown takes the test relay server on the relay
+// port port down, for a down value other than zero. A zero value
+// brings it back.
+//
+// It returns 0 on success, and EBADF for a port that names no test
+// relay server.
+//
+//export TailcatTestRelaySetDown
+func TailcatTestRelaySetDown(port C.int, down C.int) C.int {
+	tailcatTable.mu.Lock()
+	r := testRelays[int(port)]
+	tailcatTable.mu.Unlock()
+	if r == nil {
+		return C.EBADF
+	}
+	r.ln.setDown(down != 0)
+	return 0
+}
+
+// TailcatTestClientPing sends one meow ping of the library from a live
+// client to its server, through the relay.
+//
+// The ping gives up after timeoutMs milliseconds, and the library adds
+// its own bound of 10 s. The latency of the answer goes into
+// latencyOut, in microseconds, when the pointer is not null.
+//
+// It returns 0 on success, and EBADF for an unknown handle. It returns
+// -1 for a failed ping, with the error text in errOut.
+//
+//export TailcatTestClientPing
+func TailcatTestClientPing(h C.int, timeoutMs C.int, latencyOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	c := enterClient(h)
+	if c == nil {
+		return C.EBADF
+	}
+	defer c.gate.leave()
+	ctx, cancel := context.WithTimeout(c.ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	res, err := c.c.Ping(ctx)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	if latencyOut != nil {
+		*latencyOut = C.int(res.Latency.Microseconds())
+	}
 	return 0
 }
 

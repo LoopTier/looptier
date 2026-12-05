@@ -171,6 +171,14 @@ unsafe extern "C" {
     fn TailcatTestAcceptHoldArm() -> c_int;
     fn TailcatTestAcceptHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestAcceptHoldRelease() -> c_int;
+    fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
+    fn TailcatTestClientPing(
+        client: c_int,
+        timeout_ms: c_int,
+        latency_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -3199,4 +3207,155 @@ fn os_threads() -> usize {
         assert_eq!(read, size, "the task facts must read");
         info.pti_threadnum as usize
     }
+}
+
+/// Take the test relay of the region `region` down, or bring it back.
+fn set_relay_down(region: &str, down: bool) {
+    let region: serde_json::Value = serde_json::from_str(region).expect("the region is JSON");
+    let port = region["Nodes"][0]["DERPPort"]
+        .as_i64()
+        .and_then(|p| c_int::try_from(p).ok())
+        .expect("the region names its relay port");
+    // SAFETY: the call takes two numbers.
+    let rc = unsafe { TailcatTestRelaySetDown(port, c_int::from(down)) };
+    assert_eq!(rc, 0, "the test relay must change its state");
+}
+
+/// Send one ping of the library from the client `client` to its server.
+/// Give the time of the call, and the error text of a failed ping.
+fn client_ping(client: c_int, bound_ms: c_int) -> (Duration, Result<(), String>) {
+    let started = Instant::now();
+    let mut latency: c_int = 0;
+    // SAFETY: the out value and the buffer are writable, and the buffer
+    // carries its true length.
+    let done = plain_call(|err, err_len| unsafe {
+        TailcatTestClientPing(client, bound_ms, &mut latency, err, err_len)
+    })
+    .map_err(|(rc, e)| format!("code {rc}: {e}"));
+    (started.elapsed(), done)
+}
+
+/// The bound of one ping of the ping test.
+const PING_BOUND_MS: c_int = 3_000;
+
+/// The count of pings in a row of the ping test.
+const PING_CYCLES: usize = 500;
+
+/// A ping of a live client does not read the state of the relay.
+///
+/// The library closes its wait for the first answer of the server, and
+/// it never opens it again. Each later ping of the same client then
+/// passes at once, also while the relay is down. A relay check
+/// therefore cannot be a ping of one long-lived client.
+///
+/// The test takes the test relay down. A new client then cannot dial,
+/// which shows that the relay carries nothing. A ping of the live
+/// client still passes. The relay comes back, and a new client dials
+/// again. 500 pings of the live client then leave no descriptor, no
+/// goroutine, and no thread.
+#[test]
+fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let (key, _) = new_keys();
+    let (fresh_key, _) = new_keys();
+    let publics: Vec<String> = [&key, &fresh_key]
+        .iter()
+        .map(|k| key_public(k).expect("the public key"))
+        .collect();
+    allow_keys(server, &[&publics[0], &publics[1]]);
+    let accepting = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) = dial_args_ok(&token, &key);
+    let (peer, _) = join_within(accepting, ACCEPT_WAIT, "the accept thread").expect("the accept");
+    let (took, first) = client_ping(client, PING_BOUND_MS);
+    println!("ping with the relay up: {first:?} in {took:?}");
+    assert!(
+        first.is_ok(),
+        "a ping with the relay up must pass: {first:?}"
+    );
+
+    set_relay_down(&region, true);
+    let dialing = Instant::now();
+    let fresh = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&fresh_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: PING_BOUND_MS,
+        log_server: 0,
+    });
+    println!(
+        "a new client with the relay down: {:?} in {:?}",
+        fresh.as_ref().map(|_| ()),
+        dialing.elapsed()
+    );
+    assert!(
+        fresh.is_err(),
+        "a new client must not reach a server through a relay that is down"
+    );
+    let mut down_pings = Vec::new();
+    for _ in 0..3 {
+        down_pings.push(client_ping(client, PING_BOUND_MS));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!("pings of the live client with the relay down: {down_pings:?}");
+
+    set_relay_down(&region, false);
+    let back = Instant::now();
+    let mut returned = None;
+    while back.elapsed() < PEER_WAIT {
+        if let Ok((fresh_conn, fresh_client)) = try_dial(&DialArgs {
+            token: &token,
+            key: Some(&fresh_key),
+            port: c_int::from(OTHER_PORT),
+            bound_ms: PING_BOUND_MS,
+            log_server: 0,
+        }) {
+            returned = Some(back.elapsed());
+            close_fd(fresh_conn);
+            assert_eq!(client_close(fresh_client), 0);
+            break;
+        }
+    }
+    let (took, after) = client_ping(client, PING_BOUND_MS);
+    println!(
+        "the relay came back: a new client dialed after {returned:?}; a ping of the live client: {after:?} in {took:?}"
+    );
+
+    let (fds, goroutines, threads) = (open_fds(), go_routines(), os_threads());
+    let started = Instant::now();
+    let mut failed = 0;
+    for _ in 0..PING_CYCLES {
+        if client_ping(client, PING_BOUND_MS).1.is_err() {
+            failed += 1;
+        }
+    }
+    let took = started.elapsed();
+    let fell = wait_until(CLOSE_WAIT, || {
+        open_fds() <= fds && go_routines() <= goroutines && os_threads() <= threads
+    });
+    println!(
+        "{PING_CYCLES} pings took {took:?}, {failed} failed; descriptors {} of {fds}, \
+         goroutines {} of {goroutines}, threads {} of {threads}",
+        open_fds(),
+        go_routines(),
+        os_threads()
+    );
+    close_fd(conn);
+    close_fd(peer);
+    assert_eq!(client_close(client), 0);
+    assert_eq!(server_close(server), 0);
+    assert!(
+        down_pings.iter().all(|(_, done)| done.is_ok()),
+        "a ping after the first answer passes with the relay down: {down_pings:?}"
+    );
+    assert!(
+        returned.is_some(),
+        "a new client must dial after the relay comes back"
+    );
+    assert!(after.is_ok(), "a ping after the relay came back: {after:?}");
+    assert_eq!(failed, 0, "each ping of a live client passes");
+    assert!(
+        fell,
+        "{PING_CYCLES} pings must leave no descriptor, goroutine, or thread"
+    );
 }
