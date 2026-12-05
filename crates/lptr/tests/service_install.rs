@@ -4955,6 +4955,121 @@ fn upgrade_with_no_service_after_the_step_and_a_held_lock_exits_1() {
     }
 }
 
+/// A silent main process before the step is no count of zero.
+///
+/// The unit folder holds the old unit form, so a reinstall stops
+/// `lptr.service` and ends its holder. The main process of the unit holds
+/// the connection and gives no answer. Each run prints the error line
+/// with the cause and exits 1. Stdout stays empty, no call stops a unit,
+/// and no unit file changes.
+///
+/// Wrong product: a step that reads no answer as zero sessions. It stops
+/// `lptr.service`, and the exit code assertion goes RED.
+#[test]
+fn upgrade_beside_a_silent_main_process_exits_1() {
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let before = unit_texts(&case);
+    let _service = SilentService::listen(case.data_dir());
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        let records = tools.records();
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert_eq!(stderr, NO_ANSWER_LINE, "{args:?}");
+        assert!(
+            !records.iter().any(|line| line.contains("stop")),
+            "{args:?}: no stop call: {records:?}"
+        );
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+    }
+}
+
+/// No Service under a held holder lock before the step is no count of
+/// zero.
+///
+/// The unit folder holds the old unit form. The manager names no main
+/// process, no Service answers, and the test holds the holder lock. Each
+/// run prints the error line with the cause and exits 1. Stdout stays
+/// empty, no call stops a unit, and no unit file changes.
+///
+/// Wrong product: a step that reads the held lock as zero sessions. It
+/// stops `lptr.service`, and the exit code assertion goes RED.
+#[test]
+fn upgrade_with_no_service_and_a_held_lock_exits_1() {
+    use lptr_cap_terminal::holder::socket::lock_path;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let before = unit_texts(&case);
+    let lock = fs::File::create(lock_path(case.data_dir())).unwrap();
+    lock.try_lock().expect("the test holds the holder lock");
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show_with_pid(&lptr_bin(), 0))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        let records = tools.records();
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert_eq!(
+            stderr,
+            "error: the session count is not known: a session holder runs, and no service answers\n",
+            "{args:?}"
+        );
+        assert!(
+            !records.iter().any(|line| line.contains("stop")),
+            "{args:?}: no stop call: {records:?}"
+        );
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+    }
+}
+
+/// A Service that is silent at the last read after the step is no count
+/// of zero.
+///
+/// The Service unit holds an older text, so the step runs the reinstall.
+/// The holder units keep the holder, so the step stops no unit. The six
+/// answers up to the holder step name one open session. The list after
+/// the step gives no answer. Each run prints the error line with the
+/// cause and exits 1. Stdout holds no result.
+///
+/// The old unit form cannot reach this read with a session: the step
+/// refuses open sessions before its reinstall.
+///
+/// Wrong product: a step that reads no answer after the step as zero
+/// sessions. It prints the result and exits 0, and the exit code
+/// assertion goes RED.
+#[test]
+fn upgrade_with_a_silent_last_read_exits_1() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    for args in [&[][..], &["--json"][..]] {
+        fs::write(case.unit_path(), "[Unit]\nDescription=old\n").unwrap();
+        let mut answers = vec![upgrade_answer_with_a_session(lptr_build::BUILD); 6];
+        answers.push(Vec::new());
+        let _service = SilentService::answering_each(case.data_dir(), answers);
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        let records = tools.records();
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert_eq!(stderr, NO_ANSWER_LINE, "{args:?}");
+        assert!(
+            records.contains(&systemctl("restart lptr.service")),
+            "{args:?}: the step ran: {records:?}"
+        );
+        assert!(
+            !records.iter().any(|line| line.contains("stop")),
+            "{args:?}: no stop call: {records:?}"
+        );
+    }
+}
+
 /// An unknown count refuses the step before any write.
 ///
 /// The Service unit holds an older text, so the step would run the
