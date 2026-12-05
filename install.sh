@@ -309,6 +309,16 @@ unpack() {
     fi
 }
 
+# Start the new lptr one time, before the script changes a file of the
+# person. It gets the argument --version and a closed standard input. The
+# script does not read the version line. A file that does not start, or
+# that exits with another code than 0, stops the script.
+check_runs() {
+    if ! "$new_bin" --version <&- >/dev/null 2>&1; then
+        stop "the new lptr does not run on this system; the script installs nothing"
+    fi
+}
+
 # Write the completion scripts and the manual page with the new lptr into
 # the temporary folder. This also shows that the file runs on this system,
 # before the script replaces an installed lptr.
@@ -458,6 +468,7 @@ main() {
     download "$base/v$version/SHA256SUMS" "$work/SHA256SUMS"
     verify
     unpack
+    check_runs
     make_extras
     place
     place_extras

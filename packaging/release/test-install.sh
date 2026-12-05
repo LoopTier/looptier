@@ -18,7 +18,9 @@
 # with the name of the archive, a stand-in program for lptr, the manual
 # page, the license files, and the three completion scripts in the folder
 # completions. The test writes each file. The stand-in prints a version
-# line and records its arguments. No test runs a real lptr.
+# line and records its arguments. For --version it also records if its
+# standard input is closed; it reads /proc, so the test needs Linux. No
+# test runs a real lptr.
 #
 # Each test runs install.sh under dash and under bash. The script comes
 # through stdin, as with the install line. The tests
@@ -376,7 +378,8 @@ make_toolbin() {
 # The kind gives the form of the archive: plain, two-folders, dotdot,
 # symlink, no-lptr, dash-folder, or not-gzip. The stand-in records its
 # arguments in $args_log. Its exit code for "service" comes from
-# STANDIN_EXIT, and STANDIN_FAIL makes "completions" or "man" fail.
+# STANDIN_EXIT, and STANDIN_FAIL makes "--version", "completions", or "man"
+# fail.
 make_release() {
     r_version=$1
     r_target=$2
@@ -389,9 +392,17 @@ make_release() {
     cat >"$r_stage/$r_folder/lptr" <<EOF
 #!/bin/sh
 # The stand-in lptr of $r_target.
+case \${1:-} in
+    --version)
+        if [ -e /proc/\$\$/fd/0 ]; then input=open; else input=closed; fi
+        printf '%s\n' "--version stdin=\$input" >>'$args_log'
+        [ "\${STANDIN_FAIL:-}" != version ] || exit 1
+        echo 'lptr $r_version+0123456ab'
+        exit 0
+        ;;
+esac
 printf '%s\n' "\$*" >>'$args_log'
 case \${1:-} in
-    --version) echo 'lptr $r_version+0123456ab' ;;
     completions)
         [ "\${STANDIN_FAIL:-}" != completions ] || exit 1
         echo "# The \$2 completion of the stand-in"
@@ -804,8 +815,8 @@ good_install_case() {
     installed "$shell" &&
         has_out "Installed lptr 9.8.7 at $home/.local/bin/lptr" "$shell" &&
         has_out "stand-in: service upgrade" "$shell" || return 1
-    printf '%s\n' "completions bash" "completions zsh" "completions fish" "man" "service upgrade" \
-        >"$cdir/args-expected"
+    printf '%s\n' "--version stdin=closed" "completions bash" "completions zsh" "completions fish" "man" \
+        "service upgrade" >"$cdir/args-expected"
     if ! cmp -s "$cdir/args-expected" "$args_log"; then
         why="$shell: the stand-in got other calls: $(tr '\n' ' ' <"$args_log")"
         return 1
@@ -1113,7 +1124,8 @@ broken_program_case() {
     make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
     mkdir -p "$home/.local/bin" && printf 'the bytes of an installed lptr\n' >"$home/.local/bin/lptr" ||
         return 1
-    for case in "completions:does not run on this system" "man:cannot write its manual page"; do
+    for case in "version:does not run on this system" "completions:does not run on this system" \
+        "man:cannot write its manual page"; do
         x_standin_fail=${case%%:*}
         rm -f "$args_log"
         keep_home
@@ -1126,6 +1138,15 @@ broken_program_case() {
             return 1
         fi
     done
+    # A failed start of --version stops the script before each other call.
+    x_standin_fail=version
+    rm -f "$args_log"
+    run_install
+    printf '%s\n' "--version stdin=closed" >"$cdir/args-expected"
+    if ! cmp -s "$cdir/args-expected" "$args_log"; then
+        why="version: the stand-in got other calls: $(tr '\n' ' ' <"$args_log")"
+        return 1
+    fi
 }
 
 a_new_program_that_does_not_run_stops() {
