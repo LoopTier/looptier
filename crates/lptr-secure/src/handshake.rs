@@ -8,14 +8,25 @@
 //! a kind byte that names no dial intent closes the connection before any TLS
 //! byte. The kind byte carries the intent of the dialer, and the listener
 //! selects the peer policy of that intent.
+//!
+//! A preamble with the magic and another version gets the version answer:
+//! eight bytes with the version of the listener, in place of TLS. The dialer
+//! finds the answer in the first byte that it reads after its preamble.
 
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use lptr_identity::{DeviceId, SpkiDer};
-use lptr_proto::{DialKind, PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble, parse_preamble_of};
+use lptr_proto::{
+    DialKind, MAGIC, PREAMBLE_LEN, PROTOCOL_VERSION, ProtoError, VERSION_ANSWER_LEN,
+    build_preamble, build_version_answer, parse_preamble_of, parse_version_answer,
+};
 use rustls::{AlertDescription, CertificateError, ClientConfig};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
 use crate::config::{ServerConfigs, require_alpn_v2, server_name};
@@ -111,6 +122,10 @@ impl std::fmt::Debug for HandshakeOutcome {
 ///
 /// The whole call runs under the handshake deadline, counted from the write
 /// of the preamble.
+///
+/// A listener of another wire version answers with its version in place of
+/// TLS. The dial then fails with [`SecureError::PeerVersion`]. A malformed
+/// answer fails as a failed handshake. The answer changes no state.
 pub async fn connect<S>(
     stream: S,
     config: Arc<ClientConfig>,
@@ -135,11 +150,28 @@ where
         source: e,
     })?;
 
+    // The TLS client reads through the watch, so a version answer of the
+    // listener never reaches the TLS parser.
     let connector = TlsConnector::from(config);
-    let tls = timeout_at(deadline, connector.connect(server_name()?, stream))
+    let watched = AnswerWatch::new(stream, preamble[4]);
+    let handshake = timeout_at(deadline, connector.connect(server_name()?, watched))
         .await
         .map_err(|_| deadline_error())?
         .map_err(dial_failure)?;
+
+    // The handshake is complete, so the watch passes each byte through and
+    // holds none. The finished connection moves to a stream over the
+    // plain transport. That future runs no handshake and only flushes.
+    let (watched, finished) = handshake.into_inner();
+    let tls = timeout_at(
+        deadline,
+        connector.connect_with(server_name()?, watched.into_inner(), move |fresh| {
+            *fresh = finished
+        }),
+    )
+    .await
+    .map_err(|_| deadline_error())?
+    .map_err(dial_failure)?;
 
     let (_, connection) = tls.get_ref();
     // The listener must select the one application protocol name.
@@ -165,6 +197,10 @@ where
 /// and its verifier decides. The mode of the session is the intent, so no
 /// lookup follows the handshake. A refusal closes the connection and carries
 /// the log reason.
+///
+/// A preamble with the magic and another version gets the version answer
+/// first. The log line of that answer names the address as `unknown`;
+/// [`accept_from`] names it.
 pub async fn accept<S>(
     stream: S,
     configs: &ServerConfigs,
@@ -172,7 +208,22 @@ pub async fn accept<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_of(stream, configs, PROTOCOL_VERSION).await
+    accept_of(stream, configs, PROTOCOL_VERSION, None).await
+}
+
+/// Accept a connection from a known address.
+///
+/// The call runs [`accept`]. The log line of a version answer names
+/// `address`, the address of the dialer.
+pub async fn accept_from<S>(
+    stream: S,
+    configs: &ServerConfigs,
+    address: SocketAddr,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_of(stream, configs, PROTOCOL_VERSION, Some(address)).await
 }
 
 /// Accept a connection as a listener of another protocol version. Test use only.
@@ -189,14 +240,18 @@ pub async fn accept_as_version<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_of(stream, configs, version).await
+    accept_of(stream, configs, version, None).await
 }
 
 /// Accept a connection with the version rule of one protocol version.
+///
+/// `address` is the address of the dialer, when the caller knows it. Only
+/// the log line of a version answer uses it.
 async fn accept_of<S>(
     stream: S,
     configs: &ServerConfigs,
     version: u8,
+    address: Option<SocketAddr>,
 ) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -213,7 +268,15 @@ where
             context: "read preamble".to_string(),
             source: e,
         })?;
-    let intent = parse_preamble_of(&buf, version).map_err(preamble_failure)?;
+    let intent = match parse_preamble_of(&buf, version) {
+        Ok(intent) => intent,
+        // The parse checks the magic first, so this dialer speaks LoopTier.
+        Err(ProtoError::UnsupportedVersion { found }) => {
+            answer_version(&mut stream, deadline, version, found, address).await;
+            return Err(preamble_failure(ProtoError::UnsupportedVersion { found }));
+        }
+        Err(other) => return Err(preamble_failure(other)),
+    };
 
     let acceptor = TlsAcceptor::from(configs.of(intent));
     let tls = timeout_at(deadline, acceptor.accept(stream))
@@ -235,6 +298,205 @@ where
         sas_material,
     };
     Ok((tls, outcome))
+}
+
+/// How long a listener waits for the dialer to close after a version answer.
+const ANSWER_LINGER: Duration = Duration::from_secs(2);
+
+/// Send the version answer to a dialer of another wire version.
+///
+/// The listener logs the answer, writes it, and ends its write side. The
+/// dialer wrote its TLS bytes before it reads. So the listener then reads to
+/// the end of the stream, for [`ANSWER_LINGER`] at most, before it closes.
+/// A close with unread bytes could send a reset that passes the answer.
+/// Each failure of this step ends it: the answer is advice only.
+async fn answer_version<S>(
+    stream: &mut S,
+    deadline: Instant,
+    ours: u8,
+    theirs: u8,
+    address: Option<SocketAddr>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let address = address.map_or_else(|| "unknown".to_string(), |address| address.to_string());
+    lptr_log::emit!(
+        lptr_log::catalog::INBOUND_OTHER_WIRE_VERSION,
+        ours = ours,
+        theirs = theirs,
+        address = address
+    );
+    let answer = build_version_answer(ours);
+    let sent = timeout_at(deadline, async {
+        stream.write_all(&answer).await?;
+        stream.shutdown().await
+    })
+    .await;
+    if !matches!(sent, Ok(Ok(()))) {
+        return;
+    }
+    let _ = timeout(ANSWER_LINGER, async {
+        let mut sink = [0u8; 512];
+        while matches!(stream.read(&mut sink).await, Ok(read) if read > 0) {}
+    })
+    .await;
+}
+
+/// The first byte of a version answer: the first byte of the magic.
+///
+/// No TLS record starts with it. The record types of TLS are 20 to 24.
+const ANSWER_FIRST_BYTE: u8 = MAGIC[0];
+
+/// The transport of a dial, as the TLS client reads it.
+///
+/// The watch reads the first byte that the listener sends. The byte `L`
+/// starts a version answer: the watch reads the eight bytes and fails the
+/// read with an [`AnswerError`]. Each other first byte goes to the TLS
+/// client unchanged. After it, each read and each write passes through,
+/// with no copy and no buffer.
+struct AnswerWatch<S> {
+    /// The transport of the dial.
+    inner: S,
+    /// The wire version of the preamble of this dial.
+    ours: u8,
+    /// What the watch saw so far.
+    state: WatchState,
+}
+
+/// The state of an [`AnswerWatch`].
+enum WatchState {
+    /// No byte of the listener arrived yet.
+    First,
+    /// The first byte was `L`: the watch collects the eight bytes.
+    Answer {
+        /// The bytes of the answer so far.
+        bytes: [u8; VERSION_ANSWER_LEN],
+        /// The count of bytes in `bytes`.
+        len: usize,
+    },
+    /// The first byte started TLS.
+    Tls,
+}
+
+impl<S> AnswerWatch<S> {
+    /// Watch the transport of a dial with the wire version `ours`.
+    fn new(inner: S, ours: u8) -> Self {
+        Self {
+            inner,
+            ours,
+            state: WatchState::First,
+        }
+    }
+
+    /// Give back the transport.
+    fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+/// What the dialer found in place of the TLS handshake.
+#[derive(Debug, thiserror::Error)]
+enum AnswerError {
+    /// A version answer of another wire version.
+    #[error("the peer speaks wire version {0}")]
+    Version(u8),
+    /// The bytes start like an answer but are no valid answer.
+    #[error("malformed version answer: {0}")]
+    Malformed(String),
+}
+
+/// Judge the eight bytes of a version answer.
+///
+/// An answer that names the own version of the dialer is no version
+/// answer: a listener of that version runs TLS.
+fn answer_error(bytes: &[u8; VERSION_ANSWER_LEN], ours: u8) -> io::Error {
+    let error = match parse_version_answer(bytes) {
+        Ok(theirs) if theirs != ours => AnswerError::Version(theirs),
+        Ok(_) => AnswerError::Malformed("the answer names the own wire version".to_string()),
+        Err(error) => AnswerError::Malformed(error.to_string()),
+    };
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AnswerWatch<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                WatchState::Tls => return Pin::new(&mut this.inner).poll_read(cx, buf),
+                WatchState::First => {
+                    let start = buf.filled().len();
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+                    let read = &buf.filled()[start..];
+                    match read.first() {
+                        // The end of the stream reaches the TLS client.
+                        None => return Poll::Ready(Ok(())),
+                        Some(&ANSWER_FIRST_BYTE) => {
+                            let mut bytes = [0u8; VERSION_ANSWER_LEN];
+                            let len = read.len().min(VERSION_ANSWER_LEN);
+                            bytes[..len].copy_from_slice(&read[..len]);
+                            // The TLS client sees none of these bytes.
+                            buf.set_filled(start);
+                            this.state = WatchState::Answer { bytes, len };
+                        }
+                        Some(_) => {
+                            this.state = WatchState::Tls;
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+                WatchState::Answer { bytes, len } => {
+                    if *len == VERSION_ANSWER_LEN {
+                        return Poll::Ready(Err(answer_error(bytes, this.ours)));
+                    }
+                    let mut rest = ReadBuf::new(&mut bytes[*len..]);
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rest))?;
+                    let read = rest.filled().len();
+                    if read == 0 {
+                        let error = AnswerError::Malformed(format!(
+                            "the stream ended after {len} of {VERSION_ANSWER_LEN} bytes"
+                        ));
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                    }
+                    *len += read;
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AnswerWatch<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 /// The certificate type of both directions of the channel.
@@ -362,7 +624,24 @@ fn deadline_error() -> SecureError {
 /// The verifier of the dialer refuses a key that does not match the target.
 /// The listener refuses a key that it does not admit. The two failures reach
 /// the user as two different messages.
+///
+/// A version answer of another wire version ends the dial with
+/// [`SecureError::PeerVersion`]. A malformed answer is a failed handshake.
 fn dial_failure(error: std::io::Error) -> SecureError {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<AnswerError>())
+    {
+        Some(AnswerError::Version(theirs)) => {
+            return SecureError::PeerVersion { theirs: *theirs };
+        }
+        Some(malformed @ AnswerError::Malformed(_)) => {
+            return SecureError::HandshakeFailed {
+                detail: malformed.to_string(),
+            };
+        }
+        None => {}
+    }
     match tls_error(&error) {
         Some(rustls::Error::InvalidCertificate(
             CertificateError::ApplicationVerificationFailure,
@@ -1185,6 +1464,9 @@ mod tests {
 
     /// The listener refuses a version 1 preamble before any TLS byte.
     ///
+    /// The preamble has the magic, so the listener sends the version answer
+    /// in place of TLS.
+    ///
     /// Falsification: drop the `parse_preamble` check in `accept`. The
     /// listener then runs the TLS handshake on the version 1 bytes, and the
     /// match on the refusal reason goes RED.
@@ -1202,6 +1484,16 @@ mod tests {
         client_io.write_all(&v1).await.expect("the write must pass");
         client_io.flush().await.expect("the flush must pass");
 
+        // The listener sends the answer and no TLS byte, then ends its
+        // write side.
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must finish");
+        assert_eq!(received, build_version_answer(PROTOCOL_VERSION));
+        drop(client_io);
+
         let error = listen_error_of(
             listen.await.expect("the listen task must finish"),
             "the listener must refuse the version 1 preamble",
@@ -1212,14 +1504,548 @@ mod tests {
             }
             other => panic!("expected the version refusal, got: {other:?}"),
         }
+    }
 
-        // The listener sent no byte, so the dialer reads the closed stream.
-        let mut answer = [0u8; 1];
-        let read = client_io
-            .read(&mut answer)
+    // -- The version answer --
+
+    /// The bytes that stand for the first TLS message of a real dialer.
+    const CLIENT_HELLO_STAND_IN: [u8; 400] = [0x16; 400];
+
+    /// The address of the dialer in the version answer cases.
+    fn dialer_address() -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, 7], 40123))
+    }
+
+    /// Return the captured lines that name a wire version.
+    fn wire_version_lines(log: &str) -> Vec<String> {
+        log.lines()
+            .filter(|line| line.contains("wire version"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A listener of another version answers with eight bytes.
+    ///
+    /// The dialer writes its preamble of version 5 and its first TLS bytes,
+    /// as a real dialer does. The listener of version 4 writes `"LPTR"`,
+    /// the byte 4, and three zero bytes, and ends its write side. It keeps
+    /// reading, so the unread bytes of the dialer cause no reset, and it
+    /// closes when the dialer closes. It writes one `warn` line with the
+    /// address and both versions, and no key.
+    ///
+    /// Falsification: return the refusal in `accept_of` before the call of
+    /// `answer_version`. The byte assertion goes RED. Drop the stream in
+    /// place of the read in `answer_version`. The later write of the dialer
+    /// then fails, and that assertion goes RED.
+    #[tokio::test]
+    async fn another_version_gets_the_answer() {
+        let listener = Party::new();
+        let key_hex: String = listener
+            .spki
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let configs = listener_configs(&listener, Vec::new(), true);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen =
+            tokio::spawn(
+                async move { accept_of(server_io, &configs, 4, Some(dialer_address())).await },
+            );
+
+        client_io
+            .write_all(&build_preamble(DialKind::Linked))
             .await
-            .expect("the read must finish");
-        assert_eq!(read, 0, "the listener must send no TLS byte");
+            .expect("the preamble write must pass");
+        client_io
+            .write_all(&CLIENT_HELLO_STAND_IN)
+            .await
+            .expect("the TLS bytes must go out");
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must reach the end of the stream");
+        assert_eq!(
+            received,
+            [0x4C, 0x50, 0x54, 0x52, 0x04, 0x00, 0x00, 0x00],
+            "the listener writes the answer of version 4 and ends its write side"
+        );
+
+        // The listener still reads, so a later byte of the dialer lands.
+        client_io
+            .write_all(&CLIENT_HELLO_STAND_IN)
+            .await
+            .expect("the listener must still read after its answer");
+        client_io.flush().await.expect("the flush must pass");
+        assert!(
+            !listen.is_finished(),
+            "the listener must wait for the close of the dialer"
+        );
+        drop(client_io);
+
+        let error = listen_error_of(
+            tokio::time::timeout(Duration::from_secs(1), listen)
+                .await
+                .expect("the listener must close when the dialer closes")
+                .expect("the listen task must finish"),
+            "the listener must refuse the other version",
+        );
+        assert!(
+            matches!(
+                error,
+                SecureError::PeerRefused {
+                    reason: RefusalReason::ProtocolVersionRequired
+                }
+            ),
+            "the listener keeps the version refusal: {error:?}"
+        );
+
+        drop(guard);
+        let log = captured(&lines);
+        let answer_lines = wire_version_lines(&log);
+        assert_eq!(answer_lines.len(), 1, "one line names the answer: {log}");
+        let line = &answer_lines[0];
+        assert!(line.starts_with("WARN "), "the line is a warn line: {line}");
+        assert!(
+            line.contains("ours 4, theirs 5 (address 192.0.2.7:40123)"),
+            "the line names both versions and the address: {line}"
+        );
+        assert!(
+            !log.to_ascii_lowercase().contains(&key_hex[..32]),
+            "the log must hold no key bytes: {log}"
+        );
+    }
+
+    /// A listener holds a silent dialer for two seconds at most.
+    ///
+    /// Falsification: remove the time bound of the read in
+    /// `answer_version`. The listener then waits for the handshake bound,
+    /// and the elapsed time goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_read_ends_after_two_seconds() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let started = Instant::now();
+        let listen = tokio::spawn(async move { accept_of(server_io, &configs, 4, None).await });
+        client_io
+            .write_all(&build_preamble(DialKind::Link))
+            .await
+            .expect("the preamble write must pass");
+
+        let result = listen.await.expect("the listen task must finish");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= ANSWER_LINGER && elapsed < ANSWER_LINGER + Duration::from_millis(100),
+            "the listener closes after two seconds: {elapsed:?}"
+        );
+        listen_error_of(result, "the listener must refuse the other version");
+
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must reach the end of the stream");
+        assert_eq!(received, build_version_answer(4));
+    }
+
+    /// A wrong magic gets no answer.
+    ///
+    /// The eight bytes carry another version, but not the magic. The
+    /// listener sends nothing and writes no line about a version.
+    ///
+    /// Falsification: send the answer for `BadMagic` in `accept_of` too.
+    /// The read then returns the eight bytes, and the case goes RED.
+    #[tokio::test]
+    async fn a_wrong_magic_gets_no_answer() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen =
+            tokio::spawn(
+                async move { accept_of(server_io, &configs, 4, Some(dialer_address())).await },
+            );
+        let wrong: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x51, 0x05, 0x02, 0x00, 0x00];
+        client_io
+            .write_all(&wrong)
+            .await
+            .expect("the write must pass");
+        client_io.flush().await.expect("the flush must pass");
+
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must reach the end of the stream");
+        assert!(
+            received.is_empty(),
+            "the listener writes nothing: {received:?}"
+        );
+        let error = listen_error_of(
+            listen.await.expect("the listen task must finish"),
+            "the listener must refuse the wrong magic",
+        );
+        assert!(
+            matches!(error, SecureError::Proto(ProtoError::BadMagic)),
+            "the error names the magic: {error:?}"
+        );
+
+        drop(guard);
+        let log = captured(&lines);
+        assert!(
+            wire_version_lines(&log).is_empty(),
+            "no line names a wire version: {log}"
+        );
+    }
+
+    /// A dial to a listener of another version ends with the peer version.
+    ///
+    /// The production dialer of version 5 meets the listener of version 4.
+    /// The dialer reads the answer in place of TLS and ends with the peer
+    /// version 4.
+    ///
+    /// Falsification: pass every first byte to the TLS client in
+    /// `AnswerWatch`. The TLS client then fails on the answer, and the
+    /// match goes RED.
+    #[tokio::test]
+    async fn the_dialer_reads_the_answer() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+
+        for intent in [DialKind::Link, DialKind::Linked] {
+            let configs = listener_configs(&listener, vec![dialer.spki.clone()], true);
+            let (client_io, server_io) = duplex(DUPLEX_SIZE);
+            let listen =
+                tokio::spawn(async move { accept_as_version(server_io, &configs, 4).await });
+            let error = dial_error_of(
+                connect(client_io, Arc::clone(&config), intent).await,
+                "the dial to a listener of version 4 must fail",
+            );
+            assert!(
+                matches!(error, SecureError::PeerVersion { theirs: 4 }),
+                "the dialer ends with the peer version 4 ({intent:?}): {error:?}"
+            );
+            let refused = listen_error_of(
+                listen.await.expect("the listen task must finish"),
+                "the listener must refuse the dial",
+            );
+            assert!(
+                matches!(
+                    refused,
+                    SecureError::PeerRefused {
+                        reason: RefusalReason::ProtocolVersionRequired
+                    }
+                ),
+                "the listener keeps the version refusal: {refused:?}"
+            );
+        }
+    }
+
+    /// A listener that closes with no answer keeps the old dial error.
+    ///
+    /// A build before the version answer reads the preamble and closes. The
+    /// dial fails as it did before: the TLS client reads the end of the
+    /// stream. The reference is a plain TLS client with no watch.
+    ///
+    /// Falsification: map the end of the stream to a malformed answer in
+    /// `AnswerWatch`. The dial error then differs from the reference, and
+    /// the case goes RED.
+    #[tokio::test]
+    async fn a_close_with_no_answer_keeps_the_old_error() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let old_listener = tokio::spawn(closing_listener(server_io));
+        let error = dial_error_of(
+            connect(client_io, Arc::clone(&config), DialKind::Linked).await,
+            "the dial to a closing listener must fail",
+        );
+        old_listener.await.expect("the listener must finish");
+
+        // The same close, read by a plain TLS client.
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let old_listener = tokio::spawn(closing_listener(server_io));
+        client_io
+            .write_all(&build_preamble(DialKind::Linked))
+            .await
+            .expect("the preamble write must pass");
+        let plain = TlsConnector::from(config)
+            .connect(server_name().expect("the server name"), client_io)
+            .await;
+        let reference = match plain {
+            Ok(_) => panic!("the plain dial must fail"),
+            Err(error) => dial_failure(error),
+        };
+        old_listener.await.expect("the listener must finish");
+
+        match (&error, &reference) {
+            (
+                SecureError::Io { context, source },
+                SecureError::Io {
+                    context: reference_context,
+                    source: reference_source,
+                },
+            ) => {
+                assert_eq!(context, reference_context);
+                assert_eq!(source.kind(), reference_source.kind());
+                assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            _ => panic!("the dial keeps the old error: {error:?}, reference: {reference:?}"),
+        }
+    }
+
+    /// A listener of the same version starts TLS, and nobody names a version.
+    ///
+    /// The first byte of the listener is a TLS byte. The watch passes it to
+    /// the TLS client, and the handshake completes. The completed channel
+    /// carries data in both directions. No log line names a wire version.
+    ///
+    /// Falsification: take every first byte as the start of an answer in
+    /// `AnswerWatch`. The dial then fails, and the case goes RED.
+    #[tokio::test]
+    async fn a_tls_first_byte_starts_the_handshake() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen =
+            tokio::spawn(async move { accept_from(server_io, &configs, dialer_address()).await });
+        let (mut dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Linked)
+            .await
+            .expect("the dial must complete");
+        let (mut listen_stream, _) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+        assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
+
+        dial_stream
+            .write_all(b"to the listener")
+            .await
+            .expect("the dialer write must pass");
+        dial_stream.flush().await.expect("the flush must pass");
+        let mut inbound = [0u8; 15];
+        listen_stream
+            .read_exact(&mut inbound)
+            .await
+            .expect("the listener read must pass");
+        assert_eq!(&inbound, b"to the listener");
+        listen_stream
+            .write_all(b"to the dialer")
+            .await
+            .expect("the listener write must pass");
+        listen_stream.flush().await.expect("the flush must pass");
+        let mut outbound = [0u8; 13];
+        dial_stream
+            .read_exact(&mut outbound)
+            .await
+            .expect("the dialer read must pass");
+        assert_eq!(&outbound, b"to the dialer");
+
+        drop(guard);
+        let log = captured(&lines);
+        assert!(
+            wire_version_lines(&log).is_empty(),
+            "no line names a wire version: {log}"
+        );
+        assert!(
+            !log.lines().any(|line| line.starts_with("WARN ")),
+            "a dial of one version writes no warn line: {log}"
+        );
+    }
+
+    /// A short answer fails as a failed handshake, not as a peer version.
+    ///
+    /// The listener sends one to seven bytes of an answer and ends the
+    /// stream.
+    ///
+    /// Falsification: judge the answer at seven bytes in `AnswerWatch`.
+    /// The case of seven bytes then gives the peer version and goes RED.
+    #[tokio::test]
+    async fn a_short_answer_fails_the_handshake() {
+        let answer = build_version_answer(4);
+        for len in 1..VERSION_ANSWER_LEN {
+            let error = dial_fake_listener(answer[..len].to_vec(), true).await;
+            assert!(
+                matches!(&error, SecureError::HandshakeFailed { detail } if detail.contains("version answer")),
+                "{len} bytes are no answer: {error:?}"
+            );
+        }
+    }
+
+    /// A malformed answer fails as a failed handshake.
+    ///
+    /// The bytes start with `L`, but the magic is wrong, or a byte of the
+    /// last three is not zero.
+    ///
+    /// Falsification: skip the check of the last three bytes in
+    /// `parse_version_answer` (lptr-proto). The case with a byte that is not
+    /// zero then gives the peer version and goes RED.
+    #[tokio::test]
+    async fn a_malformed_answer_fails_the_handshake() {
+        let mut forms = vec![
+            b"LPTX\x04\x00\x00\x00".to_vec(),
+            b"LXTR\x04\x00\x00\x00".to_vec(),
+        ];
+        for index in 5..VERSION_ANSWER_LEN {
+            let mut answer = build_version_answer(4);
+            answer[index] = 1;
+            forms.push(answer.to_vec());
+        }
+        for form in forms {
+            let error = dial_fake_listener(form.clone(), true).await;
+            assert!(
+                matches!(&error, SecureError::HandshakeFailed { detail } if detail.contains("version answer")),
+                "{form:?} is no answer: {error:?}"
+            );
+        }
+    }
+
+    /// An answer that names the own version of the dialer is no answer.
+    ///
+    /// Falsification: accept each parsed version in `answer_error`. The
+    /// case then gives the peer version 5 and goes RED.
+    #[tokio::test]
+    async fn an_answer_of_the_own_version_fails_the_handshake() {
+        let error = dial_fake_listener(build_version_answer(PROTOCOL_VERSION).to_vec(), true).await;
+        assert!(
+            matches!(&error, SecureError::HandshakeFailed { detail } if detail.contains("own wire version")),
+            "the own version is no answer: {error:?}"
+        );
+    }
+
+    /// The answer can arrive in pieces. Bytes after the answer change
+    /// nothing.
+    #[tokio::test]
+    async fn an_answer_in_pieces_gives_the_peer_version() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
+        let fake = tokio::spawn(async move {
+            let mut preamble = [0u8; PREAMBLE_LEN];
+            server_io.read_exact(&mut preamble).await?;
+            let answer = build_version_answer(6);
+            for piece in [&answer[..1], &answer[1..5], &answer[5..]] {
+                server_io.write_all(piece).await?;
+                server_io.flush().await?;
+                tokio::task::yield_now().await;
+            }
+            // The dialer can close after the answer, so these bytes may
+            // meet a closed stream.
+            let _ = server_io.write_all(&[0x16; 32]).await;
+            let _ = server_io.shutdown().await;
+            let mut rest = Vec::new();
+            let _ = server_io.read_to_end(&mut rest).await;
+            Ok::<(), io::Error>(())
+        });
+        let error = dial_error_of(
+            connect(client_io, config, DialKind::Linked).await,
+            "the dial must end at the answer",
+        );
+        assert!(
+            matches!(error, SecureError::PeerVersion { theirs: 6 }),
+            "the dialer ends with the peer version 6: {error:?}"
+        );
+        fake.await
+            .expect("the fake listener must finish")
+            .expect("the fake listener I/O must pass");
+    }
+
+    /// The read of the answer has the time bound of the handshake.
+    ///
+    /// The listener sends three bytes of an answer and then holds the
+    /// stream open.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_answer_meets_the_handshake_bound() {
+        let started = Instant::now();
+        let error = dial_fake_listener(b"LPT".to_vec(), false).await;
+        assert!(
+            matches!(
+                error,
+                SecureError::HandshakeTimeout {
+                    secs: HANDSHAKE_TIMEOUT_SECS
+                }
+            ),
+            "the stalled answer meets the bound: {error:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)
+                && elapsed < Duration::from_secs(HANDSHAKE_TIMEOUT_SECS + 1),
+            "the bound is the handshake bound: {elapsed:?}"
+        );
+    }
+
+    /// A listener of a build before the version answer: it reads the
+    /// preamble and closes with no byte.
+    async fn closing_listener(mut stream: tokio::io::DuplexStream) {
+        let mut preamble = [0u8; PREAMBLE_LEN];
+        let _ = stream.read_exact(&mut preamble).await;
+        drop(stream);
+    }
+
+    /// Dial a fake listener that sends `bytes` after the preamble.
+    ///
+    /// With `end`, the listener then ends its write side and reads to the
+    /// end of the stream. Without it, the listener holds the stream open.
+    /// The call returns the error of the dial.
+    async fn dial_fake_listener(bytes: Vec<u8>, end: bool) -> SecureError {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
+        let fake = tokio::spawn(async move {
+            let mut preamble = [0u8; PREAMBLE_LEN];
+            server_io.read_exact(&mut preamble).await?;
+            server_io.write_all(&bytes).await?;
+            server_io.flush().await?;
+            if end {
+                server_io.shutdown().await?;
+            }
+            let mut rest = Vec::new();
+            server_io.read_to_end(&mut rest).await.map(|_| ())
+        });
+        let error = dial_error_of(
+            connect(client_io, config, DialKind::Linked).await,
+            "the dial to the fake listener must fail",
+        );
+        fake.await
+            .expect("the fake listener must finish")
+            .expect("the fake listener I/O must pass");
+        error
+    }
+
+    /// Take the error of a dial result.
+    fn dial_error_of<S>(
+        result: Result<(client::TlsStream<S>, HandshakeOutcome), SecureError>,
+        reason: &str,
+    ) -> SecureError {
+        match result {
+            Ok(_) => panic!("{reason}"),
+            Err(error) => error,
+        }
     }
 
     /// A wrong magic gives the protocol error of the preamble.

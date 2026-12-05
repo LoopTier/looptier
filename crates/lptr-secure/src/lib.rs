@@ -30,7 +30,7 @@ pub use config::{
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use handshake::accept_as_version;
-pub use handshake::{HandshakeOutcome, accept, connect};
+pub use handshake::{HandshakeOutcome, accept, accept_from, connect};
 /// The stream adapter that refuses every key refresh. Test use only.
 #[cfg(any(test, feature = "test-util"))]
 pub use keyupdate::NoTrafficKeys;
@@ -84,6 +84,16 @@ pub enum SecureError {
     /// The dialer reads the `access_denied` alert on its first read.
     #[error("the peer rejected the connection")]
     PeerRejected,
+
+    /// The listener answered the preamble with its own wire version.
+    ///
+    /// The answer comes before TLS, so no key signs it. The dialer takes
+    /// it as advice only: it changes no state and no trust record.
+    #[error("the peer speaks wire version {theirs}")]
+    PeerVersion {
+        /// The wire version of the listener.
+        theirs: u8,
+    },
 
     /// The peer key does not match the intended Device ID.
     #[error("peer binding check failed: the peer key does not match the target device")]

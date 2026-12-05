@@ -589,6 +589,13 @@ pub const INBOUND_CONNECTION_CLOSED_PEER: Line = Line::new(
     Level::WARN,
     "inbound connection closed: {reason} (peer {peer})",
 );
+/// A dialer of another wire version got the version answer. The line
+/// names the address of the dialer: no key of the peer is known before
+/// the handshake.
+pub const INBOUND_OTHER_WIRE_VERSION: Line = Line::new(
+    Level::WARN,
+    "inbound dial of another wire version: ours {ours}, theirs {theirs} (address {address})",
+);
 
 // -- The lines of the capabilities --
 
@@ -729,6 +736,7 @@ pub const LINES: &[&Line] = &[
     &FAILURE_COUNTER_RESET_FAILED,
     &FAILURE_COUNTER_SAVE_FAILED,
     &INBOUND_CONNECTION_CLOSED_PEER,
+    &INBOUND_OTHER_WIRE_VERSION,
     &FILES_REQUEST,
     &AGENT_ADDED,
     &AGENT_CHANGED,
