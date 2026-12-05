@@ -3144,11 +3144,13 @@ fn lan_tailscale_tunnel_two_dials_to_one_peer_at_one_time_both_pass() {
     });
 }
 
-/// Two relay checks at one time both pass.
+/// Two relay checks at one time run one after the other, and both pass.
 ///
 /// The tunnel server knows one tunnel for each client key. Two clients
 /// of the check key at one time do not both pass. One lock lets one
-/// check run at a time.
+/// check run at a time. The hold of the test build keeps the dial of
+/// the first check. The second check must then wait, and it makes no
+/// client. After the release, both checks pass.
 #[test]
 fn lan_tailscale_tunnel_two_relay_checks_at_one_time_both_pass() {
     let region = start_test_relay();
@@ -3157,19 +3159,34 @@ fn lan_tailscale_tunnel_two_relay_checks_at_one_time_both_pass() {
         wait_until(PEER_WAIT, || node.state_sync() == StackState::Joined),
         "the first relay check must pass"
     );
-    let started = Instant::now();
-    let (one, two) = std::thread::scope(|scope| {
+    let (one, two, held, before, during) = std::thread::scope(|scope| {
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
         let one = scope.spawn(|| node.check_relay());
+        // SAFETY: the call takes one number.
+        let held = unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) } == 1;
+        let before = table_size();
         let two = scope.spawn(|| node.check_relay());
+        std::thread::sleep(Duration::from_secs(1));
+        let during = table_size();
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
         (
             one.join().expect("the first check must not panic"),
             two.join().expect("the second check must not panic"),
+            held,
+            before,
+            during,
         )
     });
-    let took = started.elapsed();
+    assert!(held, "the first check must reach the hold");
+    assert_eq!(
+        during, before,
+        "the second check must wait for the first one and make no client"
+    );
     assert!(
         one.is_ok() && two.is_ok(),
-        "both checks must pass after {took:?}: {one:?}, {two:?}"
+        "both checks must pass: {one:?}, {two:?}"
     );
 }
 
