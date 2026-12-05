@@ -26,7 +26,7 @@ these command groups:
 - `lptr holder` -- restart or stop the session holder of a Point.
 - `lptr completions` -- print the completion script of a shell.
 
-`lptr <group> --help` lists the commands of a group.
+`lptr <group> --help` lists the commands or the options of a group.
 
 Build and test:
 
