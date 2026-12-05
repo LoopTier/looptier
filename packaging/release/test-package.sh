@@ -417,6 +417,31 @@ a_leaked_value_with_a_line_break_does_not_print() {
     fi
 }
 
+# The signature must stay the last change of a macOS file. So the SHA-256
+# of lptr in each archive equals the SHA-256 of its input file. The input
+# of each target holds every byte value, so a change of any byte shows.
+the_lptr_of_each_archive_has_the_digest_of_its_input() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    for target in $targets; do
+        LC_ALL=C awk 'BEGIN { for (i = 0; i < 256; i++) printf "%c", i }' >"$dir/build/lptr-$target/lptr" &&
+            printf '%s\n' "$target" >>"$dir/build/lptr-$target/lptr" || return 1
+    done
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    for target in $targets; do
+        folder=lptr-$version-$target
+        want_sum=$(sha256sum <"$dir/build/lptr-$target/lptr")
+        if ! got_sum=$(tar -xzOf "$dir/out1/release/$folder.tar.gz" "$folder/lptr" | sha256sum); then
+            why="cannot read lptr from the archive of $target"
+            return 1
+        fi
+        if [ "$got_sum" != "$want_sum" ]; then
+            why="$target: the SHA-256 of lptr in the archive differs from its input"
+            return 1
+        fi
+    done
+}
+
 package_usage_errors_exit_2() {
     make_inputs || { why="cannot make the inputs"; return 1; }
     run "$here/package.sh" "$version" "$time" "$dir/build" "$dir/tree" "$dir/out1"
@@ -451,6 +476,7 @@ an_empty_completion_text_stops_the_script
 a_failed_native_lptr_stops_the_script
 the_native_lptr_starts_with_a_clean_environment
 a_leaked_value_with_a_line_break_does_not_print
+the_lptr_of_each_archive_has_the_digest_of_its_input
 package_usage_errors_exit_2
 "
 
