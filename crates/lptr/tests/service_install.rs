@@ -4901,11 +4901,14 @@ fn upgrade_refuses_an_unknown_count_before_any_write() {
 ///
 /// The unit folder holds the old unit form. The reinstall then moves the
 /// host to the holder units and ends the holder. The main process of the
-/// unit answers one terminal session. Each run refuses with the line of
-/// `sessions_open` and exits 1. No unit changes, and stdout stays empty.
+/// unit answers one terminal session. Each run refuses with its own line
+/// of open sessions and exits 1. The line names no option, because the
+/// step has none. No unit changes, and stdout stays empty.
 ///
 /// Wrong product: a step with no session refusal. It then runs the
 /// reinstall and stops `lptr.service`, and the record assertion goes RED.
+/// A step with the line of `service stop` names `--force`, and the line
+/// assertion goes RED.
 #[test]
 fn upgrade_of_the_old_form_with_open_sessions_changes_nothing() {
     let case = Case::new();
@@ -4922,7 +4925,11 @@ fn upgrade_of_the_old_form_with_open_sessions_changes_nothing() {
         let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
         assert_eq!(code, Some(1), "{args:?}: {stderr}");
         assert_eq!(stdout, "", "{args:?}: no result");
-        assert!(stderr.contains("one session is open"), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "error: one session is open on this point, and this upgrade ends it; nothing changed\n",
+            "{args:?}"
+        );
         assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
         assert_eq!(unit_texts(&case), before, "{args:?}: no write");
     }

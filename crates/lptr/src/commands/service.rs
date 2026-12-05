@@ -301,7 +301,16 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         ManagedSessions::Unknown(doubt) => return report_doubt(cat, doubt),
     };
     if sessions > 0 && manager.ends_sessions(SessionCommand::Install) {
-        return report_error(cat, &ManagerError::SessionsOpen { count: sessions });
+        // The step has no option that ends sessions, so the line names none.
+        eprint_error(
+            cat,
+            &cat.getn1(
+                "error-service-upgrade-sessions-open",
+                "count",
+                i64::try_from(sessions).unwrap_or(i64::MAX),
+            ),
+        );
+        return EXIT_CODE_ERROR;
     }
     let after = match install_and_wait(cat, manager.as_ref(), &preflight, data_dir, false, false) {
         Ok(info) => info.build,

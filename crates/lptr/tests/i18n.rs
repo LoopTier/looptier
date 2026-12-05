@@ -2595,6 +2595,7 @@ const PACKAGING_KEYS: &[&str] = &[
     "service-holder-line",
     "service-binary-missing-line",
     "error-service-upgrade-count-unknown",
+    "error-service-upgrade-sessions-open",
     "error-service-socket-not-started",
     "service-count-doubt-other-process",
     "service-count-doubt-no-credential",
