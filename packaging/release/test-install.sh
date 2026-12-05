@@ -136,6 +136,12 @@ ended() {
     ! alive "$1"
 }
 
+# Return 0 when the process $1 runs and this shell is its parent. A process
+# ID that the system gave again to another process fails this check.
+own_child() {
+    alive "$1" && [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = "$$" ]
+}
+
 # Wait up to $1 tenths of a second for the command after it to pass.
 wait_for() {
     tries=$1
@@ -159,9 +165,11 @@ finish() {
         wait "$group_pid" 2>/dev/null
     fi
     if [ -n "$server_pid" ]; then
-        kill -s TERM "$server_pid" 2>/dev/null
-        if ! wait_for 50 ended "$server_pid"; then
-            kill -s KILL "$server_pid" 2>/dev/null
+        if own_child "$server_pid"; then
+            kill -s TERM "$server_pid" 2>/dev/null
+            if ! wait_for 50 ended "$server_pid" && own_child "$server_pid"; then
+                kill -s KILL "$server_pid" 2>/dev/null
+            fi
         fi
         wait "$server_pid" 2>/dev/null
         if alive "$server_pid"; then
@@ -818,7 +826,12 @@ folder_off_the_path_case() {
     run_install
     installed "on the path" &&
         lacks_out "is not on PATH" "on the path" &&
-        has_out "  fpath=(\"$home/.local/share/zsh/site-functions\" \$fpath)" "on the path"
+        has_out "  fpath=(\"$home/.local/share/zsh/site-functions\" \$fpath)" "on the path" || return 1
+    # A folder whose name starts with the install folder is another folder.
+    x_path=$home/.local/bin2:$PATH
+    run_install
+    installed "a longer folder on the path" &&
+        has_out "The folder $home/.local/bin is not on PATH." "a longer folder on the path"
 }
 
 a_folder_off_the_path_prints_the_line() {
@@ -1583,6 +1596,7 @@ target_folder_case() {
         .local/share/fish/vendor_completions.d/lptr.fish \
         .local/share/zsh/site-functions/_lptr .local/share/man/man1/lptr.1; do
         rm -rf "$home" && mkdir "$home" || return 1
+        label=$target
         case $target in
             link:*)
                 target=${target#link:}
@@ -1593,8 +1607,8 @@ target_folder_case() {
         esac
         keep_home
         run_install
-        stopped "the target $home/$target is a folder" "$target" && one_err_line "$target" &&
-            no_request "$target" || return 1
+        stopped "the target $home/$target is a folder" "$label" && one_err_line "$label" &&
+            no_request "$label" || return 1
     done
 }
 
