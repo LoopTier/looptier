@@ -1797,8 +1797,9 @@ mod tests {
     /// A stream at the bound of 8192 bytes or over it with no line end
     /// gives no line. A line of 100,000 bytes with a line end gives
     /// nothing, and the next line arrives whole. A line of exactly 8192
-    /// bytes arrives. The test names the bound as a number, so a change
-    /// of the constant fails it.
+    /// bytes arrives. A line of 8193 bytes with a line end gives nothing.
+    /// The test names the bound as a number, so a change of the constant
+    /// fails it.
     ///
     /// Falsification: give a full part of the bound to the callback.
     /// The first case then gets a line and goes RED.
@@ -1818,11 +1819,15 @@ mod tests {
         stream.extend_from_slice(b"after\n");
         stream.extend(vec![b'w'; 8192]);
         stream.push(b'\n');
+        stream.extend(vec![b'v'; 8193]);
+        stream.push(b'\n');
+        stream.extend_from_slice(b"last\n");
         let mut lines = Vec::new();
         read_log_lines(&stream[..], |line| lines.push(line));
-        assert_eq!(lines.len(), 2, "two whole lines: {:?}", lines.first());
+        assert_eq!(lines.len(), 3, "three whole lines: {:?}", lines.first());
         assert_eq!(lines[0], "after");
         assert_eq!(lines[1].len(), 8192, "a line of the bound arrives");
+        assert_eq!(lines[2], "last", "a line of 8193 bytes gives nothing");
     }
 
     /// The buffer of the reader stays at the bound while a long line
