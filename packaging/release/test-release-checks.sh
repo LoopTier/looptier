@@ -1613,6 +1613,149 @@ read_release_steps() {
     fi
 }
 
+# The run blocks of the job release, and the gates of the jobs attest and
+# release. awk joins a shell line that ends with "\" with the next line.
+# It prints a line for each break of these rules:
+#   - one "gh release create" line, with the word --draft;
+#   - one "gh release upload" line and one "gh release edit" line;
+#   - create, upload, and edit are in three steps, in this order;
+#   - only the edit line holds --draft=false;
+#   - no line of the jobs attest and release has the key "if" or
+#     "continue-on-error", outside a run block;
+#   - the step of the create and the step of the edit each hold the line
+#     '*-rc.*) set -- --prerelease --latest=false ;;' one time, and no
+#     other step holds it;
+#   - the create line and the edit line pass "$@".
+# A step starts at a "- " line with 6 spaces below "steps:" of the job.
+# The reader does not see a call in a script that a step runs. It also
+# does not see a gh call with another word between "gh" and "release".
+read_release_job() {
+    found=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
+            if (k !~ /:/) {
+                return ""
+            }
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
+        function has_word(text, word) {
+            return index(" " text " ", " " word " ") > 0
+        }
+        function bad(text) {
+            print text
+        }
+        function check(text, nr) {
+            if (text ~ /gh[[:space:]]+release[[:space:]]+create([[:space:]]|$)/) {
+                creates++
+                create_step = step
+                if (!has_word(text, "--draft")) {
+                    bad(nr ": the create has no --draft")
+                }
+                if (!has_word(text, "\"$@\"")) {
+                    bad(nr ": the create does not pass \"$@\"")
+                }
+            }
+            if (text ~ /gh[[:space:]]+release[[:space:]]+upload([[:space:]]|$)/) {
+                uploads++
+                upload_step = step
+            }
+            if (text ~ /gh[[:space:]]+release[[:space:]]+edit([[:space:]]|$)/) {
+                edits++
+                edit_step = step
+                if (!has_word(text, "--draft=false")) {
+                    bad(nr ": the edit has no --draft=false")
+                }
+                if (!has_word(text, "\"$@\"")) {
+                    bad(nr ": the edit does not pass \"$@\"")
+                }
+            } else if (index(text, "--draft=false") > 0) {
+                bad(nr ": a line other than the edit holds --draft=false")
+            }
+            if (text == "*-rc.*) set -- --prerelease --latest=false ;;") {
+                rc[step]++
+                rcs++
+            }
+        }
+        function shell(text, nr) {
+            sub(/^[[:space:]]+/, "", text)
+            sub(/[[:space:]]+$/, "", text)
+            if (pending != "") {
+                text = pending " " text
+                nr = pending_nr
+            }
+            if (text ~ /\\$/) {
+                sub(/[[:space:]]*\\$/, "", text)
+                pending = text
+                pending_nr = nr
+                return
+            }
+            pending = ""
+            if (text !~ /^#/) {
+                check(text, nr)
+            }
+        }
+        function end_run() {
+            if (pending != "") {
+                text = pending
+                pending = ""
+                check(text, pending_nr)
+            }
+            in_run = 0
+        }
+        { indent = match($0, /[^ ]/) - 1 }
+        in_run && /^[[:space:]]*$/ { next }
+        in_run && indent <= run_indent { end_run() }
+        in_run {
+            if (job == "release") {
+                shell($0, FNR)
+            }
+            next
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        in_jobs && indent == 2 { job = key_of($0); in_steps = 0; next }
+        job != "attest" && job != "release" { next }
+        {
+            key = key_of($0)
+            if (key == "if" || key == "continue-on-error") {
+                bad(FNR ": the job " job " has the key " key)
+            }
+        }
+        indent == 4 { in_steps = (key == "steps") }
+        job == "release" && in_steps && indent == 6 && /^      -[[:space:]]/ { step++ }
+        key == "run" {
+            in_run = 1
+            value = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", value)
+            run_indent = length($0) - length(value)
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            if (job == "release" && value !~ /^[|>]/) {
+                shell(value, FNR)
+                end_run()
+            }
+        }
+        END {
+            end_run()
+            if (creates != 1 || uploads != 1 || edits != 1) {
+                bad("the job release has " creates + 0 " create, " uploads + 0 " upload, and " edits + 0 " edit lines, not one of each")
+            } else if (!(create_step < upload_step && upload_step < edit_step)) {
+                bad("the steps of create, upload, and edit are " create_step ", " upload_step ", " edit_step ", not three steps in this order")
+            }
+            if (rcs != 2 || rc[create_step] != 1 || rc[edit_step] != 1) {
+                bad("the pre-release line is not one time in the step of the create and one time in the step of the edit")
+            }
+        }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: the job release breaks these rules: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # Write the file $dir/<name>: the good fixture, with <text> after the
 # first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
 # as a new line.
@@ -1750,6 +1893,23 @@ only_the_release_job_makes_a_release() {
         "$dir/release-api-write.yml" "$dir/release-read-write.yml"
 }
 
+the_release_job_drafts_uploads_and_publishes_in_order() {
+    # The texts hold shell words of the workflow. The shell must not
+    # expand them, so they stay in single quotes.
+    # shellcheck disable=SC2016
+    variant_replace release-no-draft.yml '^          gh release create' '          gh release create "$TAG" --notes-file text.md "$@"' &&
+        variant_replace release-upload-publish.yml '^        run: gh release upload' '        run: gh release upload "$TAG" release/* --draft=false' &&
+        variant_replace release-two-steps.yml '^      - name: Publish the release$' '      # The publish is in the step of the upload.' &&
+        variant release-step-if.yml '^      - name: Publish the release$' '        if: always()' &&
+        variant attest-continue.yml '^  attest:$' '    continue-on-error: true' &&
+        variant_replace release-rc-latest.yml '^            \*-rc\.\*\)' '            *-rc.*) set -- --prerelease ;;' &&
+        variant_replace release-edit-args.yml '^          gh release edit' '          gh release edit "$TAG" --draft=false' ||
+        return 1
+    check_reader read_release_job workflow-good.yml "$dir/release-no-draft.yml" \
+        "$dir/release-upload-publish.yml" "$dir/release-two-steps.yml" "$dir/release-step-if.yml" \
+        "$dir/attest-continue.yml" "$dir/release-rc-latest.yml" "$dir/release-edit-args.yml"
+}
+
 tests="
 a_wrong_tag_fails
 a_missing_changelog_section_fails
@@ -1815,6 +1975,7 @@ the_build_matrix_has_the_five_targets_and_their_runners
 no_job_reads_a_secret_and_only_release_reads_the_token
 only_attest_and_release_have_a_write_permission
 only_the_release_job_makes_a_release
+the_release_job_drafts_uploads_and_publishes_in_order
 "
 
 passed=0

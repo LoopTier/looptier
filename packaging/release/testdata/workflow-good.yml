@@ -58,6 +58,7 @@ jobs:
   package:
     needs:
       - build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -74,17 +75,28 @@ jobs:
       - run: true
   release:
     needs: attest
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Make, fill, and publish the release
+      - name: Make the release as a draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
-          gh release create "$TAG" --draft --notes-file text.md
-          gh release upload "$TAG" release/*
-          gh release edit "$TAG" --draft=false
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release create "$TAG" --draft --notes-file text.md \
+            "$@"
+      - name: Upload the release files
+        run: gh release upload "$TAG" release/*
+      - name: Publish the release
+        run: |
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release edit "$TAG" --draft=false "$@"
