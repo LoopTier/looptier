@@ -12,14 +12,16 @@
 # reaches a public host. The test ends both servers by
 # their process ID on each exit path.
 #
-# Each run of install.sh gets a new home folder, a new TMPDIR, the address
-# variable LPTR_INSTALL_BASE_URL, and the test certificate in
-# CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, sysctl, and getconf programs come first
-# on PATH. A stand-in curl comes first too: it stops when -q is not its
-# first argument, records its arguments, and runs the real curl. Each archive has the layout of a release archive: one top folder
-# with the name of the archive, a stand-in program for lptr, the manual
-# page, the license files, and the three completion scripts in the folder
-# completions. The test writes each file. The stand-in prints a version
+# Each run of install.sh gets a new home folder and a new TMPDIR. It also
+# gets the address variable LPTR_INSTALL_BASE_URL and the test
+# certificate in CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, sysctl, and
+# getconf programs come first on PATH. A stand-in curl comes first too.
+# It stops when -q is not its first argument. Else it records its
+# arguments and runs the real curl. Each archive has the layout of a
+# release archive. It has one top folder with the name of the archive.
+# That folder holds a stand-in program for lptr, the manual page, and
+# the license files. It also holds the three completion scripts in the
+# folder completions. The test writes each file. The stand-in prints a version
 # line and records its arguments. For --version it also records if its
 # standard input is closed; it reads /proc, so the test needs Linux. No
 # test runs a real lptr.
@@ -29,8 +31,8 @@
 # the_script_runs_under_dash and the_script_runs_under_bash use one shell.
 #
 # The fake values and their sources:
-#   uname    "Linux" and "x86_64" of a Debian 13 host; "Darwin" and "arm64"
-#            of a Mac with macOS 26.6.1; "armv7l" of a Raspberry Pi OS host.
+#   uname    "Linux" and "x86_64" of a Debian 13 host. "Darwin" and "arm64"
+#            of a Mac with macOS 26.6.1. "armv7l" of a Raspberry Pi OS host.
 #            "riscv64", "FreeBSD", and "i386" are test values.
 #   ldd      testdata/ldd-version-glibc-2.41.txt, recorded; the test changes
 #            its version number for the other glibc versions.
@@ -328,7 +330,8 @@ new_case() {
 }
 
 # Write the fake programs. Each one reads its answer from a file beside
-# it and uses shell builtins only, so it also runs with a short PATH.
+# it. Each one uses shell builtins only, so it also runs with a short
+# PATH.
 write_fakes() {
     cat >"$fakebin/uname" <<'EOF'
 #!/bin/sh
@@ -453,9 +456,10 @@ make_toolbin() {
 }
 
 # Write the release <version> of <target> into the served folder $name.
-# The kind gives the form of the archive: plain, two-folders, dotdot,
-# inner-dotdot, dot-prefix, symlink, no-lptr, dash-folder, not-gzip,
-# missing:<member>, link:<member>, or fifo:<member>. A member is a path
+# The kind gives the form of the archive. The kinds are plain,
+# two-folders, dotdot, inner-dotdot, dot-prefix, symlink, no-lptr,
+# dash-folder, not-gzip, missing:<member>, link:<member>, and
+# fifo:<member>. A member is a path
 # below the top folder, such as completions/_lptr. The stand-in records its
 # arguments in $args_log. Its exit code for "service" comes from
 # STANDIN_EXIT, and STANDIN_FAIL=version makes "--version" fail.
@@ -550,10 +554,10 @@ EOF
 
 # Run the install script through stdin under $shell, in the case folder.
 # Keep the exit code in $status, and the output in $cdir/out and $cdir/err.
-# With x_sysctl set, the run gets a new user and mount namespace, and the
+# With x_sysctl set, the run gets a new user and mount namespace. The
 # file $x_sysctl is mounted over /usr/sbin/sysctl in it only. The run is
 # then root of the namespace. GNU tar as root keeps the owner of each file
-# of the archive, and that owner is not in the namespace. So TAR_OPTIONS
+# of the archive. That owner is not in the namespace. So TAR_OPTIONS
 # turns this off for such a run only.
 run_install() {
     cd "$cdir" || return 1
@@ -683,15 +687,15 @@ each_shell() {
     done
 }
 
-# A stop before the install: exit 1, the message, no change below the
-# home, no temporary file, and no run of the stand-in.
+# A stop before the install gives exit 1 and the message. It changes
+# nothing below the home, leaves no temporary file, and runs no stand-in.
 stopped() {
     want 1 "$2" && has_err "$1" "$2" && home_same "$2" && tmp_empty "$2" && not_run "$2"
 }
 
-# A stop after the new lptr wrote the completion scripts: exit 1, the
-# message, no new file below the home, no temporary file, and no upgrade
-# step.
+# A stop after the new lptr wrote the completion scripts gives exit 1
+# and the message. It leaves no new file below the home and no temporary
+# file. It runs no upgrade step.
 stopped_late() {
     want 1 "$2" && has_err "$1" "$2" && home_same "$2" && tmp_empty "$2" || return 1
     if grep -F -q -e service "$args_log"; then
@@ -879,8 +883,8 @@ no_shell_file_is_edited() {
 }
 
 # Run the cut copy in $cdir/cut.sh with the argument --version 9.8.6. The
-# copy must run nothing: no request, no file below the home, no temporary
-# file, and no start of the stand-in. $1 names the copy.
+# copy must run nothing. It makes no request, no file below the home,
+# and no temporary file. It does not start the stand-in. $1 names the copy.
 cut_runs_nothing() {
     script=$cdir/cut.sh
     run_install --version 9.8.6
@@ -1189,8 +1193,8 @@ an_archive_of_another_form_stops() {
 # The members that the script installs, below the top folder.
 members="lptr lptr.1 completions/lptr.bash completions/lptr.fish completions/_lptr"
 
-# Each kind in $1 for each member: the script stops before a run of the
-# stand-in, and the home does not change.
+# Each kind in $1 for each member stops the script before a run of the
+# stand-in. The home does not change.
 member_kind_case() {
     for kind in $1; do
         for member in $members; do
@@ -1451,16 +1455,23 @@ the_folder_variables_are_kept() {
     each_shell folder_variables_case
 }
 
+# Return 0 when the process $1 leads its own process group.
+own_group() {
+    [ "$(ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ')" = "$1" ]
+}
+
 # Start install.sh under $shell_path in its own process group. Set
-# group_pid.
+# group_pid. The child calls setsid after the fork, so ps can show the
+# old group for a short time. The test waits up to 5 s for the new group.
 start_group() {
     setsid env -i "HOME=$home" "TMPDIR=$tmp" "PATH=$fakebin:$PATH" \
         "CURL_CA_BUNDLE=$work/cert.pem" "LPTR_INSTALL_BASE_URL=$base" \
         "$shell_path" -s <"$script" >"$cdir/out" 2>"$cdir/err" &
     group_pid=$!
-    group=$(ps -o pgid= -p "$group_pid" | tr -d ' ')
-    if [ "$group" != "$group_pid" ]; then
-        why="the install run $group_pid is in the group $group, not its own"
+    if ! wait_for 50 own_group "$group_pid"; then
+        group=$(ps -o pgid= -p "$group_pid" | tr -d ' ')
+        why="the install run $group_pid is in the group $group, not its own, after 5 s"
+        kill -s KILL "$group_pid" 2>/dev/null
         end_group
         return 1
     fi
@@ -1526,8 +1537,8 @@ EOF
     chmod 755 "$fakebin/cp"
 }
 
-# Start the group run with the slow cp, and wait until the copy of lptr
-# runs and its temporary file exists.
+# Start the group run with the slow cp. Wait until the copy of lptr runs
+# and its temporary file exists.
 start_slow_copy() {
     make_release 9.8.7 x86_64-unknown-linux-gnu && write_slow_cp && start_group || return 1
     if ! wait_for 200 test -e "$cdir/cp-started"; then
@@ -1556,8 +1567,8 @@ a_signal_during_the_copy_leaves_no_temporary_file() {
     each_shell copy_signal_case
 }
 
-# TERM to the process group during the copy, and a second TERM to the shell
-# only while a slow stand-in rm runs in the cleanup. The cleanup ends its
+# Send TERM to the process group during the copy. Send a second TERM to
+# the shell only, while a slow stand-in rm runs in the cleanup. The cleanup ends its
 # work: no temporary file or folder stays.
 second_signal_case() {
     cat >"$fakebin/rm" <<EOF
@@ -1587,8 +1598,8 @@ a_second_signal_does_not_stop_the_cleanup() {
     each_shell second_signal_case
 }
 
-# A folder, or a link to a folder, at one of the five targets stops the
-# script before its first write below the home.
+# A folder at one of the five targets stops the script before its first
+# write below the home. A link to a folder does the same.
 target_folder_case() {
     make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
     for target in .local/bin/lptr link:.local/bin/lptr \
@@ -1618,7 +1629,7 @@ a_target_that_is_a_folder_stops() {
 
 # The sysctl of PATH comes first. With no sysctl on PATH, the script runs
 # /usr/sbin/sysctl. A stand-in that names an arm64 processor replaces that
-# file in a namespace of the run, so the test needs unshare and mount.
+# file in a namespace of the run. So the test needs unshare and mount.
 system_sysctl_case() {
     set_uname Darwin x86_64 && make_release 9.8.7 aarch64-apple-darwin &&
         make_release 9.8.7 x86_64-apple-darwin || return 1
@@ -1646,8 +1657,8 @@ a_path_without_sysctl_uses_the_system_sysctl() {
     each_shell system_sysctl_case
 }
 
-# A server that accepts the connection and sends nothing: the download
-# stops after the connect time limit of 30 s, with a reason line.
+# A server accepts the connection and sends nothing. The download stops
+# after the connect time limit of 30 s, with a reason line.
 stalled_server_case() {
     base=https://127.0.0.1:$stall_port/$name
     keep_home
