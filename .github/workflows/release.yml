@@ -6,9 +6,10 @@
 # The job "build" gets protoc and Rust at pinned versions, builds lptr
 # for each of the five targets, checks the file, and keeps it as an
 # artifact of the run. The job "package" makes the five archives,
-# install.sh, the Homebrew formula, and SHA256SUMS. It makes a build
-# provenance attestation for each archive and keeps the files as an
-# artifact of the run. No job uploads a release.
+# install.sh, the Homebrew formula, and SHA256SUMS. It keeps these files
+# as an artifact of the run. The job "attest" downloads that artifact.
+# It makes a build provenance attestation for each archive, and it
+# starts no file of the build. No job uploads a release.
 #
 # No step puts a value of the event into a shell line directly. A step
 # takes such a value through "env:" and quotes it. The test script
@@ -263,19 +264,14 @@ jobs:
           path: target/${{ matrix.target }}/release/lptr
           if-no-files-found: error
 
-  # The only job with a write permission. The attestation needs an OIDC
-  # token, a write of the attestation, and a write of the storage record.
-  # These are the permissions of the usage text of actions/attest. The
-  # checkout needs a read of the tree.
+  # The job starts the native lptr, which holds the code of each
+  # dependency. So it holds only a read of the tree, for the checkout.
   package:
     needs: [build]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     steps:
       - name: Check out the tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,13 +294,49 @@ jobs:
           time=$(git log -1 --format=%ct)
           packaging/release/package.sh "${TAG#v}" "$time" build-files . release-files \
             build-files/lptr-x86_64-unknown-linux-gnu/lptr
-      - name: Make the build attestation of each archive
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: release-files/release/lptr-*.tar.gz
       - name: Keep the release files for a later job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
           path: release-files
           if-no-files-found: error
+
+  # The attestation runs in its own job, so no file of the build can ask
+  # for the identity token. The job checks no source out and starts no
+  # file of the build. It holds the three permissions of the usage text
+  # of actions/attest. The action makes a storage record only with
+  # "push-to-registry: true", and this job leaves that input at false.
+  # So "artifact-metadata: write" can be unused. A run on a runner
+  # decides it.
+  attest:
+    needs: [package]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      # A wrong folder layout of the download stops the job here, before
+      # the attestation.
+      - name: Find the five archives
+        run: |
+          count=0
+          for archive in release-files/release/lptr-*.tar.gz; do
+            if [ -f "$archive" ]; then
+              count=$((count + 1))
+            fi
+          done
+          if [ "$count" -ne 5 ]; then
+            printf 'the release files hold %s archives, not 5\n' "$count" >&2
+            exit 1
+          fi
+      - name: Make the build attestation of each archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-files/release/lptr-*.tar.gz

@@ -6,7 +6,7 @@
 # status function does not break the gate. The run block that fetches a
 # file with curl checks its SHA-256. The build matrix names the five
 # targets with their runners, one entry with its keys in another order
-# and with quotes. Only the job package has a write permission, and no
+# and with quotes. Only the job attest has a write permission, and no
 # job reads a secret or makes a release.
 name: release
 
@@ -60,13 +60,19 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+    steps:
+      - run: true
+  attest:
+    needs: [package]
+    runs-on: ubuntu-22.04
+    permissions:
       id-token: write
       "attestations": write
       artifact-metadata: write # the storage record
     steps:
       - run: true
   release:
-    needs: package
+    needs: attest
     if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     steps:

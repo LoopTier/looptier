@@ -1293,9 +1293,9 @@ read_secrets() {
     fi
 }
 
-# The top level has the permission "contents: read" only. The job
-# package has exactly the four permissions of the attestation. No other
-# job has a permission with the value write or write-all. awk prints
+# The top level has the permission "contents: read" only. The job attest
+# has exactly the three permissions of the attestation. No other job has
+# a permission with the value write or write-all. awk prints
 # "<owner> <key> <value>" for each permission, with the owner "top" for
 # the top level, and "<owner> = <value>" for a value on the key line.
 read_permissions() {
@@ -1334,21 +1334,20 @@ read_permissions() {
         }
     ' "$1" | LC_ALL=C sort)
     top=$(printf '%s\n' "$perms" | grep '^top ')
-    package=$(printf '%s\n' "$perms" | grep '^package ')
-    others=$(printf '%s\n' "$perms" | grep -v -e '^top ' -e '^package ' | grep -i 'write')
+    attest=$(printf '%s\n' "$perms" | grep '^attest ')
+    others=$(printf '%s\n' "$perms" | grep -v -e '^top ' -e '^attest ' | grep -i 'write')
     if [ "$top" != "top contents read" ]; then
         why="$1: the top-level permissions are not contents: read only: $(printf '%s' "$top" | tr '\n' ';')"
         return 1
     fi
-    if [ "$package" != "package artifact-metadata write
-package attestations write
-package contents read
-package id-token write" ]; then
-        why="$1: the permissions of the job package are: $(printf '%s' "$package" | tr '\n' ';')"
+    if [ "$attest" != "attest artifact-metadata write
+attest attestations write
+attest id-token write" ]; then
+        why="$1: the permissions of the job attest are: $(printf '%s' "$attest" | tr '\n' ';')"
         return 1
     fi
     if [ -n "$others" ]; then
-        why="$1: another job than package has a write permission: $(printf '%s' "$others" | tr '\n' ';')"
+        why="$1: another job than attest has a write permission: $(printf '%s' "$others" | tr '\n' ';')"
         return 1
     fi
 }
@@ -1470,13 +1469,14 @@ no_job_reads_a_secret() {
     check_reader read_secrets workflow-good.yml "$dir/secret-env.yml" "$dir/secret-inherit.yml"
 }
 
-only_the_package_job_has_a_write_permission() {
+only_the_attest_job_has_a_write_permission() {
     variant perm-build.yml '^  build:$' '    permissions:\n      contents: write' &&
         variant perm-top.yml '^permissions:$' '  packages: write' &&
         variant perm-all.yml '^  check:$' '    permissions: write-all' &&
-        variant perm-package.yml '^      contents: read$' '      packages: write' || return 1
+        variant perm-package.yml '^      contents: read$' '      id-token: write' &&
+        variant perm-attest.yml '^      id-token: write$' '      contents: read' || return 1
     check_reader read_permissions workflow-good.yml "$dir/perm-build.yml" "$dir/perm-top.yml" \
-        "$dir/perm-all.yml" "$dir/perm-package.yml"
+        "$dir/perm-all.yml" "$dir/perm-package.yml" "$dir/perm-attest.yml"
 }
 
 no_job_makes_or_uploads_a_release() {
@@ -1543,7 +1543,7 @@ each_outside_action_has_a_commit_pin
 each_download_has_a_sha256_check
 the_build_matrix_has_the_five_targets_and_their_runners
 no_job_reads_a_secret
-only_the_package_job_has_a_write_permission
+only_the_attest_job_has_a_write_permission
 no_job_makes_or_uploads_a_release
 "
 
