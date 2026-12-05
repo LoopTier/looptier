@@ -54,7 +54,13 @@ name = "lptr"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive", "env"] }
+# The `string` feature names a command with a runtime text. The copy of
+# the parser with no hidden item for the completion scripts needs it.
+clap = { version = "4", features = ["derive", "env", "string"] }
+# `lptr completions` writes the shell scripts from the parser.
+clap_complete = "4.6.9"
+# The hidden `lptr man` writes the manual page from the parser.
+clap_mangen = "0.3.4"
 # The control client of an attach prints bytes that are no UTF-8 as
 # base64. The identity crate already brings this encoder into the tree.
 data-encoding = "2.11.1"

@@ -27,3 +27,27 @@ This file lists the third-party components that `lptr` links or embeds.
 - Local patch: `easytier-core` is vendored from the same pin.
   Its network identity and handshake diagnostics redact credential values.
   Operational values and serialization remain unchanged.
+
+## clap_complete
+
+- Source: https://github.com/clap-rs/clap
+- License: MIT OR Apache-2.0
+- Pin: version 4.6.9 (`Cargo.lock`)
+- Usage: `lptr completions` writes the bash, zsh, and fish scripts
+  from the command parser.
+
+## clap_mangen
+
+- Source: https://github.com/clap-rs/clap
+- License: MIT OR Apache-2.0
+- Pin: version 0.3.4 (`Cargo.lock`)
+- Usage: the hidden `lptr man` writes the manual page from the
+  command parser.
+
+## roff
+
+- Source: https://github.com/rust-cli/roff-rs
+- License: MIT OR Apache-2.0
+- Pin: version 1.1.1 (`Cargo.lock`)
+- Usage: `clap_mangen` writes the manual page in the roff form
+  through it.
