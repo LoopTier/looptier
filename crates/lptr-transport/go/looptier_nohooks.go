@@ -78,3 +78,6 @@ func holdTunnelCall(_ C.int) {}
 
 // tunnelHandOff does nothing without the test hooks.
 func tunnelHandOff(_ int) {}
+
+// noteRouteDroppedLine does nothing without the test hooks.
+func noteRouteDroppedLine() {}

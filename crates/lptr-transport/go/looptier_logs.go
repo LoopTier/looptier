@@ -26,6 +26,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 
 	"tailscale.com/envknob"
 	"tailscale.com/types/logger"
@@ -284,39 +287,127 @@ func keptLogLine(text string) (string, bool) {
 	return cleanLogLine(text), true
 }
 
+// routeQueueLines is the count of lines that the queue of a route
+// holds for its writer.
+const routeQueueLines = 64
+
+// routeSendBound is the longest time that one line waits for room in
+// the queue of a route.
+//
+// A reader that does not read fills the pipe, and then the queue. The
+// first line after that costs its writer this bound. The route then
+// drops each line at once and counts it, until the pipe takes bytes
+// again. A dropped line is no error.
+const routeSendBound = 100 * time.Millisecond
+
+// routeCloseBound is the longest time that a close of a route waits
+// for its writer to write the lines of the queue.
+const routeCloseBound = time.Second
+
 // logRoute is the log file of one tunnel server.
+//
+// A log line never blocks the tunnel. A call of the route puts the
+// line into a queue, and one writer goroutine writes the queue to the
+// file. The route therefore holds no lock during a write to the pipe.
 //
 // A nil route discards each line. The route takes no line after its
 // close.
 type logRoute struct {
-	mu sync.Mutex
-	f  *os.File
+	f     *os.File
+	lines chan string
+	// done closes when the close of the route starts.
+	done chan struct{}
+	// exited closes when the writer goroutine ends.
+	exited chan struct{}
+	once   sync.Once
+	// stalled is true after a line waited its bound. A stalled route
+	// drops each line that finds the queue full. The writer clears the
+	// flag when the pipe takes bytes again.
+	stalled atomic.Bool
 }
 
 // newLogRoute makes a route on the file descriptor fd. A descriptor
 // below zero gives a nil route. The Go runtime owns the descriptor
 // after the call.
+//
+// The route puts the descriptor into the non-blocking mode. The file
+// then joins the poller of the runtime, and the close of the file ends
+// a write that waits for a full pipe.
 func newLogRoute(fd C.int) *logRoute {
 	if fd < 0 {
 		return nil
 	}
+	// A descriptor that refuses the mode stays blocking. The route
+	// works the same, but a close leaves a waiting write to the reader.
+	syscall.SetNonblock(int(fd), true)
 	f := os.NewFile(uintptr(fd), "tunnel-log")
 	if f == nil {
 		return nil
 	}
-	return &logRoute{f: f}
+	r := &logRoute{
+		f:      f,
+		lines:  make(chan string, routeQueueLines),
+		done:   make(chan struct{}),
+		exited: make(chan struct{}),
+	}
+	go r.run()
+	return r
 }
 
-// write writes one line, unless it holds a secret.
+// run writes each line of the queue to the file, until the close.
+//
+// At the close, it writes the lines that the queue still holds, and it
+// ends. A failed write ends it as well.
+func (r *logRoute) run() {
+	defer close(r.exited)
+	for {
+		select {
+		case line := <-r.lines:
+			if _, err := io.WriteString(r.f, line); err != nil {
+				return
+			}
+			r.stalled.Store(false)
+		case <-r.done:
+			for {
+				select {
+				case line := <-r.lines:
+					if _, err := io.WriteString(r.f, line); err != nil {
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// write puts one line into the queue, unless it holds a secret.
 func (r *logRoute) write(text string) {
 	line, ok := keptLogLine(text)
 	if !ok || r == nil {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.f != nil {
-		io.WriteString(r.f, line+"\n")
+	line += "\n"
+	select {
+	case <-r.done:
+		return
+	case r.lines <- line:
+		return
+	default:
+	}
+	if r.stalled.Load() {
+		noteRouteDroppedLine()
+		return
+	}
+	bound := time.NewTimer(routeSendBound)
+	defer bound.Stop()
+	select {
+	case r.lines <- line:
+	case <-r.done:
+	case <-bound.C:
+		r.stalled.Store(true)
+		noteRouteDroppedLine()
 	}
 }
 
@@ -327,14 +418,23 @@ func (r *logRoute) logf(format string, args ...any) {
 
 // close closes the file of the route. The reader of the other pipe
 // end then sees the end of file.
+//
+// The close waits for the writer to write the queue, at most
+// routeCloseBound. It then closes the file, and that close ends a
+// write that waits for a full pipe. A close therefore returns inside
+// the bound, also with a reader that reads nothing.
 func (r *logRoute) close() {
 	if r == nil {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.f != nil {
+	r.once.Do(func() {
+		close(r.done)
+		bound := time.NewTimer(routeCloseBound)
+		select {
+		case <-r.exited:
+		case <-bound.C:
+		}
+		bound.Stop()
 		r.f.Close()
-		r.f = nil
-	}
+	})
 }

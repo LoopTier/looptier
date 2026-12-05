@@ -1474,6 +1474,25 @@ func TsnetTestDroppedLogLines() C.int {
 	return C.int(droppedLogLines.Load())
 }
 
+// routeDroppedLines counts the lines that a full log route dropped.
+var routeDroppedLines atomic.Int64
+
+// noteRouteDroppedLine counts one line that a full route dropped.
+func noteRouteDroppedLine() {
+	routeDroppedLines.Add(1)
+}
+
+// TsnetTestRouteDroppedLines reports the count of log lines that a
+// tunnel route dropped because its pipe and its queue were full.
+//
+// A test of a reader that reads nothing reads the count. A count of
+// zero shows that the route never filled, so the test proves nothing.
+//
+//export TsnetTestRouteDroppedLines
+func TsnetTestRouteDroppedLines() C.int {
+	return C.int(routeDroppedLines.Load())
+}
+
 // TsnetTestScrubLine reports whether the scrub of the log bridge drops
 // one line.
 //

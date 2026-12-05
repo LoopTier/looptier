@@ -159,6 +159,8 @@ unsafe extern "C" {
     fn TailcatTestRunningCalls(handle: c_int) -> c_int;
     fn TailcatTestPanicNextHandOff(point: c_int) -> c_int;
     fn TailcatTestTableSize() -> c_int;
+    fn TsnetTestRouteDroppedLines() -> c_int;
+    fn TailcatTestRouteLine(server: c_int, text: *const c_char) -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -629,6 +631,50 @@ fn release_call_hold() {
     );
 }
 
+/// The count of lines that the fill of a log route may write at most.
+const FILL_LINES: usize = 4_000;
+
+/// The longest time that the fill of a log route may take.
+///
+/// The first line after a full queue waits 100 ms. Each later line
+/// costs nothing.
+const FILL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest time that the close of a server with a full log pipe
+/// may take. The route waits one second for its writer.
+const FULL_CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Give the count of lines that a full log route dropped.
+fn route_dropped_lines() -> i64 {
+    // SAFETY: the call takes no argument and reads one counter.
+    i64::from(unsafe { TsnetTestRouteDroppedLines() })
+}
+
+/// Write one line through the log route of a server.
+fn route_line(server: c_int, line: &str) {
+    let line = c_text(line);
+    // SAFETY: the line ends with a NUL byte. The call only reads it.
+    assert_eq!(unsafe { TailcatTestRouteLine(server, line.as_ptr()) }, 0);
+}
+
+/// Write lines through the route of a server until the route drops
+/// one. Give the time of the fill.
+fn fill_route(server: c_int, line: &str) -> Duration {
+    let drops = route_dropped_lines();
+    let filling = Instant::now();
+    for _ in 0..FILL_LINES {
+        if route_dropped_lines() > drops {
+            break;
+        }
+        route_line(server, line);
+    }
+    assert!(
+        route_dropped_lines() > drops,
+        "a route with a full pipe must drop a line"
+    );
+    filling.elapsed()
+}
+
 /// The hand-off points of the panic hook.
 const HAND_OFF_START: c_int = 1;
 const HAND_OFF_DIAL: c_int = 2;
@@ -740,14 +786,18 @@ fn serve_relay_map(region: &str) -> String {
     format!("http://127.0.0.1:{port}/derpmap.json")
 }
 
-/// Write `bytes` to the connection `fd` and read the same count back.
+/// Write `bytes` to the connection `fd` and read the same count back
+/// from `peer`. The read gives up after [`LINE_WAIT`].
 fn echo_round(fd: c_int, peer: c_int, bytes: &[u8]) -> bool {
     // SAFETY: both descriptors are open, and the test owns them. The
-    // files leave them open: `into_raw_fd` gives each one back.
+    // values leave them open: `into_raw_fd` gives each one back.
     let mut out = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut back = unsafe { std::fs::File::from_raw_fd(peer) };
+    let mut back = unsafe { std::os::unix::net::UnixStream::from_raw_fd(peer) };
     let mut buf = vec![0u8; bytes.len()];
-    let ok = out.write_all(bytes).is_ok() && back.read_exact(&mut buf).is_ok() && buf == bytes;
+    let ok = back.set_read_timeout(Some(LINE_WAIT)).is_ok()
+        && out.write_all(bytes).is_ok()
+        && back.read_exact(&mut buf).is_ok()
+        && buf == bytes;
     use std::os::fd::IntoRawFd;
     let _ = out.into_raw_fd();
     let _ = back.into_raw_fd();
@@ -1708,6 +1758,121 @@ fn dial_args_ok(token: &str, key: &str) -> (c_int, c_int) {
         log_server: 0,
     })
     .unwrap_or_else(|e| panic!("an admitted client must reach the server: {e}"))
+}
+
+/// A log route with a reader that reads nothing blocks no call.
+///
+/// The reader holds the pipe and reads nothing. The test writes lines
+/// through the route until the pipe and the queue are full. The route
+/// then drops lines and counts them, and later lines cost nothing. The
+/// tunnel still passes bytes, and its client logs through the same
+/// route. After the reader starts to read, a new line arrives whole.
+/// The close of the server returns. A second server closes inside a
+/// bound with a full pipe.
+#[test]
+fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
+    let region = start_test_relay();
+    let (read, write) = log_pipe();
+    let (server, _) = try_server_start(&StartArgs {
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    server_listen(server, c_int::from(OTHER_PORT)).expect("the listener must open");
+    let token = server_token(server).expect("the token");
+    let filler = "x".repeat(1_000);
+    let took = fill_route(server, &filler);
+    assert!(took < FILL_LIMIT, "the fill took {took:?}");
+    let later = Instant::now();
+    for _ in 0..100 {
+        route_line(server, &filler);
+    }
+    assert!(
+        later.elapsed() < Duration::from_secs(1),
+        "a line of a full route must cost nothing; 100 lines took {:?}",
+        later.elapsed()
+    );
+
+    let client_key = admit_new_client(server);
+    let accepted = std::thread::spawn(move || accept_tunnel(server));
+    let (conn, client) = try_dial(&DialArgs {
+        token: &token,
+        key: Some(&client_key),
+        port: c_int::from(OTHER_PORT),
+        bound_ms: TUNNEL_DIAL_BOUND_MS,
+        log_server: server,
+    })
+    .unwrap_or_else(|e| panic!("the dial must pass a full log route: {e}"));
+    assert!(
+        wait_until(ACCEPT_WAIT, || accepted.is_finished()),
+        "the accept must return"
+    );
+    let (peer, _) = accepted
+        .join()
+        .expect("the accept thread")
+        .expect("the accept");
+    assert!(echo_round(conn, peer, b"full"), "the bytes must pass");
+    assert!(echo_round(peer, conn, b"pipe"), "the bytes must pass back");
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let lines = StdBufReader::new(std::fs::File::from(read));
+        for line in lines.split(b'\n').map_while(Result::ok) {
+            let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+        }
+    });
+    let marker = format!("marker {}", "m".repeat(900));
+    let deadline = Instant::now() + ACCEPT_WAIT;
+    let mut seen = Vec::new();
+    while !seen.contains(&marker) && Instant::now() < deadline {
+        route_line(server, &marker);
+        while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen.push(line);
+        }
+    }
+    assert!(
+        seen.contains(&marker),
+        "a new line must arrive after the reader reads"
+    );
+    for line in &seen {
+        if line.starts_with('x') {
+            assert_eq!(line, &filler, "a line of the route must arrive whole");
+        } else if line.starts_with("marker") {
+            assert_eq!(line, &marker, "a line of the route must arrive whole");
+        }
+    }
+
+    assert_eq!(client_close(client), 0);
+    close_fd(conn);
+    close_fd(peer);
+    let closing = Instant::now();
+    assert_eq!(server_close(server), 0);
+    assert!(
+        closing.elapsed() < FULL_CLOSE_LIMIT,
+        "{:?}",
+        closing.elapsed()
+    );
+    assert!(
+        wait_until(CLOSE_WAIT, || reader.is_finished()),
+        "the reader must see the end of file"
+    );
+
+    let (held, write) = log_pipe();
+    let (full, _) = try_server_start(&StartArgs {
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    fill_route(full, &filler);
+    let closing = std::thread::spawn(move || server_close(full));
+    assert!(
+        wait_until(FULL_CLOSE_LIMIT, || closing.is_finished()),
+        "the close must return inside {FULL_CLOSE_LIMIT:?} with a full pipe"
+    );
+    assert_eq!(closing.join().expect("the close thread must not panic"), 0);
+    drop(held);
 }
 
 /// A close takes no new call, and it waits for the calls that run.

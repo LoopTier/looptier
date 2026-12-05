@@ -239,3 +239,25 @@ func TailcatTestTableSize() C.int {
 	defer tailcatTable.mu.Unlock()
 	return C.int(len(tailcatTable.servers) + len(tailcatTable.clients))
 }
+
+// TailcatTestRouteLine writes one line through the log route of a
+// server.
+//
+// The line takes the same path as a line of the library. A test of a
+// full pipe writes many lines with it.
+//
+// It returns 0 on success, EBADF for an unknown handle, and -1 for a
+// null text.
+//
+//export TailcatTestRouteLine
+func TailcatTestRouteLine(h C.int, text *C.char) C.int {
+	if text == nil {
+		return -1
+	}
+	s := tailcatServerOf(h)
+	if s == nil {
+		return C.EBADF
+	}
+	s.route.logf("%s", C.GoString(text))
+	return 0
+}
