@@ -152,6 +152,11 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TsnetTestDroppedLogLines() -> c_int;
+    fn TsnetTestScrubLine(text: *const c_char) -> c_int;
+    fn TailcatTestCallHoldArm(handle: c_int) -> c_int;
+    fn TailcatTestCallHoldWait(bound_ms: c_int) -> c_int;
+    fn TailcatTestCallHoldRelease() -> c_int;
+    fn TailcatTestRunningCalls(handle: c_int) -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -202,6 +207,15 @@ const PATH_BOUND_MS: c_int = 10_000;
 
 /// The wait for the accept of the tunnel server.
 const ACCEPT_WAIT: Duration = Duration::from_secs(20);
+
+/// The wait for a held call to enter its hold, in milliseconds.
+const HOLD_WAIT_MS: c_int = 10_000;
+
+/// The time that a close must still wait while a call of its handle
+/// runs.
+///
+/// A close without the wait returns in a few milliseconds.
+const CLOSE_HOLD: Duration = Duration::from_millis(500);
 
 /// The count of echo lines on each stream.
 const LINES: usize = 15;
@@ -567,6 +581,50 @@ fn token_info(token: &str) -> Result<serde_json::Value, (c_int, String)> {
 fn dropped_log_lines() -> i64 {
     // SAFETY: the call takes no argument and reads one counter.
     i64::from(unsafe { TsnetTestDroppedLogLines() })
+}
+
+/// Give whether the scrub of the log bridge drops the line `text`.
+fn scrub_drops(text: &str) -> bool {
+    let text = c_text(text);
+    // SAFETY: the text ends with a NUL byte. The call only reads it.
+    let rc = unsafe { TsnetTestScrubLine(text.as_ptr()) };
+    assert!(
+        rc == 0 || rc == 1,
+        "the scrub hook must answer 0 or 1: {rc}"
+    );
+    rc == 1
+}
+
+/// Give the count of the calls of a handle that run now, or -1.
+fn running_calls(handle: c_int) -> c_int {
+    // SAFETY: the call takes one number and reads one counter.
+    unsafe { TailcatTestRunningCalls(handle) }
+}
+
+/// Hold the next call of `handle` inside the gate of the handle.
+fn arm_call_hold(handle: c_int) {
+    // SAFETY: the call takes one number.
+    assert_eq!(
+        unsafe { TailcatTestCallHoldArm(handle) },
+        0,
+        "the hold must arm"
+    );
+}
+
+/// Wait until the armed call is inside its hold.
+fn wait_call_hold() -> bool {
+    // SAFETY: the call takes one number.
+    unsafe { TailcatTestCallHoldWait(HOLD_WAIT_MS) == 1 }
+}
+
+/// Let the held call go on.
+fn release_call_hold() {
+    // SAFETY: the call takes no argument.
+    assert_eq!(
+        unsafe { TailcatTestCallHoldRelease() },
+        0,
+        "the hold must release"
+    );
 }
 
 /// Open a pipe. Give the read end and the raw write end.
@@ -1324,7 +1382,10 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
     close_fd(conn);
     close_fd(peer);
     let blocked = std::thread::spawn(move || accept_tunnel(server));
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_until(ACCEPT_WAIT, || running_calls(server) == 1),
+        "the accept must run inside its call before the close"
+    );
     assert_eq!(server_close(server), 0);
     assert!(
         wait_until(ACCEPT_WAIT, || blocked.is_finished()),
@@ -1355,6 +1416,87 @@ fn lan_tailscale_tunnel_allow_accept_status_path_and_drop() {
         assert_eq!(client_path(handle).map_err(|(rc, _)| rc), Err(EBADF));
         assert_eq!(client_close(handle), EBADF);
     }
+}
+
+/// A close takes no new call, and it waits for the calls that run.
+///
+/// A token call of a server stands in the hold of its gate. The close
+/// of the server starts beside it. Each new call then answers EBADF,
+/// and the close waits. The token of the server stays in the scrub
+/// list while the token call runs. After the release, the token call
+/// gives the token, and the close returns. The scrub list then holds
+/// the token no longer.
+///
+/// A listen call of a second server stands in the same hold, beside
+/// the close of its server. After the release, the listen opens no
+/// listener: it answers EBADF.
+#[test]
+fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
+    let region = start_test_relay();
+    let server = server_start(&region);
+    let token = server_token(server).expect("the token");
+    assert!(
+        scrub_drops(&token),
+        "a live server keeps its token in the list"
+    );
+
+    arm_call_hold(server);
+    let reading = std::thread::spawn(move || server_token(server));
+    assert!(wait_call_hold(), "the token call must reach the hold");
+    assert_eq!(running_calls(server), 1, "the held call runs");
+    let closing = std::thread::spawn(move || server_close(server));
+    assert!(
+        wait_until(CLOSE_WAIT, || server_token(server).map_err(|(rc, _)| rc)
+            == Err(EBADF)),
+        "a server in close must refuse a new call"
+    );
+    std::thread::sleep(CLOSE_HOLD);
+    assert!(
+        !closing.is_finished(),
+        "the close must wait for the call that runs"
+    );
+    assert!(
+        scrub_drops(&token),
+        "the token must stay in the list while a call runs"
+    );
+    release_call_hold();
+    assert_eq!(
+        reading.join().expect("the token thread must not panic"),
+        Ok(token.clone()),
+        "the running call must end with its own result"
+    );
+    assert!(
+        wait_until(CLOSE_WAIT, || closing.is_finished()),
+        "the close must return after the call"
+    );
+    assert_eq!(closing.join().expect("the close thread must not panic"), 0);
+    assert!(!scrub_drops(&token), "the close must remove the token last");
+    assert_eq!(running_calls(server), -1, "the handle names nothing now");
+
+    let other = server_start(&region);
+    arm_call_hold(other);
+    let listening = std::thread::spawn(move || server_listen(other, c_int::from(PORT)));
+    assert!(wait_call_hold(), "the listen call must reach the hold");
+    let closing = std::thread::spawn(move || server_close(other));
+    assert!(
+        wait_until(CLOSE_WAIT, || server_token(other).map_err(|(rc, _)| rc)
+            == Err(EBADF)),
+        "a server in close must refuse a new call"
+    );
+    release_call_hold();
+    assert_eq!(
+        listening
+            .join()
+            .expect("the listen thread must not panic")
+            .map_err(|(rc, _)| rc),
+        Err(EBADF),
+        "a listen beside the close must open no listener"
+    );
+    assert!(
+        wait_until(CLOSE_WAIT, || closing.is_finished()),
+        "the close must return after the listen"
+    );
+    assert_eq!(closing.join().expect("the close thread must not panic"), 0);
 }
 
 /// No log line holds a key, with the debug variable of the address

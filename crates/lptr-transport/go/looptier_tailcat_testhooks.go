@@ -124,3 +124,73 @@ func serveTestSTUN(conn *net.UDPConn) {
 		}
 	}
 }
+
+// tunnelCallHold holds one call of a tunnel handle inside the gate of
+// the handle.
+//
+// A test of the close needs a call that runs beside the close. The
+// hold keeps the call at the point after its entry into the gate. The
+// id of an arm is the handle of the call.
+var tunnelCallHold testHold
+
+// holdTunnelCall holds one call of the handle h until the test
+// releases it.
+func holdTunnelCall(h C.int) {
+	tunnelCallHold.enter(uint64(h))
+}
+
+// TailcatTestCallHoldArm holds the next call of the handle h inside
+// its gate.
+//
+// It returns 0 on success, and EBADF for a handle below one.
+//
+//export TailcatTestCallHoldArm
+func TailcatTestCallHoldArm(h C.int) C.int {
+	if h < 1 {
+		return C.EBADF
+	}
+	return tunnelCallHold.arm(uint64(h))
+}
+
+// TailcatTestCallHoldWait waits until the armed call enters the hold.
+//
+// It returns 1 when the call arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TailcatTestCallHoldWait
+func TailcatTestCallHoldWait(boundMs C.int) C.int {
+	return tunnelCallHold.wait(boundMs)
+}
+
+// TailcatTestCallHoldRelease lets the held call go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TailcatTestCallHoldRelease
+func TailcatTestCallHoldRelease() C.int {
+	return tunnelCallHold.release()
+}
+
+// TailcatTestRunningCalls gives the count of the calls of a handle
+// that run now.
+//
+// The handle names a server or a client. A test of a blocked call
+// reads the count, so it knows that the call is inside its gate before
+// it closes the handle.
+//
+// It returns -1 for a handle that names nothing.
+//
+//export TailcatTestRunningCalls
+func TailcatTestRunningCalls(h C.int) C.int {
+	tailcatTable.mu.Lock()
+	s := tailcatTable.servers[h]
+	c := tailcatTable.clients[h]
+	tailcatTable.mu.Unlock()
+	switch {
+	case s != nil:
+		return C.int(s.gate.running())
+	case c != nil:
+		return C.int(c.gate.running())
+	}
+	return -1
+}

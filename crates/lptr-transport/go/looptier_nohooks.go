@@ -72,3 +72,6 @@ func noteForwardedConn(_ uint64, _ C.int) {}
 
 // holdConnCleanup does nothing without the test hooks.
 func holdConnCleanup(_ uint64) {}
+
+// holdTunnelCall does nothing without the test hooks.
+func holdTunnelCall(_ C.int) {}

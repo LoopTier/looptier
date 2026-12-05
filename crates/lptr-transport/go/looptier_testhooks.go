@@ -1474,6 +1474,27 @@ func TsnetTestDroppedLogLines() C.int {
 	return C.int(droppedLogLines.Load())
 }
 
+// TsnetTestScrubLine reports whether the scrub of the log bridge drops
+// one line.
+//
+// The scrub list is invisible from the other side of the FFI. A test
+// of the list gives one line here. The call writes nothing, and it
+// counts no dropped line.
+//
+// It returns 1 when the line holds a secret of the list, and 0 when
+// the bridge keeps the line. It returns -1 for a null text.
+//
+//export TsnetTestScrubLine
+func TsnetTestScrubLine(text *C.char) C.int {
+	if text == nil {
+		return -1
+	}
+	if holdsLogSecret(C.GoString(text)) {
+		return 1
+	}
+	return 0
+}
+
 // TsnetTestLogLine writes one line through the log route of a node.
 //
 // text holds n bytes. They can hold a NUL byte. The line goes to the

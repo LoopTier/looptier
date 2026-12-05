@@ -56,10 +56,81 @@ const tailcatMapFailed = -2
 // the region at a server start.
 const tailcatStartBound = 30 * time.Second
 
+// callGate counts the running calls of one handle, and it marks the
+// close of the handle.
+//
+// A call enters the gate before it uses the handle, and it leaves the
+// gate at its end. The close marks the gate first. The gate then
+// refuses each new call, and the call answers EBADF. The close ends
+// each blocked call, and it waits for the calls that still run. The
+// close removes the secrets of the handle last, so a late log line of
+// a running call still passes the scrub.
+//
+// The mutex covers each field.
+type callGate struct {
+	mu      sync.Mutex
+	idle    sync.Cond
+	calls   int
+	closing bool
+}
+
+// enter counts one call. It returns false for a handle in close.
+func (g *callGate) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closing {
+		return false
+	}
+	g.calls++
+	return true
+}
+
+// leave ends one call that enter counted.
+func (g *callGate) leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls--
+	if g.calls == 0 {
+		g.idle.Broadcast()
+	}
+}
+
+// shut marks the close of the handle. It returns false when another
+// close marked it first.
+func (g *callGate) shut() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closing {
+		return false
+	}
+	g.closing = true
+	return true
+}
+
+// wait waits until no call of the handle runs.
+func (g *callGate) wait() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.idle.L == nil {
+		g.idle.L = &g.mu
+	}
+	for g.calls > 0 {
+		g.idle.Wait()
+	}
+}
+
+// running gives the count of the calls that run now.
+func (g *callGate) running() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
 // tailcatServer is one tunnel server, its listener, and its log route.
 type tailcatServer struct {
 	srv   *tailcat.Server
 	route *logRoute
+	gate  callGate
 	// secrets holds the key, the pre-shared key, and the token of the
 	// server. The log bridge drops a line that holds one of them.
 	secrets [][]byte
@@ -67,6 +138,9 @@ type tailcatServer struct {
 	mu    sync.Mutex
 	allow map[key.NodePublic]bool
 	ln    net.Listener
+	// lnShut is true after the close ended the listener. A listen call
+	// that runs beside the close then opens no listener.
+	lnShut bool
 }
 
 // allows reports whether the allow list of the server holds k.
@@ -79,7 +153,12 @@ func (s *tailcatServer) allows(k key.NodePublic) bool {
 // tailcatClient is one tunnel client and the secrets of its token.
 type tailcatClient struct {
 	c       *tailcat.Client
+	gate    callGate
 	secrets [][]byte
+	// ctx ends when the close of the client starts. A path call that
+	// runs beside the close then ends.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // tailcatTable holds the servers and the clients of the tunnel, by
@@ -99,17 +178,40 @@ func newTailcatHandle() C.int {
 }
 
 // tailcatServerOf gives the server of a handle, or nil.
+//
+// The caller gets no call of the gate. A call that uses the server
+// takes enterServer instead.
 func tailcatServerOf(h C.int) *tailcatServer {
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
 	return tailcatTable.servers[h]
 }
 
-// tailcatClientOf gives the client of a handle, or nil.
-func tailcatClientOf(h C.int) *tailcatClient {
+// enterServer gives the server of a handle and counts one call in its
+// gate. It gives nil for an unknown handle and for a server in close.
+// The caller leaves the gate at the end of its call.
+func enterServer(h C.int) *tailcatServer {
+	s := tailcatServerOf(h)
+	if s == nil || !s.gate.enter() {
+		return nil
+	}
+	// The test build can hold the call here, inside the gate.
+	holdTunnelCall(h)
+	return s
+}
+
+// enterClient gives the client of a handle and counts one call in its
+// gate. It gives nil for an unknown handle and for a client in close.
+// The caller leaves the gate at the end of its call.
+func enterClient(h C.int) *tailcatClient {
 	tailcatTable.mu.Lock()
-	defer tailcatTable.mu.Unlock()
-	return tailcatTable.clients[h]
+	c := tailcatTable.clients[h]
+	tailcatTable.mu.Unlock()
+	if c == nil || !c.gate.enter() {
+		return nil
+	}
+	holdTunnelCall(h)
+	return c
 }
 
 // init sends the standard Go logger to the log bridge.
@@ -371,10 +473,11 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 //export TailcatServerToken
 func TailcatServerToken(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	return textOut(out, outLen, string(s.srv.TailcatAddr()))
 }
 
@@ -386,10 +489,11 @@ func TailcatServerToken(h C.int, out *C.char, outLen C.int, errOut *C.char, errL
 //export TailcatServerAddr
 func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	return textOut(out, outLen, s.srv.Addr().String())
 }
 
@@ -405,10 +509,11 @@ func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLe
 //export TailcatServerAllow
 func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	if keys == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no allow list"))
 	}
@@ -442,10 +547,11 @@ func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc
 //export TailcatServerDrop
 func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	if pub == nil {
 		return failTailcat(errOut, errLen, errors.New("looptier: no client key"))
 	}
@@ -470,15 +576,19 @@ func TailcatServerDrop(h C.int, pub *C.char, droppedOut *C.int, errOut *C.char, 
 //export TailcatServerListen
 func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	if port <= 0 || port > 65535 {
 		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the port %d is out of range", port))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lnShut {
+		return C.EBADF
+	}
 	if s.ln != nil {
 		return C.EBUSY
 	}
@@ -503,10 +613,11 @@ func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc 
 //export TailcatServerAccept
 func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	s.mu.Lock()
 	ln := s.ln
 	s.mu.Unlock()
@@ -551,10 +662,11 @@ type tailcatStatusRow struct {
 //export TailcatServerStatus
 func TailcatServerStatus(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	s := tailcatServerOf(h)
+	s := enterServer(h)
 	if s == nil {
 		return C.EBADF
 	}
+	defer s.gate.leave()
 	rows := []tailcatStatusRow{}
 	for k, p := range s.srv.Status().Peer {
 		if p == nil {
@@ -567,28 +679,35 @@ func TailcatServerStatus(h C.int, out *C.char, outLen C.int, errOut *C.char, err
 
 // TailcatServerClose ends a server, its listener, and its log route.
 //
-// A blocked accept of the server returns an error. A client that
+// The close marks the handle first. Each later call of the handle then
+// returns EBADF. The close then ends the listener and the engine, so a
+// blocked accept of the server returns an error. It waits for each
+// call of the handle that still runs. It closes the log route, and it
+// removes the secrets of the server from the scrub last. A client that
 // names the server for its log keeps no route.
 //
-// It returns 0, or EBADF for an unknown handle.
+// It returns 0, or EBADF for an unknown handle and for a handle that
+// another close took first.
 //
 //export TailcatServerClose
 func TailcatServerClose(h C.int) (rc C.int) {
 	defer recoverTailcat(&rc, nil, 0)
-	tailcatTable.mu.Lock()
-	s := tailcatTable.servers[h]
-	delete(tailcatTable.servers, h)
-	tailcatTable.mu.Unlock()
-	if s == nil {
+	s := tailcatServerOf(h)
+	if s == nil || !s.gate.shut() {
 		return C.EBADF
 	}
 	s.mu.Lock()
+	s.lnShut = true
 	if s.ln != nil {
 		s.ln.Close()
 	}
 	s.mu.Unlock()
 	s.srv.Close()
+	s.gate.wait()
 	s.route.close()
+	tailcatTable.mu.Lock()
+	delete(tailcatTable.servers, h)
+	tailcatTable.mu.Unlock()
 	removeLogSecrets(s.secrets...)
 	return 0
 }
@@ -658,7 +777,8 @@ func TailcatDial(token, nodeKey *C.char, port, timeoutMs, logServer C.int, connO
 		tailcatTable.clients = map[C.int]*tailcatClient{}
 	}
 	h := newTailcatHandle()
-	tailcatTable.clients[h] = &tailcatClient{c: c, secrets: secrets}
+	clientCtx, clientCancel := context.WithCancel(context.Background())
+	tailcatTable.clients[h] = &tailcatClient{c: c, secrets: secrets, ctx: clientCtx, cancel: clientCancel}
 	*clientOut = h
 	return 0
 }
@@ -684,14 +804,15 @@ type tailcatPath struct {
 //export TailcatClientPath
 func TailcatClientPath(h C.int, timeoutMs C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
-	c := tailcatClientOf(h)
+	c := enterClient(h)
 	if c == nil {
 		return C.EBADF
 	}
+	defer c.gate.leave()
 	if timeoutMs <= 0 {
 		return failTailcat(errOut, errLen, errors.New("looptier: a ping needs a bound"))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(c.ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	res, err := c.c.DiscoPing(ctx)
 	if err != nil {
@@ -706,19 +827,29 @@ func TailcatClientPath(h C.int, timeoutMs C.int, out *C.char, outLen C.int, errO
 
 // TailcatClientClose ends a client and each connection of it.
 //
-// It returns 0, or EBADF for an unknown handle.
+// The close marks the handle first. Each later call of the handle then
+// returns EBADF. The close ends a path call that runs, and the engine
+// of the client. It waits for each call of the handle that still runs.
+// It removes the secrets of the token from the scrub last.
+//
+// It returns 0, or EBADF for an unknown handle and for a handle that
+// another close took first.
 //
 //export TailcatClientClose
 func TailcatClientClose(h C.int) (rc C.int) {
 	defer recoverTailcat(&rc, nil, 0)
 	tailcatTable.mu.Lock()
 	c := tailcatTable.clients[h]
-	delete(tailcatTable.clients, h)
 	tailcatTable.mu.Unlock()
-	if c == nil {
+	if c == nil || !c.gate.shut() {
 		return C.EBADF
 	}
+	c.cancel()
 	c.c.Close()
+	c.gate.wait()
+	tailcatTable.mu.Lock()
+	delete(tailcatTable.clients, h)
+	tailcatTable.mu.Unlock()
 	removeLogSecrets(c.secrets...)
 	return 0
 }
