@@ -3886,7 +3886,7 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
         "the relay came back: a new client dialed after {returned:?}; a ping of the live client: {after:?} in {took:?}"
     );
 
-    let (fds, goroutines, threads) = (open_fds(), go_routines(), os_threads());
+    let (fds, goroutines, threads) = settled_counts();
     let started = Instant::now();
     let mut failed = 0;
     for _ in 0..PING_CYCLES {
@@ -3923,6 +3923,29 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
         fell,
         "{PING_CYCLES} pings must leave no descriptor, goroutine, or thread"
     );
+}
+
+/// The wait between two reads of the counts of [`settled_counts`].
+const SETTLE_STEP: Duration = Duration::from_secs(1);
+
+/// Read the descriptor, goroutine, and thread counts of the process.
+///
+/// The call reads the counts again after each [`SETTLE_STEP`]. It gives
+/// them when two reads in a row are equal, or after [`PEER_WAIT`]. A
+/// live client opens its relay connection again in the background
+/// after the relay comes back. A base count before that end is too low.
+fn settled_counts() -> (usize, usize, usize) {
+    let read = || (open_fds(), go_routines(), os_threads());
+    let started = Instant::now();
+    let mut last = read();
+    loop {
+        std::thread::sleep(SETTLE_STEP);
+        let now = read();
+        if now == last || started.elapsed() > PEER_WAIT {
+            return now;
+        }
+        last = now;
+    }
 }
 
 /// Give whether the descriptor `fd` carries the close-on-exec flag.
