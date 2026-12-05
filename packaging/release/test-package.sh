@@ -289,7 +289,7 @@ a_missing_target_stops_the_script() {
     rm "$dir/build/lptr-armv7-unknown-linux-gnueabihf/lptr"
     package "$dir/out1"
     want 1 "a missing target" || return 1
-    has_err "armv7-unknown-linux-gnueabihf" || return 1
+    has_err "package: the lptr file of armv7-unknown-linux-gnueabihf is missing" || return 1
     no_output "$dir/out1"
 }
 
@@ -298,7 +298,7 @@ a_missing_license_stops_the_script() {
     rm "$dir/tree/NOTICE"
     package "$dir/out1"
     want 1 "a missing license file" || return 1
-    has_err "NOTICE" || return 1
+    has_err "package: the file NOTICE of the tree is missing" || return 1
     no_output "$dir/out1"
 }
 
@@ -332,12 +332,15 @@ package_usage_errors_exit_2() {
     want 2 "five arguments" || return 1
     run "$here/package.sh" "v$version" "$time" "$dir/build" "$dir/tree" "$dir/out1" "$dir/lptr"
     want 2 "a version with a v" || return 1
+    has_err "package: the version v$version does not have the form" || return 1
     run "$here/package.sh" "$version" "-1" "$dir/build" "$dir/tree" "$dir/out1" "$dir/lptr"
     want 2 "a time that is not a number" || return 1
+    has_err "package: the time -1 is not a number" || return 1
     no_output "$dir/out1" || return 1
     mkdir "$dir/out1" && printf 'keep\n' >"$dir/out1/file"
     package "$dir/out1"
     want 2 "an output folder that exists" || return 1
+    has_err "package: the output folder $dir/out1 exists" || return 1
     if [ "$(ls -A "$dir/out1")" != file ]; then
         why="package.sh changed an output folder that exists"
         return 1
