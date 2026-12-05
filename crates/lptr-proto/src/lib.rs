@@ -107,6 +107,41 @@ pub fn parse_preamble_of(buf: &[u8; PREAMBLE_LEN], version: u8) -> Result<DialKi
 }
 
 // ---------------------------------------------------------------------------
+// Version answer
+// ---------------------------------------------------------------------------
+
+/// Total version answer length in bytes.
+pub const VERSION_ANSWER_LEN: usize = 8;
+
+/// Build the 8-byte version answer of a listener.
+///
+/// Layout: `"LPTR" (4 bytes) | version (1) | zero (3)`. A listener sends it
+/// before any TLS byte, in place of the handshake, when the preamble has
+/// the magic and another version. `version` is the version of the
+/// listener. The answer carries no other data of the device.
+pub fn build_version_answer(version: u8) -> [u8; VERSION_ANSWER_LEN] {
+    [
+        MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], version, 0x00, 0x00, 0x00,
+    ]
+}
+
+/// Parse an 8-byte version answer and return the version of the listener.
+///
+/// The parse refuses every input that is not the magic, one version byte,
+/// and three zero bytes. No key signs the answer, so the dialer takes the
+/// version as advice only. The parse does not compare the version with
+/// the version of the dialer; the dialer does that.
+pub fn parse_version_answer(buf: &[u8; VERSION_ANSWER_LEN]) -> Result<u8, ProtoError> {
+    if buf[0..4] != MAGIC {
+        return Err(ProtoError::BadMagic);
+    }
+    if buf[5..8] != [0x00, 0x00, 0x00] {
+        return Err(ProtoError::NonZeroReserved);
+    }
+    Ok(buf[4])
+}
+
+// ---------------------------------------------------------------------------
 // Frame codec
 // ---------------------------------------------------------------------------
 
@@ -388,8 +423,9 @@ pub enum ProtoError {
         found: u8,
     },
 
-    /// The reserved bytes in the preamble are not zero.
-    #[error("non-zero reserved bytes in preamble")]
+    /// The reserved bytes of a preamble or of a version answer are not
+    /// zero.
+    #[error("non-zero reserved bytes")]
     NonZeroReserved,
 
     /// The inner header is too short to parse.
@@ -548,6 +584,88 @@ mod tests {
                 matches!(parse_preamble(&buf), Err(ProtoError::NonZeroReserved)),
                 "byte {index} must be reserved"
             );
+        }
+    }
+
+    // -- Version answer tests --
+
+    /// The answer of a version 4 listener has its fixed bytes.
+    ///
+    /// Every version byte survives the build and the parse.
+    ///
+    /// Falsification: write the version of this release in place of the
+    /// argument in `build_version_answer`. The byte assertion and the
+    /// round trip then go RED.
+    #[test]
+    fn version_answer_roundtrip() {
+        assert_eq!(
+            build_version_answer(4),
+            [0x4C, 0x50, 0x54, 0x52, 0x04, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(VERSION_ANSWER_LEN, 8);
+        for version in 0..=u8::MAX {
+            let answer = build_version_answer(version);
+            match parse_version_answer(&answer) {
+                Ok(found) => assert_eq!(found, version, "the version must round-trip"),
+                Err(error) => panic!("the answer of version {version} must parse: {error:?}"),
+            }
+        }
+    }
+
+    /// A wrong byte at any place of the magic is refused.
+    ///
+    /// Falsification: drop the magic check in `parse_version_answer`. Each
+    /// match then goes RED.
+    #[test]
+    fn version_answer_bad_magic() {
+        for index in 0..4 {
+            let mut answer = build_version_answer(4);
+            answer[index] ^= 0x20;
+            assert!(
+                matches!(parse_version_answer(&answer), Err(ProtoError::BadMagic)),
+                "byte {index} belongs to the magic"
+            );
+        }
+        // A TLS record header is no answer.
+        let record = [0x16, 0x03, 0x03, 0x00, 0x7A, 0x02, 0x00, 0x00];
+        assert!(matches!(
+            parse_version_answer(&record),
+            Err(ProtoError::BadMagic)
+        ));
+    }
+
+    /// A byte that is not zero in any of the last three places is refused.
+    ///
+    /// Falsification: check only byte 5 in `parse_version_answer`. The
+    /// assertions on bytes 6 and 7 then go RED.
+    #[test]
+    fn version_answer_nonzero_tail() {
+        for index in 5..8 {
+            for value in [0x01u8, 0x80, 0xFF] {
+                let mut answer = build_version_answer(4);
+                answer[index] = value;
+                assert!(
+                    matches!(
+                        parse_version_answer(&answer),
+                        Err(ProtoError::NonZeroReserved)
+                    ),
+                    "byte {index} with {value:#04x} must be refused"
+                );
+            }
+        }
+    }
+
+    /// The preamble of a dialer is no version answer.
+    ///
+    /// The kind byte sits in the place of the first zero byte, so the parse
+    /// refuses a preamble that a peer sends back.
+    #[test]
+    fn version_answer_refuses_a_preamble() {
+        for kind in [DialKind::Link, DialKind::Linked] {
+            assert!(matches!(
+                parse_version_answer(&build_preamble(kind)),
+                Err(ProtoError::NonZeroReserved)
+            ));
         }
     }
 
