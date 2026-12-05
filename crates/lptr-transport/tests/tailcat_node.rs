@@ -1277,7 +1277,8 @@ fn tunnel_keys_are_new_and_give_one_public_key() {
 /// same token. A relay with the certificate flag and the port zero
 /// gives the flag and the port 443. A start without a region fetches
 /// the relay map from a server that closes each connection. That start
-/// gets its own code. After the close, and
+/// gets its own code. The close of a server closes each descriptor of
+/// its engine. After the close, and
 /// with a wrong handle, each call of a server gives EBADF.
 #[test]
 fn lan_tailscale_tunnel_server_start_token_and_close() {
@@ -1399,6 +1400,18 @@ fn lan_tailscale_tunnel_server_start_token_and_close() {
     assert!(route.iter().all(|line| !line.contains('\0')), "{route:?}");
     assert_eq!(server_close(server), EBADF, "a second close");
     assert_eq!(server_close(again), 0);
+
+    // The close ends the engine of the server, so each descriptor of the
+    // engine closes.
+    let fds = open_fds();
+    let engine = server_start(&region);
+    assert!(open_fds() > fds, "a running engine holds descriptors");
+    assert_eq!(server_close(engine), 0);
+    assert!(
+        wait_until(CLOSE_WAIT, || open_fds() <= fds),
+        "the close must end the engine: {} descriptors, {fds} before the start",
+        open_fds()
+    );
     for handle in WRONG_HANDLES.into_iter().chain([server]) {
         assert_eq!(server_token(handle).map_err(|(rc, _)| rc), Err(EBADF));
         assert_eq!(server_addr(handle).map_err(|(rc, _)| rc), Err(EBADF));
