@@ -8,7 +8,8 @@
 # The test makes a certificate for 127.0.0.1. It serves a folder of test
 # releases over HTTPS on 127.0.0.1, on a port that the system picks. A
 # second server serves the same folder over plain HTTP, as the target of a
-# redirect. No test reaches a public host. The test ends both servers by
+# redirect. A third port accepts each connection and sends nothing. No test
+# reaches a public host. The test ends both servers by
 # their process ID on each exit path.
 #
 # Each run of install.sh gets a new home folder, a new TMPDIR, the address
@@ -81,6 +82,7 @@ a_signal_during_the_copy_leaves_no_temporary_file
 a_target_that_is_a_folder_stops
 a_path_without_sysctl_uses_the_system_sysctl
 a_second_signal_does_not_stop_the_cleanup
+a_stalled_server_stops_the_download
 a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive
 a_word_size_that_cannot_be_read_stops
 "
@@ -181,11 +183,13 @@ start_failed() {
 
 # The servers. A path that starts with /to-http/ gets a redirect to the
 # plain server. A path that starts with /slow- waits 20 s before the
-# answer. The log gets one line at the start of each request.
+# answer. The log gets one line at the start of each request. The stalled
+# port logs each connection, keeps it open, and sends nothing.
 cat >"$work/server.py" <<'EOF'
 import functools
 import http.server
 import os
+import socket
 import ssl
 import sys
 import threading
@@ -224,8 +228,23 @@ plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
 plain.label = "http"
 for server in (tls, plain):
     threading.Thread(target=server.serve_forever, daemon=True).start()
+stall = socket.socket()
+stall.bind(("127.0.0.1", 0))
+stall.listen(16)
+held = []
+
+
+def hold():
+    while True:
+        conn, _ = stall.accept()
+        with lock, open(log_path, "a") as log:
+            log.write("stall CONNECT\n")
+        held.append(conn)
+
+
+threading.Thread(target=hold, daemon=True).start()
 with open(ports_path + ".tmp", "w") as ports:
-    ports.write("%d %d\n" % (tls.server_port, plain.server_port))
+    ports.write("%d %d %d\n" % (tls.server_port, plain.server_port, stall.getsockname()[1]))
 os.replace(ports_path + ".tmp", ports_path)
 threading.Event().wait()
 EOF
@@ -243,7 +262,7 @@ server_pid=$!
 if ! wait_for 100 test -s "$work/ports"; then
     start_failed "the servers did not start in 10 s: $(cat "$work/server.out")"
 fi
-read -r tls_port plain_port <"$work/ports"
+read -r tls_port plain_port stall_port <"$work/ports"
 
 # Mount the file $1 over /usr/sbin/sysctl and run the other arguments. The
 # test runs this script in a new user and mount namespace only.
@@ -927,6 +946,12 @@ good_install_case() {
         why="$shell: the stand-in curl did not run two times"
         return 1
     fi
+    # The time limits of each download, and no limit of the total time.
+    if [ "$(grep -c -F -e '--connect-timeout 30 --speed-limit 1024 --speed-time 60' \
+        "$fakebin/curl-args")" -ne 2 ] || grep -q -e '--max-time' -e ' -m ' "$fakebin/curl-args"; then
+        why="$shell: the curl calls have other time limits: $(tr '\n' ' ' <"$fakebin/curl-args")"
+        return 1
+    fi
 }
 
 the_script_runs_under_dash() {
@@ -1604,6 +1629,30 @@ system_sysctl_case() {
 
 a_path_without_sysctl_uses_the_system_sysctl() {
     each_shell system_sysctl_case
+}
+
+# A server that accepts the connection and sends nothing: the download
+# stops after the connect time limit of 30 s, with a reason line.
+stalled_server_case() {
+    base=https://127.0.0.1:$stall_port/$name
+    keep_home
+    before=$(grep -c -x -F -e 'stall CONNECT' "$server_log")
+    started=$(date +%s)
+    run_install
+    elapsed=$(($(date +%s) - started))
+    stopped "cannot download $base/v9.8.7/" "a stalled server" || return 1
+    if [ "$(grep -c -x -F -e 'stall CONNECT' "$server_log")" -le "$before" ]; then
+        why="a stalled server: curl made no connection"
+        return 1
+    fi
+    if [ "$elapsed" -lt 29 ] || [ "$elapsed" -gt 50 ]; then
+        why="a stalled server: the run took $elapsed s, not 29 s to 50 s"
+        return 1
+    fi
+}
+
+a_stalled_server_stops_the_download() {
+    each_shell stalled_server_case
 }
 
 # A 64-bit kernel names aarch64 also under a system of 32-bit programs.

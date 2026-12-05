@@ -265,9 +265,12 @@ check_floor() {
 # Download the address $1 into the file $2. HTTPS only, also after a
 # redirect, and an HTTP error fails. The option -q must be the first
 # argument: curl then reads no configuration file of the person, so such a
-# file cannot turn off the TLS check.
+# file cannot turn off the TLS check. A connection that takes more than 30 s
+# fails, and so does a transfer below 1024 bytes per second for 60 s. No
+# limit applies to the total time, so a slow download that moves goes on.
 download() {
     if ! curl -q --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
         --output "$2" "$1" </dev/null; then
         stop "cannot download $1"
     fi
