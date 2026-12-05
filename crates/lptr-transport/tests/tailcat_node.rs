@@ -3643,6 +3643,7 @@ fn lan_tailscale_tunnel_a_node_reads_the_map_of_the_test_variable() {
 }
 
 /// A failed relay check twice gives the state `error` with its cause.
+/// One failed check changes no state.
 ///
 /// One node has a relay region on a listener that accepts and gives no
 /// answer: the cause is `relay_refused`. One node has a relay region on
@@ -3660,8 +3661,20 @@ fn lan_tailscale_tunnel_failed_relay_checks_name_their_cause() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
         socket.local_addr().expect("the address").port()
     };
+    let started = Instant::now();
     let refused = on_port(silent_listener_port());
     let unreachable = on_port(closed_port);
+    // The first check of each node ends at its bound of 15 s, and the
+    // second one ends 5 s after it at the earliest. One failed check
+    // changes no state.
+    std::thread::sleep(ONE_FAILURE_AT.saturating_sub(started.elapsed()));
+    for node in [&refused, &unreachable] {
+        assert_eq!(
+            node.state_sync(),
+            StackState::Joining,
+            "one failed relay check must change no state"
+        );
+    }
     let error = |cause: &str| StackState::Error(cause.to_owned());
     assert!(
         wait_until(RELAY_CAUSE_WAIT, || refused.state_sync()
@@ -3676,6 +3689,10 @@ fn lan_tailscale_tunnel_failed_relay_checks_name_their_cause() {
         unreachable.state_sync()
     );
 }
+
+/// A time after the end of the first failed check of a node, and
+/// before the end of the second one.
+const ONE_FAILURE_AT: Duration = Duration::from_secs(25);
 
 /// The wait for the cause of two failed relay checks. Each check ends
 /// at its bound of 15 s.
@@ -3959,4 +3976,79 @@ fn lan_tailscale_tunnel_connection_descriptors_stay_out_of_a_child_process() {
     close_fd(peer);
     assert_eq!(client_close(client), 0);
     assert_eq!(server_close(server), 0);
+}
+
+/// The `Debug` text and the error texts of a node hold no key and no
+/// token.
+///
+/// The test reads the text of a node, and the error of a dial to an
+/// unknown address, of a bad peer list, of a bad token, of a start with
+/// a key text that is not valid, and of a check after the close.
+#[test]
+fn lan_tailscale_tunnel_node_texts_hold_no_secret() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let config = node_config(&region);
+    let node = TailcatNode::start(&config).unwrap_or_else(|e| panic!("the node must start: {e}"));
+    let peer = start_node(&region);
+    let (own, _) = new_keys();
+    let mut secrets: Vec<String> = [
+        config.node_key.as_str(),
+        config.psk.as_str(),
+        config.check_key.as_str(),
+        own.as_str(),
+    ]
+    .iter()
+    .flat_map(|key| {
+        let hex = key.split_once(':').map_or(*key, |(_, hex)| hex);
+        [key.to_string(), hex.to_string()]
+    })
+    .collect();
+    secrets.push(node.token().to_string());
+    secrets.push(peer.token().to_string());
+    let mut texts = vec![format!("{node:?}")];
+    let unknown = rt
+        .block_on(node.dial("fd7a:115c:a1e0::1", DEFAULT_PORT))
+        .err()
+        .expect("a dial to an unknown address must fail");
+    texts.push(unknown.to_string());
+    let mut bad_key = entry_of(&peer, "p", &own, &own);
+    bad_key.client_key = "nodekey:zz".to_owned();
+    texts.push(
+        node.set_peers(vec![bad_key])
+            .expect_err("a bad client key must fail")
+            .to_string(),
+    );
+    let mut bad_token = entry_of(&peer, "p", &own, &own);
+    bad_token.token = format!("{}0", peer.token().as_str()).into();
+    texts.push(
+        node.set_peers(vec![bad_token])
+            .expect_err("a bad token must fail")
+            .to_string(),
+    );
+    let broken = TailcatConfig {
+        node_key: format!("{}0", config.node_key.as_str()).into(),
+        ..node_config(&region)
+    };
+    texts.push(
+        TailcatNode::start(&broken)
+            .expect_err("a bad node key must fail")
+            .to_string(),
+    );
+    rt.block_on(node.close());
+    texts.push(
+        node.check_relay()
+            .expect_err("a check after the close must fail")
+            .to_string(),
+    );
+    texts.push(format!("{node:?}"));
+    for text in &texts {
+        for secret in &secrets {
+            assert!(
+                !text.contains(secret.as_str()),
+                "a text of the node holds a secret: {text}"
+            );
+        }
+    }
+    rt.block_on(peer.close());
 }
