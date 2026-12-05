@@ -582,6 +582,38 @@ render_refuses_a_name_given_twice() {
     fi
 }
 
+# The temporary path <output>.tmp exists before the write: as the
+# template, as another file, and as a link to no file. The script must
+# change none of them and write no output.
+render_refuses_an_existing_temporary_path() {
+    write_template
+    cp "$dir/template" "$dir/rendered.tmp"
+    run "$here/render.sh" "$dir/rendered.tmp" "$dir/rendered" 0.1.0 \
+        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+    want 2 "the template as the temporary path" &&
+        has_err "the temporary path $dir/rendered.tmp exists" "the template as the temporary path" || return 1
+    if ! cmp -s "$dir/template.before" "$dir/rendered.tmp" || [ -e "$dir/rendered" ]; then
+        why="the template as the temporary path: the template changed, or the script wrote the output"
+        return 1
+    fi
+    printf 'keep\n' >"$dir/output.tmp"
+    ln -s absent "$dir/link.tmp" || { why="cannot make the link"; return 1; }
+    for output in "$dir/output" "$dir/link"; do
+        run "$here/render.sh" "$dir/template" "$output" 0.1.0 \
+            "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+        want 2 "the path $output.tmp" &&
+            has_err "the temporary path $output.tmp exists" "the path $output.tmp" || return 1
+        if [ -e "$output" ]; then
+            why="the path $output.tmp: the script wrote the output"
+            return 1
+        fi
+    done
+    if [ "$(cat "$dir/output.tmp")" != keep ] || [ ! -L "$dir/link.tmp" ]; then
+        why="an existing temporary path changed"
+        return 1
+    fi
+}
+
 a_template_with_no_placeholder_fails() {
     printf 'no placeholder here\n@VERSION\nVERSION@\n' >"$dir/template"
     run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0
@@ -853,6 +885,7 @@ a_checksum_with_no_placeholder_fails
 a_placeholder_with_no_value_fails
 render_refuses_the_template_as_output
 render_refuses_a_name_given_twice
+render_refuses_an_existing_temporary_path
 render_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 each_upload_job_needs_the_check_job

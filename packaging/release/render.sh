@@ -11,17 +11,19 @@
 # lowercase hex digits. The script replaces each placeholder and writes
 # the result to <output>. The template does not change, so the output
 # must not be the template. A name must not occur twice. The script
-# writes a temporary file beside the output and then moves it into
-# place. The release workflow renders the install script and the
-# Homebrew formula with it.
+# writes the temporary file <output>.tmp and then moves it into place.
+# That path must not exist before the write, as a file or as a link.
+# The release workflow renders the install script and the Homebrew
+# formula with it.
 #
 # Exit codes:
 #   0  the script wrote the output, and the output holds no placeholder
 #   1  the template holds no placeholder, a given name has no placeholder
 #      in the template, or a placeholder gets no value; the script then
 #      writes no output, and stderr names the cause
-#   2  a usage error, the output is the template, or the script cannot
-#      read the template or write the output
+#   2  a usage error, the output is the template, the path
+#      <output>.tmp exists, or the script cannot read the template or
+#      write the output
 set -eu
 
 usage() {
@@ -76,6 +78,12 @@ fi
 # shellcheck disable=SC3013
 if [ "$output" -ef "$template" ]; then
     printf 'render: the output %s is the template %s\n' "$output" "$template" >&2
+    exit 2
+fi
+# The temporary file must not replace a file that exists, such as the
+# template.
+if [ -e "$output.tmp" ] || [ -L "$output.tmp" ]; then
+    printf 'render: the temporary path %s exists\n' "$output.tmp" >&2
     exit 2
 fi
 
