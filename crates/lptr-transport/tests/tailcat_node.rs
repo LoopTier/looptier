@@ -2135,6 +2135,52 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
     drop(held);
 }
 
+/// A route whose writer failed drops each line and counts it.
+///
+/// The test closes the read end of the log pipe. The next write of the
+/// route then fails. The route must drop each later line at once and
+/// count it. A route without the mark of the failed writer puts the
+/// lines into its queue: the count stays until the queue is full.
+#[test]
+fn lan_tailscale_tunnel_a_route_with_a_failed_writer_drops_each_line() {
+    let region = start_test_relay();
+    let (read, write) = log_pipe();
+    let (server, _) = try_server_start(&StartArgs {
+        region: Some(&region),
+        log_fd: Some(write),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the server must start: code {rc}: {e}"));
+    drop(read);
+    let drops = route_dropped_lines();
+    // The first line that the writer takes fails it. The probe stays
+    // far below the size of the queue.
+    let mut sent = 0;
+    while route_dropped_lines() == drops && sent < FAILED_ROUTE_PROBES {
+        route_line(server, "a line to a closed pipe");
+        sent += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        route_dropped_lines() > drops,
+        "a route with a failed writer must drop a line; {sent} lines gave no drop"
+    );
+    let before = route_dropped_lines();
+    for _ in 0..10 {
+        route_line(server, "a later line");
+    }
+    assert!(
+        route_dropped_lines() - before >= 10,
+        "a route with a failed writer must count each line: {} of 10",
+        route_dropped_lines() - before
+    );
+    assert_eq!(server_close(server), 0);
+}
+
+/// The most lines that the test of a failed writer writes before the
+/// first drop. The queue of a route holds 64 lines.
+const FAILED_ROUTE_PROBES: usize = 8;
+
 /// A close takes no new call, and it waits for the calls that run.
 ///
 /// A token call of a server stands in the hold of its gate. The close

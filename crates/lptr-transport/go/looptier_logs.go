@@ -336,6 +336,9 @@ type logRoute struct {
 	// drops each line that finds the queue full. The writer clears the
 	// flag when the pipe takes bytes again.
 	stalled atomic.Bool
+	// failed is true after a write of the writer failed. The writer
+	// then ends, and the route drops each later line and counts it.
+	failed atomic.Bool
 }
 
 // newLogRoute makes a route on the file descriptor fd. A descriptor
@@ -369,13 +372,14 @@ func newLogRoute(fd C.int) *logRoute {
 // run writes each line of the queue to the file, until the close.
 //
 // At the close, it writes the lines that the queue still holds, and it
-// ends. A failed write ends it as well.
+// ends. A failed write ends it as well, and it marks the route failed.
 func (r *logRoute) run() {
 	defer close(r.exited)
 	for {
 		select {
 		case line := <-r.lines:
 			if _, err := io.WriteString(r.f, line); err != nil {
+				r.failed.Store(true)
 				return
 			}
 			r.stalled.Store(false)
@@ -398,6 +402,10 @@ func (r *logRoute) run() {
 func (r *logRoute) write(text string) {
 	line, ok := keptLogLine(text)
 	if !ok || r == nil {
+		return
+	}
+	if r.failed.Load() {
+		noteRouteDroppedLine()
 		return
 	}
 	line += "\n"
