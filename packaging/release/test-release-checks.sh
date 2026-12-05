@@ -735,6 +735,218 @@ render_usage_errors_exit_2() {
     fi
 }
 
+# The Homebrew formula template and four different checksum values, one
+# for each archive of the formula.
+formula=$root/packaging/homebrew/lptr.rb.in
+f_targets="aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+f_sums="1111111111111111111111111111111111111111111111111111111111111111
+2222222222222222222222222222222222222222222222222222222222222222
+3333333333333333333333333333333333333333333333333333333333333333
+4444444444444444444444444444444444444444444444444444444444444444"
+
+# Print the checksum of the target $1 in the list f_sums.
+f_sum_of() {
+    n=0
+    for target in $f_targets; do
+        n=$((n + 1))
+        if [ "$target" = "$1" ]; then
+            printf '%s\n' "$f_sums" | sed -n "${n}p"
+        fi
+    done
+}
+
+# Render the formula as the release workflow does, with version 0.1.0-rc.1
+# and the checksum of each of the four targets, into $dir/lptr.rb.
+render_formula() {
+    set --
+    for target in $f_targets; do
+        set -- "$@" "$target=$(f_sum_of "$target")"
+    done
+    run "$here/render.sh" "$formula" "$dir/lptr.rb" 0.1.0-rc.1 "$@"
+}
+
+# Print the lines of the block that starts with the line $1 of the file
+# $2, up to its "end" line with the same indent. Each line is printed
+# without its leading spaces.
+block_of() {
+    in_block=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$in_block" -eq 1 ]; then
+            if [ "$line" = "$block_end" ]; then
+                return 0
+            fi
+            printf '%s\n' "${line#"${line%%[! ]*}"}"
+        elif [ "$line" = "$1" ]; then
+            in_block=1
+            block_end="${line%%[! ]*}end"
+        fi
+    done <"$2"
+}
+
+# Each archive address of the rendered formula is followed by the
+# checksum of that archive. The version line holds the version.
+the_formula_gets_the_version_and_four_checksums() {
+    render_formula
+    want 0 "render the formula" || return 1
+    if [ "$(grep -c -x -e '  version "0.1.0-rc.1"' "$dir/lptr.rb")" -ne 1 ]; then
+        why="the formula has no one line version \"0.1.0-rc.1\""
+        return 1
+    fi
+    for target in $f_targets; do
+        url_line="url \"https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.1/lptr-0.1.0-rc.1-$target.tar.gz\""
+        sum_line="sha256 \"$(f_sum_of "$target")\""
+        found=0
+        previous=
+        while IFS= read -r line; do
+            line=${line#"${line%%[! ]*}"}
+            if [ "$previous" = "$url_line" ] && [ "$line" = "$sum_line" ]; then
+                found=$((found + 1))
+            fi
+            previous=$line
+        done <"$dir/lptr.rb"
+        if [ "$found" -ne 1 ]; then
+            why="$target: the formula has $found address lines with the checksum line after it, not one"
+            return 1
+        fi
+    done
+    for kind in url sha256; do
+        count=$(grep -c -e "^ *$kind \"" "$dir/lptr.rb")
+        if [ "$count" -ne 4 ]; then
+            why="the formula has $count $kind lines, not 4"
+            return 1
+        fi
+    done
+}
+
+# Each archive address sits below the condition of its system and
+# processor. On Linux, the ARM archive also needs a 64-bit processor.
+the_formula_selects_the_archive_of_each_platform() {
+    render_formula
+    want 0 "render the formula" || return 1
+    : >"$dir/selected"
+    for os in mac linux; do
+        condition=
+        block_of "  if OS.$os?" "$dir/lptr.rb" | while IFS= read -r line; do
+            case $line in
+                'if '*) condition=$line ;;
+                'url '*)
+                    target=${line##*lptr-0.1.0-rc.1-}
+                    printf '%s: %s: %s\n' "$os" "$condition" "${target%.tar.gz\"}"
+                    ;;
+            esac
+        done >>"$dir/selected"
+    done
+    cat >"$dir/expected" <<'EOF'
+mac: if Hardware::CPU.arm?: aarch64-apple-darwin
+mac: if Hardware::CPU.intel?: x86_64-apple-darwin
+linux: if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?: aarch64-unknown-linux-gnu
+linux: if Hardware::CPU.intel?: x86_64-unknown-linux-gnu
+EOF
+    if ! cmp -s "$dir/expected" "$dir/selected"; then
+        why="the archives of the conditions differ: $(diff "$dir/expected" "$dir/selected" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# The rendered formula holds no "@". Each of the four checksums is needed,
+# and the armv7 archive has no place in the formula.
+the_rendered_formula_holds_no_placeholder() {
+    render_formula
+    want 0 "render the formula" || return 1
+    if grep -n -e '@' "$dir/lptr.rb" >"$dir/at-lines"; then
+        why="the rendered formula keeps an @: $(tr '\n' ' ' <"$dir/at-lines")"
+        return 1
+    fi
+    for missing in $f_targets; do
+        set --
+        for target in $f_targets; do
+            if [ "$target" != "$missing" ]; then
+                set -- "$@" "$target=$(f_sum_of "$target")"
+            fi
+        done
+        rm -f "$dir/short.rb"
+        run "$here/render.sh" "$formula" "$dir/short.rb" 0.1.0 "$@"
+        want 1 "no checksum of $missing" &&
+            has_err "@SHA256_$missing@" "no checksum of $missing" || return 1
+    done
+    run "$here/render.sh" "$formula" "$dir/armv7.rb" 0.1.0 \
+        "armv7-unknown-linux-gnueabihf=$(f_sum_of aarch64-apple-darwin)"
+    want 1 "the armv7 checksum" &&
+        has_err "has no placeholder @SHA256_armv7-unknown-linux-gnueabihf@" "the armv7 checksum"
+}
+
+# No service block and no step after the install.
+the_formula_has_no_service_block_and_no_step_after_the_install() {
+    if grep -n -E -e '^[[:space:]]*service([[:space:]]|$)' -e 'post_?install' "$formula" >"$dir/lines"; then
+        why="the template holds: $(tr '\n' ' ' <"$dir/lines")"
+        return 1
+    fi
+    for word in install caveats; do
+        if [ "$(grep -c -x -e "  def $word" "$formula")" -ne 1 ]; then
+            why="the template has no one line \"def $word\""
+            return 1
+        fi
+    done
+    if [ "$(grep -c -E -e '^  def ' "$formula")" -ne 2 ]; then
+        why="the template has other methods than install and caveats: $(grep -E -e '^  def ' "$formula" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+the_formula_caveat_names_the_three_commands() {
+    block_of "  def caveats" "$formula" >"$dir/caveats"
+    for command in "lptr service install" "lptr service upgrade" "lptr service uninstall"; do
+        if ! grep -F -x -q -e "$command" "$dir/caveats"; then
+            why="the caveat has no line \"$command\": $(tr '\n' ' ' <"$dir/caveats")"
+            return 1
+        fi
+    done
+    if ! grep -F -q -e '"brew uninstall lptr"' "$dir/caveats"; then
+        why="the caveat does not name brew uninstall lptr"
+        return 1
+    fi
+}
+
+# The install block copies the five members of the archive.
+the_formula_installs_the_files_of_the_archive() {
+    block_of "  def install" "$formula" >"$dir/install"
+    cat >"$dir/expected" <<'EOF'
+bin.install "lptr"
+bash_completion.install "completions/lptr.bash"
+zsh_completion.install "completions/_lptr"
+fish_completion.install "completions/lptr.fish"
+man1.install "lptr.1"
+EOF
+    if ! cmp -s "$dir/expected" "$dir/install"; then
+        why="the install block differs: $(diff "$dir/expected" "$dir/install" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+the_formula_test_runs_the_version_command() {
+    render_formula
+    want 0 "render the formula" || return 1
+    block_of "  test do" "$dir/lptr.rb" >"$dir/test"
+    printf '%s\n' 'assert_match "lptr 0.1.0-rc.1+", shell_output("#{bin}/lptr --version")' >"$dir/expected"
+    if ! cmp -s "$dir/expected" "$dir/test"; then
+        why="the test block differs: $(diff "$dir/expected" "$dir/test" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# A syntax check of the rendered formula. It needs ruby and installs
+# nothing.
+the_rendered_formula_is_ruby() {
+    if ! command -v ruby >/dev/null 2>&1; then
+        skip_because "ruby is not on this host"
+        return 0
+    fi
+    render_formula
+    want 0 "render the formula" || return 1
+    run ruby -c "$dir/lptr.rb"
+    want 0 "ruby -c"
+}
+
 # The readers of the workflow file are awk programs. They read this YAML
 # form only:
 #   - "on:" and "jobs:" stand alone on their line at column 1;
@@ -1125,6 +1337,14 @@ render_refuses_the_template_as_output
 render_refuses_a_name_given_twice
 render_refuses_an_existing_temporary_path
 render_usage_errors_exit_2
+the_formula_gets_the_version_and_four_checksums
+the_formula_selects_the_archive_of_each_platform
+the_rendered_formula_holds_no_placeholder
+the_formula_has_no_service_block_and_no_step_after_the_install
+the_formula_caveat_names_the_three_commands
+the_formula_installs_the_files_of_the_archive
+the_formula_test_runs_the_version_command
+the_rendered_formula_is_ruby
 only_a_tag_starts_the_workflow
 each_upload_job_needs_the_check_job
 no_job_runs_after_a_failed_check
