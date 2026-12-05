@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CStr;
-use std::io::BufRead;
 use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,7 +184,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const LOG_QUEUE_LINES: usize = 256;
 
 /// The longest log line that the reader takes, in bytes.
-const LOG_LINE_BYTES: u64 = 8 * 1024;
+const LOG_LINE_BYTES: usize = 8 * 1024;
 
 /// The stack size of the threads of the node.
 const THREAD_STACK: usize = 256 * 1024;
@@ -518,41 +517,74 @@ fn stream_of(fd: c_int) -> Result<tokio::net::UnixStream, TransportError> {
     })
 }
 
+/// The cut of a log stream into whole lines.
+///
+/// The cut keeps at most [`LOG_LINE_BYTES`] of one line. It gives a
+/// line only after its line end came. A longer line is dropped whole,
+/// through its line end. So the sink never gets a part of a line.
+struct LineCut {
+    /// The bytes of the current line, without its line end.
+    line: Vec<u8>,
+    /// True while the current line is over the bound. The cut drops
+    /// its bytes until the line end.
+    skipping: bool,
+}
+
+impl LineCut {
+    /// A cut with an empty line.
+    fn new() -> Self {
+        Self {
+            line: Vec::with_capacity(LOG_LINE_BYTES),
+            skipping: false,
+        }
+    }
+
+    /// Take one chunk of the stream, and give each whole line to
+    /// `each`. A line with a carriage return before its line end loses
+    /// it. An empty line gives nothing.
+    fn take(&mut self, mut chunk: &[u8], each: &mut impl FnMut(String)) {
+        while !chunk.is_empty() {
+            let (part, rest, ended) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(end) => (&chunk[..end], &chunk[end + 1..], true),
+                None => (chunk, &chunk[chunk.len()..], false),
+            };
+            if !self.skipping {
+                if self.line.len() + part.len() > LOG_LINE_BYTES {
+                    self.skipping = true;
+                    self.line.clear();
+                } else {
+                    self.line.extend_from_slice(part);
+                }
+            }
+            if ended {
+                let text = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+                if !self.skipping && !text.is_empty() {
+                    each(String::from_utf8_lossy(text).into_owned());
+                }
+                self.skipping = false;
+                self.line.clear();
+            }
+            chunk = rest;
+        }
+    }
+}
+
 /// Read each whole line of a log route until the end of the stream.
 ///
 /// The function gives each line that ends with a line end to `each`.
 /// It drops a last line with no line end: the close of a route can cut
-/// a line. A line above [`LOG_LINE_BYTES`] arrives in
-/// parts. The function returns at the end of the stream and at a read
-/// error.
-fn read_log_lines(mut reader: impl BufRead, mut each: impl FnMut(String)) {
-    use std::io::Read;
-    let mut line = Vec::new();
+/// a line. It drops a line above [`LOG_LINE_BYTES`] whole, so it never
+/// gives a part of a line. Its memory stays at that bound. The function
+/// returns at the end of the stream and at a read error.
+fn read_log_lines(mut reader: impl std::io::Read, mut each: impl FnMut(String)) {
+    let mut cut = LineCut::new();
+    let mut buf = [0u8; 4096];
     loop {
-        line.clear();
-        match (&mut reader)
-            .take(LOG_LINE_BYTES)
-            .read_until(b'\n', &mut line)
-        {
+        match reader.read(&mut buf) {
             Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(read) => cut.take(&buf[..read], &mut each),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return,
-        }
-        if line.last() != Some(&b'\n') {
-            if line.len() as u64 == LOG_LINE_BYTES {
-                each(String::from_utf8_lossy(&line).into_owned());
-            }
-            // A part with no line end before the end of the stream is
-            // the cut last line.
-            continue;
-        }
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if !line.is_empty() {
-            each(String::from_utf8_lossy(&line).into_owned());
         }
     }
 }
@@ -588,7 +620,7 @@ fn start_log_reader() -> c_int {
         .name("tailcat-log".to_string())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            read_log_lines(std::io::BufReader::new(reader), |line| {
+            read_log_lines(reader, |line| {
                 let _ = sender.try_send(line);
             });
         });
@@ -1394,7 +1426,58 @@ impl Drop for TailcatNode {
 
 #[cfg(test)]
 mod tests {
-    use super::read_log_lines;
+    use super::{LOG_LINE_BYTES, LineCut, read_log_lines};
+
+    /// A stream at the bound or over it with no line end gives no line.
+    /// A line of 100,000 bytes with a line end gives nothing, and the
+    /// next line arrives whole. A line of exactly the bound arrives.
+    ///
+    /// Falsification: give a full part of the bound to the callback.
+    /// The first case then gets a line and goes RED.
+    #[test]
+    fn the_log_reader_gives_no_part_of_a_long_line() {
+        for len in [LOG_LINE_BYTES, LOG_LINE_BYTES + 1] {
+            let mut lines = Vec::new();
+            read_log_lines(&vec![b'x'; len][..], |line| lines.push(line));
+            assert!(
+                lines.is_empty(),
+                "a stream of {len} bytes with no line end gave {} lines",
+                lines.len()
+            );
+        }
+        let mut stream = vec![b'y'; 100_000];
+        stream.push(b'\n');
+        stream.extend_from_slice(b"after\n");
+        stream.extend(vec![b'w'; LOG_LINE_BYTES]);
+        stream.push(b'\n');
+        let mut lines = Vec::new();
+        read_log_lines(&stream[..], |line| lines.push(line));
+        assert_eq!(lines.len(), 2, "two whole lines: {:?}", lines.first());
+        assert_eq!(lines[0], "after");
+        assert_eq!(
+            lines[1].len(),
+            LOG_LINE_BYTES,
+            "a line of the bound arrives"
+        );
+    }
+
+    /// The buffer of the reader stays at the bound while a long line
+    /// passes in many chunks.
+    #[test]
+    fn the_log_reader_keeps_a_bounded_buffer() {
+        let mut cut = LineCut::new();
+        let mut lines = Vec::new();
+        for _ in 0..100 {
+            cut.take(&[b'z'; 1000], &mut |line| lines.push(line));
+            assert!(
+                cut.line.capacity() <= LOG_LINE_BYTES,
+                "the buffer grew to {}",
+                cut.line.capacity()
+            );
+        }
+        cut.take(b"\nend\n", &mut |line| lines.push(line));
+        assert_eq!(lines, ["end"]);
+    }
 
     /// Each whole line arrives, and a last line with no line end does
     /// not.
