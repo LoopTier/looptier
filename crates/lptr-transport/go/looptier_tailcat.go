@@ -720,6 +720,9 @@ func TailcatServerListen(h C.int, port C.int, errOut *C.char, errLen C.int) (rc 
 //export TailcatServerAccept
 func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
+	if connOut == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no out value for the connection"))
+	}
 	if keyOut == nil {
 		return C.ERANGE
 	}
