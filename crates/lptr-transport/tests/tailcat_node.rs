@@ -4179,6 +4179,52 @@ fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() 
     });
 }
 
+/// A first dial that entered the gate of its client before the close
+/// leaves no engine after the close.
+///
+/// The hold of the test build keeps the first dial of a new client
+/// inside the gate. The close of the client then starts, finds no
+/// engine, and waits for the dial. The test releases the dial: it
+/// starts the engine of the client with an ended context, and it
+/// fails. After the close returns, the counts of the descriptors and
+/// the goroutines fall back to their base. A live engine holds both.
+#[test]
+fn lan_tailscale_tunnel_a_first_dial_beside_a_close_leaves_no_engine() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let key = admit_new_client(server);
+    let (fds, goroutines, _) = settled_counts();
+    let client = new_client(&token, Some(&key), 0).expect("the client");
+    arm_call_hold(client);
+    let dialing = std::thread::spawn(move || {
+        client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS)
+    });
+    assert!(wait_call_hold(), "the dial must reach the hold");
+    let closing = std::thread::spawn(move || client_close(client));
+    assert!(
+        wait_until(QUICK_ANSWER, || waiting_closes() > 0),
+        "the close must wait for the held dial"
+    );
+    release_call_hold();
+    let closed = join_within(closing, CLOSE_WAIT, "the close");
+    let dialed = join_within(dialing, CLOSE_WAIT, "the dial");
+    let fell = wait_until(CLOSE_WAIT, || {
+        open_fds() <= fds && go_routines() <= goroutines
+    });
+    println!(
+        "after the close: descriptors {} of {fds}, goroutines {} of {goroutines}; dial {dialed:?}",
+        open_fds(),
+        go_routines()
+    );
+    assert_eq!(server_close(server), 0);
+    assert_eq!(closed, 0, "the close must end the client");
+    assert!(dialed.is_err(), "a dial beside the close must fail");
+    assert!(
+        fell,
+        "the close must leave no engine, goroutine, or descriptor of the client"
+    );
+}
+
 /// The wait between two reads of the counts of [`settled_counts`].
 const SETTLE_STEP: Duration = Duration::from_secs(1);
 
