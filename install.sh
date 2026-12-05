@@ -21,7 +21,9 @@
 # Variables:
 #   LPTR_VERSION           the version to install; --version takes priority
 #   LPTR_INSTALL_DIR       the install folder; the default is ~/.local/bin
-#   XDG_DATA_HOME          the data folder; the default is ~/.local/share
+#   XDG_DATA_HOME          the data folder; the default is ~/.local/share.
+#                          The script ignores a path that does not start
+#                          with /.
 #   LPTR_INSTALL_BASE_URL  the address that holds the folder v<version> of
 #                          each release; the default is the release download
 #                          address of the repository. It must start with
@@ -98,6 +100,10 @@ parse_args() {
     if [ -z "${HOME:-}" ]; then
         stop "HOME is not set"
     fi
+    case $HOME in
+        /*) ;;
+        *) stop "HOME is $HOME; it must start with /" ;;
+    esac
     install_dir=${LPTR_INSTALL_DIR:-$HOME/.local/bin}
     case $install_dir in
         /*) ;;
@@ -109,7 +115,13 @@ parse_args() {
             *) break ;;
         esac
     done
-    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+    # The XDG Base Directory rule: a relative path in XDG_DATA_HOME is
+    # ignored, and the default applies.
+    data_dir=${XDG_DATA_HOME:-}
+    case $data_dir in
+        /*) ;;
+        *) data_dir=$HOME/.local/share ;;
+    esac
 
     base=${LPTR_INSTALL_BASE_URL:-https://github.com/LoopTier/looptier/releases/download}
     case $base in

@@ -1323,6 +1323,44 @@ folder_variables_case() {
             return 1
         fi
     done
+    # A relative XDG_DATA_HOME is ignored, and the default below the home
+    # applies. The folder where the script runs gets no new path.
+    for value in share -x; do
+        rm -rf "$home" && mkdir "$home" || return 1
+        x_data_home=$value
+        keep_folder
+        run_install
+        installed "XDG_DATA_HOME '$value'" && same_folder "XDG_DATA_HOME '$value'" || return 1
+    done
+    x_data_home=
+    # A relative HOME stops the script before a write.
+    for value in home -home; do
+        rm -rf "$home" && mkdir "$home" || return 1
+        x_home=$value
+        rm -f "$args_log"
+        keep_home
+        keep_folder
+        run_install
+        stopped "HOME is $value; it must start with /" "HOME '$value'" &&
+            one_err_line "HOME '$value'" && same_folder "HOME '$value'" || return 1
+    done
+}
+
+# Keep the names in the case folder, the folder where the script runs.
+# same_folder compares them after a run. A run can add out, err, the log
+# of the stand-in, and the two lists of home_same.
+keep_folder() {
+    { (cd "$cdir" && find . -mindepth 1 -maxdepth 1) && printf './%s\n' args.log err out home-before home-after; } |
+        LC_ALL=C sort -u >"$dir/$shell-names-before"
+}
+
+same_folder() {
+    (cd "$cdir" && find . -mindepth 1 -maxdepth 1) | LC_ALL=C sort >"$dir/$shell-names-after"
+    if ! comm -13 "$dir/$shell-names-before" "$dir/$shell-names-after" >"$dir/$shell-names-new" ||
+        [ -s "$dir/$shell-names-new" ]; then
+        why="$1: the folder $cdir has new names: $(tr '\n' ' ' <"$dir/$shell-names-new")"
+        return 1
+    fi
 }
 
 the_folder_variables_are_kept() {
