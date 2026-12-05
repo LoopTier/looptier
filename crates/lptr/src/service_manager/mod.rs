@@ -511,7 +511,9 @@ pub struct BinaryInfo {
     /// The path from the unit file or the plist.
     pub path: PathBuf,
     /// The build text that `<path> --version` prints, without the name.
-    /// An older build prints its package version alone.
+    /// An older build prints its package version alone. The status read
+    /// of a manager runs no program, so it leaves this field `None`. The
+    /// command `service status` reads it.
     pub version_on_disk: Option<String>,
     /// True when the path names no file. A link whose target is gone
     /// names no file too. The manager then cannot start the Service.
@@ -519,23 +521,17 @@ pub struct BinaryInfo {
 }
 
 impl BinaryInfo {
-    /// Read the binary at `path`: whether a file has that path, and the
-    /// build text that it prints. A missing file gets no `--version` call.
+    /// Read whether a file has the path `path`. The call runs no program.
     ///
     /// Only a path that names no file is missing. Another error of the
     /// read, such as a folder without the search right, is no proof of a
-    /// missing file. The `--version` call then runs and finds no text.
-    pub fn read(runner: &ToolRunner, path: PathBuf) -> Self {
+    /// missing file.
+    pub fn read(path: PathBuf) -> Self {
         let missing = std::fs::metadata(&path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let version_on_disk = if missing {
-            None
-        } else {
-            version_on_disk(runner, &path)
-        };
         Self {
             path,
-            version_on_disk,
+            version_on_disk: None,
             missing,
         }
     }
@@ -1455,12 +1451,11 @@ mod tests {
         let closed = tree.root().join("real");
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
             .expect("the folder closes");
-        let behind = BinaryInfo::read(&ToolRunner, tree.running());
+        let behind = BinaryInfo::read(tree.running());
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
             .expect("the folder opens");
         assert!(!behind.missing, "a closed folder is no proof");
-        assert_eq!(behind.version_on_disk, None);
-        let absent = BinaryInfo::read(&ToolRunner, tree.root().join("none/lptr"));
+        let absent = BinaryInfo::read(tree.root().join("none/lptr"));
         assert!(absent.missing, "no file has the path");
     }
 

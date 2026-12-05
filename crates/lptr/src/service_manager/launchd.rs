@@ -456,16 +456,14 @@ impl Manager for Launchd {
             status.binary = std::fs::read_to_string(self.plist_path()?)
                 .ok()
                 .and_then(|text| super::files::plist_program(&text))
-                .map(|path| BinaryInfo::read(&self.runner, path));
+                .map(BinaryInfo::read);
             return Ok(status);
         };
         status.active_state = Some(LOADED.to_string());
         status.sub_state = fields.state;
         status.pid = fields.pid;
         status.last_exit = fields.last_exit;
-        status.binary = fields
-            .program
-            .map(|path| BinaryInfo::read(&self.runner, path));
+        status.binary = fields.program.map(BinaryInfo::read);
         Ok(status)
     }
 }

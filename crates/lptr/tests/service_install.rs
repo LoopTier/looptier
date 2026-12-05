@@ -5011,6 +5011,63 @@ fn upgrade_from_another_binary_changes_nothing() {
     assert_eq!(unit_texts(&case), before, "no write");
 }
 
+/// The step runs no program at the unit path.
+///
+/// The unit path names a script that writes a marker file when it runs.
+/// In the first run, the manager names the script, so the step reads
+/// another binary. In the second run, the manager names no main process,
+/// and a Service of another process answers. The step reads a Service
+/// outside the manager. After each run the marker is absent.
+///
+/// The reading "current" needs a unit path that names this program, so
+/// no script can stand at that path.
+///
+/// Wrong product: a status read that runs `<path> --version`. The script
+/// then writes the marker, and the marker assertion goes RED.
+#[test]
+fn upgrade_runs_no_program_at_the_unit_path() {
+    let case = Case::new();
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ran");
+    let script = dir.path().join("lptr");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho 'lptr 0.1.0+aaaaaaaaa'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    case.write_units(&script);
+
+    let tools = FakeTools::builder().show(&running_show(&script)).write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "the unit names {}, which is not this program; nothing changed\n",
+            script.display()
+        )
+    );
+    assert!(!marker.exists(), "the other binary read runs no program");
+
+    let _service =
+        SilentService::answering(case.data_dir(), upgrade_answer(lptr_build::BUILD, None));
+    let tools = FakeTools::builder()
+        .show(&format!(
+            "ActiveState=inactive\nSubState=dead\nExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+            script.display(),
+            script.display()
+        ))
+        .write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, OUTSIDE_LINE);
+    assert!(!marker.exists(), "the outside read runs no program");
+}
+
 /// An installed unit that the manager has not loaded gives no start path.
 /// The step then reads the path from the unit file. That path names
 /// another file than the running program, so the step prints it, changes

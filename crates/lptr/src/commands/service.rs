@@ -536,9 +536,20 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
 /// The exit codes are 0, 3, and 1.
 pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
     let probe = probe_service(data_dir);
-    let manager = service_manager::current_binary()
+    let mut manager = service_manager::current_binary()
         .and_then(|binary| service_manager::platform_manager(binary, data_dir))
         .and_then(|manager| manager.status());
+    // The status read runs no program. This command reads the build of
+    // the binary at the unit path; a missing file gets no call.
+    if let Ok(ManagerStatus {
+        binary: Some(binary),
+        ..
+    }) = &mut manager
+        && !binary.missing
+    {
+        binary.version_on_disk =
+            service_manager::version_on_disk(&service_manager::ToolRunner, &binary.path);
+    }
     if json {
         print_status_json(&probe, &manager);
     } else {
