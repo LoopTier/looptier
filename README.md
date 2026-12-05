@@ -9,10 +9,24 @@ layer.
 
 ## Status
 
-The identity layer is under development. Two commands exist:
+LoopTier is under development. The `lptr` command runs on Linux and macOS. It has
+these command groups:
 
-- `lptr service run` -- start the service and create or load the device identity.
-- `lptr point self` -- show the local device identity (read-only).
+- `lptr service` -- manage the Service.
+- `lptr point` -- the device identity and the operations of a Point.
+- `lptr control` -- the Points that this Point controls.
+- `lptr grant` -- the Points that control this Point.
+- `lptr network` -- the network profiles.
+- `lptr process` -- the processes that this Point runs for Controllers.
+- `lptr status` -- the status overview.
+- `lptr terminal` -- commands and terminal sessions on a Point.
+- `lptr clipboard` -- the clipboard of a Point.
+- `lptr file` -- the files of a Point.
+- `lptr agent` -- the coding agents of a Point.
+- `lptr holder` -- restart or stop the session holder of a Point.
+- `lptr completions` -- print the completion script of a shell.
+
+`lptr <group> --help` lists the commands of a group.
 
 Build and test:
 
