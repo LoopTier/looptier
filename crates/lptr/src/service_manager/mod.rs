@@ -110,8 +110,8 @@ pub enum ManagerError {
         /// The cause.
         detail: HolderUnitsDetail,
     },
-    /// A call failed after the stop of the holder socket unit, and the
-    /// one start try of that unit failed too. The code is the code of the
+    /// A call failed after the stop of the holder socket unit. The one
+    /// start try of that unit failed too. The code is the code of the
     /// first failure.
     #[error("{first}; the start of the holder socket unit failed too: {start}")]
     SocketNotStarted {
@@ -1001,7 +1001,7 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
 /// is left out.
 ///
 /// A body that does not decode permits no count. Nor does a list whose
-/// holder state reads `needs_restart`: that holder failed its `hello`, so
+/// holder state reads `needs_restart`. That holder failed its `hello`, so
 /// the mirror cannot list its sessions. While a holder holds the holder
 /// lock, a list with another state than `running` permits no count. A
 /// Service of an older build sends no state. A mirror that did not reach

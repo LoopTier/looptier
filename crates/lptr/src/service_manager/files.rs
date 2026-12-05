@@ -166,7 +166,7 @@ impl HolderServiceUnit {
 ///
 /// The reader knows only the form that [`UnitFile::text`] writes. That
 /// form has one `ExecStart=` line. A text with more than one such line
-/// gives `None`: an empty line resets the list in systemd, and the reader
+/// gives `None`. An empty line resets the list in systemd, and the reader
 /// does not follow a reset. A word with a `%` or a `$` that is not
 /// doubled is not of that form. It gives `None`, and so does a quote that
 /// does not close.
