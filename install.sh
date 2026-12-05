@@ -30,9 +30,11 @@
 #                          https://. The tests of the script set it.
 #
 # Exit codes:
-#   1      a stop: the line on stderr gives the reason. Before a stop, the
-#          script puts no file below the home. An installed lptr keeps its
-#          bytes.
+#   1      a stop: the line on stderr gives the reason. A stop before the
+#          first rename puts no file below the home, and an installed lptr
+#          keeps its bytes. A rename of a completion script or of the manual
+#          page comes after the rename of lptr. If it fails, the script
+#          stops, and the new lptr stays.
 #   other  the exit code of "lptr service upgrade" after the install
 #
 # All code is in one { ... } group. The call of main is the last command of
@@ -373,13 +375,28 @@ place() {
     staged=
 }
 
-# Copy the completion scripts and the manual page of the archive to
-# temporary files in their folders. The manual page needs an install folder
-# with the name bin.
-place_extras() {
+# Set the folders of the targets. The manual page needs an install folder
+# with the name bin. Stop when a target is a folder, or a link to a folder:
+# a rename would move the file into it.
+check_targets() {
     bash_dir=$data_dir/bash-completion/completions
     fish_dir=$data_dir/fish/vendor_completions.d
     zsh_dir=$data_dir/zsh/site-functions
+    man_dir=
+    case $install_dir in
+        */bin) man_dir=${install_dir%/bin}/share/man/man1 ;;
+    esac
+    for t in "$install_dir/lptr" "$bash_dir/lptr" "$fish_dir/lptr.fish" "$zsh_dir/_lptr" \
+        ${man_dir:+"$man_dir/lptr.1"}; do
+        if [ -d "$t" ]; then
+            stop "the target $t is a folder; the script installs nothing"
+        fi
+    done
+}
+
+# Copy the completion scripts and the manual page of the archive to
+# temporary files in their folders.
+place_extras() {
     if ! stage_file "$unpacked/completions/lptr.bash" "$bash_dir" 644; then
         stop "cannot write the bash completion script in the folder $bash_dir"
     fi
@@ -395,17 +412,13 @@ place_extras() {
     fi
     part_zsh=$staged
     staged=
-    man_dir=
-    case $install_dir in
-        */bin)
-            man_dir=${install_dir%/bin}/share/man/man1
-            if ! stage_file "$unpacked/lptr.1" "$man_dir" 644; then
-                stop "cannot write the manual page in the folder $man_dir"
-            fi
-            part_man=$staged
-            staged=
-            ;;
-    esac
+    if [ -n "$man_dir" ]; then
+        if ! stage_file "$unpacked/lptr.1" "$man_dir" 644; then
+            stop "cannot write the manual page in the folder $man_dir"
+        fi
+        part_man=$staged
+        staged=
+    fi
 }
 
 # Each file is ready. Rename each one into place, lptr first.
@@ -480,6 +493,7 @@ main() {
     parse_args "$@"
     detect_target
     check_floor
+    check_targets
 
     if ! work=$(mktemp -d "${TMPDIR:-/tmp}/lptr-install.XXXXXX"); then
         work=
