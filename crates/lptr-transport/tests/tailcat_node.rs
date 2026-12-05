@@ -220,6 +220,10 @@ const PATH_BOUND_MS: c_int = 10_000;
 /// The wait for the accept of the tunnel server.
 const ACCEPT_WAIT: Duration = Duration::from_secs(20);
 
+/// The longest time of a call that a close refuses. Such a call
+/// answers at once.
+const QUICK_ANSWER: Duration = Duration::from_secs(5);
+
 /// The wait for a held call to enter its hold, in milliseconds.
 const HOLD_WAIT_MS: c_int = 10_000;
 
@@ -2344,6 +2348,110 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
         "the close must return after the listen"
     );
     assert_eq!(closing.join().expect("the close thread must not panic"), 0);
+}
+
+/// A drop and the other calls of a server in close answer EBADF at once.
+///
+/// A token call stands in the hold of its gate, and the close of the
+/// server starts beside it. Each later call of the handle must answer
+/// EBADF and not wait: the drop, the address, the allow list, and the
+/// status. A call that entered no gate would run on the server in
+/// close.
+#[test]
+fn lan_tailscale_tunnel_calls_beside_a_close_give_ebadf() {
+    let region = start_test_relay();
+    let server = server_start(&region);
+    let (key, _) = new_keys();
+    let public_key = key_public(&key).expect("the public key");
+    arm_call_hold(server);
+    let reading = std::thread::spawn(move || server_token(server));
+    assert!(wait_call_hold(), "the token call must reach the hold");
+    let closing = std::thread::spawn(move || server_close(server));
+    assert!(
+        wait_until(CLOSE_WAIT, || server_token(server).map_err(|(rc, _)| rc)
+            == Err(EBADF)),
+        "a server in close must refuse a new call"
+    );
+    let calls = std::thread::spawn(move || {
+        (
+            server_drop(server, &public_key).map_err(|(rc, _)| rc),
+            server_addr(server).map_err(|(rc, _)| rc),
+            server_allow(server, "[]").map_err(|(rc, _)| rc),
+            server_status(server).map_err(|(rc, _)| rc),
+        )
+    });
+    let quick = wait_until(QUICK_ANSWER, || calls.is_finished());
+    release_call_hold();
+    let _ = join_within(reading, CLOSE_WAIT, "the token thread");
+    assert_eq!(join_within(closing, CLOSE_WAIT, "the close thread"), 0);
+    assert!(quick, "the calls beside a close must answer at once");
+    let (dropped, addr, allow, status) = join_within(calls, CLOSE_WAIT, "the call thread");
+    assert_eq!(dropped, Err(EBADF), "a drop beside a close");
+    assert_eq!(addr, Err(EBADF), "an address read beside a close");
+    assert_eq!(allow, Err(EBADF), "an allow list beside a close");
+    assert_eq!(status.map(|_| ()), Err(EBADF), "a status beside a close");
+}
+
+/// A client in close takes no new call, and its close waits for the
+/// call that runs.
+///
+/// A path call of a client stands in the hold of its gate. The close
+/// of the client starts beside it. A new path call must answer EBADF,
+/// and the close must reach its wait and not return. After the
+/// release, the close returns.
+#[test]
+fn lan_tailscale_tunnel_a_client_in_close_takes_no_call() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let client_key = admit_new_client(server);
+    let (conn, client) = dial_args_ok(&token, &client_key);
+    arm_call_hold(client);
+    let pinging = std::thread::spawn(move || client_path(client).map(|_| ()).map_err(|(rc, _)| rc));
+    assert!(wait_call_hold(), "the path call must reach the hold");
+    let closing = std::thread::spawn(move || client_close(client));
+    let refused = wait_until(CLOSE_WAIT, || {
+        client_path(client).map(|_| ()).map_err(|(rc, _)| rc) == Err(EBADF)
+    });
+    let waited = wait_until(CLOSE_WAIT, || waiting_closes() == 1);
+    let waits = waited && !closing.is_finished();
+    release_call_hold();
+    let _ = join_within(pinging, CLOSE_WAIT, "the path thread");
+    assert_eq!(join_within(closing, CLOSE_WAIT, "the close thread"), 0);
+    close_fd(conn);
+    assert_eq!(server_close(server), 0);
+    assert!(refused, "a client in close must refuse a new call");
+    assert!(
+        waits,
+        "the close of a client must wait for the call that runs"
+    );
+}
+
+/// A second close beside a close answers EBADF at once.
+///
+/// A token call stands in the hold of its gate, and a first close
+/// waits for it. A second close must not wait too: it answers EBADF.
+/// A second close that ran would remove the secrets twice.
+#[test]
+fn lan_tailscale_tunnel_a_second_close_beside_a_close_gives_ebadf() {
+    let region = start_test_relay();
+    let server = server_start(&region);
+    arm_call_hold(server);
+    let reading = std::thread::spawn(move || server_token(server));
+    assert!(wait_call_hold(), "the token call must reach the hold");
+    let closing = std::thread::spawn(move || server_close(server));
+    assert!(
+        wait_until(CLOSE_WAIT, || server_token(server).map_err(|(rc, _)| rc)
+            == Err(EBADF)),
+        "a server in close must refuse a new call"
+    );
+    let second = std::thread::spawn(move || server_close(server));
+    let quick = wait_until(QUICK_ANSWER, || second.is_finished());
+    release_call_hold();
+    let _ = join_within(reading, CLOSE_WAIT, "the token thread");
+    assert_eq!(join_within(closing, CLOSE_WAIT, "the close thread"), 0);
+    let second_rc = join_within(second, CLOSE_WAIT, "the second close thread");
+    assert!(quick, "the second close must answer at once");
+    assert_eq!(second_rc, EBADF);
 }
 
 /// The scrub list counts the owners of a secret, and it reads each
