@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod agent_session;
 pub mod clipboard;
+pub mod completions;
 pub mod control;
 pub mod files;
 pub mod grant;

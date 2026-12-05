@@ -123,6 +123,14 @@ enum Command {
         #[command(subcommand)]
         action: Option<HolderAction>,
     },
+    /// Print the completion script of a shell.
+    ///
+    /// Example: `lptr completions bash`.
+    Completions {
+        /// The shell of the script.
+        #[arg(value_enum)]
+        shell: commands::completions::CompletionShell,
+    },
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -1506,6 +1514,14 @@ fn main() {
     let _ = lptr_transport::tailscale::log_upload_disabled();
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
+    // The completion script reads the parser only. It returns before the
+    // data directory, the log sink, and the first Local IPC call. It
+    // prints no notice of another build, as `--version` prints none.
+    if let Command::Completions { shell } = cli.command {
+        use clap::CommandFactory;
+        commands::completions::print_script(shell, &localize_help(Cli::command(), &cat));
+        return;
+    }
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
     // `service run` installs the sink of the Service itself. The holder
     // process writes its lines at `info` also without `RUST_LOG`.
@@ -2720,6 +2736,8 @@ fn main() {
             eprintln!("{}: {}", cat.error_prefix(), cat.usage_removed_use_grant());
             exit_with_notice(lptr_ipc::EXIT_CODE_USAGE);
         }
+        // `main` returned for this command before the data directory.
+        Command::Completions { .. } => Ok(()),
     };
 
     if let Err(e) = result {

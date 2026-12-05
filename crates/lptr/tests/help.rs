@@ -672,3 +672,23 @@ fn holder_help_comes_from_the_catalog() {
         );
     }
 }
+
+/// `lptr completions bash` prints a bash script and exits 0.
+///
+/// Falsification: let the command print nothing in `main.rs`. The script
+/// assertion goes RED.
+#[test]
+fn completions_bash_prints_a_script() {
+    let tmp = TempDir::new().expect("a data directory");
+    let output = lptr_cmd(tmp.path())
+        .args(["completions", "bash"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("the completions command must run");
+    assert_eq!(output.status.code(), Some(0), "the command exits 0");
+    let script = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(
+        script.contains("complete -F _lptr"),
+        "the bash script registers its function: {script}"
+    );
+}
