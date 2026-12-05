@@ -422,6 +422,104 @@ macos_floor_usage_errors_exit_2() {
     want 2 "an otool that fails"
 }
 
+# Two checksum values of the render tests.
+sum_a=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+sum_b=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+
+write_template() {
+    cat >"$dir/template" <<'EOF'
+version="@VERSION@"
+url "https://example.invalid/v@VERSION@/lptr-@VERSION@-aarch64-apple-darwin.tar.gz"
+sha256 "@SHA256_aarch64-apple-darwin@"
+sha256 "@SHA256_x86_64-unknown-linux-gnu@"
+an @ sign alone and @OTHER@ stay
+EOF
+    cp "$dir/template" "$dir/template.before"
+}
+
+render_writes_the_version_and_the_checksums() {
+    write_template
+    cat >"$dir/expected" <<EOF
+version="0.1.0-rc.1"
+url "https://example.invalid/v0.1.0-rc.1/lptr-0.1.0-rc.1-aarch64-apple-darwin.tar.gz"
+sha256 "$sum_a"
+sha256 "$sum_b"
+an @ sign alone and @OTHER@ stay
+EOF
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0-rc.1 \
+        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+    want 0 "render a template" || return 1
+    if ! cmp -s "$dir/expected" "$dir/output"; then
+        why="render a template: the output differs: $(diff "$dir/expected" "$dir/output" | tr '\n' ' ')"
+        return 1
+    fi
+    if ! cmp -s "$dir/template.before" "$dir/template"; then
+        why="render a template: the template changed"
+        return 1
+    fi
+}
+
+a_template_with_no_placeholder_fails() {
+    printf 'no placeholder here\n@VERSION\nVERSION@\n' >"$dir/template"
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0
+    want 1 "a template with no placeholder" &&
+        has_err "holds no placeholder" "a template with no placeholder" || return 1
+    if [ -e "$dir/output" ]; then
+        why="a template with no placeholder: the script wrote the output"
+        return 1
+    fi
+}
+
+a_checksum_with_no_placeholder_fails() {
+    write_template
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 \
+        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b" "armv7-unknown-linux-gnueabihf=$sum_a"
+    want 1 "a name with no placeholder" &&
+        has_err "@SHA256_armv7-unknown-linux-gnueabihf@" "a name with no placeholder" || return 1
+    if [ -e "$dir/output" ]; then
+        why="a name with no placeholder: the script wrote the output"
+        return 1
+    fi
+}
+
+a_placeholder_with_no_value_fails() {
+    write_template
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "aarch64-apple-darwin=$sum_a"
+    want 1 "a placeholder with no value" &&
+        has_err "@SHA256_x86_64-unknown-linux-gnu@" "a placeholder with no value" || return 1
+    if [ -e "$dir/output" ]; then
+        why="a placeholder with no value: the script wrote the output"
+        return 1
+    fi
+}
+
+render_usage_errors_exit_2() {
+    write_template
+    run "$here/render.sh"
+    want 2 "no argument" || return 1
+    run "$here/render.sh" "$dir/template" "$dir/output"
+    want 2 "two arguments" || return 1
+    for version in v0.1.0 0.1 0.1.0-beta.1 0.1.0-rc. "0.1.0
+0.1.0"; do
+        run "$here/render.sh" "$dir/template" "$dir/output" "$version"
+        want 2 "version '$version'" || return 1
+    done
+    for pair in "aarch64-apple-darwin=$(printf '%s' "$sum_a" | tr a-f A-F)" \
+        "aarch64-apple-darwin=${sum_a%?}" "=$sum_a" "a.b=$sum_a" "a b=$sum_a" "aarch64-apple-darwin"; do
+        run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "$pair"
+        want 2 "checksum argument '$pair'" || return 1
+    done
+    run "$here/render.sh" "$dir/absent" "$dir/output" 0.1.0
+    want 2 "a missing template" || return 1
+    run "$here/render.sh" "$dir/template" "$dir/no-folder/output" 0.1.0 \
+        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+    want 2 "an output in a missing folder" || return 1
+    if [ -e "$dir/output" ]; then
+        why="usage errors: the script wrote the output"
+        return 1
+    fi
+}
+
 # The workflow must start on a tag push only. The test reads the top-level
 # "on:" block in its block form: one key "push" with one key "tags", and
 # only the tag pattern v*.
@@ -477,6 +575,11 @@ a_file_of_another_platform_fails
 a_file_that_is_not_mach_o_is_refused
 every_mac_file_is_checked
 macos_floor_usage_errors_exit_2
+render_writes_the_version_and_the_checksums
+a_template_with_no_placeholder_fails
+a_checksum_with_no_placeholder_fails
+a_placeholder_with_no_value_fails
+render_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 "
 
