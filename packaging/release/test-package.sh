@@ -10,8 +10,10 @@
 # A stand-in lptr answers "completions bash", "completions zsh",
 # "completions fish", and "man". It prints the recorded files
 # testdata/lptr-completions-<shell>.txt and testdata/lptr-man.txt without
-# their first line, which names the recorded program. The lptr file of
-# each target is a short text, as package.sh only copies it.
+# their first line, which names the recorded program. At each start, it
+# also writes its arguments and its start environment to a side file. It
+# reads that environment from /proc, so the tests need Linux. The lptr
+# file of each target is a short text, as package.sh only copies it.
 #
 # Exit codes:
 #   0  no test failed
@@ -65,14 +67,22 @@ has_err() {
 
 # Write the stand-in lptr $1. Its answer to "man" comes from the mode $2:
 # "good" prints the page, "empty-fish" prints no fish script, and
-# "man-fails" exits 3 for "man".
+# "man-fails" exits 3 for "man". It adds the line "start <arguments>" to
+# the side file $dir/lptr-env. Then it adds each variable of its start
+# environment, one line each, in byte order. /proc/<pid>/environ holds
+# the environment that the start gave, before the shell adds a variable.
 write_lptr() {
     cat >"$1" <<EOF
 #!/bin/sh
 mode=$2
 testdata='$testdata'
+side='$dir/lptr-env'
 EOF
     cat >>"$1" <<'EOF'
+{
+    printf 'start %s\n' "$*"
+    tr '\000' '\n' <"/proc/$$/environ" | LC_ALL=C sort
+} >>"$side"
 case "$*" in
     "completions bash") sed 1d "$testdata/lptr-completions-bash.txt" ;;
     "completions zsh") sed 1d "$testdata/lptr-completions-zsh.txt" ;;
@@ -326,6 +336,31 @@ a_failed_native_lptr_stops_the_script() {
     no_output "$dir/out1"
 }
 
+# Each of the four starts of the native lptr gets exactly HOME, PATH, and
+# LC_ALL=C. HOME is the folder home in the temporary folder of package.sh.
+# The test itself runs with more variables, and none of them may pass.
+the_native_lptr_starts_with_a_clean_environment() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    PACKAGE_TEST_MARK=leak package "$dir/out1"
+    want 0 "package the release files" || return 1
+    home=$(sed -n 's/^HOME=//p' "$dir/lptr-env" | head -n 1)
+    case $home in
+        "$dir"/.package.*/home) ;;
+        *)
+            why="the native lptr got HOME=$home, not a folder home in the temporary folder"
+            return 1
+            ;;
+    esac
+    expected=$(for args in "completions bash" "completions fish" "completions zsh" man; do
+        printf 'start %s\nHOME=%s\nLC_ALL=C\nPATH=/usr/bin:/bin\n' "$args" "$home"
+    done)
+    got=$(cat "$dir/lptr-env")
+    if [ "$got" != "$expected" ]; then
+        why="the starts of the native lptr got: $(printf '%s' "$got" | tr '\n' ';')"
+        return 1
+    fi
+}
+
 package_usage_errors_exit_2() {
     make_inputs || { why="cannot make the inputs"; return 1; }
     run "$here/package.sh" "$version" "$time" "$dir/build" "$dir/tree" "$dir/out1"
@@ -358,6 +393,7 @@ a_missing_target_stops_the_script
 a_missing_license_stops_the_script
 an_empty_completion_text_stops_the_script
 a_failed_native_lptr_stops_the_script
+the_native_lptr_starts_with_a_clean_environment
 package_usage_errors_exit_2
 "
 
