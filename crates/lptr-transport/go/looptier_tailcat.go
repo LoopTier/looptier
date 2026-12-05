@@ -958,9 +958,8 @@ func TailcatServerClose(h C.int) (rc C.int) {
 // clears the buffers of the token and the key when it no longer needs
 // them.
 //
-// It returns 0 on success. It returns -1 for a null clientOut, a key
-// text that is not valid, and a token that is not valid. The error
-// text then goes to errOut. A failed call leaves no client and no
+// It returns 0 on success. It returns -1 for a null clientOut, a bad
+// key text, and a bad token. The error text then goes to errOut. A failed call leaves no client and no
 // secret in the scrub list.
 //
 //export TailcatClientNew

@@ -3982,9 +3982,9 @@ fn lan_tailscale_tunnel_connection_descriptors_stay_out_of_a_child_process() {
 /// The `Debug` text and the error texts of a node hold no key and no
 /// token.
 ///
-/// The test reads the `Debug` text of a node and five error texts. The
-/// errors come from a dial to an unknown address, a bad client key, a
-/// bad token, a bad node key, and a check after the close.
+/// The test reads the `Debug` text of a node and five error texts. Two
+/// errors come from a dial to an unknown address and a check after the
+/// close. Three errors come from a bad client key, token, and node key.
 #[test]
 fn lan_tailscale_tunnel_node_texts_hold_no_secret() {
     let region = start_test_relay();
