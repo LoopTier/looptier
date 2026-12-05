@@ -3190,6 +3190,97 @@ fn lan_tailscale_tunnel_two_relay_checks_at_one_time_both_pass() {
     );
 }
 
+/// A dial that its caller dropped before its end leaves no descriptor
+/// and no client.
+///
+/// The hold of the test build keeps a passed dial before its return.
+/// The caller drops the dial there. After the release, the count of
+/// descriptors and the table of the overlay fall back.
+#[test]
+fn lan_tailscale_tunnel_a_dropped_dial_leaves_no_descriptor() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || b.state_sync() == StackState::Joined
+            && a.state_sync() == StackState::Joined),
+        "the first relay checks must pass"
+    );
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        // A first connection makes the client of the entry.
+        let (first, accepted) = connect(&a, &b).await;
+        drop((first, accepted));
+        // The cleanup of the first connection ends before the count.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let settled = |fds: usize| wait_until(CLOSE_WAIT, || open_fds() <= fds);
+        let (fds, table) = (open_fds(), table_size());
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldArm() }, 0);
+        let dialing = b.dial(a.address(), DEFAULT_PORT);
+        let dropped = tokio::time::timeout(Duration::from_millis(1), dialing);
+        // SAFETY: the call takes one number.
+        let held = tokio::task::spawn_blocking(|| unsafe { TailcatTestDialHoldWait(HOLD_WAIT_MS) });
+        assert!(
+            dropped.await.is_err(),
+            "the dial must not end before the hold"
+        );
+        assert_eq!(
+            held.await.expect("the wait"),
+            1,
+            "the dial must reach the hold"
+        );
+        // SAFETY: the call takes no argument.
+        assert_eq!(unsafe { TailcatTestDialHoldRelease() }, 0);
+        // The connection waits in the queue of a. A listen call takes it,
+        // and its drop closes the end of a.
+        let taken = tokio::time::timeout(ACCEPT_WAIT, a.listen(DEFAULT_PORT))
+            .await
+            .expect("the accept must end")
+            .expect("the accept");
+        drop(taken);
+        assert!(
+            settled(fds),
+            "a dropped dial must leave no descriptor: {} of {fds}",
+            open_fds()
+        );
+        assert_eq!(table_size(), table, "a dropped dial must leave no client");
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A listen call that its caller dropped takes no connection. The next
+/// listen call gets it.
+#[test]
+fn lan_tailscale_tunnel_a_dropped_listen_loses_no_connection() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let waited = tokio::time::timeout(Duration::from_millis(300), a.listen(DEFAULT_PORT)).await;
+        assert!(waited.is_err(), "no connection comes before the dial");
+        let mut dialed = tokio::time::timeout(ACCEPT_WAIT, b.dial(a.address(), DEFAULT_PORT))
+            .await
+            .expect("the dial must end")
+            .unwrap_or_else(|e| panic!("b must reach a: {e}"));
+        let accepted = tokio::time::timeout(ACCEPT_WAIT, a.listen(DEFAULT_PORT))
+            .await
+            .expect("the next listen call must get the connection")
+            .expect("the accept");
+        let mut conn = accepted.conn;
+        assert!(
+            pass(&mut dialed, &mut conn, b"kept").await,
+            "the bytes must pass"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
 /// `set_peers` drops a removed Point, and the node closes its tunnels.
 ///
 /// B dials A. A then removes B: its allow list loses the client key of

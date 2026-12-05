@@ -20,7 +20,7 @@
 //! thread reads the path of each tunnel every 5 s, and it checks the
 //! relay server of the node every 30 s.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
@@ -312,22 +312,32 @@ struct Shared {
     /// The stop of the watch thread. The close takes it.
     stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// The connections that the accept thread took, with the client
-    /// key of each one. A listen call takes them in order.
-    accepted: Mutex<Option<std::sync::mpsc::Receiver<(c_int, String)>>>,
+    /// key of each one. A listen call takes them in order. The drop of
+    /// the queue closes each connection in it.
+    accepted: Mutex<Option<VecDeque<(ConnFd, String)>>>,
+    /// Wakes each waiting listen call after a change of the queue and
+    /// at the close.
+    accept_ready: tokio::sync::Notify,
 }
 
-impl Drop for Shared {
-    /// Close each connection that no listen call took.
+/// The descriptor of one connection that this side owns.
+///
+/// The drop closes the descriptor. A dial or a listen call that its
+/// caller dropped therefore leaves no open descriptor.
+struct ConnFd(c_int);
+
+impl ConnFd {
+    /// Give the descriptor to a new owner.
+    fn into_raw(self) -> c_int {
+        let fd = self.0;
+        std::mem::forget(self);
+        fd
+    }
+}
+
+impl Drop for ConnFd {
     fn drop(&mut self) {
-        let queue = self
-            .accepted
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(queue) = queue.take() {
-            while let Ok((fd, _)) = queue.try_recv() {
-                close_fd(fd);
-            }
-        }
+        close_fd(self.0);
     }
 }
 
@@ -500,11 +510,11 @@ fn close_fd(fd: c_int) {
 /// The descriptor is the C end of a Unix socketpair that the overlay
 /// made. The stream owns it.
 #[cfg(unix)]
-fn stream_of(fd: c_int) -> Result<tokio::net::UnixStream, TransportError> {
+fn stream_of(fd: ConnFd) -> Result<tokio::net::UnixStream, TransportError> {
     use std::os::fd::FromRawFd;
-    // SAFETY: the overlay gave this descriptor to the caller, and no
-    // other value owns it.
-    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // SAFETY: the overlay gave this descriptor to the caller, and the
+    // owner gives it up here. No other value owns it.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd.into_raw()) };
     stream
         .set_nonblocking(true)
         .map_err(|e| TransportError::Io {
@@ -640,8 +650,8 @@ fn start_log_reader() -> c_int {
 
 /// Turn a descriptor into a stream on a platform without Unix sockets.
 #[cfg(not(unix))]
-fn stream_of(fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
-    close_fd(fd);
+fn stream_of(fd: ConnFd) -> Result<tokio::net::TcpStream, TransportError> {
+    drop(fd);
     Err(io_error("wrap the connection", "not supported"))
 }
 
@@ -765,6 +775,7 @@ impl TailcatNode {
                 check_call: Mutex::new(()),
                 stop: Mutex::new(None),
                 accepted: Mutex::new(None),
+                accept_ready: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -923,17 +934,16 @@ impl TailcatNode {
     /// The thread takes each connection of the listener. It closes a
     /// connection of the check key at once. A relay check then needs no
     /// listen call of the Service. The thread puts each other
-    /// connection into a queue of [`ACCEPT_QUEUE`] places. It closes a
-    /// connection that finds the queue full. The thread ends at the close of the server.
+    /// connection into a queue of [`ACCEPT_QUEUE`] places, and it wakes
+    /// the waiting listen calls. It closes a connection that finds the
+    /// queue full or closed. The thread ends at the close of the server.
     fn start_accept(&self) -> Result<(), TransportError> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(ACCEPT_QUEUE);
-        *lock(&self.shared.accepted) = Some(receiver);
-        let server = self.shared.server;
-        let check_public = self.shared.check_public.clone();
+        *lock(&self.shared.accepted) = Some(VecDeque::new());
+        let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new()
             .name("tailcat-accept".to_string())
             .stack_size(THREAD_STACK)
-            .spawn(move || accept_loop(server, &check_public, &sender));
+            .spawn(move || accept_loop(&shared));
         spawned
             .map(|_| ())
             .map_err(|e| io_error("start the accept thread", e.to_string()))
@@ -995,7 +1005,7 @@ fn new_client(token: &str, key: &str, log_server: c_int) -> Result<c_int, Transp
 
 /// Dial one port through a live tunnel client, and give the descriptor
 /// of the connection. The dial gives up after [`DIAL_BOUND`].
-fn client_dial(client: c_int, port: u16) -> Result<c_int, TransportError> {
+fn client_dial(client: c_int, port: u16) -> Result<ConnFd, TransportError> {
     let mut conn: c_int = -1;
     // SAFETY: the out value and the buffer are writable, and the buffer
     // carries its true length.
@@ -1010,7 +1020,7 @@ fn client_dial(client: c_int, port: u16) -> Result<c_int, TransportError> {
         )
     })
     .map_err(|e| call_error("dial", e))?;
-    Ok(conn)
+    Ok(ConnFd(conn))
 }
 
 /// Dial one port of a token with a new tunnel client.
@@ -1022,7 +1032,7 @@ fn dial_token(
     key: &str,
     port: u16,
     log_server: c_int,
-) -> Result<(c_int, c_int), TransportError> {
+) -> Result<(ConnFd, c_int), TransportError> {
     let client = new_client(token, key, log_server)?;
     match client_dial(client, port) {
         Ok(fd) => Ok((fd, client)),
@@ -1038,11 +1048,8 @@ fn dial_token(
 /// A failed accept of one connection costs a short wait, and the
 /// thread goes on. Examples are a key that left the allow list and a
 /// connection that names no client. EBADF names a server in close: the thread ends.
-fn accept_loop(
-    server: c_int,
-    check_public: &str,
-    queue: &std::sync::mpsc::SyncSender<(c_int, String)>,
-) {
+fn accept_loop(shared: &Shared) {
+    let server = shared.server;
     loop {
         let mut conn: c_int = -1;
         // SAFETY: the out value and both buffers are writable, and the
@@ -1058,15 +1065,16 @@ fn accept_loop(
                 continue;
             }
         };
-        if key.as_str() == check_public {
-            close_fd(conn);
+        let conn = ConnFd(conn);
+        if key.as_str() == shared.check_public {
             continue;
         }
-        if let Err(e) = queue.try_send((conn, key.to_string())) {
-            let (std::sync::mpsc::TrySendError::Full((fd, _))
-            | std::sync::mpsc::TrySendError::Disconnected((fd, _))) = e;
-            close_fd(fd);
+        if let Some(queue) = lock(&shared.accepted).as_mut()
+            && queue.len() < ACCEPT_QUEUE
+        {
+            queue.push_back((conn, key.to_string()));
         }
+        shared.accept_ready.notify_waiters();
     }
 }
 
@@ -1084,7 +1092,7 @@ fn check_relay(shared: &Shared) -> Result<(), TransportError> {
         DEFAULT_PORT,
         shared.server,
     )?;
-    close_fd(fd);
+    drop(fd);
     close_client(client);
     Ok(())
 }
@@ -1266,6 +1274,7 @@ fn close_all(shared: &Shared) {
     // SAFETY: the handle comes from the start of the node. A second
     // close answers EBADF.
     unsafe { TailcatServerClose(shared.server) };
+    shared.accept_ready.notify_waiters();
     for client in clients {
         close_client(client);
     }
@@ -1345,10 +1354,11 @@ impl NetworkStack for TailcatNode {
                         }
                     }
                 };
+                // The owner of the descriptor closes it when the caller
+                // dropped the dial before its end.
                 let fd = client_dial(client, port)?;
                 if lock(&shared.inner).closed {
                     // The close of the node ran beside the dial.
-                    close_fd(fd);
                     return Err(closed_error("dial"));
                 }
                 Ok(fd)
@@ -1369,27 +1379,30 @@ impl NetworkStack for TailcatNode {
         let opened = self.open_listener(port);
         Box::pin(async move {
             opened?;
-            let accepted = tokio::task::spawn_blocking(move || {
-                let taken = {
-                    let queue = lock(&shared.accepted);
-                    let queue = queue.as_ref().ok_or_else(|| closed_error("accept"))?;
-                    queue.recv().map_err(|_| closed_error("accept"))?
-                };
-                let (conn, key) = taken;
+            // The wait takes nothing from the queue. A caller that drops
+            // the call therefore loses no connection: the next listen
+            // call takes it.
+            let (fd, key) = loop {
+                let ready = shared.accept_ready.notified();
+                tokio::pin!(ready);
+                ready.as_mut().enable();
                 if shared.closed.load(Ordering::Acquire) {
-                    close_fd(conn);
                     return Err(closed_error("accept"));
                 }
-                let address = lock(&shared.inner)
-                    .peers
-                    .iter()
-                    .find(|p| p.client_key == key)
-                    .map(|p| p.address.clone());
-                Ok((conn, address))
-            })
-            .await
-            .map_err(|e| io_error("accept join", e.to_string()))?;
-            let (fd, peer_address) = accepted?;
+                {
+                    let mut queue = lock(&shared.accepted);
+                    let queue = queue.as_mut().ok_or_else(|| closed_error("accept"))?;
+                    if let Some(taken) = queue.pop_front() {
+                        break taken;
+                    }
+                }
+                ready.await;
+            };
+            let peer_address = lock(&shared.inner)
+                .peers
+                .iter()
+                .find(|p| p.client_key == key)
+                .map(|p| p.address.clone());
             Ok(OverlayAccept {
                 conn: Box::new(stream_of(fd)?) as Box<dyn Connection>,
                 peer_address,
