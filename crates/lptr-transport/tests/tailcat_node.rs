@@ -2454,6 +2454,55 @@ fn lan_tailscale_tunnel_a_second_close_beside_a_close_gives_ebadf() {
     assert_eq!(second_rc, EBADF);
 }
 
+/// A drop closes each connection of its key, and no connection of
+/// another key.
+///
+/// Key A dials two connections, and key B dials one. The test removes
+/// A from the allow list and drops it. Both connections of A must read
+/// the end of the stream. The connection of B must still pass bytes.
+#[test]
+fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let (key_a, _) = new_keys();
+    let (key_b, _) = new_keys();
+    let pub_a = key_public(&key_a).expect("the public key of a");
+    let pub_b = key_public(&key_b).expect("the public key of b");
+    allow_keys(server, &[&pub_a, &pub_b]);
+    let mut pairs = Vec::new();
+    for key in [&key_a, &key_a, &key_b] {
+        let accepted = std::thread::spawn(move || accept_tunnel(server));
+        let conn = dial_tunnel(&token, key, OTHER_PORT).expect("the dial");
+        let (peer, _) =
+            join_within(accepted, ACCEPT_WAIT, "the accept thread").expect("the accept");
+        assert!(echo_round(conn, peer, b"one"), "the bytes must pass");
+        pairs.push((conn, peer));
+    }
+    assert!(
+        echo_round(pairs[0].0, pairs[0].1, b"first"),
+        "the first connection of a key must live beside its second"
+    );
+    allow_keys(server, &[&pub_b]);
+    assert_eq!(server_drop(server, &pub_a), Ok(true));
+    assert!(
+        reads_eof(pairs[0].1, ACCEPT_WAIT),
+        "the drop must end the first connection of the key"
+    );
+    assert!(
+        reads_eof(pairs[1].1, ACCEPT_WAIT),
+        "the drop must end the second connection of the key"
+    );
+    assert!(
+        echo_round(pairs[2].0, pairs[2].1, b"other"),
+        "the drop must leave the connection of another key"
+    );
+    for (conn, peer) in pairs {
+        close_fd(conn);
+        close_fd(peer);
+    }
+    assert_eq!(server_close(server), 0);
+}
+
 /// The scrub list counts the owners of a secret, and it reads each
 /// text form. It removes a secret with its last owner. It takes the
 /// secrets of a dial.
