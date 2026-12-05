@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync/atomic"
 
 	"tailscale.com/derp/derpserver"
@@ -356,4 +357,15 @@ func noteCloseWait(delta int32) {
 //export TailcatTestWaitingCloses
 func TailcatTestWaitingCloses() C.int {
 	return C.int(waitingCloses.Load())
+}
+
+// TailcatTestGoroutines gives the count of the goroutines of the Go
+// runtime.
+//
+// A test of many relay checks reads the count before and after the
+// checks. A check that leaves a goroutine makes the count grow.
+//
+//export TailcatTestGoroutines
+func TailcatTestGoroutines() C.int {
+	return C.int(runtime.NumGoroutine())
 }

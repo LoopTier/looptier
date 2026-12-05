@@ -167,6 +167,7 @@ unsafe extern "C" {
     fn TailcatTestDialHoldRelease() -> c_int;
     fn TsnetTrackedConnCount() -> c_int;
     fn TailcatTestWaitingCloses() -> c_int;
+    fn TailcatTestGoroutines() -> c_int;
     fn TailcatTestAcceptHoldArm() -> c_int;
     fn TailcatTestAcceptHoldWait(bound_ms: c_int) -> c_int;
     fn TailcatTestAcceptHoldRelease() -> c_int;
@@ -3084,4 +3085,118 @@ fn lan_tailscale_tunnel_a_node_reads_the_map_of_the_test_variable() {
     drop(node);
     let failed = public(&closing_map_url()).expect_err("a failed map must fail the start");
     assert!(failed.to_string().contains("relay_map_failed"), "{failed}");
+}
+
+/// A failed relay check twice gives the state `error` with its cause.
+///
+/// One node has a relay region on a listener that accepts and gives no
+/// answer: the cause is `relay_refused`. One node has a relay region on
+/// a closed port: the cause is `relay_unreachable`.
+#[test]
+fn lan_tailscale_tunnel_failed_relay_checks_name_their_cause() {
+    let region: serde_json::Value = serde_json::from_str(&start_test_relay()).expect("JSON");
+    let on_port = |port: u16| {
+        let mut dead = region.clone();
+        dead["Nodes"][0]["DERPPort"] = serde_json::json!(port);
+        dead["Nodes"][0]["STUNPort"] = serde_json::json!(-1);
+        start_node(&dead.to_string())
+    };
+    let closed_port = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
+        socket.local_addr().expect("the address").port()
+    };
+    let refused = on_port(silent_listener_port());
+    let unreachable = on_port(closed_port);
+    let error = |cause: &str| StackState::Error(cause.to_owned());
+    assert!(
+        wait_until(RELAY_CAUSE_WAIT, || refused.state_sync()
+            == error("relay_refused")),
+        "a relay that takes the connection and carries nothing: {:?}",
+        refused.state_sync()
+    );
+    assert!(
+        wait_until(RELAY_CAUSE_WAIT, || unreachable.state_sync()
+            == error("relay_unreachable")),
+        "a relay on a closed port: {:?}",
+        unreachable.state_sync()
+    );
+}
+
+/// The wait for the cause of two failed relay checks. Each check ends
+/// at its bound of 15 s.
+const RELAY_CAUSE_WAIT: Duration = Duration::from_secs(90);
+
+/// The count of relay checks of the leak test.
+const CHECK_CYCLES: usize = 500;
+
+/// 500 relay checks leave no descriptor, no goroutine, and no thread.
+///
+/// The test reads the three counts after the first check, runs 500
+/// checks, and waits until each count falls back.
+#[test]
+#[ignore = "open: the fourth check in a row with one check key ends at its 15 s bound"]
+fn lan_tailscale_tunnel_five_hundred_relay_checks_leave_nothing() {
+    let region = start_test_relay();
+    let node = start_node(&region);
+    assert!(
+        wait_until(PEER_WAIT, || node.state_sync() == StackState::Joined),
+        "the first relay check must pass"
+    );
+    node.check_relay().expect("a warm check");
+    let (fds, goroutines, threads) = (open_fds(), go_routines(), os_threads());
+    let started = Instant::now();
+    for cycle in 0..CHECK_CYCLES {
+        node.check_relay()
+            .unwrap_or_else(|e| panic!("check {cycle} must pass: {e}"));
+    }
+    let took = started.elapsed();
+    let fell = wait_until(CLOSE_WAIT, || {
+        open_fds() <= fds && go_routines() <= goroutines && os_threads() <= threads
+    });
+    assert!(
+        fell,
+        "the counts must fall back after {CHECK_CYCLES} checks in {took:?}: \
+         descriptors {} of {fds}, goroutines {} of {goroutines}, threads {} of {threads}",
+        open_fds(),
+        go_routines(),
+        os_threads()
+    );
+    println!(
+        "{CHECK_CYCLES} checks took {took:?}; descriptors {fds}, goroutines {goroutines}, threads {threads}"
+    );
+}
+
+/// Give the count of the goroutines of the Go runtime.
+fn go_routines() -> c_int {
+    // SAFETY: the call takes no argument and reads one count.
+    unsafe { TailcatTestGoroutines() }
+}
+
+/// Give the count of the threads of the process.
+fn os_threads() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/task")
+            .expect("the thread list must read")
+            .count()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the structure is plain data, so zero bytes are valid.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as c_int;
+        // SAFETY: the buffer is writable and has the size of the
+        // structure that the call writes.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        assert_eq!(read, size, "the task facts must read");
+        info.pti_threadnum as usize
+    }
 }
