@@ -652,6 +652,11 @@ func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc
 // still pass after the drop. The host program reads the end of file on
 // its end of each closed connection.
 //
+// The caller first removes the key from the allow list with
+// TailcatServerAllow, and then it calls the drop. The client then
+// cannot connect again. An accept of the key that runs beside the drop
+// refuses its connection.
+//
 // It returns 0 on success, EBADF for an unknown handle, and -1 for a
 // key text that is not valid.
 //
