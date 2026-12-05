@@ -585,9 +585,14 @@ impl NetworkStack for StallStack {
 
 /// A fake overlay stack whose peer list names one node. The dial of
 /// the node connects to a loopback listener.
+///
+/// With `wait_for`, the peer read first waits until the walk dialed the
+/// node of that other stack, for five seconds at most. The walk then
+/// reads the two lists in a fixed order.
 struct ListedStack {
     inner: LoopbackStack,
     address: &'static str,
+    wait_for: Option<Arc<ListedStack>>,
 }
 
 impl NetworkStack for ListedStack {
@@ -598,6 +603,12 @@ impl NetworkStack for ListedStack {
         self.inner.self_addrs_sync()
     }
     fn peers_sync(&self) -> Vec<OverlayPeer> {
+        if let Some(first) = &self.wait_for {
+            let end = Instant::now() + std::time::Duration::from_secs(5);
+            while first.inner.dials() == 0 && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         vec![node(self.address)]
     }
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
@@ -714,6 +725,7 @@ async fn a_stalled_peer_read_leaves_the_other_profile_to_the_walk() {
     let live = Arc::new(ListedStack {
         inner: LoopbackStack::new(port),
         address: "10.99.0.1",
+        wait_for: None,
     });
     assert!(daemon.insert_test_stack("live-net".to_string(), Arc::clone(&live) as _));
     let responder = spawn_responder(listener, Arc::clone(&peer), vec![local_key]);
@@ -886,11 +898,12 @@ fn spawn_old_listener(
 
 /// The walk ends at the version answer of a listed node.
 ///
-/// Two running profiles have no hint of the peer. The later-added one
-/// ranks first. Its node answers with the wire version 4. The node of
-/// the other profile is a live listener of this release. The dial must
-/// end with the version answer, and the walk must not dial the second
-/// node.
+/// Two running profiles have no hint of the peer. The node of the old
+/// profile answers with the wire version 4. The node of the other
+/// profile is a live listener of this release. The walk takes the first peer list that is ready.
+/// So the read of the live profile waits until the walk dialed the old
+/// node. The dial must end with the version answer, and the walk must
+/// not dial the second node.
 ///
 /// Falsification: let the walk go on to the next node after a version
 /// answer in `dial_session_on`. The second node then gives a Session,
@@ -906,6 +919,7 @@ async fn the_walk_ends_at_the_version_answer_of_a_listed_node() {
     let old_stack = Arc::new(ListedStack {
         inner: LoopbackStack::new(old.local_addr().unwrap().port()),
         address: "10.99.0.4",
+        wait_for: None,
     });
     assert!(daemon.insert_test_stack("old-net".to_string(), Arc::clone(&old_stack) as _));
     let old_task = spawn_old_listener(old, Arc::clone(&peer), 4);
@@ -914,6 +928,7 @@ async fn the_walk_ends_at_the_version_answer_of_a_listed_node() {
     let live_stack = Arc::new(ListedStack {
         inner: LoopbackStack::new(live.local_addr().unwrap().port()),
         address: "10.99.0.5",
+        wait_for: Some(Arc::clone(&old_stack)),
     });
     assert!(daemon.insert_test_stack("live-net".to_string(), Arc::clone(&live_stack) as _));
     let responder = spawn_responder(live, Arc::clone(&peer), vec![local_key]);
