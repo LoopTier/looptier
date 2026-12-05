@@ -662,15 +662,25 @@ fn route_line(server: c_int, line: &str) {
 
 /// Write lines through the route of a server until the route drops
 /// one. Give the time of the fill.
+///
+/// The fill runs on a thread. A line that blocks its writer then fails
+/// the test at [`FILL_LIMIT`].
 fn fill_route(server: c_int, line: &str) -> Duration {
     let drops = route_dropped_lines();
     let filling = Instant::now();
-    for _ in 0..FILL_LINES {
-        if route_dropped_lines() > drops {
-            break;
+    let line = line.to_owned();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..FILL_LINES {
+            if route_dropped_lines() > drops {
+                break;
+            }
+            route_line(server, &line);
         }
-        route_line(server, line);
-    }
+    });
+    assert!(
+        wait_until(FILL_LIMIT, || writer.is_finished()),
+        "a line of a full route must not block its writer"
+    );
     assert!(
         route_dropped_lines() > drops,
         "a route with a full pipe must drop a line"
@@ -1988,6 +1998,7 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
         "the reader must see the end of file"
     );
 
+    let fds = open_fds();
     let (held, write) = log_pipe();
     let (full, _) = try_server_start(&StartArgs {
         region: Some(&region),
@@ -2002,6 +2013,14 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
         "the close must return inside {FULL_CLOSE_LIMIT:?} with a full pipe"
     );
     assert_eq!(closing.join().expect("the close thread must not panic"), 0);
+    // The close ends the waiting write, so the write end closes. The
+    // read end of the test stays open.
+    assert!(
+        wait_until(FULL_CLOSE_LIMIT, || open_fds() <= fds + 1),
+        "the close must close the write end of a full pipe: {} > {}",
+        open_fds(),
+        fds + 1
+    );
     drop(held);
 }
 
@@ -2105,7 +2124,7 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
     let hex = hex_of(&secret);
     let padded = {
         let mut text = base64_of(&secret, BASE64_STD);
-        while text.len() % 4 != 0 {
+        while !text.len().is_multiple_of(4) {
             text.push('=');
         }
         text
