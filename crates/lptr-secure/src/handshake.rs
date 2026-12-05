@@ -2049,6 +2049,128 @@ mod tests {
         );
     }
 
+    /// A stream whose reads fail after the answer.
+    ///
+    /// The first reads give the preamble. Each write passes at once, and
+    /// the stream keeps the written bytes. After the eight bytes of the
+    /// answer, each read fails at once with a reset. A read after the
+    /// preamble and before the answer gives the end of the stream.
+    struct FailsAfterAnswer {
+        /// The preamble of the dialer.
+        preamble: [u8; PREAMBLE_LEN],
+        /// The count of preamble bytes that the reads gave.
+        given: usize,
+        /// The bytes that the listener wrote.
+        written: Arc<Mutex<Vec<u8>>>,
+        /// The count of reads that failed.
+        failed_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for FailsAfterAnswer {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.given < PREAMBLE_LEN {
+                let count = (PREAMBLE_LEN - this.given).min(buf.remaining());
+                buf.put_slice(&this.preamble[this.given..this.given + count]);
+                this.given += count;
+                return Poll::Ready(Ok(()));
+            }
+            let answered = this
+                .written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                >= VERSION_ANSWER_LEN;
+            if answered {
+                this.failed_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for FailsAfterAnswer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A read error after the answer ends the read at once.
+    ///
+    /// The listener of version 4 answers. Each later read of its stream
+    /// fails at once, as the read of a closed overlay stream does. The
+    /// accept must return inside 100 ms, not at the bound of 2 s, after
+    /// one failed read.
+    ///
+    /// Falsification: let the read loop of `answer_version` end only at
+    /// the end of the stream. The loop then reads the error again until
+    /// its end time, and the elapsed time goes RED.
+    #[tokio::test]
+    async fn a_read_error_after_the_answer_ends_the_read() {
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let failed_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream = FailsAfterAnswer {
+            preamble: build_preamble(DialKind::Linked),
+            given: 0,
+            written: Arc::clone(&written),
+            failed_reads: Arc::clone(&failed_reads),
+        };
+
+        let started = std::time::Instant::now();
+        let result = accept_of(stream, &configs, 4, None).await;
+        let elapsed = started.elapsed();
+
+        let error = listen_error_of(result, "the listener must refuse the other version");
+        assert!(
+            matches!(
+                error,
+                SecureError::PeerRefused {
+                    reason: RefusalReason::ProtocolVersionRequired
+                }
+            ),
+            "the listener keeps the version refusal: {error:?}"
+        );
+        assert_eq!(
+            *written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            build_version_answer(4),
+            "the listener writes the answer of version 4"
+        );
+        assert_eq!(
+            failed_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the read ends at the first error"
+        );
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "the accept must return inside 100 ms: {elapsed:?}"
+        );
+    }
+
     /// A wrong magic gets no answer.
     ///
     /// The eight bytes carry another version, but not the magic. The
