@@ -2314,7 +2314,8 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
 /// text form. It removes a secret with its last owner. It takes the
 /// secrets of a dial.
 ///
-/// Two servers share one pre-shared key. The close of the first one
+/// Two servers share one fixed pre-shared key. Its two base64 forms
+/// differ. The close of the first one
 /// keeps the key in the list. The close of the second one removes it.
 /// While a server runs, the list holds both hex forms of the key. It
 /// also holds the base64 forms of both alphabets. A dial
@@ -2324,8 +2325,16 @@ fn lan_tailscale_tunnel_close_waits_for_the_calls_that_run() {
 #[test]
 fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
     let region = start_test_relay();
-    let (key, psk) = new_keys();
+    let (key, _) = new_keys();
+    // A fixed key: each byte 0xfb gives "+/v7" in the standard form and
+    // "-_v7" in the URL form. A random key can give equal forms.
+    let psk = format!("psk:{}", "fb".repeat(32));
     let secret = key_bytes(&psk, "psk:");
+    assert_ne!(
+        base64_of(&secret, BASE64_STD),
+        base64_of(&secret, BASE64_URL),
+        "the two base64 forms of the key must differ"
+    );
     let hex = hex_of(&secret);
     let padded = {
         let mut text = base64_of(&secret, BASE64_STD);
