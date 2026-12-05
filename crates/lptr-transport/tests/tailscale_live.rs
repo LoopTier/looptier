@@ -24,12 +24,12 @@
 use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::{NetworkStack, PeerSink, PeerUpdate};
 use lptr_transport::tailscale::{
-    NodeLog, TailscaleNode, accept_test_conn, arm_deferred_close_hold, arm_deferred_log_close_hold,
-    arm_dial_hold, arm_drain_recheck_hold, conn_cleanup_total, conn_copy_exit_total,
-    deferred_server_closes, fail_next_deferred_close, live_log_readers, log_file_closes,
-    open_test_conn, pending_close_transfers, release_held_deferred_close,
+    NodeLog, TailscaleNode, TestConn, accept_test_conn, arm_deferred_close_hold,
+    arm_deferred_log_close_hold, arm_dial_hold, arm_drain_recheck_hold, conn_cleanup_total,
+    conn_copy_exit_total, deferred_server_closes, fail_next_deferred_close, live_log_readers,
+    log_file_closes, open_test_conn, pending_close_transfers, release_held_deferred_close,
     release_held_deferred_log_close, release_held_dial, release_held_drain_recheck,
-    reuse_test_conn_number, server_close_starts, server_closes, test_conn_cleanups, tracked_conns,
+    server_close_starts, server_closes, test_conn_cleanups, tracked_conns,
     wait_for_held_deferred_close, wait_for_held_deferred_log_close, wait_for_held_dial,
     wait_for_held_drain_recheck,
 };
@@ -318,6 +318,44 @@ fn test_runtime() -> tokio::runtime::Runtime {
         .expect("the runtime must start")
 }
 
+// SAFETY: the export of the overlay file `go/looptier_testhooks.go`
+// takes the number of a listener record and two writable out values.
+unsafe extern "C" {
+    fn TsnetTestReuseConnNumber(
+        ld: std::os::raw::c_int,
+        peer_out: *mut std::os::raw::c_int,
+        id_out: *mut std::os::raw::c_ulonglong,
+    ) -> std::os::raw::c_int;
+}
+
+/// The result of one reuse step of the connection number.
+enum Reuse {
+    /// The second connection took the number of the first one.
+    Done(TestConn),
+    /// Another descriptor of the process held the number.
+    Taken,
+}
+
+/// Give the number of the last forwarded connection of `ld` to a
+/// second forwarded connection.
+///
+/// The hook gives EAGAIN when another descriptor holds the number.
+/// That code alone means a taken number. Each other code that is not
+/// zero is a failed step of the product or of the hook, and the test
+/// fails at once.
+fn reuse_number(ld: std::os::raw::c_int) -> Reuse {
+    let mut peer_fd = -1;
+    let mut id = 0;
+    // SAFETY: `ld` names a listener record of the overlay. Both out
+    // values are writable, and the hook writes them on success only.
+    let rc = unsafe { TsnetTestReuseConnNumber(ld, &mut peer_fd, &mut id) };
+    match rc {
+        0 => Reuse::Done(TestConn { peer_fd, id }),
+        libc::EAGAIN => Reuse::Taken,
+        other => panic!("the reuse step failed with code {other}, not with a taken number"),
+    }
+}
+
 /// Close one descriptor.
 fn close_fd(fd: i32) {
     // SAFETY: the descriptor is open, and this test owns it.
@@ -493,6 +531,9 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     // the free number between the accept and the reuse. The test then
     // ends that attempt and tries both steps again, with a bound.
     //
+    // The hook names a taken number with its own code. The test tries
+    // again on that code alone, and each other failure ends the test.
+    //
     // The number of the inbound connection above is out of reach. The
     // node opens and closes its own descriptors between the accept
     // and any later step. One of them takes that number.
@@ -507,7 +548,7 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
         let (try_cleanups, try_exits) = (conn_cleanup_total(), conn_copy_exit_total());
         let first = open_test_conn(ld).expect("the first connection must take the live listener");
         let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
-        if let Some(reused) = reuse_test_conn_number(ld) {
+        if let Reuse::Done(reused) = reuse_number(ld) {
             break (first, first_fd, reused);
         }
         assert!(

@@ -1174,11 +1174,13 @@ func socketCloseOnExec(domain, typ, proto int) (int, error) {
 // names an occupied target, and the search stops there.
 //
 // The number must be free at the call. It is free, and it is the
-// lowest free number, when the function reports true.
-func holdNumber(number C.int) ([]int, bool) {
+// lowest free number, when the function reports held. It reports taken
+// when another descriptor holds the number. Neither value means a
+// failed step.
+func holdNumber(number C.int) (spare []int, held, taken bool) {
 	anchor, err := socketCloseOnExec(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if C.int(anchor) == number {
 		// The anchor took the number itself. Its duplicate takes
@@ -1186,29 +1188,28 @@ func holdNumber(number C.int) ([]int, bool) {
 		dup, dupErr := dupCloseOnExec(anchor)
 		syscall.Close(anchor)
 		if dupErr != nil {
-			return nil, false
+			return nil, false, false
 		}
 		anchor = dup
 	}
 	defer syscall.Close(anchor)
 
-	var spare []int
 	for i := 0; i < testReuseTries; i++ {
 		got, err := dupCloseOnExec(anchor)
 		if err != nil {
-			return spare, false
+			return spare, false, false
 		}
 		if C.int(got) == number {
 			syscall.Close(got)
-			return spare, true
+			return spare, true, false
 		}
 		spare = append(spare, got)
 		if C.int(got) > number {
 			// Another descriptor holds the target number.
-			return spare, false
+			return spare, false, true
 		}
 	}
-	return spare, false
+	return spare, false, false
 }
 
 // closeAll closes every descriptor of fds.
@@ -1282,9 +1283,11 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 //
 // It returns 0 on success and -1 for a failed step. It returns EBADF
 // for an unknown listener, and for a listener without a forwarded
-// connection. It also returns -1 when the second connection took
-// another number. The test then fails on the number, and it reports
-// the state of the process.
+// connection. It returns EAGAIN when another descriptor holds the
+// number, before or after the forward. That code alone means a taken
+// number: a test may try again on it, and on no other code. The
+// forwarded connection of a late EAGAIN waits in the queue of the
+// listener.
 //
 //export TsnetTestReuseConnNumber
 func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
@@ -1304,11 +1307,14 @@ func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.in
 	if err != nil {
 		return -1
 	}
-	spare, held := holdNumber(number)
+	spare, held, taken := holdNumber(number)
 	defer closeAll(spare)
 	if !held {
 		netConn.Close()
 		syscall.Close(int(peer))
+		if taken {
+			return C.EAGAIN
+		}
 		return -1
 	}
 	clearForwardedConn()
@@ -1317,10 +1323,14 @@ func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.in
 		return -1
 	}
 	id, got, ok := lastForwardedConn()
-	if !ok || got != number {
-		// Another thread took the number between the two calls.
+	if !ok {
 		syscall.Close(int(peer))
 		return -1
+	}
+	if got != number {
+		// Another thread took the number between the two calls.
+		syscall.Close(int(peer))
+		return C.EAGAIN
 	}
 	*peerOut = peer
 	*idOut = C.ulonglong(id)
@@ -1390,7 +1400,7 @@ func TsnetTestReuseDialConn(number C.int, peerOut *C.int, connOut *C.int, idOut 
 	// The caller holds the number until this point. No other socket
 	// of the process can therefore take it before the search below.
 	syscall.Close(int(number))
-	spare, held := holdNumber(number)
+	spare, held, _ := holdNumber(number)
 	defer closeAll(spare)
 	if !held {
 		netConn.Close()
