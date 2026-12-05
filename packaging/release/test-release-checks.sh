@@ -479,6 +479,37 @@ EOF
         why="render a template: the template changed"
         return 1
     fi
+    if [ -e "$dir/output.tmp" ]; then
+        why="render a template: the temporary file output.tmp is left"
+        return 1
+    fi
+}
+
+render_refuses_the_template_as_output() {
+    write_template
+    ln -s template "$dir/link" || { why="cannot make the link"; return 1; }
+    for output in "$dir/template" "$dir/link"; do
+        run "$here/render.sh" "$dir/template" "$output" 0.1.0 \
+            "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+        want 2 "output $output" &&
+            has_err "is the template" "output $output" || return 1
+        if ! cmp -s "$dir/template.before" "$dir/template"; then
+            why="output $output: the template changed"
+            return 1
+        fi
+    done
+}
+
+render_refuses_a_name_given_twice() {
+    write_template
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 \
+        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b" "aarch64-apple-darwin=$sum_b"
+    want 2 "a name given twice" &&
+        has_err "the name aarch64-apple-darwin is given twice" "a name given twice" || return 1
+    if [ -e "$dir/output" ]; then
+        why="a name given twice: the script wrote the output"
+        return 1
+    fi
 }
 
 a_template_with_no_placeholder_fails() {
@@ -518,24 +549,27 @@ a_placeholder_with_no_value_fails() {
 render_usage_errors_exit_2() {
     write_template
     run "$here/render.sh"
-    want 2 "no argument" || return 1
+    want 2 "no argument" && has_err "usage: render.sh" "no argument" || return 1
     run "$here/render.sh" "$dir/template" "$dir/output"
-    want 2 "two arguments" || return 1
+    want 2 "two arguments" && has_err "usage: render.sh" "two arguments" || return 1
     for version in v0.1.0 0.1 0.1.0-beta.1 0.1.0-rc. "0.1.0
 0.1.0"; do
         run "$here/render.sh" "$dir/template" "$dir/output" "$version"
-        want 2 "version '$version'" || return 1
+        want 2 "version '$version'" &&
+            has_err "does not have the form <x>.<y>.<z>" "version '$version'" || return 1
     done
     for pair in "aarch64-apple-darwin=$(printf '%s' "$sum_a" | tr a-f A-F)" \
         "aarch64-apple-darwin=${sum_a%?}" "=$sum_a" "a.b=$sum_a" "a b=$sum_a" "aarch64-apple-darwin"; do
         run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "$pair"
-        want 2 "checksum argument '$pair'" || return 1
+        want 2 "checksum argument '$pair'" &&
+            has_err "does not have the form <name>=" "checksum argument '$pair'" || return 1
     done
     run "$here/render.sh" "$dir/absent" "$dir/output" 0.1.0
-    want 2 "a missing template" || return 1
+    want 2 "a missing template" && has_err "cannot read" "a missing template" || return 1
     run "$here/render.sh" "$dir/template" "$dir/no-folder/output" 0.1.0 \
         "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
-    want 2 "an output in a missing folder" || return 1
+    want 2 "an output in a missing folder" &&
+        has_err "cannot write" "an output in a missing folder" || return 1
     if [ -e "$dir/output" ]; then
         why="usage errors: the script wrote the output"
         return 1
@@ -602,6 +636,8 @@ render_writes_the_version_and_the_checksums
 a_template_with_no_placeholder_fails
 a_checksum_with_no_placeholder_fails
 a_placeholder_with_no_value_fails
+render_refuses_the_template_as_output
+render_refuses_a_name_given_twice
 render_usage_errors_exit_2
 only_a_tag_starts_the_workflow
 "
