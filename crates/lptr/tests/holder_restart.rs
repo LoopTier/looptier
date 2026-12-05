@@ -3147,25 +3147,64 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
     );
 }
 
+/// The open descriptors of a new image at the start of its load.
+///
+/// A probe start runs `holder run --resume-fd 21 --keeper-pid 1` with the
+/// descriptor list. Descriptor 21 is closed, so the take refuses it, and
+/// the refusal writes the list. The Go runtime of the embedded overlay
+/// opens its descriptors before `main`, so they are in the list.
+async fn open_descriptors_at_the_load() -> Vec<i32> {
+    let probe = TempDir::new().expect("the probe folder must exist");
+    let list = probe.path().join("probe-fds.txt");
+    let child = std::process::Command::new(lptr())
+        .arg("--data-dir")
+        .arg(probe.path())
+        .args(["holder", "run", "--resume-fd", "21", "--keeper-pid", "1"])
+        .env("LPTR_TEST_HOLDER_FD_LIST", &list)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the lptr binary must start");
+    let ended =
+        common::services::wait_for_output_within(Guard::new(child), Duration::from_secs(10)).await;
+    assert_eq!(ended.code, 1, "the probe start: {}", ended.stderr);
+    let text = std::fs::read_to_string(&list).expect("the probe start lists its descriptors");
+    assert!(
+        text.lines().any(|line| line == "resume 21"),
+        "the list of the probe start: {text}"
+    );
+    text.lines()
+        .find_map(|line| line.strip_prefix("open "))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|number| number.parse().expect("a descriptor number"))
+        .collect()
+}
+
 /// The new image takes each descriptor of the document before it builds
 /// its runtime.
 ///
-/// The document names the descriptors 4, 5, and 6, which are closed at
-/// the start of the resume. The runtime would take such low numbers
-/// first. Descriptor 3 can be taken before `main`: the Go runtime of the
-/// embedded overlay keeps a cgroup file open there. The descriptor list of
-/// the load shows the three closed. The new image refuses the load with
-/// one error line: descriptor 4 is not open, with `restart_failed`. It
-/// exits 1, and no holder serves the folder.
+/// A probe start gives the open descriptors of a new image at its load.
+/// The Go runtime of the embedded overlay can hold low numbers there. The
+/// document names the first number from 3 up that the probe found closed,
+/// then 61 and 62. The runtime of the holder would take the low number
+/// first. The descriptor list of the load shows the three closed. The new
+/// image refuses the load with one error line: the low number is not
+/// open, with `restart_failed`. It exits 1, and no holder serves the
+/// folder.
 ///
 /// Falsification: let the resume build its runtime before the take. The
-/// runtime then holds descriptor 4, the take finds it open, and the
-/// assertion on the error line goes RED.
+/// runtime then holds the low number with close-on-exec, and the take
+/// refuses it for that flag. The assertion on the error line goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
+    let open_at_probe = open_descriptors_at_the_load().await;
+    let low = (3..)
+        .find(|fd| *fd != RESUME_FD && !open_at_probe.contains(fd))
+        .expect("a closed number exists");
     let data = TempDir::new().expect("the data folder must exist");
     let list = data.path().join("fds.txt");
-    let document = bare_document(data.path(), 4, 5, 6);
+    let document = bare_document(data.path(), low, 61, 62);
     let ended = resume_with(
         data.path(),
         &document,
@@ -3184,16 +3223,16 @@ async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
         .map(|number| number.parse().expect("a descriptor number"))
         .collect();
     assert!(open.contains(&RESUME_FD), "the list holds the pipe: {text}");
-    for fd in [4, 5, 6] {
+    for fd in [low, 61, 62] {
         assert!(
             !open.contains(&fd),
-            "descriptor {fd} is closed at the load: {text}"
+            "descriptor {fd} is closed at the load (probe {open_at_probe:?}): {text}"
         );
     }
     assert!(
-        ended
-            .stderr
-            .contains("the descriptor 4 is not open (restart_failed)"),
+        ended.stderr.contains(&format!(
+            "the descriptor {low} is not open (restart_failed)"
+        )),
         "{}",
         ended.stderr
     );
@@ -3261,18 +3300,23 @@ async fn two_restarts_leave_no_state_keeper() {
     );
 }
 
+/// The number at which the test hook of the new image opens `/dev/null`
+/// with close-on-exec.
+const HOOK_FD: i32 = 50;
+
 /// The new image refuses a descriptor that it opened itself.
 ///
-/// The Go runtime of the embedded overlay opens descriptor 3 before
-/// `main`, with close-on-exec. The document names descriptor 3 as its
-/// listener. The lock and the request connection are of their right kind.
-/// The descriptor list of the load shows descriptor 3 open with the flag.
-/// The new image refuses the load with one error line: descriptor 3 has
-/// close-on-exec, with `restart_failed`. It exits 1, and no holder serves
-/// the folder.
+/// The test hook of the new image opens `/dev/null` as descriptor 50, with
+/// close-on-exec, before the take. The premise thus needs no descriptor
+/// of the Go runtime, and it holds with no network feature. The document
+/// names descriptor 50 as its listener. The lock and the request
+/// connection are of their right kind. The descriptor list of the load
+/// shows descriptor 50 open on `/dev/null` with the flag. The new image
+/// refuses the load with one error line: descriptor 50 has close-on-exec,
+/// with `restart_failed`. It exits 1, and no holder serves the folder.
 ///
 /// Falsification: let the take skip its test of the flag. The take then
-/// owns descriptor 3, and the kind check refuses it as no holder socket.
+/// owns descriptor 50, and the kind check refuses it as no holder socket.
 /// The assertion on the error line goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
@@ -3284,13 +3328,17 @@ async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
         (right.lock.as_raw_fd(), 61),
         (right.request.as_raw_fd(), 62),
     ];
-    let document = bare_document(data.path(), 3, 61, 62);
+    let document = bare_document(data.path(), HOOK_FD, 61, 62);
+    let hook = HOOK_FD.to_string();
     let ended = resume_with(
         data.path(),
         &document,
         &fds,
         std::process::id(),
-        &[("LPTR_TEST_HOLDER_FD_LIST", &list)],
+        &[
+            ("LPTR_TEST_HOLDER_FD_LIST", &list),
+            ("LPTR_TEST_HOLDER_CLOEXEC_FD", Path::new(&hook)),
+        ],
     )
     .await;
     assert_eq!(ended.code, 1, "{}", ended.stderr);
@@ -3302,13 +3350,13 @@ async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
     assert!(
         links
             .split_whitespace()
-            .any(|item| item.starts_with("3=") && item.ends_with(":c")),
-        "descriptor 3 is open with close-on-exec at the load: {text}"
+            .any(|item| item == format!("{HOOK_FD}=/dev/null:c")),
+        "descriptor {HOOK_FD} is open on /dev/null with close-on-exec at the load: {text}"
     );
     assert!(
-        ended.stderr.contains(
-            "the descriptor 3 has close-on-exec, so the old image did not keep it (restart_failed)"
-        ),
+        ended.stderr.contains(&format!(
+            "the descriptor {HOOK_FD} has close-on-exec, so the old image did not keep it (restart_failed)"
+        )),
         "{}",
         ended.stderr
     );
@@ -3321,16 +3369,18 @@ async fn the_resume_refuses_a_descriptor_that_the_new_image_opened() {
 
 /// The new image refuses a state pipe that it opened itself.
 ///
-/// The command names descriptor 3 as `--resume-fd`. The Go runtime of the
-/// embedded overlay opened that descriptor before `main`, with
-/// close-on-exec. The new image refuses the load with one error line:
-/// descriptor 3 has close-on-exec, with `restart_failed`. It exits 1. The
-/// descriptor list after the refusal shows descriptor 3 still open with
-/// the flag, and no kept number. No holder serves the folder.
+/// The command names descriptor 50 as `--resume-fd`. The test hook of the
+/// new image opens `/dev/null` at that number, with close-on-exec, before
+/// the take. The premise thus needs no descriptor of the Go runtime, and
+/// it holds with no network feature. The new image refuses the load with
+/// one error line: descriptor 50 has close-on-exec, with
+/// `restart_failed`. It exits 1. The descriptor list after the refusal
+/// shows descriptor 50 still open on `/dev/null` with the flag, and no
+/// kept number. No holder serves the folder.
 ///
 /// Falsification: let the resume own the pipe with no take. It then reads
-/// the file of the Go runtime as a document, and the error line names
-/// another cause. That assertion goes RED.
+/// `/dev/null` as a document, and the error line names another cause.
+/// That assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
     let data = TempDir::new().expect("the data folder must exist");
@@ -3338,8 +3388,10 @@ async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
     let child = std::process::Command::new(lptr())
         .arg("--data-dir")
         .arg(data.path())
-        .args(["holder", "run", "--resume-fd", "3", "--keeper-pid", "1"])
+        .args(["holder", "run", "--resume-fd", &HOOK_FD.to_string()])
+        .args(["--keeper-pid", "1"])
         .env("LPTR_TEST_HOLDER_FD_LIST", &list)
+        .env("LPTR_TEST_HOLDER_CLOEXEC_FD", HOOK_FD.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -3348,9 +3400,9 @@ async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
         common::services::wait_for_output_within(Guard::new(child), Duration::from_secs(10)).await;
     assert_eq!(ended.code, 1, "{}", ended.stderr);
     assert!(
-        ended.stderr.contains(
-            "the descriptor 3 has close-on-exec, so the old image did not keep it (restart_failed)"
-        ),
+        ended.stderr.contains(&format!(
+            "the descriptor {HOOK_FD} has close-on-exec, so the old image did not keep it (restart_failed)"
+        )),
         "{}",
         ended.stderr
     );
@@ -3363,12 +3415,12 @@ async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
             .to_string()
     };
     assert_eq!(line("kept "), "", "no number is kept: {text}");
-    assert_eq!(line("resume "), "3", "{text}");
+    assert_eq!(line("resume "), HOOK_FD.to_string(), "{text}");
     assert!(
         line("links ")
             .split_whitespace()
-            .any(|item| item.starts_with("3=") && item.ends_with(":c")),
-        "descriptor 3 stays open with close-on-exec after the refusal: {text}"
+            .any(|item| item == format!("{HOOK_FD}=/dev/null:c")),
+        "descriptor {HOOK_FD} stays open on /dev/null with close-on-exec after the refusal: {text}"
     );
     assert!(
         holder_pids(data.path()).is_empty(),
