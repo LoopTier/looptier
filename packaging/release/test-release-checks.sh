@@ -1381,9 +1381,13 @@ read_downloads() {
 
 # The build matrix names the five targets, each with its runner, and the
 # build job runs on the runner of its entry. An entry starts at a line
-# "- <key>:" below "include:" of the job build, and its keys can come in
-# any order. awk prints "<target> <runner>" for each entry and the
-# runs-on value of the job. A matrix outside "include:" is not read.
+# "- <key>:" below "include:" of the job build. The first such line sets
+# the indent of the list, and a deeper "- " line starts no entry. The
+# keys of an entry can come in any order. awk takes a "target" or a
+# "runner" key only at the indent of the first key of the entry, so a
+# key of a nested mapping does not count. awk prints "<target> <runner>"
+# for each entry and the runs-on value of the job. A matrix outside
+# "include:" is not read.
 read_targets() {
     pairs=$(awk '
         function key_of(line,    k) {
@@ -1417,10 +1421,26 @@ read_targets() {
         job != "build" { next }
         indent == 4 && key_of($0) == "runs-on" { print "runs-on " value_of($0) }
         in_include && indent <= include_indent { flush(); in_include = 0 }
-        key_of($0) == "include" { in_include = 1; include_indent = indent; next }
-        in_include && $0 ~ /^[[:space:]]*-[[:space:]]/ { flush(); entry = 1 }
-        in_include && key_of($0) == "target" { target = value_of($0) }
-        in_include && key_of($0) == "runner" { runner = value_of($0) }
+        key_of($0) == "include" { in_include = 1; include_indent = indent; dash_indent = -1; next }
+        !in_include { next }
+        {
+            key_at = indent
+            if ($0 ~ /^[[:space:]]*-[[:space:]]/) {
+                rest = $0
+                sub(/^[[:space:]]*-[[:space:]]+/, "", rest)
+                key_at = length($0) - length(rest)
+                if (dash_indent < 0) {
+                    dash_indent = indent
+                }
+                if (indent == dash_indent) {
+                    flush()
+                    entry = 1
+                    entry_key = key_at
+                }
+            }
+        }
+        entry && key_at == entry_key && key_of($0) == "target" { target = value_of($0) }
+        entry && key_at == entry_key && key_of($0) == "runner" { runner = value_of($0) }
         END { flush() }
     ' "$1" | LC_ALL=C sort)
     # The text ${{ matrix.runner }} is a workflow expression. The shell
@@ -1589,6 +1609,19 @@ variant() {
     fi
 }
 
+# Write the file $dir/<name>: the good fixture, with <text> in place of
+# the first line that matches the pattern <ERE>.
+variant_replace() {
+    if ! awk -v pattern="$2" -v text="$3" '
+        !done && $0 ~ pattern { print text; done = 1; next }
+        { print }
+        END { exit done ? 0 : 1 }
+    ' "$testdata/workflow-good.yml" >"$dir/$1"; then
+        why="the good fixture has no line $2 for the variant $1"
+        return 1
+    fi
+}
+
 # Run one reader on the good fixture, on each bad file, and on the
 # workflow file of the tree. A bad file is a path.
 check_reader() {
@@ -1653,8 +1686,10 @@ each_outside_action_has_a_commit_pin() {
 
 the_build_matrix_has_the_five_targets_and_their_runners() {
     variant target-sixth.yml '^        include:$' '          - target: riscv64gc-unknown-linux-gnu\n            runner: ubuntu-22.04' &&
-        variant target-runner.yml '^        include:$' '          - target: x86_64-apple-darwin\n            runner: macos-15' || return 1
-    check_reader read_targets workflow-good.yml "$dir/target-sixth.yml" "$dir/target-runner.yml"
+        variant target-runner.yml '^        include:$' '          - target: x86_64-apple-darwin\n            runner: macos-15' &&
+        variant_replace target-nested.yml '^            runner: macos-15-intel$' '            runner: macos-15\n            meta:\n              runner: macos-15-intel' || return 1
+    check_reader read_targets workflow-good.yml "$dir/target-sixth.yml" "$dir/target-runner.yml" \
+        "$dir/target-nested.yml"
 }
 
 no_job_reads_a_secret_and_only_release_reads_the_token() {
