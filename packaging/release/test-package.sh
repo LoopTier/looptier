@@ -1,0 +1,378 @@
+#!/bin/sh
+# Test package.sh, the script that makes the release files.
+#
+# Usage: test-package.sh
+#
+# Each test prints one line: "pass <test>" or "FAIL <test>: <cause>". The
+# last line gives the counts. The tests need GNU tar, gzip, and sha256sum,
+# as package.sh does. They run on Linux only.
+#
+# A stand-in lptr answers "completions bash", "completions zsh",
+# "completions fish", and "man". It prints the recorded files
+# testdata/lptr-completions-<shell>.txt and testdata/lptr-man.txt without
+# their first line, which names the recorded program. The lptr file of
+# each target is a short text, as package.sh only copies it.
+#
+# Exit codes:
+#   0  no test failed
+#   1  one test or more failed
+#   2  a usage error, or the script cannot make its temporary folder
+set -u
+
+if [ "$#" -ne 0 ]; then
+    echo "usage: test-package.sh" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+testdata=$here/testdata
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/package-test.XXXXXX"); then
+    echo "test-package: cannot make a temporary folder" >&2
+    exit 2
+fi
+trap 'rm -rf "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
+version=0.1.0-rc.1
+# 2023-11-14 22:13:20 UTC.
+time=1700000000
+
+# Run one command. Keep its exit status in $status, and its output in
+# $dir/out and $dir/err. The command never stops this script.
+run() {
+    "$@" >"$dir/out" 2>"$dir/err"
+    status=$?
+}
+
+# Compare $status with the expected value. On a difference, keep the
+# cause in $why and return 1.
+want() {
+    if [ "$status" -ne "$1" ]; then
+        why="$2: exit $status, not $1: $(head -c 300 "$dir/err" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+has_err() {
+    if ! grep -F -q -e "$1" "$dir/err"; then
+        why="stderr has no \"$1\": $(head -c 300 "$dir/err" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# Write the stand-in lptr $1. Its answer to "man" comes from the mode $2:
+# "good" prints the page, "empty-fish" prints no fish script, and
+# "man-fails" exits 3 for "man".
+write_lptr() {
+    cat >"$1" <<EOF
+#!/bin/sh
+mode=$2
+testdata='$testdata'
+EOF
+    cat >>"$1" <<'EOF'
+case "$*" in
+    "completions bash") sed 1d "$testdata/lptr-completions-bash.txt" ;;
+    "completions zsh") sed 1d "$testdata/lptr-completions-zsh.txt" ;;
+    "completions fish") [ "$mode" = empty-fish ] || sed 1d "$testdata/lptr-completions-fish.txt" ;;
+    man)
+        if [ "$mode" = man-fails ]; then
+            echo "error: the page failed" >&2
+            exit 3
+        fi
+        sed 1d "$testdata/lptr-man.txt"
+        ;;
+    *)
+        echo "stand-in lptr: no answer for: $*" >&2
+        exit 2
+        ;;
+esac
+EOF
+    chmod 755 "$1"
+}
+
+# Make the inputs in $dir: build/ with one lptr file for each target, as
+# a download gives it (mode 644), tree/ with the files of the tree, and
+# the stand-in lptr.
+make_inputs() {
+    mkdir "$dir/build" "$dir/tree" "$dir/tree/packaging" "$dir/tree/packaging/homebrew" || return 1
+    for target in $targets; do
+        mkdir "$dir/build/lptr-$target" || return 1
+        printf 'the lptr file of %s\n' "$target" >"$dir/build/lptr-$target/lptr" || return 1
+        chmod 644 "$dir/build/lptr-$target/lptr" || return 1
+    done
+    for name in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY.md install.sh; do
+        cp "$root/$name" "$dir/tree/$name" || return 1
+    done
+    cp "$root/packaging/homebrew/lptr.rb.in" "$dir/tree/packaging/homebrew/lptr.rb.in" || return 1
+    write_lptr "$dir/lptr" good
+}
+
+# Run package.sh on the inputs of $dir into the folder $1.
+package() {
+    run "$here/package.sh" "$version" "$time" "$dir/build" "$dir/tree" "$1" "$dir/lptr"
+}
+
+# The output folder $1 and no temporary folder of package.sh are absent.
+no_output() {
+    if [ -e "$1" ]; then
+        why="the output folder ${1##*/} exists after a failure"
+        return 1
+    fi
+    for left in "$dir"/.package.*; do
+        if [ -e "$left" ]; then
+            why="the temporary folder ${left##*/} is left"
+            return 1
+        fi
+    done
+}
+
+# The listing of each member of an archive: mode, owner/group, time, and
+# name. tar shows 0/0 only when the archive holds no owner name.
+listing() {
+    TZ=UTC0 tar -tvzf "$1" | awk '{ print $1, $2, $4, $5, $6 }'
+}
+
+expected_listing() {
+    folder=lptr-$version-$1
+    cat <<EOF
+drwxr-xr-x 0/0 2023-11-14 22:13 $folder/
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/LICENSE-APACHE
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/LICENSE-MIT
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/NOTICE
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/THIRD-PARTY.md
+drwxr-xr-x 0/0 2023-11-14 22:13 $folder/completions/
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/completions/_lptr
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/completions/lptr.bash
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/completions/lptr.fish
+-rwxr-xr-x 0/0 2023-11-14 22:13 $folder/lptr
+-rw-r--r-- 0/0 2023-11-14 22:13 $folder/lptr.1
+EOF
+}
+
+package_writes_the_release_files() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    got=$(cd "$dir/out1" && find . | LC_ALL=C sort | tr '\n' ' ')
+    expected=$( (printf '%s\n' . ./formula ./formula/lptr.rb ./release ./release/SHA256SUMS ./release/install.sh
+        for target in $targets; do printf './release/lptr-%s-%s.tar.gz\n' "$version" "$target"; done) |
+        LC_ALL=C sort | tr '\n' ' ')
+    if [ "$got" != "$expected" ]; then
+        why="the output files are: $got; not: $expected"
+        return 1
+    fi
+}
+
+each_archive_has_the_members_modes_and_owner_of_the_layout() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    for target in $targets; do
+        archive=$dir/out1/release/lptr-$version-$target.tar.gz
+        if ! got=$(listing "$archive"); then
+            why="tar cannot list $archive"
+            return 1
+        fi
+        expected=$(expected_listing "$target")
+        if [ "$got" != "$expected" ]; then
+            why="the listing of $target differs: $(printf '%s\n' "$got" | tr '\n' ' ')"
+            return 1
+        fi
+    done
+}
+
+each_member_holds_its_input() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    for target in $targets; do
+        folder=lptr-$version-$target
+        if ! mkdir "$dir/x-$target" || ! tar -xzf "$dir/out1/release/$folder.tar.gz" -C "$dir/x-$target"; then
+            why="cannot unpack the archive of $target"
+            return 1
+        fi
+        x=$dir/x-$target/$folder
+        for pair in "lptr:$dir/build/lptr-$target/lptr" "LICENSE-APACHE:$root/LICENSE-APACHE" \
+            "LICENSE-MIT:$root/LICENSE-MIT" "NOTICE:$root/NOTICE" "THIRD-PARTY.md:$root/THIRD-PARTY.md"; do
+            if ! cmp -s "$x/${pair%%:*}" "${pair#*:}"; then
+                why="$target: ${pair%%:*} differs from its input"
+                return 1
+            fi
+        done
+        for pair in completions/lptr.bash:lptr-completions-bash.txt completions/_lptr:lptr-completions-zsh.txt \
+            completions/lptr.fish:lptr-completions-fish.txt lptr.1:lptr-man.txt; do
+            if ! sed 1d "$testdata/${pair#*:}" | cmp -s - "$x/${pair%%:*}"; then
+                why="$target: ${pair%%:*} differs from the text of the stand-in lptr"
+                return 1
+            fi
+        done
+    done
+}
+
+two_runs_give_the_same_files() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "the first run" || return 1
+    # A second later, with new copies of each input file.
+    sleep 1
+    for target in $targets; do
+        cp "$dir/build/lptr-$target/lptr" "$dir/copy" && mv "$dir/copy" "$dir/build/lptr-$target/lptr" || return 1
+    done
+    package "$dir/out2"
+    want 0 "the second run" || return 1
+    for name in release/SHA256SUMS formula/lptr.rb release/install.sh; do
+        if ! cmp -s "$dir/out1/$name" "$dir/out2/$name"; then
+            why="the two runs give another $name"
+            return 1
+        fi
+    done
+    for target in $targets; do
+        name=release/lptr-$version-$target.tar.gz
+        if ! cmp -s "$dir/out1/$name" "$dir/out2/$name"; then
+            why="the two runs give another $name"
+            return 1
+        fi
+    done
+}
+
+the_checksum_file_names_each_release_file() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    if ! (cd "$dir/out1/release" && sha256sum -c SHA256SUMS) >"$dir/check" 2>&1; then
+        why="sha256sum -c SHA256SUMS fails: $(tr '\n' ' ' <"$dir/check")"
+        return 1
+    fi
+    got=$(awk '{ print $2 }' "$dir/out1/release/SHA256SUMS" | tr '\n' ' ')
+    expected=$( (for target in $targets; do printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"; done
+        echo install.sh) | LC_ALL=C sort | tr '\n' ' ')
+    if [ "$got" != "$expected" ]; then
+        why="SHA256SUMS names: $got; not: $expected"
+        return 1
+    fi
+    if grep -E -v -q '^[0-9a-f]{64}  [^ ]+$' "$dir/out1/release/SHA256SUMS"; then
+        why="SHA256SUMS has a line of another form than sha256sum"
+        return 1
+    fi
+}
+
+the_install_script_and_the_formula_get_the_version_and_the_checksums() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    if ! grep -F -q -e "version='$version'" "$dir/out1/release/install.sh"; then
+        why="install.sh holds no version line of $version"
+        return 1
+    fi
+    if grep -q '@[A-Z0-9_a-z-]*@' "$dir/out1/release/install.sh" "$dir/out1/formula/lptr.rb"; then
+        why="a rendered file holds a placeholder"
+        return 1
+    fi
+    for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+        sum=$(awk -v n="lptr-$version-$target.tar.gz" '$2 == n { print $1 }' "$dir/out1/release/SHA256SUMS")
+        if [ -z "$sum" ] || ! grep -F -q -e "sha256 \"$sum\"" "$dir/out1/formula/lptr.rb"; then
+            why="lptr.rb holds no checksum of the $target archive"
+            return 1
+        fi
+    done
+    if grep -F -q -e armv7 "$dir/out1/formula/lptr.rb"; then
+        why="lptr.rb names the armv7 archive"
+        return 1
+    fi
+}
+
+a_missing_target_stops_the_script() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    rm "$dir/build/lptr-armv7-unknown-linux-gnueabihf/lptr"
+    package "$dir/out1"
+    want 1 "a missing target" || return 1
+    has_err "armv7-unknown-linux-gnueabihf" || return 1
+    no_output "$dir/out1"
+}
+
+a_missing_license_stops_the_script() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    rm "$dir/tree/NOTICE"
+    package "$dir/out1"
+    want 1 "a missing license file" || return 1
+    has_err "NOTICE" || return 1
+    no_output "$dir/out1"
+}
+
+an_empty_completion_text_stops_the_script() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    write_lptr "$dir/lptr" empty-fish
+    package "$dir/out1"
+    want 1 "an empty fish script" || return 1
+    has_err "wrote no text for: lptr completions fish" || return 1
+    no_output "$dir/out1"
+}
+
+a_failed_native_lptr_stops_the_script() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    write_lptr "$dir/lptr" man-fails
+    package "$dir/out1"
+    want 1 "a failed lptr man" || return 1
+    has_err "exited 3 for: lptr man" || return 1
+    no_output "$dir/out1" || return 1
+    # A file that does not start.
+    printf 'not a program\n' >"$dir/lptr"
+    package "$dir/out1"
+    want 1 "a file that does not start" || return 1
+    has_err "the native lptr exited" || return 1
+    no_output "$dir/out1"
+}
+
+package_usage_errors_exit_2() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    run "$here/package.sh" "$version" "$time" "$dir/build" "$dir/tree" "$dir/out1"
+    want 2 "five arguments" || return 1
+    run "$here/package.sh" "v$version" "$time" "$dir/build" "$dir/tree" "$dir/out1" "$dir/lptr"
+    want 2 "a version with a v" || return 1
+    run "$here/package.sh" "$version" "-1" "$dir/build" "$dir/tree" "$dir/out1" "$dir/lptr"
+    want 2 "a time that is not a number" || return 1
+    no_output "$dir/out1" || return 1
+    mkdir "$dir/out1" && printf 'keep\n' >"$dir/out1/file"
+    package "$dir/out1"
+    want 2 "an output folder that exists" || return 1
+    if [ "$(ls -A "$dir/out1")" != file ]; then
+        why="package.sh changed an output folder that exists"
+        return 1
+    fi
+}
+
+tests="
+package_writes_the_release_files
+each_archive_has_the_members_modes_and_owner_of_the_layout
+each_member_holds_its_input
+two_runs_give_the_same_files
+the_checksum_file_names_each_release_file
+the_install_script_and_the_formula_get_the_version_and_the_checksums
+a_missing_target_stops_the_script
+a_missing_license_stops_the_script
+an_empty_completion_text_stops_the_script
+a_failed_native_lptr_stops_the_script
+package_usage_errors_exit_2
+"
+
+passed=0
+failed=0
+for test in $tests; do
+    dir=$work/$test
+    mkdir "$dir" || { printf 'test-package: cannot make %s\n' "$dir" >&2; exit 2; }
+    why=
+    if "$test"; then
+        echo "pass $test"
+        passed=$((passed + 1))
+    else
+        printf 'FAIL %s: %s\n' "$test" "${why:-no cause recorded}"
+        failed=$((failed + 1))
+    fi
+done
+echo "test-package: $passed passed, $failed failed"
+if [ "$failed" -ne 0 ]; then
+    exit 1
+fi

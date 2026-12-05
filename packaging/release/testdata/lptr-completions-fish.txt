@@ -1,0 +1,7 @@
+# The first six lines of "lptr completions fish" of lptr 0.1.0+2b91de65d, recorded on 2026-12-05 with LC_ALL=C.
+# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_lptr_global_optspecs
+    string join \n data-dir= h/help V/version
+end
+
+function __fish_lptr_needs_command

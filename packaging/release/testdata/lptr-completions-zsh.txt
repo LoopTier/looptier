@@ -1,0 +1,7 @@
+# The first six lines of "lptr completions zsh" of lptr 0.1.0+2b91de65d, recorded on 2026-12-05 with LC_ALL=C.
+#compdef lptr
+
+autoload -U is-at-least
+
+_lptr() {
+    typeset -A opt_args
