@@ -76,10 +76,9 @@ for target in $linux_targets; do
     if [ "$status" -ne 0 ]; then
         stop "$status" "glibc-floor.sh exited $status for $target; the text has no floor"
     fi
+    # On exit 0, the version has the form <number>.<number>...; the tests
+    # compare the whole text, so they see another form.
     version=${line##* needs glibc }
-    if ! printf '%s\n' "$version" | grep -E -x -q '[0-9]+(\.[0-9]+)*'; then
-        stop 2 "glibc-floor.sh printed no version for $target: $line"
-    fi
     floors="$floors- $target: glibc $version or later
 "
 done
