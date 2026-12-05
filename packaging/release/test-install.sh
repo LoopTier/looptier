@@ -14,7 +14,8 @@
 # Each run of install.sh gets a new home folder, a new TMPDIR, the address
 # variable LPTR_INSTALL_BASE_URL, and the test certificate in
 # CURL_CA_BUNDLE. Fake uname, ldd, sw_vers, sysctl, and getconf programs come first
-# on PATH. Each archive has the layout of a release archive: one top folder
+# on PATH. A stand-in curl comes first too: it stops when -q is not its
+# first argument, records its arguments, and runs the real curl. Each archive has the layout of a release archive: one top folder
 # with the name of the archive, a stand-in program for lptr, the manual
 # page, the license files, and the three completion scripts in the folder
 # completions. The test writes each file. The stand-in prints a version
@@ -263,6 +264,7 @@ rendered=$script
 dash_path=$(command -v dash)
 bash_path=$(command -v bash)
 cp_path=$(command -v cp)
+curl_path=$(command -v curl)
 rm_path=$(command -v rm)
 sleep_path=$(command -v sleep)
 
@@ -350,8 +352,17 @@ here=${0%/*}
 IFS= read -r value <"$here/long-bit"
 printf '%s\n' "$value"
 EOF
-    chmod 755 "$fakebin/uname" "$fakebin/ldd" "$fakebin/sw_vers" "$fakebin/sysctl" "$fakebin/getconf" ||
-        { why="cannot make the fakes"; return 1; }
+    cat >"$fakebin/curl" <<EOF
+#!/bin/sh
+if [ "\${1:-}" != -q ]; then
+    echo "stand-in curl: the first argument is not -q: \$*" >&2
+    exit 98
+fi
+printf '%s\\n' "\$*" >>"\${0%/*}/curl-args"
+exec '$curl_path' "\$@"
+EOF
+    chmod 755 "$fakebin/uname" "$fakebin/ldd" "$fakebin/sw_vers" "$fakebin/sysctl" "$fakebin/getconf" \
+        "$fakebin/curl" || { why="cannot make the fakes"; return 1; }
 }
 
 set_uname() {
@@ -894,11 +905,13 @@ a_cut_copy_runs_nothing() {
     each_shell cut_copy_case
 }
 
-# A good install with each default, in one shell.
+# A good install with each default, in one shell. The curl configuration
+# file of the person is not read.
 good_install_case() {
     make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    printf 'write-out = "the curl configuration file was read\\n"\n' >"$home/.curlrc" || return 1
     run_install
-    installed "$shell" &&
+    installed "$shell" && lacks_out "the curl configuration file was read" "$shell" &&
         has_out "Installed lptr 9.8.7 at $home/.local/bin/lptr" "$shell" &&
         has_out "stand-in: service upgrade" "$shell" || return 1
     printf '%s\n' "--version stdin=closed" "service upgrade" >"$cdir/args-expected"
@@ -908,6 +921,10 @@ good_install_case() {
     fi
     if [ "$("$home/.local/bin/lptr" --version)" != "lptr 9.8.7+0123456ab" ]; then
         why="$shell: the installed lptr prints another version line"
+        return 1
+    fi
+    if [ "$(grep -c '' "$fakebin/curl-args")" -ne 2 ]; then
+        why="$shell: the stand-in curl did not run two times"
         return 1
     fi
 }
@@ -1193,7 +1210,10 @@ missing_tool_case() {
         "mktemp:the tool mktemp is missing" "grep:the tool grep is missing" \
         "sha256sum shasum:the tool sha256sum or shasum is missing"; do
         # shellcheck disable=SC2086 # Each word is one tool.
-        make_toolbin ${case%%:*} || return 1
+        make_toolbin ${case%%:*} && write_fakes || return 1
+        if [ "${case%%:*}" = curl ]; then
+            rm "$fakebin/curl" || return 1
+        fi
         x_path=$toolbin
         keep_home
         run_install
@@ -1201,7 +1221,7 @@ missing_tool_case() {
             no_request "without ${case%%:*}" || return 1
     done
     # With each tool, the short PATH installs, also with shasum only.
-    make_toolbin && x_path=$toolbin || return 1
+    make_toolbin && write_fakes && x_path=$toolbin || return 1
     run_install
     installed "each tool" || return 1
     rm -rf "$home" && mkdir "$home" && make_toolbin sha256sum && x_path=$toolbin || return 1

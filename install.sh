@@ -263,9 +263,11 @@ check_floor() {
 }
 
 # Download the address $1 into the file $2. HTTPS only, also after a
-# redirect, and an HTTP error fails.
+# redirect, and an HTTP error fails. The option -q must be the first
+# argument: curl then reads no configuration file of the person, so such a
+# file cannot turn off the TLS check.
 download() {
-    if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    if ! curl -q --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         --output "$2" "$1" </dev/null; then
         stop "cannot download $1"
     fi
