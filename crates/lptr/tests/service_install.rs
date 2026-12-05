@@ -4830,6 +4830,37 @@ fn upgrade_refuses_an_unknown_count_before_any_write() {
     }
 }
 
+/// Open sessions refuse a step whose reinstall ends the holder.
+///
+/// The unit folder holds the old unit form, so the reinstall moves the
+/// host to the holder units and ends the holder. The main process of the
+/// unit answers one terminal session. Each run refuses with the line of
+/// `sessions_open` and exits 1. No unit changes, and stdout stays empty.
+///
+/// Wrong product: a step with no session refusal. It then runs the
+/// reinstall and stops `lptr.service`, and the record assertion goes RED.
+#[test]
+fn upgrade_of_the_old_form_with_open_sessions_changes_nothing() {
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let before = unit_texts(&case);
+    let _service = SilentService::answering(
+        case.data_dir(),
+        upgrade_answer_with_a_session("0.1.0+aaaaaaaaa"),
+    );
+    for args in [&[][..], &["--json"][..]] {
+        let tools = FakeTools::builder()
+            .show(&running_show(&lptr_bin()))
+            .write();
+        let (code, stdout, stderr) = run_upgrade(&case, &tools, args);
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}: no result");
+        assert!(stderr.contains("one session is open"), "{args:?}: {stderr}");
+        assert!(!changes_a_unit(&tools.records()), "{:?}", tools.records());
+        assert_eq!(unit_texts(&case), before, "{args:?}: no write");
+    }
+}
+
 /// A Service outside the manager gets no count, also in the JSON form.
 ///
 /// The main process of the unit is a live process. A Service that a
@@ -5179,9 +5210,9 @@ fn a_failure_after_the_socket_stop_tries_one_start() {
     }
 }
 
-/// The fake manager refuses a start of the socket unit in each state of
-/// the holder service that the product reads as active. Those are all
-/// words but `inactive` and `failed`.
+/// The fake manager refuses a start of the socket unit in some states of
+/// the holder service. These are the states that the product reads as
+/// active: all words but `inactive` and `failed`.
 ///
 /// Wrong fake: a refusal for the word `active` alone. The start in
 /// `activating` then passes, and the assertion goes RED.
