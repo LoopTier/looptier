@@ -10,4 +10,10 @@ description = "Wire protocol types: preamble, frame codec, inner header, type re
 workspace = true
 
 [dependencies]
+# The messages of the `path` stream are CBOR bodies. Both crates are in
+# the lock already: the trust crate and the daemon use them.
+ciborium = "0.2.2"
+serde = { workspace = true }
 thiserror = { workspace = true }
+# The buffers of a path message clear the token at their drop.
+zeroize = "1.9.0"

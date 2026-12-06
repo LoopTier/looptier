@@ -5,6 +5,14 @@
 //! that belongs to `lptr-secure`. The types here describe the inner frames
 //! that run on the TLS byte stream, and the plaintext preamble before it.
 
+pub mod path;
+
+pub use path::{
+    PATH_BODY_MAX_BYTES, PATH_CLIENT_KEY_BYTES, PATH_NETWORK_MAX_BYTES, PATH_NETWORK_TAILCAT,
+    PATH_STREAM_PURPOSE, PATH_TOKEN_MAX_BYTES, PathMsg, PathMsgError, decode_path_msg,
+    encode_path_msg,
+};
+
 // ---------------------------------------------------------------------------
 // Preamble
 // ---------------------------------------------------------------------------
@@ -880,5 +888,152 @@ mod tests {
             reassembled, data,
             "boundary+1 chunks must reassemble byte-identical"
         );
+    }
+
+    // -- Path stream messages --
+
+    /// Encode a path message form with no check of its values.
+    ///
+    /// The test builds bodies over a bound with it. The production
+    /// encode refuses such a value before it writes.
+    fn raw_path_body(
+        kind: &str,
+        network: &str,
+        token: Option<&str>,
+        key: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut map = vec![
+            (
+                ciborium::Value::Text("type".into()),
+                ciborium::Value::Text(kind.into()),
+            ),
+            (
+                ciborium::Value::Text("network".into()),
+                ciborium::Value::Text(network.into()),
+            ),
+        ];
+        if let Some(token) = token {
+            map.push((
+                ciborium::Value::Text("token".into()),
+                ciborium::Value::Text(token.into()),
+            ));
+        }
+        if let Some(key) = key {
+            map.push((
+                ciborium::Value::Text("client_key".into()),
+                ciborium::Value::Bytes(key.to_vec()),
+            ));
+        }
+        let mut body = Vec::new();
+        ciborium::into_writer(&ciborium::Value::Map(map), &mut body).unwrap();
+        body
+    }
+
+    /// The path messages take each value at its bound and refuse each
+    /// value one byte over it. The encode and the decode hold the same
+    /// bounds. The largest good body fits the body bound, and that bound
+    /// is far under one frame. The debug form names no token.
+    ///
+    /// Falsification: let `check_token` in `lptr-proto/src/path.rs` skip
+    /// the length. The token of 1025 bytes then decodes, and the test
+    /// goes RED.
+    #[test]
+    fn the_path_messages_keep_their_bounds() {
+        let token_at = "t".repeat(PATH_TOKEN_MAX_BYTES);
+        let token_over = "t".repeat(PATH_TOKEN_MAX_BYTES + 1);
+        let network_at = "n".repeat(PATH_NETWORK_MAX_BYTES);
+        let network_over = "n".repeat(PATH_NETWORK_MAX_BYTES + 1);
+        let key = [7u8; PATH_CLIENT_KEY_BYTES];
+
+        // Each value at its bound passes the encode and the decode.
+        let offer = PathMsg::Offer {
+            network: network_at.clone(),
+            token: zeroize::Zeroizing::new(token_at.clone()),
+            client_key: key,
+        };
+        let body = encode_path_msg(&offer).expect("each value at its bound encodes");
+        assert!(body.len() <= PATH_BODY_MAX_BYTES, "{} bytes", body.len());
+        assert_eq!(decode_path_msg(&body), Ok(offer.clone()));
+        let tailcat = PathMsg::Offer {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+            token: zeroize::Zeroizing::new(token_at.clone()),
+            client_key: key,
+        };
+        let good = encode_path_msg(&tailcat).expect("the largest good offer encodes");
+        assert!(good.len() <= PATH_BODY_MAX_BYTES, "{} bytes", good.len());
+        const { assert!(PATH_BODY_MAX_BYTES < MAX_FRAME_PAYLOAD) };
+        let none = PathMsg::None {
+            network: network_at.clone(),
+        };
+        let body = encode_path_msg(&none).expect("path_none encodes");
+        assert_eq!(decode_path_msg(&body), Ok(none));
+        assert_eq!(
+            decode_path_msg(&raw_path_body("path_none", "tailcat", None, None)),
+            Ok(PathMsg::None {
+                network: "tailcat".to_string()
+            })
+        );
+
+        // The encode refuses each value over its bound.
+        let over_token = PathMsg::Offer {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+            token: zeroize::Zeroizing::new(token_over.clone()),
+            client_key: key,
+        };
+        assert_eq!(encode_path_msg(&over_token), Err(PathMsgError::TokenBound));
+        let over_network = PathMsg::None {
+            network: network_over.clone(),
+        };
+        assert_eq!(
+            encode_path_msg(&over_network),
+            Err(PathMsgError::NetworkBound)
+        );
+
+        // The decode refuses each value over its bound.
+        let body = raw_path_body("path_offer", "tailcat", Some(&token_over), Some(&key));
+        assert!(
+            body.len() <= PATH_BODY_MAX_BYTES,
+            "the body bound comes later"
+        );
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::TokenBound));
+        let body = raw_path_body("path_none", &network_over, None, None);
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::NetworkBound));
+        let body = raw_path_body("path_offer", &network_over, Some("tc"), Some(&key));
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::NetworkBound));
+        for len in [PATH_CLIENT_KEY_BYTES - 1, PATH_CLIENT_KEY_BYTES + 1, 0] {
+            let short = vec![7u8; len];
+            let body = raw_path_body("path_offer", "tailcat", Some("tc"), Some(&short));
+            assert_eq!(
+                decode_path_msg(&body),
+                Err(PathMsgError::ClientKeyLength),
+                "a key of {len} bytes"
+            );
+        }
+        let body = raw_path_body("path_offer", "tailcat", Some(""), Some(&key));
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::TokenBound));
+        let body = raw_path_body("path_offer", "tailcat", None, Some(&key));
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::Incomplete));
+        let body = raw_path_body("path_other", "tailcat", None, None);
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::UnknownType));
+        assert_eq!(decode_path_msg(b"{"), Err(PathMsgError::NotParsed));
+        let long = vec![0u8; PATH_BODY_MAX_BYTES + 1];
+        assert_eq!(decode_path_msg(&long), Err(PathMsgError::BodyTooLong));
+
+        // A key as an array of numbers is another form.
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("type", ciborium::Value::Text("path_offer".into()));
+        map.insert("network", ciborium::Value::Text("tailcat".into()));
+        map.insert("token", ciborium::Value::Text("tc".into()));
+        map.insert(
+            "client_key",
+            ciborium::Value::Array(key.iter().map(|b| ciborium::Value::from(*b)).collect()),
+        );
+        let mut body = Vec::new();
+        ciborium::into_writer(&map, &mut body).unwrap();
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::NotParsed));
+
+        // The debug form names no token.
+        let debug = format!("{tailcat:?}");
+        assert!(!debug.contains(&token_at[..16]), "{debug}");
     }
 }

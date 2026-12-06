@@ -3407,7 +3407,10 @@ dependencies = [
 name = "lptr-proto"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
+ "serde",
  "thiserror 2.0.20",
+ "zeroize",
 ]
 
 [[package]]
