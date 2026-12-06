@@ -20,7 +20,9 @@ use common::tailcat::{OWN_RELAY_HOST, TestRelay};
 use common::{ServiceProcess, detail_field, lptr_cmd, profile_id_of, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::tailcat::{PeerFile, load_peer, offer_mark};
+use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
+use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
 use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, set_test_relay_region};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,8 +33,11 @@ const COMMAND_BOUND: Duration = Duration::from_secs(60);
 /// The bound of an exchange: both peer files exist inside it.
 const EXCHANGE_WAIT: Duration = Duration::from_secs(60);
 
-/// The time that a case gives an exchange that must save nothing.
-const QUIET_WAIT: Duration = Duration::from_secs(10);
+/// The debug line of A when B answers with no Tailcat offer.
+const NO_OFFER_LINE: &str = "answered with no offer of this network";
+
+/// The debug line of A when B closes the path stream with no answer.
+const NO_ANSWER_LINE: &str = "the peer gave no answer";
 
 /// The text of the warning of B about the blocked discovery daemon.
 const BLOCKED_DISCOVERY: &str = "the DNS-SD daemon is not available";
@@ -181,6 +186,28 @@ impl Services {
         }
     }
 
+    /// The count of the open data streams on the Session of A with B.
+    fn a_streams(&self) -> usize {
+        let table = self
+            .a
+            .daemon()
+            .sessions()
+            .lock()
+            .expect("the session table lock must hold");
+        table
+            .get(&self.b_id)
+            .map_or(0, |session| session.mux().data_stream_count())
+    }
+
+    /// The count of the lines of B that hold `text`.
+    fn b_lines_with(&self, text: &str) -> usize {
+        self.b
+            .captured_stderr()
+            .iter()
+            .filter(|line| line.contains(text))
+            .count()
+    }
+
     /// The lines of A and B at the `warn` and `error` levels.
     ///
     /// The fixture keeps B away from the discovery daemon, and B warns
@@ -196,6 +223,32 @@ impl Services {
                 .filter(|line| !line.contains(BLOCKED_DISCOVERY)),
         );
         lines
+    }
+}
+
+/// Wait until `condition` holds. The answer is false at the bound.
+async fn wait_until(bound: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+/// Read the events of a path stream up to its close. Give the message
+/// bodies, or nothing at the bound.
+async fn read_to_close(stream: &mut StreamHandle) -> Option<Vec<Vec<u8>>> {
+    let mut bodies = Vec::new();
+    loop {
+        match tokio::time::timeout(COMMAND_BOUND, stream.recv()).await {
+            Ok(Some(StreamEvent::Data(body))) => bodies.push(body),
+            Ok(Some(StreamEvent::Credit(_))) => {}
+            Ok(Some(StreamEvent::Closed) | None) => return Some(bodies),
+            Err(_) => return None,
+        }
     }
 }
 
@@ -357,13 +410,13 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
     });
 }
 
-/// Only A has a Tailcat network. B answers `path_none`, and A saves
-/// nothing. No log holds a warning or an error. The profile of A reads
-/// `joined` with no cause, and the Session stays.
+/// Only A has a Tailcat network. B answers `path_none`, and A reads it
+/// within the wait. A saves nothing. No log holds a warning or an error.
+/// The profile of A reads `joined` with no cause, and the Session stays.
 ///
-/// Falsification: let B answer a Tailcat offer with an empty offer in
-/// `PathOffers::answer`. A then logs the refusal of the offer, and the
-/// log assertion goes RED.
+/// Falsification: let B close the stream with no answer in
+/// `PathOffers::answer` when it has no Tailcat profile. A then reads no
+/// answer, and the wait for its line goes RED.
 #[test]
 fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
     run_case(|relay| async move {
@@ -371,7 +424,14 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
         let session = two.open_session().await;
 
         add_tailcat(two.a.dir()).await;
-        tokio::time::sleep(QUIET_WAIT).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || !two
+                .log
+                .lines_with(NO_OFFER_LINE)
+                .is_empty())
+            .await,
+            "A reads the path_none answer of B"
+        );
 
         let peers = lptr_daemon::network::tailcat::peers_dir(&two.a_profile());
         assert!(
@@ -419,8 +479,7 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
         two.b.stop_and_collect();
         std::fs::write(&b_path, "{").expect("the broken file must be written");
         two.b = start_b(&relay, two.b_dir.path(), false);
-        two.a
-            .seed_peer_process(two.b_dir.path(), "b", two.b.port);
+        two.a.seed_peer_process(two.b_dir.path(), "b", two.b.port);
         assert!(two.b.is_alive(), "B starts with the broken file");
         two.open_session().await;
 
@@ -442,31 +501,77 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
 
 /// B is an older build with no `path` purpose. B closes the path stream
 /// of A with no answer. A saves nothing and shows no error. The Session
-/// stays, and a ping over the Local Path passes. The log of B names the
-/// purpose outside the table.
+/// stays, and so does a command stream that was open over the exchange.
+/// That stream still carries the output of its command. A ping over the
+/// Local Path passes. The log of B names the purpose outside the table.
 ///
-/// Falsification: let the session task of A close the Session when a
-/// path stream ends with no answer. The Session ID then changes, and
-/// the test goes RED.
+/// Falsification: let B close the Session when a stream names a purpose
+/// outside its table. The command stream then ends with the Session,
+/// and the test goes RED.
 #[test]
 fn lan_tailcat_an_older_peer_closes_the_stream_and_nothing_breaks() {
     run_case(|relay| async move {
         let two = Services::start(&relay, true);
-        add_tailcat(two.a.dir()).await;
         let session = two.open_session().await;
-        tokio::time::sleep(QUIET_WAIT).await;
 
-        assert!(
-            !two.a_file().exists(),
-            "A saves nothing from an older peer"
+        // A runs a command on B. The command holds its stream until the
+        // test makes the file `go`, and it then prints its word.
+        let marks = tempfile::TempDir::new().expect("the folder of the marks must exist");
+        let started = marks.path().join("started");
+        let go = marks.path().join("go");
+        let script = format!(
+            "touch {s}; i=0; while [ ! -e {g} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; [ -e {g} ] && echo alive",
+            s = started.display(),
+            g = go.display()
         );
+        let prefix = two.b_id.full()[..12].to_string();
+        let dir = two.a.dir().to_path_buf();
+        let words = [
+            "terminal".to_string(),
+            "exec".to_string(),
+            prefix.clone(),
+            "--".to_string(),
+            script,
+        ];
+        let command = tokio::spawn(async move {
+            let args: Vec<&str> = words.iter().map(String::as_str).collect();
+            lptr(&dir, &args).await
+        });
+        assert!(
+            wait_until(COMMAND_BOUND, || started.exists() && two.a_streams() >= 1).await,
+            "the command of A holds a stream on the Session"
+        );
+
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || !two
+                .log
+                .lines_with(NO_ANSWER_LINE)
+                .is_empty())
+            .await,
+            "B closes the path stream of A with no answer"
+        );
+        assert!(two.a_streams() >= 1, "the command stream stays");
+        std::fs::write(&go, b"").expect("the file go must be written");
+        let output = command.await.expect("the command task must end");
+        assert!(
+            output.status.success(),
+            "the command ends: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "alive",
+            "the command stream carries the output after the exchange"
+        );
+
+        assert!(!two.a_file().exists(), "A saves nothing from an older peer");
         assert_eq!(two.warnings(), Vec::<String>::new(), "no warning");
         let show = lptr(two.a.dir(), &["network", "show", NETWORK]).await;
         let text = String::from_utf8_lossy(&show.stdout).into_owned();
         assert_eq!(detail_field(&text, "State").as_deref(), Some("joined"));
         assert_eq!(detail_field(&text, "Cause"), None, "{text}");
 
-        let prefix = two.b_id.full()[..12].to_string();
         let ping = lptr(two.a.dir(), &["point", "ping", &prefix]).await;
         assert!(
             ping.status.success(),
@@ -514,6 +619,91 @@ fn lan_tailcat_a_point_with_no_grant_takes_part_in_the_exchange() {
         assert!(
             stderr.contains(&english.get("error-no-grant")),
             "the line names the missing grant: {stderr}"
+        );
+    });
+}
+
+/// A body that does not parse, a body over the bound, and a second
+/// message each end their path stream at B. The linked Session stays: a
+/// new path stream on it passes the gate of B and carries the answer of
+/// B. The log of B names each fault.
+///
+/// Falsification: let the close of a path stream at B report a
+/// violation of the Session. The Session then ends at the first fault,
+/// and the test goes RED.
+#[test]
+fn lan_tailcat_a_broken_path_message_leaves_the_session_open() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        let session = two.open_session().await;
+        let none = encode_path_msg(&PathMsg::None {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+        })
+        .expect("path_none encodes")
+        .to_vec();
+        let faults = [
+            ("a body that does not parse", vec![b"{".to_vec()], 0),
+            (
+                "a body over the bound",
+                vec![vec![0u8; PATH_BODY_MAX_BYTES + 1]],
+                0,
+            ),
+            ("a second message", vec![none.clone(), none.clone()], 1),
+        ];
+        for (what, bodies, answers) in faults {
+            let mut stream = two
+                .a
+                .daemon()
+                .open_path_stream_for_test(&two.b_id)
+                .await
+                .unwrap_or_else(|end| panic!("{what}: B admits the stream: {end:?}"));
+            for body in bodies {
+                stream
+                    .send(body)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: the body leaves A: {e}"));
+            }
+            let read = read_to_close(&mut stream)
+                .await
+                .unwrap_or_else(|| panic!("{what}: B closes the stream"));
+            assert_eq!(read.len(), answers, "{what}: the answers of B");
+
+            // A new stream on the same Session passes the gate of B and
+            // carries a whole answer.
+            let mut probe = two
+                .a
+                .daemon()
+                .open_path_stream_for_test(&two.b_id)
+                .await
+                .unwrap_or_else(|end| panic!("{what}: the Session takes a new stream: {end:?}"));
+            probe
+                .send(none.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{what}: the probe leaves A: {e}"));
+            let answer = tokio::time::timeout(COMMAND_BOUND, probe.recv()).await;
+            let Ok(Some(StreamEvent::Data(body))) = &answer else {
+                panic!("{what}: B answers the probe: {answer:?}");
+            };
+            assert_eq!(
+                lptr_proto::decode_path_msg(body),
+                Ok(PathMsg::None {
+                    network: PATH_NETWORK_TAILCAT.to_string()
+                }),
+                "{what}: the answer of B"
+            );
+            probe.close().await;
+            assert_eq!(
+                two.session_id(),
+                Some(session.clone()),
+                "{what}: the Session stays"
+            );
+        }
+        assert!(
+            wait_until(COMMAND_BOUND, || {
+                two.b_lines_with("message_form") >= 2 && two.b_lines_with("broke its order") >= 3
+            })
+            .await,
+            "the log of B names each fault"
         );
     });
 }

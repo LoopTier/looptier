@@ -1325,10 +1325,10 @@ mod tests {
         assert_eq!(**file.peer_token(), token);
     }
 
-    /// The Target saves a valid offer at each end of the stream. The
-    /// stream ends by the close of the opener, by the end of the Session,
-    /// or by the end of the wait bound. A late close does not stop the
-    /// save.
+    /// The Target saves a valid offer at each end of the stream. Three
+    /// events end it. They are the close of the opener, the end of the
+    /// Session, and the end of the wait bound. A late close does not stop
+    /// the save.
     ///
     /// Falsification: let `PathOffers::answer` give `Broken` at the end of
     /// its wait bound. The late close then saves nothing, and the test

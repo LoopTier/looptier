@@ -720,7 +720,13 @@ impl PathOffers {
             }) if network == PATH_NETWORK_TAILCAT => {
                 self.take_offer(own, peer, &token, &client_key, own_key, mark)
             }
-            Ok(_) => ExchangeEnd::Nothing,
+            Ok(_) => {
+                tracing::debug!(
+                    "the peer {} answered with no offer of this network",
+                    peer.short()
+                );
+                ExchangeEnd::Nothing
+            }
             Err(error) => refused_body(peer, error),
         }
     }

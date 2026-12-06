@@ -2845,6 +2845,25 @@ impl Daemon {
         }
     }
 
+    /// Open a path stream on the open linked Session of one Point, and
+    /// read the answer of its gate. Test use only.
+    ///
+    /// A test sends its own bodies on the stream. The call dials
+    /// nothing.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn open_path_stream_for_test(
+        &self,
+        peer: &DeviceId,
+    ) -> Result<StreamHandle, PathOpenEnd> {
+        let sender = self
+            .session_channels
+            .lock()
+            .ok()
+            .and_then(|channels| channels.get(peer).cloned())
+            .ok_or(PathOpenEnd::SessionEnded)?;
+        open_path_stream(&sender).await
+    }
+
     /// Serve every admitted terminal stream with an echo. Test use only.
     ///
     /// A simulation of two Services reads the bytes of a stream back
