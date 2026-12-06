@@ -26,7 +26,8 @@
 # Accepted.
 #
 # "check" checks the signature of <file>. A file with an entitlement
-# fails the check. When <starts> is true, it also
+# fails the check. The entitlement read without the colon is recorded, and
+# it does not fail the check. When <starts> is true, it also
 # starts the file with --version. The answer of spctl is recorded, and it
 # does not fail the check.
 #
@@ -204,6 +205,12 @@ do_check() {
         fail "$file has entitlements: codesign -d --entitlements :- wrote output"
     fi
     echo "$file has no entitlement"
+    # Record the entitlement read without the colon: its exit and its byte count.
+    # The exit line comes first: wc prints its count after codesign ends.
+    # The record fails no check.
+    xml_read=$( { { codesign -d --entitlements - --xml "$file"; echo "$?" >&3; } | wc -c; } 3>&1)
+    printf 'codesign -d --entitlements - --xml exit %s, %s bytes on stdout (recorded; it does not fail the check)\n' \
+        "${xml_read%%[!0-9]*}" "$(printf '%s\n' "$xml_read" | sed -n -e '2s/[^0-9]//g' -e 2p)"
     spctl -vvv --assess --type exec "$file"
     echo "spctl exit $? (recorded; it does not fail the check)"
     if [ "$2" = true ]; then

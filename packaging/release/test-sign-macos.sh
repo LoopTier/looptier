@@ -78,6 +78,10 @@ case $1 in
     -d)
         for last in "$@"; do :; done
         echo "Executable=$last" >&2
+        if [ "$3" = - ] && [ "$4" = --xml ]; then
+            cat "$state/xml-entitlements" 2>/dev/null
+            exit "$(cat "$state/xml-exit" 2>/dev/null || echo 0)"
+        fi
         cat "$state/entitlements" 2>/dev/null
         ;;
 esac
@@ -362,6 +366,7 @@ the_check_reads_the_signature_and_records_spctl() {
     same_calls "codesign -vvv --deep --strict <dir>/signed/lptr
 codesign -dvv <dir>/signed/lptr
 codesign -d --entitlements :- <dir>/signed/lptr
+codesign -d --entitlements - --xml <dir>/signed/lptr
 spctl -vvv --assess --type exec <dir>/signed/lptr" "no start" || return 1
     if ! grep -q -F 'spctl exit 3 (recorded; it does not fail the check)' "$dir/out" ||
         grep -q -F 'lptr 0.1.0' "$dir/out"; then
@@ -426,6 +431,27 @@ a_signature_with_an_entitlement_fails() {
     has_err "has entitlements" || return 1
 }
 
+# The read without the colon is recorded with its exit and its byte count.
+# A stand-in with 0 bytes and a stand-in that exits 1 both pass the check.
+the_check_records_the_entitlement_read_without_the_colon() {
+    write_stand_ins || return 1
+    sign "$script" check "$dir/signed/lptr" false
+    want 0 "0 bytes" || return 1
+    if ! grep -q -x -F 'codesign -d --entitlements - --xml exit 0, 0 bytes on stdout (recorded; it does not fail the check)' "$dir/out"; then
+        why="0 bytes: the output has no record line of the read: $(head -c 300 "$dir/out" | tr '\n' ' ')"
+        return 1
+    fi
+    echo 1 >"$dir/state/xml-exit"
+    printf 'abc\n' >"$dir/state/xml-entitlements"
+    sign "$script" check "$dir/signed/lptr" false
+    want 0 "a read that exits 1" || return 1
+    if ! grep -q -x -F 'codesign -d --entitlements - --xml exit 1, 4 bytes on stdout (recorded; it does not fail the check)' "$dir/out" ||
+        ! grep -q -F 'spctl exit 0 (recorded; it does not fail the check)' "$dir/out"; then
+        why="a read that exits 1: the output has no record line of the read or of spctl: $(head -c 300 "$dir/out" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 sign_macos_usage_errors_exit_2() {
     write_stand_ins || return 1
     for args in "" "keychain" "sign one" "notarize one" "check one" "check one maybe" "other one two"; do
@@ -450,6 +476,7 @@ the_check_reads_the_signature_and_records_spctl
 a_signature_with_no_secure_timestamp_or_runtime_fails
 a_signature_with_another_authority_fails
 a_signature_with_an_entitlement_fails
+the_check_records_the_entitlement_read_without_the_colon
 sign_macos_usage_errors_exit_2
 "
 
