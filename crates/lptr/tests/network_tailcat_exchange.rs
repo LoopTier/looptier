@@ -71,7 +71,7 @@ where
 /// Two Services that know each other, and the log of the first one.
 ///
 /// The fields drop in this order: B stops before its folder goes.
-struct Pair {
+struct Services {
     /// Point B, its own process.
     b: ServiceProcess,
     /// The data folder of B.
@@ -84,7 +84,7 @@ struct Pair {
     log: LogSink,
 }
 
-impl Pair {
+impl Services {
     /// Start A and B. A controls B, and B holds no grant on A.
     ///
     /// The record of A in B also holds a control link. A command of B
@@ -296,20 +296,20 @@ fn assert_holds_offer_of(file: &PeerFile, other: &PeerFile, side: &str) {
 #[test]
 fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
     run_case(|relay| async move {
-        let mut pair = Pair::start(&relay, false);
-        pair.open_session().await;
+        let mut two = Services::start(&relay, false);
+        two.open_session().await;
 
-        add_tailcat(pair.a.dir()).await;
+        add_tailcat(two.a.dir()).await;
         let clock = Instant::now();
-        add_tailcat(pair.b_dir.path()).await;
-        let (a_file, b_file) = pair
+        add_tailcat(two.b_dir.path()).await;
+        let (a_file, b_file) = two
             .both_files(EXCHANGE_WAIT.saturating_sub(clock.elapsed()))
             .await
             .expect("both peer files exist within 60 s");
         assert!(clock.elapsed() <= EXCHANGE_WAIT, "{:?}", clock.elapsed());
 
-        assert_eq!(mode_of(&pair.a_file()), 0o600, "the peer file of A");
-        assert_eq!(mode_of(&pair.b_file()), 0o600, "the peer file of B");
+        assert_eq!(mode_of(&two.a_file()), 0o600, "the peer file of A");
+        assert_eq!(mode_of(&two.b_file()), 0o600, "the peer file of B");
         assert_holds_offer_of(&a_file, &b_file, "A");
         assert_holds_offer_of(&b_file, &a_file, "B");
         assert_ne!(
@@ -318,12 +318,12 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
             "each side holds the token of the other, not its own"
         );
 
-        let capture = pair.b.stop_and_collect();
+        let capture = two.b.stop_and_collect();
         let b_log = String::from_utf8_lossy(&capture.stderr).into_owned();
         for file in [&a_file, &b_file] {
             for secret in [file.peer_token().as_str(), file.own_client_key().as_str()] {
                 assert!(
-                    pair.log.lines_with(secret).is_empty(),
+                    two.log.lines_with(secret).is_empty(),
                     "the log of A holds no secret"
                 );
                 assert!(!b_log.contains(secret), "the log of B holds no secret");
@@ -340,23 +340,23 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
 #[test]
 fn lan_tailcat_the_exchange_runs_on_an_open_session() {
     run_case(|relay| async move {
-        let mut pair = Pair::start(&relay, false);
-        let session = pair.open_session().await;
+        let mut two = Services::start(&relay, false);
+        let session = two.open_session().await;
 
-        add_tailcat(pair.a.dir()).await;
-        add_tailcat(pair.b_dir.path()).await;
-        pair.both_files(EXCHANGE_WAIT)
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.both_files(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
 
         assert_eq!(
-            pair.session_id(),
+            two.session_id(),
             Some(session),
             "the exchange keeps the Session of the start"
         );
         // The child of the start still runs, so B kept its process ID.
         // A runs in the test process.
-        assert!(pair.b.is_alive(), "B did not restart");
+        assert!(two.b.is_alive(), "B did not restart");
     });
 }
 
@@ -370,30 +370,30 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
 #[test]
 fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
     run_case(|relay| async move {
-        let pair = Pair::start(&relay, false);
-        let session = pair.open_session().await;
+        let two = Services::start(&relay, false);
+        let session = two.open_session().await;
 
-        add_tailcat(pair.a.dir()).await;
+        add_tailcat(two.a.dir()).await;
         tokio::time::sleep(QUIET_WAIT).await;
 
-        let peers = lptr_daemon::network::tailcat::peers_dir(&pair.a_profile());
+        let peers = lptr_daemon::network::tailcat::peers_dir(&two.a_profile());
         assert!(
             std::fs::read_dir(&peers).map_or(true, |mut entries| entries.next().is_none()),
             "A holds no peer file"
         );
         assert!(
-            pair.b
+            two.b
                 .captured_stderr()
                 .iter()
                 .any(|line| line.contains("the path stream goes to the path exchange")),
             "the offer of A reached the exchange of B"
         );
-        assert_eq!(pair.warnings(), Vec::<String>::new(), "no warning");
-        let show = lptr(pair.a.dir(), &["network", "show", NETWORK]).await;
+        assert_eq!(two.warnings(), Vec::<String>::new(), "no warning");
+        let show = lptr(two.a.dir(), &["network", "show", NETWORK]).await;
         let text = String::from_utf8_lossy(&show.stdout).into_owned();
         assert_eq!(detail_field(&text, "State").as_deref(), Some("joined"));
         assert_eq!(detail_field(&text, "Cause"), None, "{text}");
-        assert_eq!(pair.session_id(), Some(session), "the Session stays");
+        assert_eq!(two.session_id(), Some(session), "the Session stays");
     });
 }
 
@@ -409,32 +409,32 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
 #[test]
 fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
     run_case(|relay| async move {
-        let mut pair = Pair::start(&relay, false);
-        pair.open_session().await;
-        add_tailcat(pair.a.dir()).await;
-        add_tailcat(pair.b_dir.path()).await;
-        pair.both_files(EXCHANGE_WAIT)
+        let mut two = Services::start(&relay, false);
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.both_files(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
 
         // The path comes from the list of B, so it needs the running B.
-        let b_path = pair.b_file();
-        pair.b.stop_and_collect();
+        let b_path = two.b_file();
+        two.b.stop_and_collect();
         std::fs::write(&b_path, "{").expect("the broken file must be written");
-        pair.b = start_b(&relay, pair.b_dir.path(), false);
-        pair.a
-            .seed_peer_process(pair.b_dir.path(), "b", pair.b.port);
-        assert!(pair.b.is_alive(), "B starts with the broken file");
-        pair.open_session().await;
+        two.b = start_b(&relay, two.b_dir.path(), false);
+        two.a
+            .seed_peer_process(two.b_dir.path(), "b", two.b.port);
+        assert!(two.b.is_alive(), "B starts with the broken file");
+        two.open_session().await;
 
-        let (_, b_file) = pair
+        let (_, b_file) = two
             .both_files(EXCHANGE_WAIT)
             .await
             .expect("B writes a good peer file again within 60 s");
         assert!(b_file.confirmed_offer().is_some());
         assert_eq!(mode_of(&b_path), 0o600);
         assert!(
-            pair.b
+            two.b
                 .captured_stderr()
                 .iter()
                 .all(|line| !line.contains(" ERROR ")),
@@ -454,31 +454,31 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
 #[test]
 fn lan_tailcat_an_older_peer_closes_the_stream_and_nothing_breaks() {
     run_case(|relay| async move {
-        let pair = Pair::start(&relay, true);
-        add_tailcat(pair.a.dir()).await;
-        let session = pair.open_session().await;
+        let two = Services::start(&relay, true);
+        add_tailcat(two.a.dir()).await;
+        let session = two.open_session().await;
         tokio::time::sleep(QUIET_WAIT).await;
 
         assert!(
-            !pair.a_file().exists(),
+            !two.a_file().exists(),
             "A saves nothing from an older peer"
         );
-        assert_eq!(pair.warnings(), Vec::<String>::new(), "no warning");
-        let show = lptr(pair.a.dir(), &["network", "show", NETWORK]).await;
+        assert_eq!(two.warnings(), Vec::<String>::new(), "no warning");
+        let show = lptr(two.a.dir(), &["network", "show", NETWORK]).await;
         let text = String::from_utf8_lossy(&show.stdout).into_owned();
         assert_eq!(detail_field(&text, "State").as_deref(), Some("joined"));
         assert_eq!(detail_field(&text, "Cause"), None, "{text}");
 
-        let prefix = pair.b_id.full()[..12].to_string();
-        let ping = lptr(pair.a.dir(), &["point", "ping", &prefix]).await;
+        let prefix = two.b_id.full()[..12].to_string();
+        let ping = lptr(two.a.dir(), &["point", "ping", &prefix]).await;
         assert!(
             ping.status.success(),
             "the ping passes: {}",
             String::from_utf8_lossy(&ping.stderr)
         );
-        assert_eq!(pair.session_id(), Some(session), "the Session stays");
+        assert_eq!(two.session_id(), Some(session), "the Session stays");
         assert!(
-            pair.b
+            two.b
                 .captured_stderr()
                 .iter()
                 .any(|line| line.contains("the purpose is outside the table")),
@@ -497,18 +497,18 @@ fn lan_tailcat_an_older_peer_closes_the_stream_and_nothing_breaks() {
 #[test]
 fn lan_tailcat_a_point_with_no_grant_takes_part_in_the_exchange() {
     run_case(|relay| async move {
-        let pair = Pair::start(&relay, false);
-        pair.open_session().await;
-        add_tailcat(pair.a.dir()).await;
-        add_tailcat(pair.b_dir.path()).await;
-        pair.both_files(EXCHANGE_WAIT)
+        let two = Services::start(&relay, false);
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.both_files(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
 
         let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
-        let prefix = pair.a.device_id().full()[..12].to_string();
+        let prefix = two.a.device_id().full()[..12].to_string();
         let exec = lptr(
-            pair.b_dir.path(),
+            two.b_dir.path(),
             &["terminal", "exec", &prefix, "--", "true"],
         )
         .await;
