@@ -4704,9 +4704,10 @@ fn live_clients(token: &str) -> Vec<c_int> {
 /// Give the handle of the one live tunnel client of the process.
 ///
 /// A relay check makes a client for a short time. The call therefore
-/// reads again until one client is left.
+/// reads again until one client is left. A check can run up to its dial
+/// bound, so the wait has the bound of the peer wait.
 fn the_live_client(token: &str) -> c_int {
-    let deadline = Instant::now() + QUICK_ANSWER;
+    let deadline = Instant::now() + PEER_WAIT;
     loop {
         let clients = live_clients(token);
         if let [client] = clients[..] {
@@ -4911,5 +4912,114 @@ fn lan_tailscale_tunnel_two_failed_dials_on_one_client_keep_their_errors() {
         }
         a.close().await;
         b.close().await;
+    });
+}
+
+/// Give the handle of the one live tunnel client of the process other
+/// than `known`.
+///
+/// A relay check makes a client for a short time. The call therefore
+/// reads again until one other client is left.
+fn the_other_live_client(token: &str, known: c_int) -> c_int {
+    let deadline = Instant::now() + PEER_WAIT;
+    loop {
+        let others: Vec<c_int> = live_clients(token)
+            .into_iter()
+            .filter(|&client| client != known)
+            .collect();
+        if let [client] = others[..] {
+            return client;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "one other live client must be left: {others:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A node close waits for the close of each client that one peer list
+/// call removed.
+///
+/// Node B holds two peer entries, A and C, and it dials each one once.
+/// A call of each client of B then stays inside its gate. One peer list
+/// call of B removes both entries, and it returns at once. A close of B
+/// then starts. After the release of the first held call, the close
+/// must still wait for the second client. After the second release, the
+/// close ends, and neither client is left.
+#[test]
+fn lan_tailscale_tunnel_a_node_close_waits_for_two_removed_clients() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (a, b, c) = (
+        start_node(&region),
+        start_node(&region),
+        start_node(&region),
+    );
+    let (a_to_b, _) = new_keys();
+    let (b_to_a, _) = new_keys();
+    let (c_to_b, _) = new_keys();
+    let (b_to_c, _) = new_keys();
+    a.set_peers(vec![entry_of(&b, "b", &b_to_a, &a_to_b)])
+        .expect("the peers of a must set");
+    c.set_peers(vec![entry_of(&b, "b", &b_to_c, &c_to_b)])
+        .expect("the peers of c must set");
+    b.set_peers(vec![
+        entry_of(&a, "a", &a_to_b, &b_to_a),
+        entry_of(&c, "c", &c_to_b, &b_to_c),
+    ])
+    .expect("the peers of b must set");
+    assert!(
+        wait_until(PEER_WAIT, || [&a, &b, &c]
+            .iter()
+            .all(|node| node.state_sync() == StackState::Joined)),
+        "the first relay check of each node must pass"
+    );
+    rt.block_on(async move {
+        let (to_a, from_b) = connect(&a, &b).await;
+        drop((to_a, from_b));
+        let first = the_live_client(&a.token());
+        let (to_c, from_b) = connect(&c, &b).await;
+        drop((to_c, from_b));
+        let second = the_other_live_client(&a.token(), first);
+        let held = [hold_a_call_of(first), hold_a_call_of(second)];
+
+        let started = Instant::now();
+        b.set_peers(Vec::new())
+            .expect("the removal of both entries must pass");
+        let took = started.elapsed();
+        let both_wait = wait_until(CLOSE_WAIT, || waiting_closes() >= 2);
+        let closing = std::thread::spawn(move || drop(b));
+        std::thread::sleep(HELD_CLOSE);
+        let early_first = closing.is_finished();
+        release_call_hold();
+        std::thread::sleep(HELD_CLOSE);
+        let early_second = closing.is_finished();
+        release_call_hold();
+        join_within(closing, CLOSE_WAIT, "the node close");
+        let listed = [first, second].map(|client| running_calls(client) >= 0);
+        for reading in held {
+            join_within(reading, CLOSE_WAIT, "a held call");
+        }
+        assert!(
+            took < QUICK_ANSWER,
+            "the peer list call must not wait for the client closes: {took:?}"
+        );
+        assert!(both_wait, "the close of each removed client must wait");
+        assert!(
+            !early_first,
+            "the node close must wait for both removed clients"
+        );
+        assert!(
+            !early_second,
+            "the node close must wait for the second removed client"
+        );
+        assert_eq!(
+            listed,
+            [false, false],
+            "no client of the node may live after the node close"
+        );
+        a.close().await;
+        c.close().await;
     });
 }
