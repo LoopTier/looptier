@@ -1984,8 +1984,11 @@ read_sign_steps() {
 # for each break of these rules:
 #   - the jobs block has one job update-tap, with one line "needs:
 #     [release]" or "needs: release";
-#   - no line of the job has the key "if" or "continue-on-error", outside
-#     a run block;
+#   - no line of the job has the key "if", "continue-on-error", or
+#     "defaults", outside a run block;
+#   - a step has only the keys name, uses, with, env, and run. The only env
+#     key is TAG. A with or env key has no value on its line. Each line
+#     below a with key is one key line, two columns to the right;
 #   - each "uses" value of the job is actions/checkout or
 #     actions/download-artifact;
 #   - the job has one run key. Its value is one line that starts with

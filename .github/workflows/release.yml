@@ -562,12 +562,14 @@ jobs:
   # release tag writes the default branch of the tap. A tag with "-rc."
   # writes the branch prerelease. The job holds the deploy key of the
   # tap. So it starts no file of the build and no file of an artifact.
-  # It runs update-tap.sh of the tree, which copies the formula and runs
-  # git. The download needs no permission, and the checkout of the tree
-  # needs a read of the tree. The key reaches only the checkout step of
-  # the tap. That action keeps strict host key checking by default. With
-  # "persist-credentials: true", it sets the ssh command of the clone, so
-  # the push of the script uses the key. Its post step removes the key.
+  # It runs update-tap.sh of the tree. The script renders the template of
+  # the tree and compares the render with the formula of the artifact.
+  # Then it commits the render with git. The download needs no
+  # permission, and the checkout of the tree needs a read of the tree. The
+  # key reaches only the checkout step of the tap. That action keeps strict
+  # host key checking by default. With "persist-credentials: true", it sets
+  # the ssh command of the clone, so the push of the script uses the key.
+  # Its post step removes the key.
   update-tap:
     needs: [release]
     runs-on: ubuntu-22.04
