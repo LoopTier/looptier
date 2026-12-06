@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // SAFETY: these functions are exports of the overlay file
 // `go/looptier_tailcat_testhooks.go` of the transport crate. Each one
@@ -67,6 +67,9 @@ pub struct TestRelay {
     /// True after the stop. The map server then closes each connection
     /// with no answer.
     down: Arc<AtomicBool>,
+    /// The count of the connections that the map server took, also
+    /// while it is down.
+    fetches: Arc<AtomicUsize>,
 }
 
 impl TestRelay {
@@ -91,12 +94,14 @@ impl TestRelay {
             .and_then(|port| c_int::try_from(port).ok())
             .expect("the region names the relay port");
         let down = Arc::new(AtomicBool::new(false));
-        let map_url = serve_relay_map(&value, Arc::clone(&down));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let map_url = serve_relay_map(&value, Arc::clone(&down), Arc::clone(&fetches));
         Self {
             region,
             port,
             map_url,
             down,
+            fetches,
         }
     }
 
@@ -118,6 +123,30 @@ impl TestRelay {
             .env(MAP_URL_VAR, &self.map_url)
     }
 
+    /// The count of the requests that reached the address of the relay
+    /// map, also while the map was down.
+    pub fn map_fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    /// Take the relay map down, or bring it back. The relay server stays
+    /// as it is.
+    pub fn set_map_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Take the relay server down, or bring it back. The relay map stays
+    /// as it is.
+    ///
+    /// While the relay server is down, it takes each TCP connection and
+    /// closes it at once. A relay check then fails, and the cause check
+    /// of the node reads `relay_refused`.
+    pub fn set_relay_down(&self, down: bool) {
+        // SAFETY: the call takes two numbers and keeps nothing.
+        let rc = unsafe { TailcatTestRelaySetDown(self.port, c_int::from(down)) };
+        assert_eq!(rc, 0, "the test relay must change its mode");
+    }
+
     /// Take the relay server and its relay map down.
     ///
     /// The relay server refuses each new connection. The map server
@@ -135,9 +164,13 @@ impl TestRelay {
 /// address.
 ///
 /// The thread answers each request with the map. While `down` is set, it
-/// closes each connection with no answer. The listener lives until the
-/// end of the test process.
-fn serve_relay_map(region: &serde_json::Value, down: Arc<AtomicBool>) -> String {
+/// closes each connection with no answer. Each connection adds one to
+/// `fetches`. The listener lives until the end of the test process.
+fn serve_relay_map(
+    region: &serde_json::Value,
+    down: Arc<AtomicBool>,
+    fetches: Arc<AtomicUsize>,
+) -> String {
     let id = region["RegionID"].to_string();
     let body = serde_json::json!({ "Regions": { id: region } }).to_string();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
@@ -148,6 +181,7 @@ fn serve_relay_map(region: &serde_json::Value, down: Arc<AtomicBool>) -> String 
     std::thread::spawn(move || {
         for stream in socket.incoming() {
             let Ok(mut stream) = stream else { return };
+            fetches.fetch_add(1, Ordering::SeqCst);
             if down.load(Ordering::SeqCst) {
                 continue;
             }

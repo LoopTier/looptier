@@ -450,3 +450,339 @@ fn a_restart_keeps_the_keys_and_the_tunnel_address() {
     assert_eq!(row[3], before, "the tunnel address stays");
     assert_eq!(std::fs::read(&keys).unwrap(), keys_before, "the keys stay");
 }
+
+/// The network ID of the EasyTier profile of the three-type test.
+const EASYTIER_NETWORK: &str = "tailcat-beside-easytier";
+
+/// The secret of the EasyTier profile of the three-type test.
+const EASYTIER_SECRET: &str = "a-test-secret-of-the-easytier-profile";
+
+/// The wait for the `error` state after a relay stop: two failed relay
+/// checks after the next check time, with their bounds.
+const RELAY_ERROR_WAIT: Duration = Duration::from_secs(150);
+
+/// The cells of the `network list` row of the type `network_type`.
+fn type_row(dir: &Path, network_type: &str) -> Option<Vec<String>> {
+    let list = network(dir, &["list"]);
+    assert!(list.status.success(), "network list must succeed");
+    let (stdout, _) = texts(&list);
+    stdout.lines().find_map(|line| {
+        let cells: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        (cells.get(1).map(String::as_str) == Some(network_type)).then_some(cells)
+    })
+}
+
+/// The state cell of the `network list` row of each type, in order.
+fn type_states(dir: &Path, types: &[&str]) -> Vec<String> {
+    types
+        .iter()
+        .map(|network_type| {
+            type_row(dir, network_type)
+                .and_then(|row| row.get(2).cloned())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Poll until `ready` answers true, or until `bound` passes. Give the
+/// last answer.
+fn poll(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    ready()
+}
+
+/// The `network show --json` document of `name`.
+fn show_json(dir: &Path, name: &str) -> serde_json::Value {
+    let show = network(dir, &["show", name, "--json"]);
+    let (stdout, stderr) = texts(&show);
+    assert!(show.status.success(), "{stderr}");
+    serde_json::from_str(&stdout).expect("one JSON document")
+}
+
+/// Send one `network_set` request with a relay value over the socket of
+/// the Service. The command line has no relay option for `network set`
+/// yet. Give the final reply.
+fn set_relay(dir: &Path, network: &str, relay: &str) -> lptr_ipc::ServerMsg {
+    use std::io::{Read, Write};
+    let params = lptr_ipc::encode_body(&lptr_ipc::NetworkSetParams {
+        network: network.to_string(),
+        name: None,
+        secret: None,
+        peers: None,
+        address: None,
+        hostname: None,
+        relay: Some(relay.to_string()),
+    })
+    .expect("the params encode");
+    let request = lptr_ipc::encode_frame(&lptr_ipc::ClientMsg::Request {
+        v: lptr_ipc::PROTOCOL_VERSION,
+        cmd: lptr_ipc::CMD_NETWORK_SET.to_string(),
+        params,
+    })
+    .expect("the request encodes");
+    let mut socket = std::os::unix::net::UnixStream::connect(dir.join("lptr.sock"))
+        .expect("the socket of the Service must accept");
+    socket.set_read_timeout(Some(COMMAND_BOUND)).unwrap();
+    socket.write_all(&request).expect("the request goes out");
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).expect("the reply comes");
+    let mut offset = 0;
+    while offset < reply.len() {
+        let (message, used) = lptr_ipc::decode_frame::<lptr_ipc::ServerMsg>(&reply[offset..])
+            .expect("each frame decodes");
+        offset += used;
+        if matches!(message, lptr_ipc::ServerMsg::Final { .. }) {
+            return message;
+        }
+    }
+    panic!("the Service must send a final reply");
+}
+
+/// A Tailcat profile on a relay server of the user fetches no relay map
+/// and prints no notice. A restart of its node fetches none either.
+///
+/// A counter stands at the address of the relay map of the test build.
+///
+/// Falsification: give the source `public` to the node of a relay server
+/// of the user in `node_config` of `lptr-daemon/src/network/tailcat.rs`.
+/// The node then fetches the map, and the count assertion goes RED.
+#[test]
+fn lan_an_own_relay_fetches_no_map_and_prints_no_notice() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+
+    let (output, _) = add(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "added \"cat\" (joined)\n");
+    assert!(!stderr.contains(NOTICE_HEAD), "no notice: {stderr}");
+    assert_eq!(show_json(tmp.path(), "cat")["state"], "joined");
+    assert_eq!(relay.map_fetches(), 0, "the add fetched no relay map");
+
+    let reconnect = network(tmp.path(), &["reconnect", "cat"]);
+    let (stdout, stderr) = texts(&reconnect);
+    assert!(reconnect.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("(joined)"), "the restart joins: {stdout}");
+    assert_eq!(relay.map_fetches(), 0, "the restart fetched no relay map");
+}
+
+/// The one-Service part of `down` and `up`. `down` stops the node and
+/// keeps the key file. `up` starts the node with the same keys, so the
+/// tunnel address stays.
+///
+/// Falsification: delete the key file in `stop_profile` of
+/// `lptr-daemon/src/lib.rs`. The key file assertion after `down` then
+/// goes RED.
+#[test]
+fn lan_down_and_up_keep_the_keys_and_the_address() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    let id = add_joined(tmp.path(), "cat", None);
+    let address = tailcat_row(tmp.path()).expect("the row")[3].clone();
+    let keys = state_folder(tmp.path(), &id).join("keys.json");
+    let keys_before = std::fs::read(&keys).unwrap();
+
+    let down = network(tmp.path(), &["down", "cat"]);
+    let (stdout, stderr) = texts(&down);
+    assert!(down.status.success(), "{stderr}");
+    assert_eq!(stdout, "\"cat\": stopped\nsessions closed: 0\n");
+    let row = tailcat_row(tmp.path()).expect("the row after down");
+    assert_eq!(row[2..4], ["stopped", "-"], "{row:?}");
+    let show = network(tmp.path(), &["show", "cat"]);
+    let (stdout, _) = texts(&show);
+    assert_eq!(detail_field(&stdout, "State").as_deref(), Some("stopped"));
+    assert_eq!(
+        detail_field(&stdout, "Tunnel address").as_deref(),
+        Some("-")
+    );
+    assert_eq!(
+        std::fs::read(&keys).ok(),
+        Some(keys_before.clone()),
+        "down keeps the key file"
+    );
+
+    let up = network(tmp.path(), &["up", "cat"]);
+    let (stdout, stderr) = texts(&up);
+    assert!(up.status.success(), "{stderr}");
+    assert_eq!(stdout, "\"cat\": joined\n");
+    let row = tailcat_row(tmp.path()).expect("the row after up");
+    assert_eq!(row[2], "joined", "{row:?}");
+    assert_eq!(row[3], address, "up keeps the tunnel address");
+    assert_eq!(
+        std::fs::read(&keys).unwrap(),
+        keys_before,
+        "up keeps the keys"
+    );
+}
+
+/// The one-Service part of `remove`. The removal deletes the entry, the
+/// state folder, and the key file. A new add makes new keys, so the
+/// tunnel address changes.
+///
+/// Falsification: keep the state folder of a Tailcat profile in
+/// `remove_profile` of `lptr-daemon/src/lib.rs`. The key file then
+/// stays, and the key file assertion goes RED.
+#[test]
+fn lan_remove_deletes_the_key_file_and_a_new_add_makes_new_keys() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    let id = add_joined(tmp.path(), "cat", None);
+    let address = tailcat_row(tmp.path()).expect("the row")[3].clone();
+
+    let remove = network(tmp.path(), &["remove", "cat"]);
+    let (stdout, stderr) = texts(&remove);
+    assert!(remove.status.success(), "{stderr}");
+    assert!(stdout.contains("sessions closed: 0"), "{stdout}");
+    assert!(tailcat_row(tmp.path()).is_none(), "the list has no row");
+    assert!(tailcat_entries(tmp.path()).is_empty(), "no entry stays");
+    assert!(
+        !state_folder(tmp.path(), &id).exists(),
+        "the state folder goes"
+    );
+    assert!(
+        files_named(tmp.path(), "keys.json").is_empty(),
+        "no key file stays"
+    );
+
+    let new_id = add_joined(tmp.path(), "cat", None);
+    let new_address = tailcat_row(tmp.path()).expect("the new row")[3].clone();
+    assert_ne!(new_id, id, "a new profile");
+    assert!(is_tunnel_address(&new_address), "{new_address}");
+    assert_ne!(new_address, address, "new keys give a new tunnel address");
+}
+
+/// A change of the relay source restarts a running node on the new
+/// relay server. The keys stay, so the tunnel address stays. A bad
+/// value is `invalid_params` and changes nothing.
+///
+/// The request goes over the socket of the Service. The count of the
+/// relay map shows that the new start used the relay server of the user.
+///
+/// Falsification: drop the write of the relay in `set_profile` of
+/// `lptr-daemon/src/lib.rs`. The restart then fetches the map again,
+/// and the count assertion goes RED.
+#[test]
+fn lan_a_relay_change_restarts_the_node_on_the_new_relay() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    add_joined(tmp.path(), "cat", None);
+    let before = show_json(tmp.path(), "cat");
+    assert_eq!(before["relay"], "public");
+    let fetches = relay.map_fetches();
+    assert!(fetches > 0, "the public source fetched the map");
+
+    let body = match set_relay(tmp.path(), "cat", OWN_RELAY_HOST) {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => body,
+        other => panic!("the change must pass: {other:?}"),
+    };
+    let result: lptr_ipc::NetworkLifecycleResult =
+        lptr_ipc::decode_body(&body).expect("the result decodes");
+    assert_eq!(result.changed, vec!["relay"]);
+    assert!(result.restarted, "the running node restarts");
+
+    let mut shown = serde_json::Value::Null;
+    let joined = poll(JOIN_DEADLINE, || {
+        shown = show_json(tmp.path(), "cat");
+        shown["state"] == "joined"
+    });
+    assert!(joined, "the node joins on the new relay: {shown}");
+    assert_eq!(shown["relay"], OWN_RELAY_HOST);
+    assert_eq!(shown["address"], before["address"], "the keys stay");
+    assert_eq!(relay.map_fetches(), fetches, "the new start fetched no map");
+
+    let error = match set_relay(tmp.path(), "cat", "not a host") {
+        lptr_ipc::ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } => error,
+        other => panic!("a bad value must fail: {other:?}"),
+    };
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(show_json(tmp.path(), "cat")["relay"], OWN_RELAY_HOST);
+}
+
+/// A Tailscale profile, an EasyTier profile, and a Tailcat profile run
+/// in one Service. The failure of the Tailcat relay and the stop of the
+/// Tailscale profile change no other profile.
+///
+/// The Tailscale profile joins the headscale fixture. The EasyTier
+/// profile is the seed of a second Service that advertises nothing. No
+/// profile reaches a public control plane or a public relay server.
+#[test]
+fn lan_three_types_run_in_one_service() {
+    use common::easytier::{JOIN_ADDR, SEED_ADDR, add_profile, seed_url, wait_for_listener};
+    use common::headscale::{HeadscaleFixture, join_one};
+    let relay = TestRelay::start();
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let peer = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    let _peer_svc = ServiceProcess::builder(peer.path())
+        .without_local_discovery()
+        .start();
+    join_one(tmp.path(), "ts", "node-a", &hs.url, &hs.key1);
+    add_profile(
+        tmp.path(),
+        "et",
+        EASYTIER_NETWORK,
+        EASYTIER_SECRET,
+        SEED_ADDR,
+        &[],
+    );
+    assert!(wait_for_listener(15), "the seed listens");
+    add_profile(
+        peer.path(),
+        "et",
+        EASYTIER_NETWORK,
+        EASYTIER_SECRET,
+        JOIN_ADDR,
+        &[&seed_url()],
+    );
+
+    add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let types = ["tailscale", "easytier", "tailcat"];
+    let mut states = Vec::new();
+    let all_joined = poll(Duration::from_secs(60), || {
+        states = type_states(tmp.path(), &types);
+        states.iter().all(|state| state == "joined")
+    });
+    assert!(all_joined, "the three profiles read joined: {states:?}");
+
+    relay.set_relay_down(true);
+    let failed = poll(RELAY_ERROR_WAIT, || {
+        states = type_states(tmp.path(), &types);
+        states[2] == "error:"
+    });
+    assert!(failed, "the Tailcat profile reads error: {states:?}");
+    assert_eq!(
+        states[..2],
+        ["joined", "joined"],
+        "the failure of the Tailcat relay changes no other profile"
+    );
+
+    let down = network(tmp.path(), &["down", "ts"]);
+    let (_, stderr) = texts(&down);
+    assert!(down.status.success(), "{stderr}");
+    let states = type_states(tmp.path(), &types);
+    assert_eq!(states[0], "stopped", "{states:?}");
+    assert_eq!(
+        states[1], "joined",
+        "the stop of the Tailscale profile changes no other profile"
+    );
+}
