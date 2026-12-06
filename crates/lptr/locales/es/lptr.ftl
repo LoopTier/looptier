@@ -231,6 +231,11 @@ error-dial-walk-timeout =
         [one] ningún candidato respondió en { $secs } segundo
        *[other] ningún candidato respondió en { $secs } segundos
     }
+error-peer-version =
+    { $upgrade ->
+        [self] el peer usa la versión de protocolo { $theirs } y este punto usa la versión de protocolo { $ours }. Actualiza lptr en este punto.
+       *[peer] el peer usa la versión de protocolo { $theirs } y este punto usa la versión de protocolo { $ours }. Actualiza lptr en el peer.
+    }
 # -- Link and grant output --
 header-link = VÍNCULO
 header-kind = TIPO
@@ -672,7 +677,35 @@ service-manager-restarts = reinicios { $count }
 service-manager-last-exit = último código de salida { $code }
 service-manager-last-signal = última señal de salida { $signal }
 service-binary-line = binario: { $path }, versión en disco { $disk }, en ejecución { $running }
+service-binary-missing-line = binary: falta { $path }, en ejecución { $running }
 service-value-unknown = desconocido
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Cambia el servicio instalado y el proceso que mantiene sus sesiones a la compilación en la ruta que indica la unidad. Todas las sesiones siguen activas.
+msg-service-upgrade-json-help = Muestra el resultado como JSON.
+msg-service-upgrade-not-installed = no hay ningún servicio instalado; no se cambió nada
+msg-service-upgrade-outside-manager = hay un servicio en ejecución fuera del gestor de servicios; no se inicia otro servicio ni se cambió nada
+msg-service-upgrade-other-binary = la unidad indica { $path }, que no es este programa; no se cambió nada
+msg-service-upgrade-current = la compilación { $build } ya es la actual; no se cambió nada
+msg-service-upgraded =
+    { $count ->
+        [one] el servicio pasó de { $before } a { $after }; { $count } sesión sigue activa
+       *[other] el servicio pasó de { $before } a { $after }; { $count } sesiones siguen activas
+    }
+error-service-socket-not-started = { $error }; también falló el inicio de lptr-holder.socket después de detenerlo: { $start }
+error-service-upgrade-count-unknown = no se conoce el número de sesiones: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+        [one] hay una sesión abierta en este punto y esta actualización la finaliza; no se cambió nada
+       *[other] hay { $count } sesiones abiertas en este punto y esta actualización las finaliza; no se cambió nada
+    }
+service-count-doubt-other-process = respondió un proceso que no es el proceso principal de la unidad
+service-count-doubt-no-credential = el sistema no indicó ningún proceso para la conexión al servicio
+service-count-doubt-no-answer = el servicio no dio ninguna respuesta utilizable
+service-count-doubt-holder-lock = hay un proceso que mantiene las sesiones en ejecución y ningún servicio responde
+service-count-doubt-holder-state = el servicio no puede enumerar las sesiones del proceso que las mantiene
+msg-completions-help = Muestra el script de autocompletado de un intérprete de comandos. La tecla Tab completa entonces los comandos, los subcomandos y las opciones de lptr.
+msg-completions-shell-help = El intérprete de comandos del script.
+msg-service-other-build-notice = notice: el servicio usa la compilación { $service } y este lptr usa la compilación { $client }. Para cambiar el servicio a esta compilación, ejecuta: lptr service upgrade
 service-manual-setup = { $reason }; a continuación se muestra el texto del archivo de unidad para una configuración manual
 error-service-no-runtime-dir = XDG_RUNTIME_DIR no está definida; no se puede acceder a ningún gestor de servicios de usuario desde esta sesión
 error-service-no-user-manager = no hay ningún gestor de usuario de systemd en este host ({ $condition })

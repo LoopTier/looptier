@@ -234,6 +234,11 @@ error-dial-walk-timeout =
         [few] ни один кандидат не ответил за { $secs } секунды
        *[other] ни один кандидат не ответил за { $secs } секунд
     }
+error-peer-version =
+    { $upgrade ->
+        [self] узел использует версию протокола { $theirs }, а эта точка использует версию протокола { $ours }. Обновите lptr на этой точке.
+       *[peer] узел использует версию протокола { $theirs }, а эта точка использует версию протокола { $ours }. Обновите lptr на узле.
+    }
 # -- Link and grant output --
 header-link = СВЯЗЬ
 header-kind = ТИП
@@ -679,7 +684,39 @@ service-manager-restarts = перезапуски: { $count }
 service-manager-last-exit = код последнего завершения: { $code }
 service-manager-last-signal = сигнал последнего завершения: { $signal }
 service-binary-line = двоичный файл: { $path }, версия на диске { $disk }, запущена { $running }
+service-binary-missing-line = binary: файл { $path } отсутствует, запущена сборка { $running }
 service-value-unknown = неизвестно
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Переведите установленную службу и её процесс-владелец сеансов на сборку по пути из файла службы. Все сеансы сохранятся.
+msg-service-upgrade-json-help = Выведите результат в формате JSON.
+msg-service-upgrade-not-installed = служба не установлена; ничего не изменилось
+msg-service-upgrade-outside-manager = служба работает вне диспетчера служб; вторая служба не запускается и ничего не изменилось
+msg-service-upgrade-other-binary = в файле службы указан путь { $path }, который не ведёт к этой программе; ничего не изменилось
+msg-service-upgrade-current = сборка { $build } уже используется; ничего не изменилось
+msg-service-upgraded =
+    { $count ->
+        [one] служба перешла с { $before } на { $after }; { $count } сеанс продолжает работу
+        [few] служба перешла с { $before } на { $after }; { $count } сеанса продолжают работу
+        [many] служба перешла с { $before } на { $after }; { $count } сеансов продолжают работу
+       *[other] служба перешла с { $before } на { $after }; { $count } сеанса продолжают работу
+    }
+error-service-socket-not-started = { $error }; запуск lptr-holder.socket после его остановки тоже не удался: { $start }
+error-service-upgrade-count-unknown = число сеансов неизвестно: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+        [one] на этой точке открыт { $count } сеанс, и это обновление завершит его; ничего не изменилось
+        [few] на этой точке открыты { $count } сеанса, и это обновление завершит их; ничего не изменилось
+        [many] на этой точке открыто { $count } сеансов, и это обновление завершит их; ничего не изменилось
+       *[other] на этой точке открыто { $count } сеанса, и это обновление завершит их; ничего не изменилось
+    }
+service-count-doubt-other-process = ответил процесс, который не является основным процессом службы
+service-count-doubt-no-credential = система не указала процесс для соединения со службой
+service-count-doubt-no-answer = служба не дала пригодного ответа
+service-count-doubt-holder-lock = процесс-владелец сеансов работает, но ни одна служба не отвечает
+service-count-doubt-holder-state = служба не может получить список сеансов своего процесса-владельца сеансов
+msg-completions-help = Выведите скрипт автодополнения для оболочки. Затем клавиша Tab дополняет команды, подкоманды и параметры lptr.
+msg-completions-shell-help = Оболочка для скрипта.
+msg-service-other-build-notice = notice: служба использует сборку { $service }, а этот lptr использует сборку { $client }. Чтобы перевести службу на эту сборку, выполните: lptr service upgrade
 service-manual-setup = { $reason }; далее идёт текст файла службы для ручной настройки
 error-service-no-runtime-dir = XDG_RUNTIME_DIR не задана; из этого сеанса нельзя подключиться к пользовательскому диспетчеру служб
 error-service-no-user-manager = на этом хосте нет пользовательского диспетчера systemd ({ $condition })

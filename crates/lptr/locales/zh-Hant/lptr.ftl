@@ -223,6 +223,11 @@ error-expected-input = 預期收到選擇輸入訊息
 error-peer-rejected = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr control request`。
 error-dial-failed = 連線失敗: { $detail }
 error-dial-walk-timeout = 沒有候選位址在 { $secs } 秒內回應
+error-peer-version =
+    { $upgrade ->
+        [self] 對方執行通訊協定版本 { $theirs }，此節點執行通訊協定版本 { $ours }。請升級此節點上的 lptr。
+       *[peer] 對方執行通訊協定版本 { $theirs }，此節點執行通訊協定版本 { $ours }。請升級對方節點上的 lptr。
+    }
 # -- Link and grant output --
 header-link = 連結
 header-kind = 類型
@@ -664,7 +669,33 @@ service-manager-restarts = 重新啟動次數 { $count }
 service-manager-last-exit = 上次結束代碼 { $code }
 service-manager-last-signal = 上次結束訊號 { $signal }
 service-binary-line = 二進位檔案：{ $path }，磁碟上的版本 { $disk }，正在執行的版本 { $running }
+service-binary-missing-line = binary: { $path } 不存在，正在執行的組建為 { $running }
 service-value-unknown = 未知
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = 將已安裝的服務及其工作階段持有處理程序切換到單元指定路徑上的組建。所有工作階段都會繼續執行。
+msg-service-upgrade-json-help = 以 JSON 格式輸出結果。
+msg-service-upgrade-not-installed = 未安裝服務；未做任何變更
+msg-service-upgrade-outside-manager = 有服務在服務管理器之外執行；不會啟動第二個服務，未做任何變更
+msg-service-upgrade-other-binary = 單元指定的 { $path } 不是此程式；未做任何變更
+msg-service-upgrade-current = 組建 { $build } 已是目前的組建；未做任何變更
+msg-service-upgraded =
+    { $count ->
+       *[other] 服務已從 { $before } 切換到 { $after }；{ $count } 個工作階段繼續執行
+    }
+error-service-socket-not-started = { $error }；停止後啟動 lptr-holder.socket 也失敗了：{ $start }
+error-service-upgrade-count-unknown = 無法確定工作階段數量：{ $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] 此節點上有 { $count } 個開啟的工作階段，此次升級會結束這些工作階段；未做任何變更
+    }
+service-count-doubt-other-process = 回應的處理程序不是單元的主要處理程序
+service-count-doubt-no-credential = 系統沒有指明連線到服務的處理程序
+service-count-doubt-no-answer = 服務沒有提供可用的回應
+service-count-doubt-holder-lock = 有工作階段持有處理程序正在執行，但沒有服務回應
+service-count-doubt-holder-state = 服務無法列出其工作階段持有處理程序中的工作階段
+msg-completions-help = 輸出 命令殼層的自動完成指令碼。之後可用 Tab 鍵自動完成 lptr 的命令、子命令和選項。
+msg-completions-shell-help = 指令碼所用的命令殼層。
+msg-service-other-build-notice = notice: 服務執行組建 { $service }，此 lptr 的組建為 { $client }。若要將服務切換到此組建，請執行：lptr service upgrade
 service-manual-setup = { $reason }；下面是用於手動設定的單元檔案文字
 error-service-no-runtime-dir = XDG_RUNTIME_DIR 未設定；無法從此工作階段存取使用者服務管理器
 error-service-no-user-manager = 此主機上沒有 systemd 使用者管理器（{ $condition }）

@@ -231,6 +231,11 @@ error-dial-walk-timeout =
         [one] żaden kandydat nie odpowiedział w ciągu { $secs } sekundy
        *[other] żaden kandydat nie odpowiedział w ciągu { $secs } sekund
     }
+error-peer-version =
+    { $upgrade ->
+        [self] węzeł używa wersji protokołu { $theirs }, a ten punkt używa wersji protokołu { $ours }. Zaktualizuj lptr na tym punkcie.
+       *[peer] węzeł używa wersji protokołu { $theirs }, a ten punkt używa wersji protokołu { $ours }. Zaktualizuj lptr na węźle.
+    }
 # -- Link and grant output --
 header-link = POWIĄZANIE
 header-kind = RODZAJ
@@ -676,7 +681,39 @@ service-manager-restarts = ponowne uruchomienia: { $count }
 service-manager-last-exit = ostatni kod zakończenia: { $code }
 service-manager-last-signal = ostatni sygnał zakończenia: { $signal }
 service-binary-line = plik binarny: { $path }, wersja na dysku { $disk }, uruchomiona { $running }
+service-binary-missing-line = binary: brak pliku { $path }, uruchomiona kompilacja { $running }
 service-value-unknown = nieznane
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Przełącz zainstalowaną usługę i jej proces utrzymujący sesje na kompilację ze ścieżki wskazanej w jednostce. Wszystkie sesje pozostają aktywne.
+msg-service-upgrade-json-help = Wyświetl wynik w formacie JSON.
+msg-service-upgrade-not-installed = nie zainstalowano usługi; nic się nie zmieniło
+msg-service-upgrade-outside-manager = usługa działa poza menedżerem usług; druga usługa nie zostaje uruchomiona i nic się nie zmieniło
+msg-service-upgrade-other-binary = jednostka wskazuje { $path }, który nie jest tym programem; nic się nie zmieniło
+msg-service-upgrade-current = kompilacja { $build } jest już bieżącą kompilacją; nic się nie zmieniło
+msg-service-upgraded =
+    { $count ->
+        [one] usługa przeszła z { $before } na { $after }; { $count } sesja pozostaje aktywna
+        [few] usługa przeszła z { $before } na { $after }; { $count } sesje pozostają aktywne
+        [many] usługa przeszła z { $before } na { $after }; { $count } sesji pozostaje aktywnych
+       *[other] usługa przeszła z { $before } na { $after }; { $count } sesji pozostaje aktywnych
+    }
+error-service-socket-not-started = { $error }; uruchomienie lptr-holder.socket po zatrzymaniu również się nie powiodło: { $start }
+error-service-upgrade-count-unknown = liczba sesji jest nieznana: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+        [one] na tym punkcie jest otwarta jedna sesja, a ta aktualizacja ją zakończy; nic się nie zmieniło
+        [few] na tym punkcie są otwarte { $count } sesje, a ta aktualizacja je zakończy; nic się nie zmieniło
+        [many] na tym punkcie jest otwartych { $count } sesji, a ta aktualizacja je zakończy; nic się nie zmieniło
+       *[other] na tym punkcie jest otwartych { $count } sesji, a ta aktualizacja je zakończy; nic się nie zmieniło
+    }
+service-count-doubt-other-process = odpowiedział proces inny niż główny proces jednostki
+service-count-doubt-no-credential = system nie wskazał procesu dla połączenia z usługą
+service-count-doubt-no-answer = usługa nie dała odpowiedzi, której można użyć
+service-count-doubt-holder-lock = proces utrzymujący sesje działa, ale żadna usługa nie odpowiada
+service-count-doubt-holder-state = usługa nie może wyświetlić listy sesji swojego procesu utrzymującego sesje
+msg-completions-help = Wyświetl skrypt uzupełniania dla powłoki. Klawisz Tab uzupełnia wtedy polecenia, podpolecenia i opcje lptr.
+msg-completions-shell-help = Powłoka dla skryptu.
+msg-service-other-build-notice = notice: usługa używa kompilacji { $service }, a ten lptr używa kompilacji { $client }. Aby przełączyć usługę na tę kompilację, uruchom: lptr service upgrade
 service-manual-setup = { $reason }; poniżej znajduje się tekst pliku jednostki do ręcznej konfiguracji
 error-service-no-runtime-dir = XDG_RUNTIME_DIR nie jest ustawiona; z tej sesji nie można uzyskać dostępu do menedżera usług użytkownika
 error-service-no-user-manager = na tym hoście nie ma menedżera usług użytkownika systemd ({ $condition })

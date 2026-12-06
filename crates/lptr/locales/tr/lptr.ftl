@@ -223,6 +223,11 @@ msg-link-cancelled-by-requester = istek sahibi bağlantı isteğini iptal etti
 error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr control request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }
 error-dial-walk-timeout = hiçbir aday { $secs } saniye içinde yanıt vermedi
+error-peer-version =
+    { $upgrade ->
+        [self] eş, { $theirs } protokol sürümünü kullanıyor; bu nokta ise { $ours } protokol sürümünü kullanıyor. Bu noktadaki lptr programını yükseltin.
+       *[peer] eş, { $theirs } protokol sürümünü kullanıyor; bu nokta ise { $ours } protokol sürümünü kullanıyor. Eşteki lptr programını yükseltin.
+    }
 
 # -- Link and grant output --
 header-link = BAĞLANTI
@@ -665,7 +670,35 @@ service-manager-restarts = yeniden başlatma { $count }
 service-manager-last-exit = son çıkış { $code }
 service-manager-last-signal = son çıkış sinyali { $signal }
 service-binary-line = ikili dosya: { $path }, diskteki sürüm { $disk }, çalışan sürüm { $running }
+service-binary-missing-line = binary: { $path } yok, çalışan derleme { $running }
 service-value-unknown = bilinmiyor
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Kurulu hizmeti ve oturum tutucusunu birimde belirtilen yoldaki derlemeye geçirin. Her oturum açık kalır.
+msg-service-upgrade-json-help = Sonucu JSON biçiminde yazdırın.
+msg-service-upgrade-not-installed = kurulu hizmet yok; hiçbir şey değişmedi
+msg-service-upgrade-outside-manager = hizmet, hizmet yöneticisinin dışında çalışıyor; ikinci bir hizmet başlatılmaz ve hiçbir şey değişmedi
+msg-service-upgrade-other-binary = birim, bu programı değil { $path } yolunu gösteriyor; hiçbir şey değişmedi
+msg-service-upgrade-current = { $build } derlemesi zaten kullanılıyor; hiçbir şey değişmedi
+msg-service-upgraded =
+    { $count ->
+        [one] hizmet { $before } derlemesinden { $after } derlemesine geçti; { $count } oturum açık kaldı
+       *[other] hizmet { $before } derlemesinden { $after } derlemesine geçti; { $count } oturum açık kaldı
+    }
+error-service-socket-not-started = { $error }; lptr-holder.socket durdurulduktan sonra yeniden başlatılması da başarısız oldu: { $start }
+error-service-upgrade-count-unknown = oturum sayısı bilinmiyor: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+        [one] bu noktada bir açık oturum var ve bu yükseltme onu sonlandırır; hiçbir şey değişmedi
+       *[other] bu noktada { $count } açık oturum var ve bu yükseltme onları sonlandırır; hiçbir şey değişmedi
+    }
+service-count-doubt-other-process = birimin ana işlemi olmayan bir işlem yanıt verdi
+service-count-doubt-no-credential = sistem, hizmet bağlantısı için bir işlem belirtmedi
+service-count-doubt-no-answer = hizmet kullanılabilir bir yanıt vermedi
+service-count-doubt-holder-lock = bir oturum tutucusu çalışıyor ancak hiçbir hizmet yanıt vermiyor
+service-count-doubt-holder-state = hizmet, oturum tutucusunun oturumlarını listeleyemiyor
+msg-completions-help = Bir kabuğun tamamlama betiğini yazdırın. Tab tuşu daha sonra lptr komutlarını, alt komutlarını ve seçeneklerini tamamlar.
+msg-completions-shell-help = Betiğin kullanılacağı kabuk.
+msg-service-other-build-notice = notice: hizmet { $service } derlemesini, bu lptr ise { $client } derlemesini kullanıyor. Hizmeti bu derlemeye geçirmek için şunu çalıştırın: lptr service upgrade
 service-manual-setup = { $reason }; elle kurulum için birim dosyası metni aşağıdadır
 error-service-no-runtime-dir = XDG_RUNTIME_DIR ayarlı değil; bu oturumdan hiçbir kullanıcı hizmet yöneticisine erişilemiyor
 error-service-no-user-manager = bu ana makinede systemd kullanıcı yöneticisi yok ({ $condition })

@@ -223,6 +223,11 @@ msg-link-cancelled-by-requester = リクエスト元がリンクリクエスト�
 error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr control request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }
 error-dial-walk-timeout = { $secs } 秒以内に応答した候補はありませんでした
+error-peer-version =
+    { $upgrade ->
+        [self] 相手のプロトコルバージョンは { $theirs }、このポイントのプロトコルバージョンは { $ours } です。このポイントの lptr をアップグレードしてください。
+       *[peer] 相手のプロトコルバージョンは { $theirs }、このポイントのプロトコルバージョンは { $ours } です。相手の lptr をアップグレードしてください。
+    }
 
 # -- Link and grant output --
 header-link = リンク
@@ -663,7 +668,33 @@ service-manager-restarts = 再起動回数 { $count }
 service-manager-last-exit = 最後の終了コード { $code }
 service-manager-last-signal = 最後の終了シグナル { $signal }
 service-binary-line = バイナリ: { $path }、ディスク上のバージョン { $disk }、実行中 { $running }
+service-binary-missing-line = binary: { $path } がありません。実行中のビルドは { $running } です
 service-value-unknown = 不明
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = インストール済みのサービスとそのセッション保持プロセスを、ユニットが指定するパスにあるビルドへ切り替えます。すべてのセッションは継続します。
+msg-service-upgrade-json-help = 結果を JSON 形式で出力します。
+msg-service-upgrade-not-installed = サービスがインストールされていません。変更はありません
+msg-service-upgrade-outside-manager = サービスマネージャー外でサービスが実行中です。別のサービスは起動せず、変更はありません
+msg-service-upgrade-other-binary = ユニットが指定する { $path } はこのプログラムではありません。変更はありません
+msg-service-upgrade-current = ビルド { $build } はすでに適用されています。変更はありません
+msg-service-upgraded =
+    { $count ->
+       *[other] サービスを { $before } から { $after } へ切り替えました。{ $count } 件のセッションは継続しています
+    }
+error-service-socket-not-started = { $error }。停止後の lptr-holder.socket の起動も失敗しました: { $start }
+error-service-upgrade-count-unknown = セッション数が不明です: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] このポイントで { $count } 件のセッションが開いており、このアップグレードによって終了します。変更はありません
+    }
+service-count-doubt-other-process = ユニットのメインプロセスではないプロセスが応答しました
+service-count-doubt-no-credential = サービスへの接続に対応するプロセスをシステムが示しませんでした
+service-count-doubt-no-answer = サービスから利用可能な応答がありませんでした
+service-count-doubt-holder-lock = セッション保持プロセスが実行中ですが、応答するサービスがありません
+service-count-doubt-holder-state = サービスが自身のセッション保持プロセスのセッションを一覧表示できません
+msg-completions-help = シェルの補完スクリプトを出力します。Tab キーで lptr のコマンド、サブコマンド、オプションを補完できます。
+msg-completions-shell-help = スクリプトの対象となるシェル。
+msg-service-other-build-notice = notice: サービスのビルドは { $service }、この lptr のビルドは { $client } です。サービスをこのビルドへ切り替えるには、次を実行してください: lptr service upgrade
 service-manual-setup = { $reason }。手動設定用のユニットファイルのテキストを以下に示します
 error-service-no-runtime-dir = XDG_RUNTIME_DIR が設定されていないため、このセッションからユーザーサービスマネージャーに接続できません
 error-service-no-user-manager = このホストに systemd ユーザーマネージャーがありません（{ $condition }）

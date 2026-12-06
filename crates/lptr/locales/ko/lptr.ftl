@@ -231,6 +231,11 @@ error-dial-walk-timeout =
         [one] { $secs }초 안에 응답한 후보가 없습니다
        *[other] { $secs }초 안에 응답한 후보가 없습니다
     }
+error-peer-version =
+    { $upgrade ->
+        [self] 상대방은 프로토콜 버전 { $theirs }을(를) 사용하고 이 포인트는 프로토콜 버전 { $ours }을(를) 사용합니다. 이 포인트의 lptr를 업그레이드하세요.
+       *[peer] 상대방은 프로토콜 버전 { $theirs }을(를) 사용하고 이 포인트는 프로토콜 버전 { $ours }을(를) 사용합니다. 상대방의 lptr를 업그레이드하세요.
+    }
 
 # -- Link and grant output --
 header-link = 링크
@@ -671,7 +676,33 @@ service-manager-restarts = 다시 시작한 횟수 { $count }
 service-manager-last-exit = 마지막 종료 코드 { $code }
 service-manager-last-signal = 마지막 종료 신호 { $signal }
 service-binary-line = 바이너리: { $path }, 디스크의 버전 { $disk }, 실행 중 { $running }
+service-binary-missing-line = binary: { $path }이(가) 없습니다. 실행 중인 빌드는 { $running }입니다
 service-value-unknown = 알 수 없음
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = 설치된 서비스와 해당 세션 유지 프로세스를 유닛에 지정된 경로의 빌드로 전환합니다. 모든 세션이 유지됩니다.
+msg-service-upgrade-json-help = 결과를 JSON 형식으로 출력합니다.
+msg-service-upgrade-not-installed = 설치된 서비스가 없습니다. 변경 사항이 없습니다
+msg-service-upgrade-outside-manager = 서비스 관리자 밖에서 서비스가 실행 중입니다. 두 번째 서비스는 시작하지 않으며 변경 사항이 없습니다
+msg-service-upgrade-other-binary = 유닛이 지정한 { $path }은(는) 이 프로그램이 아닙니다. 변경 사항이 없습니다
+msg-service-upgrade-current = 빌드 { $build }이(가) 이미 적용되어 있습니다. 변경 사항이 없습니다
+msg-service-upgraded =
+    { $count ->
+       *[other] 서비스를 { $before }에서 { $after }로 전환했습니다. 세션 { $count }개가 유지됩니다
+    }
+error-service-socket-not-started = { $error }. lptr-holder.socket을 중지한 후 다시 시작하는 작업도 실패했습니다: { $start }
+error-service-upgrade-count-unknown = 세션 수를 알 수 없습니다: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] 이 포인트에 세션 { $count }개가 열려 있으며 이 업그레이드가 해당 세션을 종료합니다. 변경 사항이 없습니다
+    }
+service-count-doubt-other-process = 유닛의 주 프로세스가 아닌 프로세스가 응답했습니다
+service-count-doubt-no-credential = 시스템이 서비스 연결에 해당하는 프로세스를 알려 주지 않았습니다
+service-count-doubt-no-answer = 서비스가 사용할 수 있는 응답을 주지 않았습니다
+service-count-doubt-holder-lock = 세션 유지 프로세스가 실행 중이지만 응답하는 서비스가 없습니다
+service-count-doubt-holder-state = 서비스가 해당 세션 유지 프로세스의 세션 목록을 표시할 수 없습니다
+msg-completions-help = 셸의 자동 완성 스크립트를 출력합니다. 그러면 Tab 키로 lptr의 명령, 하위 명령, 옵션을 자동 완성할 수 있습니다.
+msg-completions-shell-help = 스크립트를 사용할 셸입니다.
+msg-service-other-build-notice = notice: 서비스는 빌드 { $service }을(를) 사용하고 이 lptr는 빌드 { $client }을(를) 사용합니다. 서비스를 이 빌드로 전환하려면 다음을 실행하세요: lptr service upgrade
 service-manual-setup = { $reason }. 수동 설치용 유닛 파일 텍스트가 이어서 표시됩니다
 error-service-no-runtime-dir = XDG_RUNTIME_DIR이 설정되지 않아 이 세션에서 사용자 서비스 관리자에 연결할 수 없습니다
 error-service-no-user-manager = 이 호스트에 systemd 사용자 서비스 관리자가 없습니다 ({ $condition })

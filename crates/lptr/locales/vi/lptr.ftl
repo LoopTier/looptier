@@ -231,6 +231,11 @@ error-dial-walk-timeout =
         [one] không có ứng viên nào trả lời trong { $secs } giây
        *[other] không có ứng viên nào trả lời trong { $secs } giây
     }
+error-peer-version =
+    { $upgrade ->
+        [self] thiết bị ngang hàng dùng phiên bản giao thức { $theirs }, còn điểm này dùng phiên bản giao thức { $ours }. Hãy nâng cấp lptr trên điểm này.
+       *[peer] thiết bị ngang hàng dùng phiên bản giao thức { $theirs }, còn điểm này dùng phiên bản giao thức { $ours }. Hãy nâng cấp lptr trên thiết bị ngang hàng.
+    }
 # -- Link and grant output --
 header-link = LIÊN KẾT
 header-kind = LOẠI
@@ -672,7 +677,33 @@ service-manager-restarts = số lần khởi động lại { $count }
 service-manager-last-exit = mã thoát gần nhất { $code }
 service-manager-last-signal = tín hiệu thoát gần nhất { $signal }
 service-binary-line = tệp nhị phân: { $path }, phiên bản trên đĩa { $disk }, phiên bản đang chạy { $running }
+service-binary-missing-line = binary: không có tệp { $path }, bản dựng đang chạy là { $running }
 service-value-unknown = không xác định
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Chuyển dịch vụ đã cài đặt và tiến trình giữ phiên của dịch vụ sang bản dựng tại đường dẫn mà đơn vị chỉ định. Tất cả các phiên vẫn hoạt động.
+msg-service-upgrade-json-help = In kết quả ở định dạng JSON.
+msg-service-upgrade-not-installed = chưa cài đặt dịch vụ nào; không có gì thay đổi
+msg-service-upgrade-outside-manager = một dịch vụ đang chạy bên ngoài trình quản lý dịch vụ; không khởi động dịch vụ thứ hai và không có gì thay đổi
+msg-service-upgrade-other-binary = đơn vị chỉ đến { $path }, không phải chương trình này; không có gì thay đổi
+msg-service-upgrade-current = bản dựng { $build } đã được dùng; không có gì thay đổi
+msg-service-upgraded =
+    { $count ->
+       *[other] dịch vụ đã chuyển từ { $before } sang { $after }; { $count } phiên vẫn hoạt động
+    }
+error-service-socket-not-started = { $error }; việc khởi động lptr-holder.socket sau khi dừng cũng thất bại: { $start }
+error-service-upgrade-count-unknown = không xác định được số phiên: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] { $count } phiên đang mở trên điểm này và lần nâng cấp này sẽ kết thúc chúng; không có gì thay đổi
+    }
+service-count-doubt-other-process = một tiến trình không phải tiến trình chính của đơn vị đã trả lời
+service-count-doubt-no-credential = hệ thống không chỉ ra tiến trình nào cho kết nối đến dịch vụ
+service-count-doubt-no-answer = dịch vụ không đưa ra câu trả lời có thể dùng được
+service-count-doubt-holder-lock = một tiến trình giữ phiên đang chạy nhưng không có dịch vụ nào trả lời
+service-count-doubt-holder-state = dịch vụ không thể liệt kê các phiên của tiến trình giữ phiên của dịch vụ
+msg-completions-help = In tập lệnh tự động hoàn thành cho một vỏ lệnh. Sau đó, phím Tab sẽ hoàn thành các lệnh, lệnh con và tùy chọn của lptr.
+msg-completions-shell-help = Vỏ lệnh dùng tập lệnh.
+msg-service-other-build-notice = notice: dịch vụ dùng bản dựng { $service }, còn lptr này dùng bản dựng { $client }. Để chuyển dịch vụ sang bản dựng này, hãy chạy: lptr service upgrade
 service-manual-setup = { $reason }; nội dung tệp đơn vị để thiết lập thủ công ở bên dưới
 error-service-no-runtime-dir = XDG_RUNTIME_DIR chưa được đặt; không thể truy cập trình quản lý dịch vụ người dùng từ phiên này
 error-service-no-user-manager = máy chủ này không có trình quản lý người dùng systemd ({ $condition })

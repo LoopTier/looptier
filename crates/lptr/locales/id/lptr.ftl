@@ -223,6 +223,11 @@ msg-link-cancelled-by-requester = pemohon membatalkan permintaan tautan
 error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr control request` baru.
 error-dial-failed = koneksi gagal: { $detail }
 error-dial-walk-timeout = tidak ada kandidat yang menjawab dalam { $secs } detik
+error-peer-version =
+    { $upgrade ->
+        [self] rekan menggunakan versi protokol { $theirs }, sedangkan titik ini menggunakan versi protokol { $ours }. Tingkatkan lptr di titik ini.
+       *[peer] rekan menggunakan versi protokol { $theirs }, sedangkan titik ini menggunakan versi protokol { $ours }. Tingkatkan lptr di rekan.
+    }
 # -- Link and grant output --
 header-link = TAUTAN
 header-kind = JENIS
@@ -664,7 +669,33 @@ service-manager-restarts = mulai ulang { $count }
 service-manager-last-exit = kode keluar terakhir { $code }
 service-manager-last-signal = sinyal keluar terakhir { $signal }
 service-binary-line = biner: { $path }, versi di disk { $disk }, versi yang berjalan { $running }
+service-binary-missing-line = binary: { $path } tidak ada, build yang berjalan { $running }
 service-value-unknown = tidak diketahui
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Alihkan layanan yang terinstal dan proses yang mempertahankan sesinya ke build pada jalur yang ditentukan unit. Semua sesi tetap berjalan.
+msg-service-upgrade-json-help = Cetak hasil dalam format JSON.
+msg-service-upgrade-not-installed = tidak ada layanan yang terinstal; tidak ada perubahan
+msg-service-upgrade-outside-manager = layanan berjalan di luar pengelola layanan; layanan kedua tidak dimulai dan tidak ada perubahan
+msg-service-upgrade-other-binary = unit menunjuk ke { $path }, yang bukan program ini; tidak ada perubahan
+msg-service-upgrade-current = build { $build } sudah digunakan; tidak ada perubahan
+msg-service-upgraded =
+    { $count ->
+       *[other] layanan berpindah dari { $before } ke { $after }; { $count } sesi tetap berjalan
+    }
+error-service-socket-not-started = { $error }; lptr-holder.socket juga gagal dimulai setelah dihentikan: { $start }
+error-service-upgrade-count-unknown = jumlah sesi tidak diketahui: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] { $count } sesi terbuka di titik ini dan peningkatan ini mengakhirinya; tidak ada perubahan
+    }
+service-count-doubt-other-process = proses yang menjawab bukan proses utama unit
+service-count-doubt-no-credential = sistem tidak menyebutkan proses untuk koneksi ke layanan
+service-count-doubt-no-answer = layanan tidak memberikan jawaban yang dapat digunakan
+service-count-doubt-holder-lock = proses yang mempertahankan sesi berjalan dan tidak ada layanan yang menjawab
+service-count-doubt-holder-state = layanan tidak dapat mencantumkan sesi dari proses yang mempertahankan sesinya
+msg-completions-help = Cetak skrip pelengkapan untuk shell. Tombol Tab kemudian melengkapi perintah, subperintah, dan opsi lptr.
+msg-completions-shell-help = Shell untuk skrip.
+msg-service-other-build-notice = notice: layanan menggunakan build { $service } dan lptr ini menggunakan build { $client }. Untuk mengalihkan layanan ke build ini, jalankan: lptr service upgrade
 service-manual-setup = { $reason }; teks berkas unit berikut dapat digunakan untuk penyiapan manual
 error-service-no-runtime-dir = XDG_RUNTIME_DIR tidak ditetapkan; tidak ada pengelola layanan pengguna yang dapat dijangkau dari sesi ini
 error-service-no-user-manager = tidak ada pengelola pengguna systemd di host ini ({ $condition })
