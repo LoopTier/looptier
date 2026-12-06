@@ -315,11 +315,11 @@ fn lan_tailcat_show_prints_the_six_fields() {
     assert!(json.get("cause").is_none(), "no cause when joined: {json}");
 }
 
-/// Whether `text` holds a word of the form of a token: `tc` and at least
-/// 62 more characters of the base64url alphabet.
+/// Whether `text` holds a word of the form of a token.
 ///
-/// A word is a run of characters of that alphabet, so a `-` or a `_` in
-/// a token does not split it.
+/// A token is `tc` and at least 62 more characters of the base64url
+/// alphabet. A word is a run of characters of that alphabet. A `-` or a
+/// `_` in a token thus does not split it.
 fn holds_token(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .any(|word| word.starts_with("tc") && word.len() >= 64)
@@ -331,10 +331,10 @@ fn holds_token(text: &str) -> bool {
 /// A failed add runs first: the relay server refuses, so the node starts
 /// and its relay check fails. A good add follows.
 ///
-/// The search reads the stdout and the stderr of both adds,
+/// The search reads the stdout and the stderr of both adds. It also reads
 /// `networks.json`, the log of the Service, and each `--json` output. It
-/// looks for each exact value of the key file of the good add, and for
-/// the part after its prefix. It also looks for each word of the form of
+/// looks for each exact value of the key file of the good add. It also
+/// looks for the part of each value after its prefix. It also looks for each word of the form of
 /// a token.
 ///
 /// Falsification: put the node key into the cause of `tailcat_show` in

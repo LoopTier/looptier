@@ -1041,9 +1041,9 @@ fn a_key_file_write_leaves_no_plain_copy() {
 /// The decode fails after it read the node key, and no freed block holds
 /// that key.
 ///
-/// Falsification: let the decode of a key field of the Tailcat key file
-/// keep the decoded text in a plain owner. The failed decode then frees
-/// the plain node key, and the count goes RED.
+/// Falsification: let the decode of a key field keep the decoded text in
+/// a plain owner. The failed decode then frees the plain node key, and
+/// the count goes RED.
 #[test]
 fn a_failed_key_file_decode_leaves_no_plain_copy() {
     let _one = serial();

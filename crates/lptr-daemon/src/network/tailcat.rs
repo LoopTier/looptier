@@ -41,7 +41,7 @@ const KEYS_TEXT_BYTES: usize = 1024;
 /// The tunnel keys of one Tailcat profile, as the key file holds them.
 ///
 /// Each key field clears its text at its drop. The decode reads each key
-/// into such a field when the key arrives, so a failed decode frees no
+/// into such a field when the key arrives. A failed decode thus frees no
 /// plain copy. The debug form names no key.
 #[derive(Serialize, Deserialize)]
 pub struct TailcatKeys {
@@ -140,8 +140,8 @@ fn parse_keys(text: &str) -> Option<TailcatKeys> {
 
 /// Read the key file of the folder `dir`.
 ///
-/// A missing file, a file that does not parse, an incomplete file, and
-/// a value that is no key each give `None`.
+/// A missing file, a file that does not parse, and an incomplete file
+/// each give `None`. So does a value that is no key.
 pub fn read_keys(dir: &Path) -> Option<TailcatKeys> {
     parse_keys(&read_text(dir).ok()?)
 }
@@ -197,7 +197,7 @@ fn close_folder(dir: &Path) -> Result<(), std::io::Error> {
 /// The call makes the folder when it is missing, and it gives the folder
 /// mode 0700 first. A missing or a broken key file gives new keys with
 /// no region. A read error other than a missing file also gives new
-/// keys, and the Service logs the kind of that error.
+/// keys. The Service then logs the kind of that error.
 #[cfg(feature = "net-tailcat")]
 pub fn load_or_create(dir: &Path) -> Result<TailcatKeys, std::io::Error> {
     std::fs::create_dir_all(dir)?;
@@ -433,7 +433,8 @@ mod tests {
     }
 
     /// A key file that parses but holds a value that is no key gives new
-    /// keys, for each of the three keys. The new file holds valid keys.
+    /// keys. This holds for each of the three keys. The new file holds
+    /// valid keys.
     ///
     /// Falsification: let `is_valid` skip the parse of the keys. The
     /// damaged file then reads as keys, and the first assertion goes RED.

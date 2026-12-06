@@ -545,9 +545,10 @@ fn key_public(private_key: &str) -> Result<String, TransportError> {
 
 /// Whether the three key texts of a tunnel server are valid.
 ///
-/// The check runs the parse of [`TailcatNode::start`] on each text: the
-/// node key, the pre-shared key, and the private key of the relay check
-/// client. The call clears its key buffers at their drop.
+/// The texts are the node key, the pre-shared key, and the private key
+/// of the relay check client. The check runs the parse of
+/// [`TailcatNode::start`] on each text. The call clears its key buffers
+/// at their drop.
 pub fn keys_are_valid(node_key: &str, psk: &str, check_key: &str) -> bool {
     if key_public(node_key).is_err() || key_public(check_key).is_err() {
         return false;
