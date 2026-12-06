@@ -21,7 +21,7 @@ use common::{ServiceProcess, detail_field, lptr_cmd, profile_id_of, write_identi
 use lptr::i18n::Catalog;
 use lptr_daemon::network::tailcat::{PeerFile, load_peer, offer_mark};
 use lptr_identity::DeviceId;
-use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, RELAY_VAR};
+use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, set_test_relay_region};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -46,20 +46,17 @@ const LOG_FILTER: &str = "info,lptr_daemon=debug";
 
 /// Run one async case body on a runtime of its own.
 ///
-/// The call starts the test relay server. The test variable gives its
-/// region to the Service of the test process. It sets the
-/// variable before the runtime starts.
+/// The call starts the test relay server. The setter of the test build
+/// gives its region to the Service of the test process. The call writes
+/// nothing into the environment of the process. B gets the region in
+/// the environment of its command.
 fn run_case<F, Fut>(body: F)
 where
     F: FnOnce(TestRelay) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let relay = TestRelay::start();
-    // SAFETY: the runner gives each test its own process, and no runtime
-    // thread exists yet. No other thread of this process reads the
-    // environment at this point. The relay threads of the overlay read
-    // their own copy of it.
-    unsafe { std::env::set_var(RELAY_VAR, relay.region()) };
+    set_test_relay_region(relay.region());
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

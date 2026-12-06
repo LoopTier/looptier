@@ -221,6 +221,35 @@ pub const MAP_URL_VAR: &str = "LPTR_TEST_TAILCAT_MAP_URL";
 #[cfg(looptier_test_hooks)]
 pub const RELAY_VAR: &str = "LPTR_TEST_TAILCAT_RELAY";
 
+/// The region of the test relay server for the Service of this process.
+///
+/// A test sets it with [`set_test_relay_region`]. Only a build with the
+/// test hooks holds it.
+#[cfg(looptier_test_hooks)]
+static TEST_RELAY_REGION: Mutex<Option<String>> = Mutex::new(None);
+
+/// Give the region of the test relay server to the Service of this
+/// process. Test use only.
+///
+/// A child Service reads the region from [`RELAY_VAR`] in the
+/// environment of its command. A Service in the test process reads this
+/// value first, so the test writes nothing into the environment of its
+/// process. Only a build with the test hooks holds this call.
+#[cfg(looptier_test_hooks)]
+pub fn set_test_relay_region(region: &str) {
+    if let Ok(mut slot) = TEST_RELAY_REGION.lock() {
+        *slot = Some(region.to_string());
+    }
+}
+
+/// The region of the test relay server: the value of
+/// [`set_test_relay_region`], else the value of [`RELAY_VAR`].
+#[cfg(looptier_test_hooks)]
+fn test_relay_region() -> Option<String> {
+    let set = TEST_RELAY_REGION.lock().ok().and_then(|slot| slot.clone());
+    set.or_else(|| std::env::var(RELAY_VAR).ok())
+}
+
 /// The number of the relay region of a relay server of the user.
 ///
 /// Tailscale keeps the numbers 900 to 999 for the relay servers of a
@@ -506,12 +535,11 @@ pub fn new_keys() -> Result<(Zeroizing<String>, Zeroizing<String>), TransportErr
 ///
 /// The region names `host` on TCP port 443 and on UDP port 3478. A
 /// build with the test hooks reads the region of the test relay server
-/// from [`RELAY_VAR`]. It keeps that region and puts `host` in as the
-/// host name.
+/// from [`set_test_relay_region`] or from [`RELAY_VAR`]. It keeps that
+/// region and puts `host` in as the host name.
 pub fn host_region(host: &str) -> String {
     #[cfg(looptier_test_hooks)]
-    if let Some(mut region) = std::env::var(RELAY_VAR)
-        .ok()
+    if let Some(mut region) = test_relay_region()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
     {
         region["Nodes"][0]["HostName"] = serde_json::Value::from(host);
