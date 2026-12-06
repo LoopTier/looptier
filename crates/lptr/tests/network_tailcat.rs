@@ -551,19 +551,22 @@ fn lan_tailcat_a_restart_on_an_own_relay_reads_joined() {
 }
 
 /// A saved profile whose key file holds a value that is no key starts
-/// on new keys and reads `joined`. This holds for the node key, the
-/// pre-shared key, and the check key.
+/// on new keys and reads `joined` with a new tunnel address. This holds
+/// for the node key, the pre-shared key, and the check key.
 ///
 /// Falsification: let the read of the key file in
 /// `lptr-daemon/src/network/tailcat.rs` skip the parse of the keys. The
 /// start then fails on the damaged key, and the state assertion goes
-/// RED.
+/// RED. Let the recovery keep the old node key when only the pre-shared
+/// key is damaged. The address then stays, and the address assertion
+/// goes RED.
 #[test]
 fn lan_tailcat_a_damaged_key_value_gives_new_keys_at_the_start() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let svc = relay.service(tmp.path()).start();
     let id = add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let mut address = tailcat_row(tmp.path()).expect("the row")[3].clone();
     drop(svc);
     let path = state_folder(tmp.path(), &id).join("keys.json");
     let read = |path: &Path| -> serde_json::Value {
@@ -577,6 +580,9 @@ fn lan_tailcat_a_damaged_key_value_gives_new_keys_at_the_start() {
         let svc = relay.service(tmp.path()).start();
         let row = wait_joined(tmp.path()).expect("the row after the restart");
         assert_eq!(row[2], "joined", "{field}: {row:?}");
+        assert!(is_tunnel_address(&row[3]), "{field}: {row:?}");
+        assert_ne!(row[3], address, "{field}: a new tunnel address");
+        address = row[3].clone();
         let keys = read(&path);
         assert!(
             keys[field]
@@ -589,8 +595,8 @@ fn lan_tailcat_a_damaged_key_value_gives_new_keys_at_the_start() {
 }
 
 /// A saved profile whose state folder is gone starts on new keys and
-/// reads `joined`. The start makes the folder with mode 0700 and a new
-/// key file with mode 0600.
+/// reads `joined` with a new tunnel address. The start makes the folder
+/// with mode 0700 and a new key file with mode 0600.
 ///
 /// Falsification: drop the folder creation of `load_or_create` in
 /// `lptr-daemon/src/network/tailcat.rs`. The start then fails, and the
@@ -602,6 +608,7 @@ fn lan_tailcat_a_saved_profile_with_no_state_folder_starts() {
     let tmp = tempfile::TempDir::new().unwrap();
     let svc = relay.service(tmp.path()).start();
     let id = add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let address = tailcat_row(tmp.path()).expect("the row")[3].clone();
     drop(svc);
     let folder = state_folder(tmp.path(), &id);
     std::fs::remove_dir_all(&folder).unwrap();
@@ -609,6 +616,8 @@ fn lan_tailcat_a_saved_profile_with_no_state_folder_starts() {
     let _svc = relay.service(tmp.path()).start();
     let row = wait_joined(tmp.path()).expect("the row after the restart");
     assert_eq!(row[2], "joined", "{row:?}");
+    assert!(is_tunnel_address(&row[3]), "{row:?}");
+    assert_ne!(row[3], address, "a new tunnel address");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&folder), 0o700, "the folder");
     assert_eq!(mode(&folder.join("keys.json")), 0o600, "the new key file");
@@ -828,6 +837,41 @@ fn lan_tailcat_down_and_up_keep_the_keys_and_the_address() {
         keys_before,
         "up keeps the keys"
     );
+}
+
+/// A failed `up` hands the profile to the retry. The cause then goes
+/// away, and the profile reads `joined` with no further command.
+///
+/// A folder stands at the path of the key file, so the start of `up`
+/// fails. The test then puts the saved key file back. The first try of
+/// the retry comes 5 s after the failure.
+///
+/// Falsification: drop the retry after a failed start of a command in
+/// `start_stack_locked` of `lptr-daemon/src/lib.rs`. The profile then
+/// stays in the error state, and the state assertion goes RED.
+#[test]
+fn lan_tailcat_a_failed_up_gets_the_retry() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    let id = add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let down = network(tmp.path(), &["down", "cat"]);
+    assert!(down.status.success(), "{}", texts(&down).1);
+    let keys = state_folder(tmp.path(), &id).join("keys.json");
+    let saved = std::fs::read(&keys).unwrap();
+    std::fs::remove_file(&keys).unwrap();
+    std::fs::create_dir(&keys).unwrap();
+
+    let up = network(tmp.path(), &["up", "cat"]);
+    let (stdout, stderr) = texts(&up);
+    assert_eq!(up.status.code(), Some(1), "the up fails: {stdout}{stderr}");
+    std::fs::remove_dir(&keys).unwrap();
+    std::fs::write(&keys, &saved).unwrap();
+
+    let joined = poll(Duration::from_secs(40), || {
+        tailcat_row(tmp.path()).is_some_and(|row| row[2] == "joined")
+    });
+    assert!(joined, "the retry joins: {:?}", tailcat_row(tmp.path()));
 }
 
 /// The one-Service part of `remove`. The removal deletes the entry, the
