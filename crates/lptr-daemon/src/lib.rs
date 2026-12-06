@@ -4337,6 +4337,10 @@ impl Daemon {
     /// runs again. No result at the deadline gives
     /// [`StartOutcome::Started`]. Every other stack gives
     /// [`StartOutcome::Started`] at once.
+    ///
+    /// Each state read runs under `deadline` too. A read that holds past
+    /// it gives [`StartOutcome::Started`], and its late result stays
+    /// unused.
     async fn check_after_start(
         &self,
         profile_id: &str,
@@ -4350,9 +4354,11 @@ impl Daemon {
                 .ok_or_else(|| "the node left the Service".to_string())?;
             loop {
                 let reader = Arc::clone(&stack);
-                let state = tokio::task::spawn_blocking(move || reader.state_sync())
-                    .await
-                    .unwrap_or(StackState::Joining);
+                let read = tokio::task::spawn_blocking(move || reader.state_sync());
+                let Ok(state) = tokio::time::timeout_at(deadline, read).await else {
+                    break;
+                };
+                let state = state.unwrap_or(StackState::Joining);
                 match state {
                     StackState::Joined => return Ok(StartOutcome::Joined),
                     StackState::Error(cause) => return Err(cause),
@@ -10692,6 +10698,110 @@ mod tests {
         assert_eq!(outcome, StartOutcome::Joined);
         let running = daemon.stack_of(id).expect("the new node runs");
         assert!(Arc::ptr_eq(&running, &fresh), "the new node runs");
+    }
+
+    /// A stack double of a Tailcat node whose state read holds. The read
+    /// signals its start, then waits for its release or for 10 s. It
+    /// then reads joined.
+    #[cfg(feature = "net-tailcat")]
+    struct HeldStateStack {
+        /// The signal of the first state read.
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        /// The release of each state read.
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[cfg(feature = "net-tailcat")]
+    impl lptr_transport::stack::NetworkStack for HeldStateStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn is_closed(&self) -> bool {
+            true
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A state read that holds past the deadline of `up` ends the wait
+    /// for the first relay check. The wait ends at that deadline. The
+    /// answer is the started outcome, and the late `joined` of the read
+    /// stays unused.
+    ///
+    /// The clock of the test runtime is paused. The test moves it past
+    /// the deadline while the read holds.
+    ///
+    /// Falsification: let `check_after_start` wait for the state read
+    /// with no bound. The start then waits for the late read and answers
+    /// joined, and the outcome assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test(start_paused = true)]
+    async fn a_held_state_read_ends_at_the_deadline_of_the_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "tailcat-00112233445566f7";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                network::NetworkType::Tailcat,
+                "cat".to_string(),
+                Some(serde_json::json!({ "relay": "public" })),
+            )
+            .unwrap();
+        let (started, read_started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let node: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(HeldStateStack {
+            started: std::sync::Mutex::new(Some(started)),
+            release: std::sync::Mutex::new(held),
+        });
+        daemon.set_rejoin_result(id, Ok(Arc::clone(&node)));
+
+        let start = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move { daemon.start_profile(id).await })
+        };
+        read_started.await.expect("the state read starts");
+        tokio::time::advance(NETWORK_JOIN_DEADLINE).await;
+        let outcome = start.await.unwrap();
+        let _ = release.send(());
+        assert_eq!(
+            outcome,
+            Ok(StartOutcome::Started),
+            "the deadline gives the started outcome"
+        );
+        let running = daemon.stack_of(id).expect("the node stays");
+        assert!(Arc::ptr_eq(&running, &node), "the node stays");
     }
 
     /// The rejoin skips a profile that a removal took while the loop
