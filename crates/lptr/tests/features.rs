@@ -402,6 +402,85 @@ fn a_planted_stopped_tailscale_profile_reads_stopped() {
     assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
 }
 
+/// Plant one Tailcat profile with a key file in a data directory.
+///
+/// The entry carries the enabled flag. The answer is the profile ID.
+fn plant_tailcat_profile(data_dir: &std::path::Path, name: &str, enabled: bool) -> String {
+    let id = format!("tailcat-planted-{name}");
+    let path = data_dir.join("networks.json");
+    let mut file: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({ "v": 1, "profiles": [] }));
+    file["profiles"]
+        .as_array_mut()
+        .expect("the profile list")
+        .push(serde_json::json!({
+            "id": id,
+            "type": "tailcat",
+            "display_name": name,
+            "origin": "configured",
+            "enabled": enabled,
+            "params": { "relay": "public" },
+            "added_utc": 1000
+        }));
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    let folder = data_dir.join("net").join(&id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("keys.json"), "{}").unwrap();
+    id
+}
+
+/// A build without the Tailcat feature reports the absent type.
+///
+/// `network add tailcat` exits 1 with `join_failed` and the type. `up`
+/// and `reconnect` of the enabled profile fail the same way. The list
+/// reads `unsupported` for the enabled entry and `stopped` for the
+/// stopped entry.
+///
+/// Falsification: let the type support of `lptr-daemon/src/lib.rs` give
+/// a known type without the feature. The rejoin then records `error`,
+/// and the state assertion goes RED.
+#[test]
+fn a_build_without_tailcat_reports_the_absent_type() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let enabled = plant_tailcat_profile(tmp.path(), "cat-on", true);
+    let stopped = plant_tailcat_profile(tmp.path(), "cat-off", false);
+    let _svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let list = list_shows(tmp.path(), "stopped");
+    let state_of = |list: &str, id: &str| {
+        list.lines()
+            .find(|line| line.contains(id))
+            .and_then(|row| row.split_whitespace().nth(2).map(str::to_string))
+            .unwrap_or_else(|| panic!("the list holds {id}: {list}"))
+    };
+    assert_eq!(state_of(&list, &enabled), "unsupported", "{list}");
+    assert_eq!(state_of(&list, &stopped), "stopped", "{list}");
+
+    let add = network(tmp.path(), &["add", "tailcat", "--name", "cat"]);
+    let stderr = String::from_utf8_lossy(&add.stderr);
+    assert_eq!(add.status.code(), Some(1), "add: {stderr}");
+    assert!(
+        stderr.contains("join failed") && stderr.contains("tailcat"),
+        "add names the absent type: {stderr}"
+    );
+    for command in ["up", "reconnect"] {
+        let output = network(tmp.path(), &[command, "cat-on"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+        assert!(
+            stderr.contains("join failed") && stderr.contains("tailcat"),
+            "{command} names the absent type: {stderr}"
+        );
+    }
+    let list = network(tmp.path(), &["list"]);
+    let list = String::from_utf8_lossy(&list.stdout);
+    assert_eq!(state_of(&list, &enabled), "unsupported", "{list}");
+    assert_eq!(state_of(&list, &stopped), "stopped", "{list}");
+}
+
 /// The agent commands work on the local-only build.
 ///
 /// A Service of this build has the fake `codex` alone on its `PATH`.

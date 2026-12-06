@@ -13,6 +13,8 @@ pub mod log_sink;
 pub mod pty;
 pub mod seeded;
 pub mod services;
+#[cfg(feature = "net-tailcat")]
+pub mod tailcat;
 pub mod watch;
 
 use assert_cmd::Command;
