@@ -25,7 +25,7 @@ use std::ffi::CStr;
 use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -298,6 +298,10 @@ struct Inner {
     in_paths: HashMap<String, PathRow>,
     /// The state of the relay check.
     state: StackState,
+    /// The tunnel clients that a failed dial gave up, until the close
+    /// of each one ended. The node owns them. The close of the node
+    /// waits until the list is empty.
+    given_up: Vec<c_int>,
 }
 
 /// The shared part of a node. The connections of the dials hold it too.
@@ -324,6 +328,9 @@ struct Shared {
     /// Wakes each waiting listen call after a change of the queue and
     /// at the close.
     accept_ready: tokio::sync::Notify,
+    /// Wakes the close of the node after the close of a given-up
+    /// client.
+    given_up_closed: Condvar,
 }
 
 /// The descriptor of one connection that this side owns.
@@ -777,12 +784,14 @@ impl TailcatNode {
                     out_paths: HashMap::new(),
                     in_paths: HashMap::new(),
                     state: StackState::Joining,
+                    given_up: Vec::new(),
                 }),
                 peers_call: Mutex::new(()),
                 check_call: Mutex::new(()),
                 stop: Mutex::new(None),
                 accepted: Mutex::new(None),
                 accept_ready: tokio::sync::Notify::new(),
+                given_up_closed: Condvar::new(),
             }),
         })
     }
@@ -1131,6 +1140,37 @@ fn close_client(client: c_int) {
     unsafe { TailcatClientClose(client) };
 }
 
+/// Give up the tunnel client `client` of a failed dial.
+///
+/// The caller holds the lock of `inner`, and the entry no longer holds
+/// the client. The call puts the handle into the list of the given-up
+/// clients. A thread of the node then closes the client, and it takes
+/// the handle out of the list after the close ended. So the dial gives
+/// its error without a wait for the close. The close of the node waits
+/// for each client in the list.
+///
+/// The call gives false when the thread does not start. The dial then
+/// closes the client itself, with [`close_given_up`].
+fn give_up_client(shared: &Arc<Shared>, inner: &mut Inner, client: c_int) -> bool {
+    inner.given_up.push(client);
+    let owner = Arc::clone(shared);
+    std::thread::Builder::new()
+        .name("tailcat-give-up".to_string())
+        .stack_size(THREAD_STACK)
+        .spawn(move || close_given_up(&owner, client))
+        .is_ok()
+}
+
+/// Close a given-up client, then take it out of the list of the node
+/// and wake the close of the node.
+fn close_given_up(shared: &Shared, client: c_int) {
+    close_client(client);
+    lock(&shared.inner)
+        .given_up
+        .retain(|handle| *handle != client);
+    shared.given_up_closed.notify_all();
+}
+
 /// The body of the watch thread.
 ///
 /// The thread runs a relay check at the start, then every
@@ -1425,7 +1465,8 @@ fn read_client_path(client: c_int) -> Option<PathRow> {
 /// ends the watch thread and the server. The close of the server ends a
 /// blocked accept, and it waits for the calls that still run. The close
 /// then closes each connection of the accept queue and the client of
-/// each entry.
+/// each entry. Last, it waits until the close of each client that a
+/// failed dial gave up ended.
 fn close_all(shared: &Shared) {
     let clients: Vec<c_int> = {
         let mut inner = lock(&shared.inner);
@@ -1454,6 +1495,13 @@ fn close_all(shared: &Shared) {
     shared.accept_ready.notify_waiters();
     for client in clients {
         close_client(client);
+    }
+    let mut inner = lock(&shared.inner);
+    while !inner.given_up.is_empty() {
+        inner = shared
+            .given_up_closed
+            .wait(inner)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 
@@ -1507,12 +1555,14 @@ impl NetworkStack for TailcatNode {
     /// left or changed before its end gives an error, and it keeps no
     /// connection.
     ///
-    /// A failed dial on a client that passed a dial before closes that
-    /// client. The next dial of the entry makes a new one. The far
+    /// A failed dial on a client that passed a dial before gives that
+    /// client up. The next dial of the entry makes a new one. The far
     /// server can restart with the same keys. It then has no record of
-    /// the client, and the client does not register again. The close
-    /// also ends each open connection of the old client. The failed
-    /// dial keeps its error.
+    /// the client, and the client does not register again. A thread of
+    /// the node closes the given-up client, and the close also ends
+    /// each open connection of it. The failed dial gives its error at
+    /// once, inside its bound. The close of the node waits for the
+    /// close of each given-up client.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
         let addr = addr.to_string();
         let shared = Arc::clone(&self.shared);
@@ -1543,13 +1593,13 @@ impl NetworkStack for TailcatNode {
                 // The owner of the descriptor closes it when the caller
                 // dropped the dial before its end.
                 let dialed = client_dial(client, port);
-                let (owned, broken) = {
+                let (owned, unstarted) = {
                     let mut inner = lock(&shared.inner);
                     if inner.closed {
                         // The close of the node ran beside the dial.
                         return Err(closed_error("dial"));
                     }
-                    match inner
+                    let (owned, broken) = match inner
                         .peers
                         .iter_mut()
                         .find(|p| p.address == addr && p.client == Some(client))
@@ -1567,20 +1617,26 @@ impl NetworkStack for TailcatNode {
                             (true, true)
                         }
                         Some(_) => (true, false),
-                    }
+                    };
+                    let unstarted = broken && !give_up_client(&shared, &mut inner, client);
+                    (owned, unstarted)
                 };
+                if unstarted {
+                    // No thread took the close. The node still lists
+                    // the client, so its close waits for this one.
+                    close_given_up(&shared, client);
+                }
                 if !owned {
                     // A removal or a change of the entry ran beside the
-                    // dial. The entry no longer owns this client, so the
-                    // client and its connection end.
-                    close_client(client);
+                    // dial. The entry no longer owns this client. Its
+                    // new owner closes it: the peer list call, the
+                    // thread of a given-up client, or the close of the
+                    // node. A close here could run beside that close,
+                    // and the node close could then miss it.
                     return Err(io_error(
                         "dial",
                         format!("the peer {addr} was removed during the dial"),
                     ));
-                }
-                if broken {
-                    close_client(client);
                 }
                 dialed
             })

@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::{NetworkStack, OverlayAccept, StackState};
-use lptr_transport::tailcat::{MAP_URL_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay};
+use lptr_transport::tailcat::{
+    DIAL_BOUND, MAP_URL_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
+};
 use lptr_transport::tailscale::{TailscaleNode, server_closes};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -4642,4 +4644,216 @@ fn lan_tailscale_tunnel_a_server_keeps_the_open_connections_of_a_key_only() {
     assert_eq!(client_close(client), 0);
     assert_eq!(server_close(server), 0);
     assert_eq!(kept, 1, "the server must keep the open connection only");
+}
+
+/// The longest time of a failed dial of a node: its bound and one
+/// second.
+const FAILED_DIAL_LIMIT: Duration = DIAL_BOUND.saturating_add(Duration::from_secs(1));
+
+/// The time that a node close gets before the release of the held
+/// call. The close must not end inside it.
+const HELD_CLOSE: Duration = Duration::from_secs(1);
+
+/// Start two linked nodes, and wait for the first relay check of each.
+///
+/// The first relay check of a node makes and closes its own client.
+/// The next check comes 30 s later. The call gives the private client
+/// key of A for B and that of B for A. The entry of A in the list of B
+/// is `entry_of(&a, "a", a_out, b_out)`.
+fn joined_pair(region: &str) -> (TailcatNode, TailcatNode, (String, String)) {
+    let a = start_node(region);
+    let b = start_node(region);
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    a.set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+        .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+    assert!(
+        wait_until(PEER_WAIT, || a.state_sync() == StackState::Joined
+            && b.state_sync() == StackState::Joined),
+        "the first relay check of each node must pass"
+    );
+    (a, b, (a_out, b_out))
+}
+
+/// Give the handles of the live tunnel clients of the process.
+///
+/// The table never gives a handle twice. A new probe client therefore
+/// gets a handle above each handle of the process. A handle that the
+/// table holds and that names no server names a client.
+fn live_clients(token: &str) -> Vec<c_int> {
+    let (probe_key, _) = new_keys();
+    let top = new_client(token, Some(&probe_key), 0).expect("the probe client");
+    assert_eq!(client_close(top), 0, "the probe client must close");
+    let (other, _) = new_keys();
+    let public = c_text(&key_public(&other).expect("the public key"));
+    (1..top)
+        .filter(|&handle| {
+            // SAFETY: the key ends with a NUL byte. The call only reads
+            // it.
+            let kept = unsafe { TailcatTestKeptConns(handle, public.as_ptr()) };
+            running_calls(handle) >= 0 && kept < 0
+        })
+        .collect()
+}
+
+/// Give the handle of the one live tunnel client of the process.
+///
+/// A relay check makes a client for a short time. The call therefore
+/// reads again until one client is left.
+fn the_live_client(token: &str) -> c_int {
+    let deadline = Instant::now() + QUICK_ANSWER;
+    loop {
+        let clients = live_clients(token);
+        if let [client] = clients[..] {
+            return client;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "one live client must be left: {clients:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Hold one call of the client `client` inside its gate.
+///
+/// The test starts a path read of the client. The watch thread of the
+/// node can take the hold first with its own path read. In both cases
+/// one call stays inside the gate, and a close of the client waits for
+/// it. The thread gives the result of the path read of the test.
+fn hold_a_call_of(client: c_int) -> std::thread::JoinHandle<bool> {
+    arm_call_hold(client);
+    let reading = std::thread::spawn(move || client_path(client).is_ok());
+    assert!(wait_call_hold(), "a call of the client must reach the hold");
+    reading
+}
+
+/// A failed dial on a client that passed before returns its error
+/// while the close of the client still waits.
+///
+/// A first client of B makes A list the client key of B as a peer. A
+/// removal of the entry of A closes that client, and the same entry
+/// comes back. The base counts then hold that peer of A and no client
+/// of B. B dials A once, so the entry of B holds a client that passed. A
+/// call of that client then stays inside its gate. B dials a port of A
+/// with no listener, and the far stack refuses the dial. The dial gives
+/// its error inside its bound and one second. The close of the given-up
+/// client still waits for the held call, and it already ended the
+/// connection of the first dial. After the release, the client leaves
+/// the table. The counts of the descriptors, the goroutines, and the
+/// connection records fall back to their base before the first dial.
+#[test]
+fn lan_tailscale_tunnel_a_failed_dial_returns_while_the_close_of_its_client_waits() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (a, b, (a_out, b_out)) = joined_pair(&region);
+    rt.block_on(async {
+        let (dialed, accepted) = connect(&a, &b).await;
+        drop((dialed, accepted));
+    });
+    b.set_peers(Vec::new())
+        .expect("the removal of the entry must pass");
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the same entry must come back");
+    let (fds, goroutines, _) = settled_counts();
+    let conns = tracked_conns();
+    rt.block_on(async {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        let client = the_live_client(&a.token());
+        let held = hold_a_call_of(client);
+        let started = Instant::now();
+        let failed = tokio::time::timeout(FAILED_DIAL_LIMIT, b.dial(a.address(), OTHER_PORT)).await;
+        let took = started.elapsed();
+        let close_waits = wait_until(CLOSE_WAIT, || waiting_closes() > 0);
+        let listed = running_calls(client) >= 0;
+        let ended = ends(&mut dialed, ACCEPT_WAIT).await;
+        release_call_hold();
+        join_within(held, CLOSE_WAIT, "the held call");
+        let gone = wait_until(CLOSE_WAIT, || running_calls(client) < 0);
+        drop((dialed, accepted));
+        let fell = wait_until(CLOSE_WAIT, || {
+            open_fds() <= fds && go_routines() <= goroutines && tracked_conns() <= conns
+        });
+        println!(
+            "failed dial {:?} in {took:?}; descriptors {} of {fds}, goroutines {} of \
+             {goroutines}, records {} of {conns}",
+            failed
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.to_string())),
+            open_fds(),
+            go_routines(),
+            tracked_conns()
+        );
+        assert!(
+            matches!(failed, Ok(Err(_))),
+            "the failed dial must give its error inside {FAILED_DIAL_LIMIT:?}: {took:?}"
+        );
+        assert!(
+            close_waits && listed,
+            "the close of the given-up client must wait for the held call"
+        );
+        assert!(ended, "the close must end the connection of the client");
+        assert!(gone, "the given-up client must leave the table");
+        assert!(
+            fell,
+            "the close must leave no engine, goroutine, descriptor, or connection of the client"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// A node close waits for the close of a client that a failed dial
+/// gave up.
+///
+/// The steps of the test before the close are those of the test above.
+/// The close of the given-up client waits for a held call. A close of
+/// node B then starts, and it must not end before the release. After it
+/// ends, the client is out of the table at once. The connection of the
+/// client reads the end of the stream, and its record is gone.
+#[test]
+fn lan_tailscale_tunnel_a_node_close_waits_for_a_given_up_client() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (a, b, _) = joined_pair(&region);
+    let conns = tracked_conns();
+    rt.block_on(async move {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        drop(accepted);
+        let client = the_live_client(&a.token());
+        let held = hold_a_call_of(client);
+        let failed = tokio::time::timeout(FAILED_DIAL_LIMIT, b.dial(a.address(), OTHER_PORT)).await;
+        assert!(
+            matches!(failed, Ok(Err(_))),
+            "the failed dial must give its error inside {FAILED_DIAL_LIMIT:?}"
+        );
+        assert!(
+            wait_until(CLOSE_WAIT, || waiting_closes() > 0),
+            "the close of the given-up client must wait for the held call"
+        );
+        let closing = std::thread::spawn(move || drop(b));
+        std::thread::sleep(HELD_CLOSE);
+        let early = closing.is_finished();
+        release_call_hold();
+        join_within(closing, CLOSE_WAIT, "the node close");
+        let listed = running_calls(client) >= 0;
+        let ended = ends(&mut dialed, QUICK_ANSWER).await;
+        join_within(held, CLOSE_WAIT, "the held call");
+        drop(dialed);
+        let records = wait_until(CLOSE_WAIT, || tracked_conns() <= conns);
+        assert!(!early, "the node close must wait for the given-up client");
+        assert!(
+            !listed,
+            "no client of the node may live after the node close"
+        );
+        assert!(ended, "the connection of the client must end");
+        assert!(
+            records,
+            "no connection record may live after the node close: {} of {conns}",
+            tracked_conns()
+        );
+        a.close().await;
+    });
 }
