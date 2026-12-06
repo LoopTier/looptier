@@ -2020,6 +2020,7 @@ read_tap_job() {
         job != "update-tap" { next }
         in_run {
             words = $0
+            print FNR ": the run value has more than one line: " $0
         }
         !in_run {
             key = key_of($0)
@@ -2027,6 +2028,50 @@ read_tap_job() {
             sub(/^[^:]*:[[:space:]]*/, "", value)
             sub(/[[:space:]]+$/, "", value)
             words = ""
+            # The column of the key. On a line "- key:", the key is after
+            # the dash.
+            rest = $0
+            sub(/^[ ]*(-[ ]+)?/, "", rest)
+            col = length($0) - length(rest)
+        }
+        !in_run && in_env && col <= env_col { in_env = 0 }
+        !in_run && in_with && col <= with_col { in_with = 0 }
+        !in_run && indent == 4 && $0 !~ /^[ ]*-[ ]/ { in_steps = (key == "steps") }
+        !in_run && in_steps && $0 ~ /^[ ]*-[ ]/ && (step_col == 0 || col <= step_col) {
+            step++
+            step_col = col
+        }
+        !in_run && in_steps && col == step_col {
+            if (key != "name" && key != "uses" && key != "with" && key != "env" && key != "run") {
+                print FNR ": a step of the job update-tap has the key " key
+            }
+            if (key == "with") {
+                in_with = 1
+                with_col = col
+            }
+        }
+        !in_run && (key == "with" || key == "env") && value != "" {
+            print FNR ": the key " key " of the job update-tap has a value on its line: " value
+        }
+        !in_run && in_env && col > env_col && key != "TAG" {
+            print FNR ": the job update-tap has an env key other than TAG: " $0
+        }
+        !in_run && key == "env" {
+            in_env = 1
+            env_col = col
+        }
+        !in_run && in_with && col > with_col {
+            if (col != with_col + 2 || key == "") {
+                with_bad[step] = with_bad[step] FNR ": a with line is no key line: " $0 "\n"
+            } else {
+                with_keys[step] = with_keys[step] " " key
+                if (key == "ssh-key") {
+                    key_step = step
+                }
+                if (key == "path") {
+                    path[step] = path[step] "[" value "]"
+                }
+            }
         }
         !in_run && indent == 4 && key == "needs" {
             needs++
@@ -2034,7 +2079,7 @@ read_tap_job() {
                 print FNR ": the job update-tap needs another job than release: " value
             }
         }
-        !in_run && (key == "if" || key == "continue-on-error") {
+        !in_run && (key == "if" || key == "continue-on-error" || key == "defaults") {
             print FNR ": the job update-tap has the key " key
         }
         !in_run && key == "uses" && value !~ /^actions\/(checkout|download-artifact)@/ {
@@ -2073,6 +2118,18 @@ read_tap_job() {
             }
             if (runs != 1) {
                 print "the job update-tap has " runs + 0 " run keys, not 1"
+            }
+            if (key_step) {
+                printf "%s", with_bad[key_step]
+                k = split(with_keys[key_step], w, " ")
+                for (i = 1; i <= k; i++) {
+                    if (w[i] != "repository" && w[i] != "ssh-key" && w[i] != "persist-credentials" && w[i] != "path") {
+                        print "the key step of the job update-tap has the with key " w[i]
+                    }
+                }
+                if (path[key_step] != "[tap]") {
+                    print "the key step of the job update-tap has the path " path[key_step] ", not [tap]"
+                }
             }
         }
     ' "$1")
@@ -2394,6 +2451,51 @@ the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact() {
         "$dir/tap-force.yml" "$dir/tap-plus.yml" "$dir/tap-delete.yml" "$dir/tap-start.yml" "$dir/tap-action.yml"
 }
 
+# The job update-tap has an allow-list of keys. A step has the keys name,
+# uses, with, env, and run. The only env key is TAG. The key step has the
+# with keys repository, ssh-key, persist-credentials, and path, and the
+# path is tap. The run value is one line. The job has no defaults key.
+the_tap_job_has_only_the_allowed_keys() {
+    # The text ${{ ... }} is a workflow expression. The shell must not
+    # expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    awk '
+        /^  update-tap:$/ { in_job = 1 }
+        in_job && /^        env:$/ {
+            print "        env: { TAG: \"${{ github.ref_name }}\", BASH_ENV: release-files/formula/lptr.rb }"
+            skip = 1
+            next
+        }
+        skip && /^          TAG:/ { skip = 0; next }
+        { print }
+    ' "$testdata/workflow-good.yml" >"$dir/tap-env-flow.yml" || return 1
+    # shellcheck disable=SC2016
+    awk '
+        /^      - name: Check out the tap$/ { in_tap = 1 }
+        in_tap && /^        with:$/ {
+            print "        with: { repository: LoopTier/homebrew-tap, ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}, persist-credentials: true, path: packaging/release }"
+            in_tap = 0
+            skip = 1
+            next
+        }
+        skip && /^          / { next }
+        { skip = 0; print }
+    ' "$testdata/workflow-good.yml" >"$dir/tap-with-flow.yml" || return 1
+    variant_in_job tap-workdir.yml update-tap after '^        run: ' '        working-directory: release-files' &&
+        variant_in_job tap-shell.yml update-tap after '^        run: ' '        shell: bash' &&
+        variant_in_job tap-defaults.yml update-tap after '^    needs:' '    defaults:\n      run:\n        shell: bash' &&
+        variant_in_job tap-defaults-flow.yml update-tap after '^    needs:' '    defaults: { run: { shell: bash } }' &&
+        variant_in_job tap-bash-env.yml update-tap after '^          TAG:' '          BASH_ENV: release-files/formula/lptr.rb' &&
+        variant_in_job tap-job-env.yml update-tap after '^    needs:' '    env:\n      BASH_ENV: release-files/formula/lptr.rb' &&
+        variant_in_job tap-run-line.yml update-tap after '^        run: ' '          ; release-files/x' &&
+        variant_in_job tap-path.yml update-tap replace '^          path: tap$' '          path: packaging/release' &&
+        variant_in_job tap-ssh-strict.yml update-tap after '^          path: tap$' '          ssh-strict: false' ||
+        return 1
+    check_reader read_tap_job workflow-good.yml "$dir/tap-workdir.yml" "$dir/tap-shell.yml" "$dir/tap-defaults.yml" \
+        "$dir/tap-defaults-flow.yml" "$dir/tap-bash-env.yml" "$dir/tap-job-env.yml" "$dir/tap-env-flow.yml" \
+        "$dir/tap-run-line.yml" "$dir/tap-path.yml" "$dir/tap-ssh-strict.yml" "$dir/tap-with-flow.yml"
+}
+
 the_workflow_has_no_anchor_and_no_alias() {
     variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
         variant yaml-alias.yml '^  build:$' '    env: *shared' &&
@@ -2473,6 +2575,7 @@ the_package_job_needs_the_signed_files
 no_file_of_the_build_starts_while_the_job_holds_a_credential
 only_the_tap_checkout_step_reads_the_tap_key
 the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact
+the_tap_job_has_only_the_allowed_keys
 the_workflow_has_no_anchor_and_no_alias
 "
 
