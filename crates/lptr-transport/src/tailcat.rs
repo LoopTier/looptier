@@ -555,8 +555,8 @@ pub fn new_keys() -> Result<(Zeroizing<String>, Zeroizing<String>), TransportErr
 /// region and puts `host` in as the host name.
 pub fn host_region(host: &str) -> String {
     #[cfg(looptier_test_hooks)]
-    if let Some(mut region) = test_relay_region()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    if let Some(mut region) =
+        test_relay_region().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
     {
         region["Nodes"][0]["HostName"] = serde_json::Value::from(host);
         return region.to_string();

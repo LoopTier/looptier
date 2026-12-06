@@ -27,8 +27,8 @@ mod offer;
 
 pub use offer::{
     CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
-    RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer, offer_mark, peer_path,
-    peers_dir, saved_peers, token_form,
+    RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer,
+    offer_mark, peer_path, peers_dir, saved_peers, token_form,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1127,15 +1127,27 @@ mod tests {
         let with_region = lptr_transport::tailcat::test_token(2, &serde_json::json!([own_node()]))
             .expect("the library makes the token");
         let cases = [
-            ("another IPv4 address", node_token(with(own_node(), "IPv4", "198.51.100.7"))),
-            ("another IPv6 address", node_token(with(own_node(), "IPv6", "2001:db8::99"))),
-            ("another port", node_token(with(own_node(), "DERPPort", 443))),
+            (
+                "another IPv4 address",
+                node_token(with(own_node(), "IPv4", "198.51.100.7")),
+            ),
+            (
+                "another IPv6 address",
+                node_token(with(own_node(), "IPv6", "2001:db8::99")),
+            ),
+            (
+                "another port",
+                node_token(with(own_node(), "DERPPort", 443)),
+            ),
             (
                 "another certificate name",
                 node_token(with(own_node(), "CertName", "relay.example.org")),
             ),
             ("a region number only", region_token(2)),
-            ("a region number and the own node", with_region.as_str().to_string()),
+            (
+                "a region number and the own node",
+                with_region.as_str().to_string(),
+            ),
         ];
         for (what, token) in cases {
             assert_eq!(
@@ -1144,9 +1156,17 @@ mod tests {
                 "{what}"
             );
             let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-            assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers), "{what}");
+            assert_eq!(
+                end,
+                ExchangeEnd::Refused(OfferFault::RelayDiffers),
+                "{what}"
+            );
             assert_not_saved(&token, end, tmp.path(), &lines);
-            assert_eq!(offers.cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS), "{what}");
+            assert_eq!(
+                offers.cause_of(&peer()),
+                Some(CAUSE_RELAY_DIFFERS),
+                "{what}"
+            );
         }
         let unread = RelaySource::of_profile(OWN_HOST, "not a token");
         assert_eq!(
@@ -1193,9 +1213,17 @@ mod tests {
                 "{what}"
             );
             let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-            assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers), "{what}");
+            assert_eq!(
+                end,
+                ExchangeEnd::Refused(OfferFault::RelayDiffers),
+                "{what}"
+            );
             assert_not_saved(&token, end, tmp.path(), &lines);
-            assert_eq!(offers.cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS), "{what}");
+            assert_eq!(
+                offers.cause_of(&peer()),
+                Some(CAUSE_RELAY_DIFFERS),
+                "{what}"
+            );
         }
 
         let other_region = region_token(7);
@@ -1313,7 +1341,10 @@ mod tests {
         let mut stream = FakeStream::with_tail(vec![offer_body("tailcat", &token)], Tail::Silent);
         let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer()));
         assert_eq!(end, ExchangeEnd::Saved);
-        assert!(time >= EXCHANGE_BOUND, "the save waits for the bound: {time:?}");
+        assert!(
+            time >= EXCHANGE_BOUND,
+            "the save waits for the bound: {time:?}"
+        );
         assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
         assert!(stream.closed, "the Target closes the stream");
         assert_eq!(stream.sent.len(), 1, "one answer");
