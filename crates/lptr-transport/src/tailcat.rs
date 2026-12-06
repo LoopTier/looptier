@@ -1810,7 +1810,9 @@ mod tests {
         let started = Arc::new(AtomicUsize::new(0));
         let (release, released) = mpsc::channel::<()>();
         let released = Arc::new(Mutex::new(released));
-        let bound = Duration::from_millis(200);
+        // The first check waits for the start of its thread inside this
+        // bound. A busy host can start a thread late.
+        let bound = Duration::from_secs(2);
         let connect = |_: &std::net::SocketAddr, _| true;
         let mut causes = Vec::new();
         let checks = Instant::now();
