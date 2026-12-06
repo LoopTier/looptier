@@ -623,10 +623,10 @@ fn lan_tailcat_a_point_with_no_grant_takes_part_in_the_exchange() {
     });
 }
 
-/// A body that does not parse, a body over the bound, and a second
-/// message each end their path stream at B. The linked Session stays: a
-/// new path stream on it passes the gate of B and carries the answer of
-/// B. The log of B names each fault.
+/// Three faults each end their path stream at B. They are a body that
+/// does not parse, a body over the bound, and a second message. The
+/// linked Session stays. A new path stream on it passes the gate of B
+/// and carries the answer of B. The log of B names each fault.
 ///
 /// Falsification: let the close of a path stream at B report a
 /// violation of the Session. The Session then ends at the first fault,
