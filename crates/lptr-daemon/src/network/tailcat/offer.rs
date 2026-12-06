@@ -619,10 +619,17 @@ impl PathOffers {
 
     /// Run the exchange as the end that opened the stream.
     ///
-    /// The opener sends its offer and reads one answer. A valid offer of
-    /// the peer then lands in the peer file with the mark of the sent
-    /// offer. A far end with no Tailcat profile answers `path_none`, and
-    /// the call saves nothing. A far end that closes the stream with no
+    /// The opener sends its offer, reads one answer, and closes the
+    /// stream. The close ends the stream at both ends. The opener then
+    /// reads each message that the far end sent before the close. A
+    /// second message breaks the order of the stream, and the opener
+    /// saves nothing. Else a valid offer of the peer lands in the peer
+    /// file with the mark of the sent offer. The end of the queue, the
+    /// end of the Session, and the end of the wait bound each count as
+    /// the end of the stream.
+    ///
+    /// A far end with no Tailcat profile answers `path_none`, and the
+    /// call saves nothing. A far end that closes the stream with no
     /// answer leaves nothing saved and no error.
     pub(crate) async fn open<S: PathStream>(
         &self,
@@ -651,7 +658,14 @@ impl PathOffers {
             }
         };
         stream.close().await;
+        // A message that the far end sent before the close is still in
+        // the queue. The queue ends after the close.
+        let mut second = false;
+        while let Ok(Some(_)) = tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
+            second = true;
+        }
         match answer {
+            _ if second => ExchangeEnd::Broken,
             Ok(PathMsg::Offer {
                 network,
                 token,
@@ -669,10 +683,11 @@ impl PathOffers {
     /// The Target reads one message and answers with one message. The
     /// answer is its own offer, or `path_none`. It is `path_none` when the
     /// Target has no Tailcat profile or the offer names another network.
-    /// The Target then waits for the close of the opener. A second
-    /// message closes the stream and saves nothing. So do a body that
-    /// does not parse and a body over a bound. A valid offer lands in
-    /// the peer file after the close of the opener.
+    /// The Target then waits for the end of the stream: the close of the
+    /// opener, the end of the Session, or the end of the wait bound. A
+    /// valid offer lands in the peer file at each of the three ends. A
+    /// second message closes the stream and saves nothing. So do a body
+    /// that does not parse and a body over a bound.
     pub(crate) async fn answer<S: PathStream>(
         &self,
         stream: &mut S,
@@ -723,13 +738,11 @@ impl PathOffers {
             return ExchangeEnd::Nothing;
         }
         // The opener closes the stream after the answer. A second message
-        // breaks the order of the stream.
-        match tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
-            Ok(None) => {}
-            Ok(Some(_)) | Err(_) => {
-                stream.close().await;
-                return ExchangeEnd::Broken;
-            }
+        // breaks the order of the stream. The close, the end of the
+        // Session, and the end of the bound each end the stream.
+        if let Ok(Some(_)) = tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
+            stream.close().await;
+            return ExchangeEnd::Broken;
         }
         stream.close().await;
         match taken {

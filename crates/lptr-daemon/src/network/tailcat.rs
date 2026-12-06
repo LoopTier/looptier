@@ -796,20 +796,38 @@ mod tests {
         format!("tc{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
     }
 
+    /// What the far end of a fake stream does after its messages.
+    #[derive(Clone, Copy)]
+    enum Tail {
+        /// The far end closes the stream, or its Session ends.
+        Close,
+        /// The far end stays silent. The close of this end still ends
+        /// the stream.
+        Silent,
+        /// The stream stays silent also after the close of this end.
+        Hang,
+    }
+
     /// One fake stream of a path exchange.
     ///
-    /// The stream gives its messages in order, then the close of the far
-    /// end. It records each sent body and its own close.
+    /// The stream gives its messages in order, then its tail. It records
+    /// each sent body and its own close.
     struct FakeStream {
         inbound: std::collections::VecDeque<Vec<u8>>,
+        tail: Tail,
         sent: Vec<Vec<u8>>,
         closed: bool,
     }
 
     impl FakeStream {
         fn new(inbound: Vec<Vec<u8>>) -> Self {
+            Self::with_tail(inbound, Tail::Close)
+        }
+
+        fn with_tail(inbound: Vec<Vec<u8>>, tail: Tail) -> Self {
             Self {
                 inbound: inbound.into(),
+                tail,
                 sent: Vec::new(),
                 closed: false,
             }
@@ -818,7 +836,14 @@ mod tests {
 
     impl PathStream for FakeStream {
         async fn recv(&mut self) -> Option<Zeroizing<Vec<u8>>> {
-            self.inbound.pop_front().map(Zeroizing::new)
+            if let Some(body) = self.inbound.pop_front() {
+                return Some(Zeroizing::new(body));
+            }
+            match self.tail {
+                Tail::Close => None,
+                Tail::Silent if self.closed => None,
+                Tail::Silent | Tail::Hang => std::future::pending().await,
+            }
         }
 
         async fn send(&mut self, body: Zeroizing<Vec<u8>>) -> bool {
@@ -874,6 +899,35 @@ mod tests {
         });
         let lines = lines.into_iter().map(|(_, line)| line).collect();
         (end, stream, lines)
+    }
+
+    /// Run one future on a runtime with the paused clock. Give its output
+    /// and the time on that clock. An outer bound ends a future that
+    /// would wait for ever.
+    fn run_paused<F: std::future::Future>(future: F) -> (F::Output, Duration) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            let output = tokio::time::timeout(Duration::from_secs(600), future)
+                .await
+                .expect("the exchange ends inside the outer bound");
+            (output, start.elapsed())
+        })
+    }
+
+    /// Run the opener side of one exchange with a fake stream. Give the
+    /// end, the stream, and the time on the paused clock.
+    fn open_with(
+        offers: &PathOffers,
+        own: &OwnSide,
+        mut stream: FakeStream,
+    ) -> (ExchangeEnd, FakeStream, Duration) {
+        let (end, time) = run_paused(offers.open(&mut stream, own, &peer()));
+        (end, stream, time)
     }
 
     /// Assert that an offer with `token` is not saved and that each line
@@ -1098,6 +1152,231 @@ mod tests {
             lines.iter().any(|line| line.contains("message_form")),
             "the line names the cause: {lines:?}"
         );
+    }
+
+    /// The opener reads one answer and closes the stream. A second
+    /// answer in its queue breaks the order, and the opener saves
+    /// nothing. One answer alone is saved, also when the Session of the
+    /// stream ends after it.
+    ///
+    /// Falsification: let `PathOffers::open` skip the read of the queue
+    /// after its close. The second answer then stays unread, the offer is
+    /// saved, and the test goes RED.
+    #[test]
+    fn the_opener_saves_nothing_with_a_second_answer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let answer = offer_body("tailcat", &token);
+        let (end, stream, _) = open_with(
+            &offers,
+            &own,
+            FakeStream::new(vec![answer.clone(), answer.clone()]),
+        );
+        assert_eq!(end, ExchangeEnd::Broken);
+        assert!(stream.closed, "the opener closes the stream");
+        assert_eq!(stream.sent.len(), 1, "the opener sends one offer");
+        assert!(load_peer(tmp.path(), &peer()).is_none(), "nothing saved");
+
+        // One answer, then the end of the Session: the opener saves.
+        let (end, _, _) = open_with(&offers, &own, FakeStream::new(vec![answer]));
+        assert_eq!(end, ExchangeEnd::Saved);
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), token);
+    }
+
+    /// The Target saves a valid offer at each end of the stream: the
+    /// close of the opener, the end of the Session, and the end of the
+    /// wait bound. The opener of a late close does not stop the save.
+    ///
+    /// Falsification: let `PathOffers::answer` give `Broken` at the end of
+    /// its wait bound. The late close then saves nothing, and the test
+    /// goes RED.
+    #[test]
+    fn the_target_saves_at_the_end_of_its_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let mut stream = FakeStream::with_tail(vec![offer_body("tailcat", &token)], Tail::Silent);
+        let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer()));
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(time >= EXCHANGE_BOUND, "the save waits for the bound: {time:?}");
+        assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
+        assert!(stream.closed, "the Target closes the stream");
+        assert_eq!(stream.sent.len(), 1, "one answer");
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), token);
+    }
+
+    /// The opener waits for the answer up to its bound. A far end that
+    /// stays silent leaves nothing saved, and the opener closes the
+    /// stream.
+    ///
+    /// Falsification: let `PathOffers::open` save its own offer as the
+    /// answer at the bound. A peer file then exists, and the test goes
+    /// RED.
+    #[test]
+    fn the_opener_saves_nothing_when_no_answer_comes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let (end, stream, time) =
+            open_with(&offers, &own, FakeStream::with_tail(vec![], Tail::Silent));
+        assert_eq!(end, ExchangeEnd::Broken);
+        assert!(time >= EXCHANGE_BOUND, "the wait holds its bound: {time:?}");
+        assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
+        assert!(stream.closed, "the opener closes the stream");
+        assert!(load_peer(tmp.path(), &peer()).is_none(), "nothing saved");
+    }
+
+    /// The Target waits for the first message up to its bound. A silent
+    /// opener gets no answer, and the Target saves nothing.
+    ///
+    /// Falsification: drop the bound of the first read in
+    /// `PathOffers::answer`. The read then waits for ever, the outer
+    /// bound ends the test, and it goes RED.
+    #[test]
+    fn the_target_answers_nothing_when_no_offer_comes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let mut stream = FakeStream::with_tail(vec![], Tail::Silent);
+        let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer()));
+        assert_eq!(end, ExchangeEnd::Broken);
+        assert!(time >= EXCHANGE_BOUND, "the wait holds its bound: {time:?}");
+        assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
+        assert!(stream.sent.is_empty(), "no answer");
+        assert!(stream.closed, "the Target closes the stream");
+        assert!(load_peer(tmp.path(), &peer()).is_none(), "nothing saved");
+    }
+
+    /// The read of the queue after the close of the opener holds its
+    /// bound. A stream that stays silent after the close ends at the
+    /// bound, and the opener saves the one answer.
+    ///
+    /// Falsification: let `PathOffers::open` read the queue with no bound.
+    /// The read then waits for ever, the outer bound ends the test, and
+    /// it goes RED.
+    #[test]
+    fn the_opener_saves_at_the_end_of_its_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let (end, _, time) = open_with(
+            &offers,
+            &own,
+            FakeStream::with_tail(vec![offer_body("tailcat", &token)], Tail::Hang),
+        );
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(time >= EXCHANGE_BOUND, "the read holds its bound: {time:?}");
+        assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), token);
+    }
+
+    /// One end of two fake streams that carry the messages of each other.
+    ///
+    /// The close of this end waits for `close_delay` first. The close
+    /// then ends the stream at both ends: the far end reads the end of
+    /// its queue, and this end reads the rest of its own queue.
+    struct LinkEnd {
+        tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        close_delay: Duration,
+    }
+
+    /// Two ends of one fake stream. The first end closes after `delay`.
+    fn link(delay: Duration) -> (LinkEnd, LinkEnd) {
+        let (a_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = LinkEnd {
+            tx: Some(a_tx),
+            rx: a_rx,
+            close_delay: delay,
+        };
+        let b = LinkEnd {
+            tx: Some(b_tx),
+            rx: b_rx,
+            close_delay: Duration::ZERO,
+        };
+        (a, b)
+    }
+
+    impl PathStream for LinkEnd {
+        async fn recv(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+            self.rx.recv().await.map(Zeroizing::new)
+        }
+
+        async fn send(&mut self, body: Zeroizing<Vec<u8>>) -> bool {
+            self.tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(body.to_vec()).is_ok())
+        }
+
+        async fn close(&mut self) {
+            if self.tx.is_some() {
+                tokio::time::sleep(self.close_delay).await;
+            }
+            self.tx = None;
+            self.rx.close();
+        }
+    }
+
+    /// A holds a new token. The close of A comes after the bound of B. B
+    /// then holds the new token of A, and A holds the token of B.
+    ///
+    /// Falsification: let `PathOffers::answer` give `Broken` at the end of
+    /// its wait bound. B then keeps the old token of A, and the test goes
+    /// RED.
+    #[test]
+    fn a_late_close_still_gives_the_new_token_to_the_target() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the link test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the link test");
+        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let b_own = OwnSide {
+            token: Zeroizing::new(hand_token(OWN_HOST, false, 20)),
+            source: RelaySource::of_hosts([OWN_HOST]),
+            dir: b_dir.path().to_path_buf(),
+        };
+        let exchange = |a_own: &OwnSide, delay: Duration| {
+            let (mut a_end, mut b_end) = link(delay);
+            run_paused(async {
+                tokio::join!(
+                    a_offers.open(&mut a_end, a_own, &b_id),
+                    b_offers.answer(&mut b_end, Some(&b_own), &a_id)
+                )
+            })
+        };
+
+        let old = OwnSide {
+            token: Zeroizing::new(hand_token(OWN_HOST, false, 10)),
+            source: RelaySource::of_hosts([OWN_HOST]),
+            dir: a_dir.path().to_path_buf(),
+        };
+        let ((a_end, b_end), _) = exchange(&old, Duration::ZERO);
+        assert_eq!((a_end, b_end), (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        let held = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(**held.peer_token(), *old.token);
+
+        let new = OwnSide {
+            token: Zeroizing::new(hand_token(OWN_HOST, false, 11)),
+            ..old
+        };
+        let late = EXCHANGE_BOUND + Duration::from_secs(5);
+        let ((a_end, b_end), time) = exchange(&new, late);
+        assert!(time >= late, "the close of A comes late: {time:?}");
+        assert_eq!((a_end, b_end), (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        let held = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(**held.peer_token(), *new.token, "B holds the new token");
+        let held = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(**held.peer_token(), *b_own.token, "A holds the token of B");
+        assert!(a_offers.confirmed(&new, &b_id), "A holds the mark");
+        assert!(b_offers.confirmed(&b_own, &a_id), "B holds the mark");
     }
 
     /// An offer with the network value `other` gets `path_none`, and the
