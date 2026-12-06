@@ -819,6 +819,8 @@ fn refused_body(peer: &DeviceId, error: lptr_proto::PathMsgError) -> ExchangeEnd
 // ---------------------------------------------------------------------------
 
 impl PathStream for crate::StreamHandle {
+    /// Each body that the exchange reads goes into its clearing owner at
+    /// once.
     async fn recv(&mut self) -> Option<Zeroizing<Vec<u8>>> {
         loop {
             match crate::StreamHandle::recv(self).await {
@@ -830,10 +832,16 @@ impl PathStream for crate::StreamHandle {
         }
     }
 
+    /// The body stays in its owner until the stream layer has room for
+    /// it. The permit then moves the buffer itself into the stream layer,
+    /// so the adapter makes no copy. A Session that ended takes nothing,
+    /// and the owner clears the body at its drop.
     async fn send(&mut self, mut body: Zeroizing<Vec<u8>>) -> bool {
-        crate::StreamHandle::send(self, std::mem::take(&mut *body))
-            .await
-            .is_ok()
+        let Ok(permit) = crate::StreamHandle::reserve(self).await else {
+            return false;
+        };
+        permit.send(std::mem::take(&mut *body));
+        true
     }
 
     async fn close(&mut self) {

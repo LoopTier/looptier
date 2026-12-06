@@ -11,9 +11,9 @@
 //! message names no token, and each buffer that holds a token clears
 //! its bytes at its drop.
 //!
-//! The decode refuses each value over its bound. It reads the body into
-//! one flat form with no buffer of its own, so the token moves from the
-//! body into a clearing owner with one copy.
+//! The decode refuses each value over its bound, and each body with
+//! bytes after its message. The scratch buffer of the decoder and each
+//! token text have an owner that clears its bytes at its drop.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
@@ -45,9 +45,6 @@ const OFFER_TYPE: &str = "path_offer";
 
 /// The `type` value of the answer of a Point with no such network.
 const NONE_TYPE: &str = "path_none";
-
-/// The CBOR recursion limit of one path message.
-const RECURSION_LIMIT: usize = 4;
 
 /// Why a path message does not encode or decode.
 ///
@@ -157,10 +154,33 @@ fn token_text<S: Serializer>(
 }
 
 /// Read the token into an owner that clears it at its drop.
+///
+/// The decoder reads a text of one definite length into its scratch
+/// buffer and lends it to the visitor. The visitor copies the text into
+/// an owner of the exact size, so no buffer grows and frees a copy. A
+/// text in parts gives an error. The owner clears the text also when a
+/// later field fails.
 fn wiped_token<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Zeroizing<String>>, D::Error> {
-    String::deserialize(deserializer).map(|text| Some(Zeroizing::new(text)))
+    /// The visitor of the token.
+    struct TokenText;
+
+    impl serde::de::Visitor<'_> for TokenText {
+        type Value = Zeroizing<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a text")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Zeroizing<String>, E> {
+            let mut token = Zeroizing::new(String::with_capacity(v.len()));
+            token.push_str(v);
+            Ok(token)
+        }
+    }
+
+    deserializer.deserialize_str(TokenText).map(Some)
 }
 
 /// Write the client key as a CBOR byte string.
@@ -253,14 +273,25 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
 /// Decode one path message from a CBOR body.
 ///
 /// The call refuses a body over [`PATH_BODY_MAX_BYTES`] before it reads
-/// a field. It refuses each value over its bound, an unknown type, and an
-/// offer with no token or no client key. The caller clears the body.
+/// a field. It refuses a body with bytes after the message, each value
+/// over its bound, an unknown type, and an offer with no token or no
+/// client key. The caller clears the body.
+///
+/// The decoder reads each text through a scratch buffer of the call. The
+/// buffer holds the whole body, so each text of a body fits in it. The
+/// buffer clears its bytes at its drop. The decoder of this buffer form
+/// stops at a depth of 256 values.
 pub fn decode_path_msg(body: &[u8]) -> Result<PathMsg, PathMsgError> {
     if body.len() > PATH_BODY_MAX_BYTES {
         return Err(PathMsgError::BodyTooLong);
     }
-    let form: WireForm = ciborium::de::from_reader_with_recursion_limit(body, RECURSION_LIMIT)
+    let mut scratch = Zeroizing::new(vec![0u8; PATH_BODY_MAX_BYTES]);
+    let mut rest = body;
+    let form: WireForm = ciborium::de::from_reader_with_buffer(&mut rest, &mut scratch[..])
         .map_err(|_| PathMsgError::NotParsed)?;
+    if !rest.is_empty() {
+        return Err(PathMsgError::NotParsed);
+    }
     check_network(&form.network)?;
     match form.kind.as_str() {
         OFFER_TYPE => {

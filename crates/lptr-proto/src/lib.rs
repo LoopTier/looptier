@@ -1036,4 +1036,80 @@ mod tests {
         let debug = format!("{tailcat:?}");
         assert!(!debug.contains(&token_at[..16]), "{debug}");
     }
+
+    /// The decode takes a body only when the path message uses each byte
+    /// of it. One more byte after a valid offer is refused. So is a second
+    /// CBOR value after it. Both bodies stay under the body bound.
+    ///
+    /// Falsification: drop the check of the unread bytes in
+    /// `decode_path_msg`. Both bodies then decode, and the test goes RED.
+    #[test]
+    fn a_path_body_with_bytes_after_its_message_is_refused() {
+        let offer = PathMsg::Offer {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+            token: zeroize::Zeroizing::new("tc".repeat(100)),
+            client_key: [7u8; PATH_CLIENT_KEY_BYTES],
+        };
+        let body = encode_path_msg(&offer).expect("the offer encodes");
+        assert_eq!(decode_path_msg(&body), Ok(offer.clone()), "the body alone");
+
+        let mut one_more = body.to_vec();
+        one_more.push(0xff);
+        assert!(one_more.len() <= PATH_BODY_MAX_BYTES);
+        assert_eq!(decode_path_msg(&one_more), Err(PathMsgError::NotParsed));
+
+        let none = encode_path_msg(&PathMsg::None {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+        })
+        .expect("path_none encodes");
+        let mut two_values = body.to_vec();
+        two_values.extend_from_slice(&none);
+        assert!(two_values.len() <= PATH_BODY_MAX_BYTES);
+        assert_eq!(decode_path_msg(&two_values), Err(PathMsgError::NotParsed));
+    }
+
+    /// The decode reads a token only as a text of one definite length.
+    /// A text in parts would grow a buffer that frees plain copies of
+    /// the token, so the decode refuses that form. A body with values
+    /// nested deeper than the limit of the decoder is refused too, with
+    /// no crash.
+    ///
+    /// Falsification: let the token visitor of `path.rs` read through
+    /// `deserialize_string`. The text in parts then decodes, and the test
+    /// goes RED.
+    #[test]
+    fn a_token_text_in_parts_is_refused() {
+        // A map of four entries: type, network, the token in two parts,
+        // and the client key.
+        let mut body = Vec::new();
+        body.push(0xa4);
+        for (key, value) in [("type", "path_offer"), ("network", "tailcat")] {
+            ciborium::into_writer(&key, &mut body).unwrap();
+            ciborium::into_writer(&value, &mut body).unwrap();
+        }
+        ciborium::into_writer(&"token", &mut body).unwrap();
+        body.push(0x7f);
+        ciborium::into_writer(&"tcAAAA", &mut body).unwrap();
+        ciborium::into_writer(&"BBBB", &mut body).unwrap();
+        body.push(0xff);
+        ciborium::into_writer(&"client_key", &mut body).unwrap();
+        ciborium::into_writer(
+            &ciborium::Value::Bytes(vec![7u8; PATH_CLIENT_KEY_BYTES]),
+            &mut body,
+        )
+        .unwrap();
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::NotParsed));
+
+        // An unknown field with arrays nested 600 deep.
+        let mut deep = vec![0xa3];
+        for (key, value) in [("type", "path_none"), ("network", "tailcat")] {
+            ciborium::into_writer(&key, &mut deep).unwrap();
+            ciborium::into_writer(&value, &mut deep).unwrap();
+        }
+        ciborium::into_writer(&"other", &mut deep).unwrap();
+        deep.extend(std::iter::repeat_n(0x81, 600));
+        deep.push(0x00);
+        assert!(deep.len() <= PATH_BODY_MAX_BYTES);
+        assert_eq!(decode_path_msg(&deep), Err(PathMsgError::NotParsed));
+    }
 }
