@@ -2305,8 +2305,16 @@ no_step_of_sign_macos_or_package_skips_a_failure() {
         variant_replace sign-cleanup-success.yml '^        if: always[(][)]$' '        if: success()' &&
         variant sign-two-always.yml '^      - run: packaging/release/sign-macos.sh check' '        if: always()' &&
         variant package-if.yml '^  package:$' '    if: github.event_name == '"'"'push'"'"'' || return 1
+    # The variant moves "if: always()" from the cleanup step to the check
+    # step.
+    awk '
+        /^        if: always[(][)]$/ { next }
+        { print }
+        /^      - run: packaging\/release\/sign-macos\.sh check/ { print "        if: always()" }
+    ' "$testdata/workflow-good.yml" >"$dir/sign-always-on-check.yml" || return 1
     check_reader read_release_job workflow-good.yml "$dir/sign-notarize-continue.yml" \
-        "$dir/sign-cleanup-success.yml" "$dir/sign-two-always.yml" "$dir/package-if.yml"
+        "$dir/sign-cleanup-success.yml" "$dir/sign-two-always.yml" "$dir/package-if.yml" \
+        "$dir/sign-always-on-check.yml"
 }
 
 the_package_job_needs_the_signed_files() {
@@ -2324,13 +2332,20 @@ no_file_of_the_build_starts_while_the_job_holds_a_credential() {
         /^      - name: Delete the keychain/ { print check }
         { print }
     ' "$testdata/workflow-good.yml" >"$dir/sign-check-first.yml" || return 1
+    # The variant puts the check step before the keychain step. The
+    # cleanup still comes directly after the notarize step.
+    awk -v check="$check_line" '
+        $0 == check { next }
+        /^      - name: Make the temporary keychain/ { print check }
+        { print }
+    ' "$testdata/workflow-good.yml" >"$dir/sign-check-before-keychain.yml" || return 1
     # The text ${{ ... }} is a workflow expression. The shell must not
     # expand it, so it stays in single quotes.
     # shellcheck disable=SC2016
     variant sign-secret-after.yml '^      - run: packaging/release/sign-macos.sh check' '        env:\n          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}' &&
         variant sign-step-between.yml '^        run: packaging/release/sign-macos.sh notarize' '      - run: "true"' || return 1
     check_reader read_sign_steps workflow-good.yml "$dir/sign-check-first.yml" "$dir/sign-secret-after.yml" \
-        "$dir/sign-step-between.yml"
+        "$dir/sign-step-between.yml" "$dir/sign-check-before-keychain.yml"
 }
 
 # The deploy key of the tap is in the ssh-key input of the checkout step

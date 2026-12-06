@@ -64,6 +64,9 @@ case $1 in
     find-identity) cat "$state/identities" ;;
 esac
 EOF
+    # Each display call of codesign writes "Executable=<path>" to stderr.
+    # With -dvv, it writes one "Authority=" line for each certificate of
+    # the chain. The public source of codesign gives both forms.
     cat >>"$dir/bin/codesign" <<'EOF'
 case $1 in
     --force | --timestamp)
@@ -72,7 +75,11 @@ case $1 in
         ;;
     -vvv) exit "$(cat "$state/verify-exit" 2>/dev/null || echo 0)" ;;
     -dvv) cat "$state/info" >&2 ;;
-    -d) cat "$state/entitlements" 2>/dev/null ;;
+    -d)
+        for last in "$@"; do :; done
+        echo "Executable=$last" >&2
+        cat "$state/entitlements" 2>/dev/null
+        ;;
 esac
 exit 0
 EOF
@@ -110,6 +117,7 @@ EOF
     printf '{\n  "jobId": "%s",\n  "status": "Accepted",\n  "statusSummary": "Ready",\n  "issues": null\n}\n' \
         "$submission" >"$dir/state/log"
     printf '%s\n' "Executable=$dir/signed/lptr" "Authority=Developer ID Application: Test Name (TEAMID1234)" \
+        "Authority=Developer ID Certification Authority" "Authority=Apple Root CA" \
         "Timestamp=Dec 5, 2026 at 10:00:00" "CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2" \
         >"$dir/state/info"
     printf '#!/bin/sh\necho "lptr 0.1.0+0123456789"\n' >"$dir/signed/lptr"
