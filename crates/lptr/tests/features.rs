@@ -442,7 +442,7 @@ fn plant_tailcat_profile(data_dir: &std::path::Path, name: &str, enabled: bool) 
 /// a known type without the feature. The rejoin then records `error`,
 /// and the state assertion goes RED.
 #[test]
-fn a_build_without_tailcat_reports_the_absent_type() {
+fn lan_tailcat_a_build_without_tailcat_reports_the_absent_type() {
     let tmp = tempfile::TempDir::new().unwrap();
     let enabled = plant_tailcat_profile(tmp.path(), "cat-on", true);
     let stopped = plant_tailcat_profile(tmp.path(), "cat-off", false);

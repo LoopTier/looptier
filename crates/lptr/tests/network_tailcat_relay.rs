@@ -135,7 +135,7 @@ fn join_easytier(dir: &Path, peer_dir: &Path) {
 /// `record_tailcat_failure` of `lptr-daemon/src/lib.rs`. The show then
 /// gives no cause, and the first assertion goes RED.
 #[test]
-fn lan_a_failed_map_fetch_reads_error_and_tries_again() {
+fn lan_tailcat_a_failed_map_fetch_reads_error_and_tries_again() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let peer = tempfile::TempDir::new().unwrap();
@@ -184,7 +184,7 @@ fn lan_a_failed_map_fetch_reads_error_and_tries_again() {
 /// after the relay server comes back, with no command. The EasyTier
 /// profile of the same Service reads `joined`.
 #[test]
-fn lan_a_refusal_reads_relay_refused() {
+fn lan_tailcat_a_refusal_reads_relay_refused() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let peer = tempfile::TempDir::new().unwrap();

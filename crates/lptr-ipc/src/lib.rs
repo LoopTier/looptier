@@ -4742,13 +4742,25 @@ mod tests {
 
     /// The relay check takes `public` and a DNS name. It refuses a text
     /// with a space and an empty label. It refuses a label with a hyphen
-    /// at an end and a label over 63 bytes. It refuses a name over 253
-    /// bytes.
+    /// at an end and a label over 63 bytes. A label of 63 bytes passes.
+    /// It refuses a name over 253 bytes.
+    ///
+    /// Falsification: lower the label limit of `is_relay_value` to 62
+    /// bytes. The label of 63 bytes then fails, and the test goes RED.
     #[test]
     fn the_relay_value_is_public_or_a_dns_name() {
-        for good in ["public", "relay.example.org", "a-1.b2", "localhost"] {
+        let label_63 = format!("{}.example.org", "a".repeat(63));
+        for good in [
+            "public",
+            "relay.example.org",
+            "a-1.b2",
+            "localhost",
+            label_63.as_str(),
+        ] {
             assert!(is_relay_value(good), "{good}");
         }
+        let label_64 = format!("{}.example.org", "a".repeat(64));
+        assert!(!is_relay_value(&label_64), "a label of 64 bytes");
         let long_label = "a".repeat(64);
         let long_name = format!("{}bb", "a.".repeat(126));
         assert_eq!(long_name.len(), MAX_RELAY_LEN + 1);

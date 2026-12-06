@@ -25,6 +25,13 @@ const COMMAND_BOUND: Duration = Duration::from_secs(60);
 /// The first line of the notice of the public relay servers.
 const NOTICE_HEAD: &str = "notice: this network uses the free relay servers of Tailscale";
 
+/// The complete notice of the public relay servers, in English.
+const NOTICE: &str = "notice: this network uses the free relay servers of Tailscale (tailcat.dev).
+  They limit the data rate and promise no uptime. Tailscale can end the access at any time.
+  A relay server sees the tunnel keys, the network addresses, and the timing of your Points.
+  It cannot read your data: LoopTier encrypts all data end to end.
+  A relay server of your own: lptr network set <name> --relay <host>";
+
 /// Run one `lptr network` command against a data folder.
 fn network(dir: &Path, args: &[&str]) -> std::process::Output {
     lptr_cmd(dir)
@@ -126,7 +133,7 @@ fn add_joined(dir: &Path, name: &str, relay: Option<&str>) -> String {
 /// the state of the registry before the relay check. The add then
 /// prints `joining`, and the first assertion goes RED.
 #[test]
-fn add_reads_joined_and_lists_the_type() {
+fn lan_tailcat_add_reads_joined_and_lists_the_type() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -156,7 +163,7 @@ fn add_reads_joined_and_lists_the_type() {
 /// in `lptr-daemon/src/router.rs`. The key file then stays, and the last
 /// assertion goes RED.
 #[test]
-fn a_failed_join_leaves_no_profile_and_no_key_file() {
+fn lan_tailcat_a_failed_join_leaves_no_profile_and_no_key_file() {
     let relay = TestRelay::start();
     relay.stop();
     let tmp = tempfile::TempDir::new().unwrap();
@@ -181,14 +188,16 @@ fn a_failed_join_leaves_no_profile_and_no_key_file() {
 }
 
 /// The public relay source prints the notice one time on stderr. The
-/// notice names the free relay servers, their limits, what a relay
-/// server sees, and `--relay`. Stdout holds the result alone.
+/// notice is the complete text of the catalog of the language. That
+/// text names the free relay servers, their limits, what a relay server
+/// sees, and `--relay`. Stdout holds the result alone.
 ///
 /// Falsification: print the notice for each relay source in
 /// `cmd_network_add` of `lptr/src/main.rs`. The tests of a relay server
-/// of the user then go RED. Drop the notice, and this test goes RED.
+/// of the user then go RED. Drop the last sentence of the notice, and
+/// this test goes RED.
 #[test]
-fn the_public_relay_source_prints_one_notice() {
+fn lan_tailcat_the_public_relay_source_prints_one_notice() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -201,15 +210,13 @@ fn the_public_relay_source_prints_one_notice() {
         1,
         "one notice: {stderr}"
     );
-    for part in [
-        "free relay servers of Tailscale (tailcat.dev)",
-        "They limit the data rate and promise no uptime.",
-        "A relay server sees the tunnel keys, the network addresses, and the timing of your Points.",
-        "It cannot read your data: LoopTier encrypts all data end to end.",
-        "A relay server of your own: lptr network set <name> --relay <host>",
-    ] {
-        assert!(stderr.contains(part), "the notice holds {part:?}: {stderr}");
-    }
+    let catalog = lptr::i18n::Catalog::english().get("msg-network-tailcat-notice");
+    assert_eq!(catalog, NOTICE, "the English catalog holds the notice");
+    assert_eq!(
+        stderr.matches(NOTICE).count(),
+        1,
+        "the complete notice: {stderr}"
+    );
     assert_eq!(
         stdout, "added \"cat\" (joined)\n",
         "stdout holds the result alone"
@@ -227,7 +234,7 @@ fn the_public_relay_source_prints_one_notice() {
 /// Falsification: drop the relay check of `cmd_network_add`. The value
 /// then reaches the Service, and the exit code goes RED.
 #[test]
-fn a_bad_relay_value_is_a_usage_error() {
+fn lan_tailcat_a_bad_relay_value_is_a_usage_error() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
 
@@ -263,7 +270,7 @@ fn a_bad_relay_value_is_a_usage_error() {
 /// Falsification: give the relay source `public` in `tailcat_show` of
 /// `lptr-daemon/src/router.rs`. The relay assertion then goes RED.
 #[test]
-fn show_prints_the_six_fields() {
+fn lan_tailcat_show_prints_the_six_fields() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -308,18 +315,34 @@ fn show_prints_the_six_fields() {
     assert!(json.get("cause").is_none(), "no cause when joined: {json}");
 }
 
+/// Whether `text` holds a word of the form of a token: `tc` and at least
+/// 62 more characters of the base64url alphabet.
+///
+/// A word is a run of characters of that alphabet, so a `-` or a `_` in
+/// a token does not split it.
+fn holds_token(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|word| word.starts_with("tc") && word.len() >= 64)
+}
+
 /// The key file has mode 0600 in a folder of mode 0700, and it holds the
 /// four values. No output holds a key or a token.
 ///
-/// The search reads `networks.json`, the log of the Service, and each
-/// `--json` output. It looks for each key text and the part after its
-/// prefix. It also looks for each long word that starts with `tc`, the
-/// form of a token.
+/// A failed add runs first: the relay server refuses, so the node starts
+/// and its relay check fails. A good add follows.
+///
+/// The search reads the stdout and the stderr of both adds,
+/// `networks.json`, the log of the Service, and each `--json` output. It
+/// looks for each exact value of the key file of the good add, and for
+/// the part after its prefix. It also looks for each word of the form of
+/// a token.
 ///
 /// Falsification: put the node key into the cause of `tailcat_show` in
 /// `lptr-daemon/src/router.rs`. The scan of the show output goes RED.
+/// Print the token in the Service log after the node start, and the scan
+/// of the log goes RED.
 #[test]
-fn the_key_file_has_mode_0600_and_no_output_holds_a_key() {
+fn lan_tailcat_the_key_file_has_mode_0600_and_no_output_holds_a_key() {
     use std::os::unix::fs::PermissionsExt;
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
@@ -328,7 +351,18 @@ fn the_key_file_has_mode_0600_and_no_output_holds_a_key() {
         .arg("--log-level")
         .arg("debug")
         .start();
-    let id = add_joined(tmp.path(), "cat", None);
+    relay.set_relay_down(true);
+    let (failed, _) = add(tmp.path(), "cat", None);
+    relay.set_relay_down(false);
+    let (failed_out, failed_err) = texts(&failed);
+    assert_eq!(failed.status.code(), Some(1), "{failed_out}{failed_err}");
+    assert!(failed_err.contains("join failed"), "{failed_err}");
+
+    let (added, _) = add(tmp.path(), "cat", None);
+    let (added_out, added_err) = texts(&added);
+    assert!(added.status.success(), "the add must pass: {added_err}");
+    assert_eq!(added_out, "added \"cat\" (joined)\n");
+    let id = tailcat_row(tmp.path()).expect("the list holds the Tailcat row")[0].clone();
 
     let folder = state_folder(tmp.path(), &id);
     let path = folder.join("keys.json");
@@ -347,10 +381,17 @@ fn the_key_file_has_mode_0600_and_no_output_holds_a_key() {
     }
     assert!(keys["region"].is_i64(), "the region: {keys}");
 
-    let mut outputs = vec![(
-        "networks.json".to_string(),
-        std::fs::read_to_string(tmp.path().join("networks.json")).unwrap(),
-    )];
+    let mut outputs = vec![
+        (
+            "networks.json".to_string(),
+            std::fs::read_to_string(tmp.path().join("networks.json")).unwrap(),
+        ),
+        (
+            "the failed add".to_string(),
+            format!("{failed_out}{failed_err}"),
+        ),
+        ("the add".to_string(), format!("{added_out}{added_err}")),
+    ];
     for args in [
         vec!["network", "show", "cat", "--json"],
         vec!["network", "peers", "cat", "--json"],
@@ -379,11 +420,30 @@ fn the_key_file_has_mode_0600_and_no_output_holds_a_key() {
         for secret in &secrets {
             assert!(!text.contains(secret.as_str()), "{name} holds a key");
         }
-        let token = text
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find(|word| word.starts_with("tc") && word.len() >= 64);
-        assert!(token.is_none(), "{name} holds a token");
+        assert!(!holds_token(text), "{name} holds a token");
     }
+}
+
+/// The token scan finds a token with a `-` or a `_` in its first 64
+/// characters. A short word and a long word of another start do not
+/// count.
+///
+/// Falsification: split the words at each character that is not a
+/// letter or a digit. The first token then splits, and the test goes
+/// RED.
+#[test]
+fn the_token_scan_reads_the_whole_base64url_alphabet() {
+    let body = "a-b_".repeat(20);
+    assert!(
+        holds_token(&format!("node tc{body}\n")),
+        "a token with - and _"
+    );
+    assert!(
+        holds_token(&format!("\"token\":\"tc{body}\"")),
+        "a token in JSON"
+    );
+    assert!(!holds_token("tcp-connect tc-short"), "short words");
+    assert!(!holds_token(&format!("x{body}tc")), "another start");
 }
 
 /// A second Tailcat network is refused with `network_type_exists`, exit
@@ -393,7 +453,7 @@ fn the_key_file_has_mode_0600_and_no_output_holds_a_key() {
 /// `lptr-daemon/src/router.rs`. The second add then passes, and the
 /// exit code goes RED.
 #[test]
-fn a_second_tailcat_network_is_refused() {
+fn lan_tailcat_a_second_tailcat_network_is_refused() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -425,7 +485,7 @@ fn a_second_tailcat_network_is_refused() {
 /// `lptr-daemon/src/network/tailcat.rs`. The address then changes, and
 /// the address assertion goes RED.
 #[test]
-fn a_restart_keeps_the_keys_and_the_tunnel_address() {
+fn lan_tailcat_a_restart_keeps_the_keys_and_the_tunnel_address() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let svc = relay.service(tmp.path()).start();
@@ -449,6 +509,152 @@ fn a_restart_keeps_the_keys_and_the_tunnel_address() {
     assert_eq!(row[2], "joined", "{row:?}");
     assert_eq!(row[3], before, "the tunnel address stays");
     assert_eq!(std::fs::read(&keys).unwrap(), keys_before, "the keys stay");
+}
+
+/// Wait until the Tailcat row of `dir` reads `joined`. Give the last row.
+fn wait_joined(dir: &Path) -> Option<Vec<String>> {
+    let deadline = Instant::now() + JOIN_DEADLINE + Duration::from_secs(5);
+    let mut row = None;
+    while Instant::now() < deadline {
+        row = tailcat_row(dir);
+        if row.as_ref().is_some_and(|r| r[2] == "joined") {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    row
+}
+
+/// A restart of a profile on a relay server of the user reads `joined`.
+/// The start uses the saved relay source, so it fetches no relay map.
+///
+/// The relay map is down during the restart. A start on the public
+/// relay source would fail at the fetch of the map.
+///
+/// Falsification: let the start of a saved profile in
+/// `lptr-daemon/src/lib.rs` take the relay source `public`. The fetch of
+/// the map then fails, and the state assertion goes RED.
+#[test]
+fn lan_tailcat_a_restart_on_an_own_relay_reads_joined() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let svc = relay.service(tmp.path()).start();
+    add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    drop(svc);
+
+    relay.set_map_down(true);
+    let fetches = relay.map_fetches();
+    let _svc = relay.service(tmp.path()).start();
+    let row = wait_joined(tmp.path()).expect("the row after the restart");
+    assert_eq!(row[2], "joined", "{row:?}");
+    assert_eq!(relay.map_fetches(), fetches, "no fetch of the relay map");
+}
+
+/// A saved profile whose key file holds a value that is no key starts
+/// on new keys and reads `joined`. This holds for the node key, the
+/// pre-shared key, and the check key.
+///
+/// Falsification: let the read of the key file in
+/// `lptr-daemon/src/network/tailcat.rs` skip the parse of the keys. The
+/// start then fails on the damaged key, and the state assertion goes
+/// RED.
+#[test]
+fn lan_tailcat_a_damaged_key_value_gives_new_keys_at_the_start() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let svc = relay.service(tmp.path()).start();
+    let id = add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    drop(svc);
+    let path = state_folder(tmp.path(), &id).join("keys.json");
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+
+    for field in ["node_key", "psk", "check_key"] {
+        let mut keys = read(&path);
+        keys[field] = serde_json::Value::from("damaged");
+        std::fs::write(&path, keys.to_string()).unwrap();
+        let svc = relay.service(tmp.path()).start();
+        let row = wait_joined(tmp.path()).expect("the row after the restart");
+        assert_eq!(row[2], "joined", "{field}: {row:?}");
+        let keys = read(&path);
+        assert!(
+            keys[field]
+                .as_str()
+                .is_some_and(|t| t != "damaged" && !t.is_empty()),
+            "{field}: a new key in the file"
+        );
+        drop(svc);
+    }
+}
+
+/// A saved profile whose state folder is gone starts on new keys and
+/// reads `joined`. The start makes the folder with mode 0700 and a new
+/// key file with mode 0600.
+///
+/// Falsification: drop the folder creation of `load_or_create` in
+/// `lptr-daemon/src/network/tailcat.rs`. The start then fails, and the
+/// state assertion goes RED.
+#[test]
+fn lan_tailcat_a_saved_profile_with_no_state_folder_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let svc = relay.service(tmp.path()).start();
+    let id = add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    drop(svc);
+    let folder = state_folder(tmp.path(), &id);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let _svc = relay.service(tmp.path()).start();
+    let row = wait_joined(tmp.path()).expect("the row after the restart");
+    assert_eq!(row[2], "joined", "{row:?}");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&folder), 0o700, "the folder");
+    assert_eq!(mode(&folder.join("keys.json")), 0o600, "the new key file");
+}
+
+/// A failed join whose registry write fails at the rollback keeps the
+/// profile and its key file.
+///
+/// The relay server refuses, so the relay check of the add fails. After
+/// the key file came, the data folder takes mode 0500. The rollback then
+/// cannot write `networks.json`, so the profile stays in the registry.
+///
+/// Falsification: let the rollback in `lptr-daemon/src/router.rs`
+/// delete the state folder also after a failed registry write. The key
+/// file then goes, and the last assertion goes RED.
+#[test]
+fn lan_tailcat_a_failed_rollback_write_keeps_the_profile_and_its_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    relay.set_relay_down(true);
+    let data = tmp.path().to_path_buf();
+    let adding = std::thread::spawn(move || add(&data, "cat", None).0);
+    let deadline = Instant::now() + JOIN_DEADLINE;
+    while files_named(tmp.path(), "keys.json").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o500);
+    let output = adding.join().expect("the add thread");
+    set_mode(0o700);
+    relay.set_relay_down(false);
+
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("join failed"), "join_failed: {stderr}");
+    let entries = tailcat_entries(tmp.path());
+    assert_eq!(entries.len(), 1, "the profile stays: {entries:?}");
+    let id = entries[0]["id"].as_str().expect("the profile ID");
+    assert!(
+        state_folder(tmp.path(), id).join("keys.json").is_file(),
+        "the key file stays"
+    );
 }
 
 /// The network ID of the EasyTier profile of the three-type test.
@@ -554,7 +760,7 @@ fn set_relay(dir: &Path, network: &str, relay: &str) -> lptr_ipc::ServerMsg {
 /// of the user in `node_config` of `lptr-daemon/src/network/tailcat.rs`.
 /// The node then fetches the map, and the count assertion goes RED.
 #[test]
-fn lan_an_own_relay_fetches_no_map_and_prints_no_notice() {
+fn lan_tailcat_an_own_relay_fetches_no_map_and_prints_no_notice() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -582,7 +788,7 @@ fn lan_an_own_relay_fetches_no_map_and_prints_no_notice() {
 /// `lptr-daemon/src/lib.rs`. The key file assertion after `down` then
 /// goes RED.
 #[test]
-fn lan_down_and_up_keep_the_keys_and_the_address() {
+fn lan_tailcat_down_and_up_keep_the_keys_and_the_address() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -632,7 +838,7 @@ fn lan_down_and_up_keep_the_keys_and_the_address() {
 /// `remove_profile` of `lptr-daemon/src/lib.rs`. The key file then
 /// stays, and the key file assertion goes RED.
 #[test]
-fn lan_remove_deletes_the_key_file_and_a_new_add_makes_new_keys() {
+fn lan_tailcat_remove_deletes_the_key_file_and_a_new_add_makes_new_keys() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -672,7 +878,7 @@ fn lan_remove_deletes_the_key_file_and_a_new_add_makes_new_keys() {
 /// `lptr-daemon/src/lib.rs`. The restart then fetches the map again,
 /// and the count assertion goes RED.
 #[test]
-fn lan_a_relay_change_restarts_the_node_on_the_new_relay() {
+fn lan_tailcat_a_relay_change_restarts_the_node_on_the_new_relay() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = relay.service(tmp.path()).start();
@@ -725,7 +931,7 @@ fn lan_a_relay_change_restarts_the_node_on_the_new_relay() {
 /// profile is the seed of a second Service that advertises nothing. No
 /// profile reaches a public control plane or a public relay server.
 #[test]
-fn lan_three_types_run_in_one_service() {
+fn lan_tailcat_three_types_run_in_one_service() {
     use common::easytier::{JOIN_ADDR, SEED_ADDR, add_profile, seed_url, wait_for_listener};
     use common::headscale::{HeadscaleFixture, join_one};
     let relay = TestRelay::start();
