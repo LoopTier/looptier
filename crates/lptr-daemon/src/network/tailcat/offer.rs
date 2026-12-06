@@ -669,9 +669,9 @@ impl PathOffers {
     /// The Target reads one message and answers with one message. The
     /// answer is its own offer, or `path_none`. It is `path_none` when the
     /// Target has no Tailcat profile or the offer names another network.
-    /// The Target then waits for the close of the opener. Three faults
-    /// close the stream and save nothing: a second message, a body that
-    /// does not parse, and a body over a bound. A valid offer lands in
+    /// The Target then waits for the close of the opener. A second
+    /// message closes the stream and saves nothing. So do a body that
+    /// does not parse and a body over a bound. A valid offer lands in
     /// the peer file after the close of the opener.
     pub(crate) async fn answer<S: PathStream>(
         &self,

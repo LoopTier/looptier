@@ -946,9 +946,9 @@ mod tests {
     /// An offer whose token does not start with `tc` is not saved. The
     /// line names the cause and holds no token.
     ///
-    /// Falsification: let `token_form` take any prefix. The library
-    /// then reads the token body, and the offer is saved: the test goes
-    /// RED.
+    /// Falsification: let `token_form` take any prefix. The form
+    /// assertion then goes RED. The library refuses the token too, so
+    /// the end stays the same.
     #[test]
     fn a_token_of_another_form_is_not_saved() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -956,6 +956,9 @@ mod tests {
         let offers = PathOffers::new();
         let good = hand_token(OWN_HOST, false, 7);
         let token = format!("xx{}", &good[2..]);
+        assert!(token_form(&good), "the hand token has the form");
+        assert!(!token_form(&token), "the form check refuses the token");
+        assert!(!token_form(&format!("{good}=")), "the form has no padding");
         let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::Form));
         assert_not_saved(&token, end, tmp.path(), &lines);

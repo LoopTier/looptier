@@ -34,6 +34,9 @@ const EXCHANGE_WAIT: Duration = Duration::from_secs(60);
 /// The time that a case gives an exchange that must save nothing.
 const QUIET_WAIT: Duration = Duration::from_secs(10);
 
+/// The text of the warning of B about the blocked discovery daemon.
+const BLOCKED_DISCOVERY: &str = "the DNS-SD daemon is not available";
+
 /// The name of the Tailcat network of each Service.
 const NETWORK: &str = "cat";
 
@@ -84,6 +87,9 @@ struct Pair {
 impl Pair {
     /// Start A and B. A controls B, and B holds no grant on A.
     ///
+    /// The record of A in B also holds a control link. A command of B
+    /// toward A therefore leaves B and meets the gate of A.
+    ///
     /// `older` removes the `path` purpose from the stream table of B, as
     /// in a build before the exchange.
     fn start(relay: &TestRelay, older: bool) -> Self {
@@ -98,7 +104,7 @@ impl Pair {
                 a.dir(),
                 Markers {
                     grant: Some(1_789_000_000),
-                    link: None,
+                    link: Some(1_789_000_000),
                 },
             )],
         );
@@ -179,6 +185,9 @@ impl Pair {
     }
 
     /// The lines of A and B at the `warn` and `error` levels.
+    ///
+    /// The fixture keeps B away from the discovery daemon, and B warns
+    /// about that once. The list leaves that line out.
     fn warnings(&self) -> Vec<String> {
         let mut lines = self.log.lines_with(" WARN ");
         lines.extend(self.log.lines_with(" ERROR "));
@@ -186,7 +195,8 @@ impl Pair {
             self.b
                 .captured_stderr()
                 .into_iter()
-                .filter(|line| line.contains(" WARN ") || line.contains(" ERROR ")),
+                .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+                .filter(|line| !line.contains(BLOCKED_DISCOVERY)),
         );
         lines
     }
@@ -407,8 +417,10 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
             .await
             .expect("both peer files exist within 60 s");
 
+        // The path comes from the list of B, so it needs the running B.
+        let b_path = pair.b_file();
         pair.b.stop_and_collect();
-        std::fs::write(pair.b_file(), "{").expect("the broken file must be written");
+        std::fs::write(&b_path, "{").expect("the broken file must be written");
         pair.b = start_b(&relay, pair.b_dir.path(), false);
         pair.a
             .seed_peer_process(pair.b_dir.path(), "b", pair.b.port);
@@ -420,7 +432,7 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
             .await
             .expect("B writes a good peer file again within 60 s");
         assert!(b_file.confirmed_offer().is_some());
-        assert_eq!(mode_of(&pair.b_file()), 0o600);
+        assert_eq!(mode_of(&b_path), 0o600);
         assert!(
             pair.b
                 .captured_stderr()
