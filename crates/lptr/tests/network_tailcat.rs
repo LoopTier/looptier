@@ -457,8 +457,8 @@ const EASYTIER_NETWORK: &str = "tailcat-beside-easytier";
 /// The secret of the EasyTier profile of the three-type test.
 const EASYTIER_SECRET: &str = "a-test-secret-of-the-easytier-profile";
 
-/// The wait for the `error` state after a relay stop: two failed relay
-/// checks after the next check time, with their bounds.
+/// The wait for the `error` state after a relay stop. It holds two
+/// failed relay checks after the next check time, with their bounds.
 const RELAY_ERROR_WAIT: Duration = Duration::from_secs(150);
 
 /// The cells of the `network list` row of the type `network_type`.
