@@ -1057,3 +1057,79 @@ fn a_failed_key_file_decode_leaves_no_plain_copy() {
     assert!(!keys, "the file reads as no keys");
     assert_eq!(plain_frees, 0, "a freed block held the node key");
 }
+
+/// Write the key file `bytes` into `folder`, then read the file with the
+/// arm on. Give whether the read gave keys and the count of the plain
+/// frees. The caller holds [`serial`].
+fn read_armed(folder: &Path, bytes: Vec<u8>) -> (bool, usize) {
+    let path = folder.join(lptr_daemon::network::tailcat::KEYS_FILE);
+    std::fs::write(&path, &bytes).expect("the key file");
+    drop(bytes);
+    plain_frees_of(|| lptr_daemon::network::tailcat::read_keys(folder).is_some())
+}
+
+/// A key file whose node key holds an escape frees no plain copy of the
+/// key. The file reads as no keys.
+///
+/// The escape names the colon of the key. The decode of an escape writes
+/// the whole key into a scratch buffer of the parser. That buffer frees
+/// its bytes unwiped.
+///
+/// Falsification: drop the backslash check of `parse_keys` of the
+/// Tailcat key file. The decode then reads the escaped key through the
+/// scratch buffer, and the count goes RED.
+#[test]
+fn an_escaped_key_in_the_key_file_leaves_no_plain_copy() {
+    let _one = serial();
+    let tmp = tempfile::TempDir::new().expect("a folder");
+    let text = format!(
+        "{{\"v\":1,\"node_key\":\"privkey\\u003a{FILE_KEY_HEX}\",\"psk\":\"psk:{}\",\
+         \"region\":null,\"check_key\":\"privkey:{}\"}}",
+        "4d".repeat(32),
+        "3b".repeat(32)
+    );
+    let (keys, plain_frees) = read_armed(tmp.path(), text.into_bytes());
+    assert_eq!(plain_frees, 0, "a freed block held the node key");
+    assert!(!keys, "the file reads as no keys");
+}
+
+/// A key file with bytes that are not UTF-8 after the node key frees no
+/// plain copy of the key. The file reads as no keys.
+///
+/// Falsification: let `parse_keys` of the Tailcat key file check the
+/// UTF-8 of a plain copy of the bytes. The release of that copy then
+/// frees the node key, and the count goes RED.
+#[test]
+fn a_key_before_bad_utf8_in_the_key_file_leaves_no_plain_copy() {
+    let _one = serial();
+    let tmp = tempfile::TempDir::new().expect("a folder");
+    let mut bytes =
+        format!("{{\"v\":1,\"node_key\":\"privkey:{FILE_KEY_HEX}\",\"psk\":\"").into_bytes();
+    bytes.extend_from_slice(&[0xff, 0xfe]);
+    bytes.extend_from_slice(b"\"}");
+    let (keys, plain_frees) = read_armed(tmp.path(), bytes);
+    assert_eq!(plain_frees, 0, "a freed block held the node key");
+    assert!(!keys, "the file reads as no keys");
+}
+
+/// A key file whose `region` holds a key text frees no plain copy of the
+/// key. The file reads as no keys.
+///
+/// Falsification: let the region field of the Tailcat key file take the
+/// decode of serde. Its error then quotes the key text, and the count
+/// goes RED.
+#[test]
+fn a_key_text_in_the_region_field_leaves_no_plain_copy() {
+    let _one = serial();
+    let tmp = tempfile::TempDir::new().expect("a folder");
+    let text = format!(
+        "{{\"v\":1,\"node_key\":\"privkey:{}\",\"psk\":\"psk:{}\",\
+         \"region\":\"privkey:{FILE_KEY_HEX}\",\"check_key\":\"privkey:{}\"}}",
+        "5c".repeat(32),
+        "4d".repeat(32),
+        "3b".repeat(32)
+    );
+    let (keys, plain_frees) = read_armed(tmp.path(), text.into_bytes());
+    assert_eq!(plain_frees, 0, "a freed block held the node key");
+    assert!(!keys, "the file reads as no keys");
+}

@@ -11,8 +11,9 @@
 //! and the saved region, so the token of the Point stays the same.
 //!
 //! Each buffer that holds a key clears its bytes before its release: the
-//! write buffer, the text of a read, and each key field, also after a
-//! failed decode.
+//! write buffer, the bytes of a read, and each key field, also after a
+//! failed decode. The read refuses each file form that would make the
+//! decode copy a key into a plain buffer or into an error text.
 //!
 //! An enabled profile whose node did not start tries again by itself
 //! ([`retry`]). The first wait is 5 s. Each later wait is twice the last
@@ -46,6 +47,7 @@ const KEYS_TEXT_BYTES: usize = 1024;
 #[derive(Serialize, Deserialize)]
 pub struct TailcatKeys {
     /// The version of the file.
+    #[serde(deserialize_with = "version_number")]
     v: u32,
     /// The text of the private node key of the tunnel server.
     #[serde(serialize_with = "key_text", deserialize_with = "wiped_key")]
@@ -55,6 +57,7 @@ pub struct TailcatKeys {
     psk: Zeroizing<String>,
     /// The number of the relay region of the tunnel server. It is
     /// absent until the first start picks the region.
+    #[serde(default, deserialize_with = "region_number")]
     region: Option<i32>,
     /// The text of the private key of the relay check client.
     #[serde(serialize_with = "key_text", deserialize_with = "wiped_key")]
@@ -71,6 +74,75 @@ fn key_text<S: Serializer>(text: &Zeroizing<String>, serializer: S) -> Result<S:
 /// The decoded text moves into the owner without a copy.
 fn wiped_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
     String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+/// The error of a number field of the key file that holds no number.
+///
+/// The text is fixed. The default error of serde quotes a text value,
+/// and that value can be a key.
+const NOT_A_NUMBER: &str = "the field holds no number";
+
+/// Read a number field of the key file. A null reads as `None`.
+///
+/// A text in the field fails with [`NOT_A_NUMBER`], so the error holds
+/// no part of the file.
+fn plain_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    use serde::de::{Error, Visitor};
+
+    /// The visitor of a number field.
+    struct Number;
+
+    impl<'de> Visitor<'de> for Number {
+        type Value = Option<i64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a number")
+        }
+
+        fn visit_i64<E: Error>(self, v: i64) -> Result<Option<i64>, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<Option<i64>, E> {
+            i64::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(NOT_A_NUMBER))
+        }
+
+        fn visit_str<E: Error>(self, _: &str) -> Result<Option<i64>, E> {
+            Err(E::custom(NOT_A_NUMBER))
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: Error>(self) -> Result<Option<i64>, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Option<i64>, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_option(Number)
+}
+
+/// Read the version field of the key file.
+fn version_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    use serde::de::Error;
+    plain_number(deserializer)?
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| D::Error::custom(NOT_A_NUMBER))
+}
+
+/// Read the region field of the key file.
+fn region_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    use serde::de::Error;
+    plain_number(deserializer)?
+        .map(|n| i32::try_from(n).map_err(|_| D::Error::custom(NOT_A_NUMBER)))
+        .transpose()
 }
 
 impl TailcatKeys {
@@ -122,18 +194,46 @@ pub fn relay_of(params: Option<&serde_json::Value>) -> String {
         .to_string()
 }
 
-/// Read the text of the key file of the folder `dir`.
+/// Read the bytes of the key file of the folder `dir`.
 ///
-/// The text clears its bytes at its drop.
-fn read_text(dir: &Path) -> Result<Zeroizing<String>, std::io::Error> {
-    std::fs::read_to_string(dir.join(KEYS_FILE)).map(Zeroizing::new)
+/// The bytes go into one buffer that clears them at its drop. The buffer
+/// has its full size before the read, so it never grows and frees no
+/// copy. It holds one byte more than the write buffer. A file that fills
+/// it is thus longer than any file of a write.
+fn read_bytes(dir: &Path) -> Result<Zeroizing<Vec<u8>>, std::io::Error> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(dir.join(KEYS_FILE))?;
+    let mut bytes = Zeroizing::new(vec![0u8; KEYS_TEXT_BYTES + 1]);
+    let mut len = 0;
+    while len < bytes.len() {
+        match file.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(len);
+    Ok(bytes)
 }
 
-/// The keys of a key file text.
+/// The keys of the bytes of a key file.
+///
+/// The write of this build makes no file that is longer than the write
+/// buffer. Its file holds no backslash, starts with `{`, and is UTF-8. A file without these marks is damaged and gives `None`. The
+/// check reads the bytes alone, before the decode. The decode of such a
+/// file could copy a key into a plain buffer or into its error text.
 ///
 /// A text that does not parse, an incomplete file, and a value that is
-/// no key each give `None`.
-fn parse_keys(text: &str) -> Option<TailcatKeys> {
+/// no key also give `None`.
+fn parse_keys(bytes: &[u8]) -> Option<TailcatKeys> {
+    if bytes.len() > KEYS_TEXT_BYTES
+        || bytes.contains(&b'\\')
+        || bytes.trim_ascii_start().first() != Some(&b'{')
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
     let keys: TailcatKeys = serde_json::from_str(text).ok()?;
     keys.is_valid().then_some(keys)
 }
@@ -143,7 +243,7 @@ fn parse_keys(text: &str) -> Option<TailcatKeys> {
 /// A missing file, a file that does not parse, and an incomplete file
 /// each give `None`. So does a value that is no key.
 pub fn read_keys(dir: &Path) -> Option<TailcatKeys> {
-    parse_keys(&read_text(dir).ok()?)
+    parse_keys(&read_bytes(dir).ok()?)
 }
 
 /// Read the saved relay region of the folder `dir`, if any.
@@ -202,9 +302,9 @@ fn close_folder(dir: &Path) -> Result<(), std::io::Error> {
 pub fn load_or_create(dir: &Path) -> Result<TailcatKeys, std::io::Error> {
     std::fs::create_dir_all(dir)?;
     close_folder(dir)?;
-    match read_text(dir) {
-        Ok(text) => {
-            if let Some(keys) = parse_keys(&text) {
+    match read_bytes(dir) {
+        Ok(bytes) => {
+            if let Some(keys) = parse_keys(&bytes) {
                 return Ok(keys);
             }
         }
@@ -458,6 +558,40 @@ mod tests {
             assert_ne!(second.node_key, first.node_key, "{field}: a new node key");
             let saved = read_keys(&dir).expect("the new file holds valid keys");
             assert_eq!(saved.node_key, second.node_key, "{field}: the new file");
+        }
+    }
+
+    /// A key file with an empty key value gives new keys. This holds for
+    /// each of the three keys. No log line of the load holds a key of the
+    /// damaged file.
+    ///
+    /// Falsification: let `is_valid` take an empty key value. The damaged
+    /// file then reads as keys, and the first assertion goes RED. Let the
+    /// load log the bytes of a damaged file. The line then holds a key,
+    /// and the line assertion goes RED.
+    #[test]
+    fn an_empty_key_value_gives_new_keys_and_no_line_holds_the_file() {
+        for field in ["node_key", "psk", "check_key"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let dir = tmp.path().join("tailcat-01");
+            let first = load_or_create(&dir).unwrap();
+            let path = dir.join(KEYS_FILE);
+            let mut file: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file[field] = serde_json::Value::from("");
+            std::fs::write(&path, file.to_string()).unwrap();
+            assert!(
+                read_keys(&dir).is_none(),
+                "{field}: an empty value reads as no keys"
+            );
+            let (second, lines) = lptr_log::capture::lines(|| load_or_create(&dir).unwrap());
+            assert!(second.is_valid(), "{field}: new keys");
+            assert_ne!(second.node_key, first.node_key, "{field}: a new node key");
+            for (_, line) in &lines {
+                for key in [&first.node_key, &first.psk, &first.check_key] {
+                    assert!(!line.contains(key.as_str()), "{field}: no key: {line}");
+                }
+            }
         }
     }
 
