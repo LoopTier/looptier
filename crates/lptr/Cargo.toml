@@ -7,9 +7,16 @@ license.workspace = true
 description = "LoopTier CLI: device connection and remote control."
 
 [features]
-default = ["net-tailscale", "net-easytier"]
+default = ["net-tailscale", "net-easytier", "net-tailcat"]
 net-tailscale = ["lptr-daemon/net-tailscale"]
 net-easytier = ["lptr-daemon/net-easytier"]
+# The Tailcat network type. It needs `net-tailscale`.
+net-tailcat = ["net-tailscale", "lptr-daemon/net-tailcat"]
+# Pass the test hooks of the embedded stacks through. The dev
+# dependency below turns the feature on for the tests of this crate,
+# and for no other build. The `lptr` binary of a release build
+# therefore never reads the relay variables of the Tailcat tests.
+tsnet-test-hooks = ["lptr-transport/tsnet-test-hooks"]
 # Pass the slow-close test hook of the transport crate through. The
 # dev dependency below turns the feature on for the tests of this
 # crate, and for no other build. The `lptr` binary of a release build
@@ -113,6 +120,7 @@ lptr = { path = ".", default-features = false, features = [
     "close-test-hooks",
     "easytier-test-hooks",
     "test-util",
+    "tsnet-test-hooks",
 ] }
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"

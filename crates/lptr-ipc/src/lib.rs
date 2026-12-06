@@ -991,6 +991,9 @@ pub const ERR_PEERS_LOCAL: &str = "peers_local";
 pub const ERR_DUPLICATE_NAME: &str = "duplicate_name";
 /// Error code: the network add join failed.
 pub const ERR_JOIN_FAILED: &str = "join_failed";
+/// Error code: the Point already holds a profile of a type that allows
+/// one profile only.
+pub const ERR_NETWORK_TYPE_EXISTS: &str = "network_type_exists";
 /// Error code: the command needs a network profile with its enabled
 /// flag, and the profile is stopped.
 pub const ERR_NETWORK_STOPPED: &str = "network_stopped";
@@ -1984,6 +1987,43 @@ pub struct NetworkAddExtraParams {
     /// The EasyTier virtual address (auto or a CIDR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// The relay source of a Tailcat profile: `public` or the DNS name
+    /// of one relay server of the user. At most [`MAX_RELAY_LEN`] bytes.
+    /// An absent value reads as `public`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+}
+
+/// The relay source of a Tailcat profile with the free relay servers of
+/// Tailscale.
+pub const RELAY_PUBLIC: &str = "public";
+
+/// The longest relay value of a Tailcat profile, in bytes. It is the
+/// longest DNS name.
+pub const MAX_RELAY_LEN: usize = 253;
+
+/// Whether `value` is a relay source of a Tailcat profile.
+///
+/// The value is `public`, or a DNS name of at most [`MAX_RELAY_LEN`]
+/// bytes. Each label of the name has 1 to 63 bytes. A label holds ASCII
+/// letters, digits, and hyphens. It does not start or end with a hyphen.
+/// The client and the Service run the same check.
+pub fn is_relay_value(value: &str) -> bool {
+    if value == RELAY_PUBLIC {
+        return true;
+    }
+    if value.is_empty() || value.len() > MAX_RELAY_LEN {
+        return false;
+    }
+    value.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Parameters for the `network_set` command.
@@ -2275,6 +2315,37 @@ pub struct NetworkShowEasytier {
     pub peers: Vec<NetworkPeerDial>,
 }
 
+/// The result of `network_show` for a Tailcat profile.
+///
+/// No field holds a tunnel key or a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkShowTailcat {
+    /// The profile ID.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// The network type: `tailcat`.
+    #[serde(rename = "type")]
+    pub network_type: String,
+    /// The state word.
+    pub state: String,
+    /// The cause of the `error` state. Absent in every other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The enabled flag of the profile.
+    pub enabled: bool,
+    /// The tunnel address of the Point. Absent with no running tunnel
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The relay source: `public` or the host name of the relay server.
+    pub relay: String,
+    /// The number of the relay region of the tunnel server. Absent
+    /// before the first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<i32>,
+}
+
 /// The value of an absent `enabled` field.
 fn enabled_default() -> bool {
     true
@@ -2309,6 +2380,9 @@ pub enum NetworkShowResult {
     /// The EasyTier detail.
     #[serde(rename = "easytier")]
     Easytier(NetworkShowEasytier),
+    /// The Tailcat detail.
+    #[serde(rename = "tailcat")]
+    Tailcat(NetworkShowTailcat),
 }
 
 /// One overlay peer in the `network_peers` result.
@@ -4655,6 +4729,74 @@ pub struct AgentSessionStopResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relay check takes `public` and a DNS name. It refuses a text
+    /// with a space, an empty label, a label with a hyphen at an end, a
+    /// label over 63 bytes, and a name over 253 bytes.
+    #[test]
+    fn the_relay_value_is_public_or_a_dns_name() {
+        for good in ["public", "relay.example.org", "a-1.b2", "localhost"] {
+            assert!(is_relay_value(good), "{good}");
+        }
+        let long_label = "a".repeat(64);
+        let long_name = format!("{}bb", "a.".repeat(126));
+        assert_eq!(long_name.len(), MAX_RELAY_LEN + 1);
+        for bad in [
+            "",
+            "not a host",
+            "a..b",
+            "-a.b",
+            "a-.b",
+            "a_b.c",
+            "tcp://a.b",
+            "a.b:443",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(!is_relay_value(bad), "{bad}");
+        }
+        let longest = format!("a{}", &long_name[2..]);
+        assert_eq!(longest.len(), MAX_RELAY_LEN);
+        assert!(is_relay_value(&longest), "a name of 253 bytes");
+    }
+
+    /// The show result of a Tailcat profile carries `kind` and `type`.
+    /// An absent cause, address, and region stay out of the document.
+    #[test]
+    fn the_tailcat_show_result_names_its_type() {
+        let result = NetworkShowResult::Tailcat(NetworkShowTailcat {
+            id: "tailcat-01".to_string(),
+            name: "cat".to_string(),
+            network_type: "tailcat".to_string(),
+            state: "joined".to_string(),
+            cause: None,
+            enabled: true,
+            address: None,
+            relay: "public".to_string(),
+            region: None,
+        });
+        let body = encode_body(&result).unwrap();
+        let value: ciborium::value::Value = ciborium::from_reader(body.as_slice()).unwrap();
+        let text = |key: &str| {
+            value.as_map().and_then(|map| {
+                map.iter()
+                    .find(|(k, _)| k.as_text() == Some(key))
+                    .and_then(|(_, v)| v.as_text().map(str::to_string))
+            })
+        };
+        assert_eq!(text("kind").as_deref(), Some("tailcat"));
+        assert_eq!(text("type").as_deref(), Some("tailcat"));
+        for absent in ["cause", "address", "region"] {
+            let present = value
+                .as_map()
+                .is_some_and(|map| map.iter().any(|(k, _)| k.as_text() == Some(absent)));
+            assert!(!present, "{absent} must stay out");
+        }
+        match decode_body::<NetworkShowResult>(&body).unwrap() {
+            NetworkShowResult::Tailcat(back) => assert_eq!(back.relay, "public"),
+            other => panic!("the variant must stay: {other:?}"),
+        }
+    }
 
     /// The five agent commands stand on the IPC surface.
     ///

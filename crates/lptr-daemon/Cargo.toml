@@ -7,9 +7,12 @@ license.workspace = true
 description = "LoopTier service daemon: startup, IPC server, request routing."
 
 [features]
-default = ["net-tailscale", "net-easytier"]
+default = ["net-tailscale", "net-easytier", "net-tailcat"]
 net-tailscale = ["lptr-transport/net-tailscale"]
 net-easytier = ["lptr-transport/net-easytier"]
+# The Tailcat network type. Its tunnel joins the archive of the
+# Tailscale stack, so the feature needs `net-tailscale`.
+net-tailcat = ["net-tailscale", "lptr-transport/net-tailcat"]
 # The commit hold of the link manager serves the revoke tests. The
 # test code of this crate also lowers the key update triggers. That
 # hook lives in the secure crate.

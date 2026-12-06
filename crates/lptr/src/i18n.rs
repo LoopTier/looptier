@@ -1300,7 +1300,17 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "error-network-type-exists",
+    "usage-network-relay",
+    "msg-network-add-tailcat-help",
+    "msg-network-add-relay-help",
+    "msg-network-tailcat-notice",
+    "label-cause",
+    "label-tunnel-address",
+    "label-relay",
+    "label-relay-region",
+];
 
 /// The catalog key of a parameter error.
 const INVALID_PARAMS_KEY: &str = "error-invalid-params";

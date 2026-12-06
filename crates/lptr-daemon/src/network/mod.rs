@@ -8,6 +8,7 @@ pub mod hints;
 pub mod local_status;
 pub mod local_watch;
 pub mod registry;
+pub mod tailcat;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,9 @@ pub enum NetworkType {
     Tailscale,
     /// An EasyTier virtual network.
     Easytier,
+    /// A Tailcat network: one tunnel server and the tunnel clients of
+    /// the linked Points.
+    Tailcat,
     /// An unknown type from a newer version. The string holds the raw
     /// type name.
     #[serde(untagged)]
@@ -36,6 +40,7 @@ impl std::fmt::Display for NetworkType {
             Self::Local => write!(f, "local"),
             Self::Tailscale => write!(f, "tailscale"),
             Self::Easytier => write!(f, "easytier"),
+            Self::Tailcat => write!(f, "tailcat"),
             Self::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -159,6 +164,7 @@ mod tests {
         assert_eq!(NetworkType::Local.to_string(), "local");
         assert_eq!(NetworkType::Tailscale.to_string(), "tailscale");
         assert_eq!(NetworkType::Easytier.to_string(), "easytier");
+        assert_eq!(NetworkType::Tailcat.to_string(), "tailcat");
         assert_eq!(
             NetworkType::Unknown("frobnet".to_string()).to_string(),
             "frobnet"
@@ -191,6 +197,9 @@ mod tests {
         let json = serde_json::to_string(&known).unwrap();
         let back: NetworkType = serde_json::from_str(&json).unwrap();
         assert_eq!(back, NetworkType::Tailscale);
+
+        let tailcat: NetworkType = serde_json::from_str("\"tailcat\"").unwrap();
+        assert_eq!(tailcat, NetworkType::Tailcat);
 
         let unknown_json = "\"frobnet\"";
         let back: NetworkType = serde_json::from_str(unknown_json).unwrap();

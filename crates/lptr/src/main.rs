@@ -974,6 +974,18 @@ enum NetworkAddKind {
         #[arg(long, default_value = "auto")]
         address: String,
     },
+    /// Add a Tailcat network. It needs no account and no control server.
+    ///
+    /// Example: `lptr network add tailcat --name home`.
+    Tailcat {
+        /// Display name for the profile.
+        #[arg(long)]
+        name: String,
+        /// The relay source: "public" or the DNS name of a relay server
+        /// of the user. The default is "public".
+        #[arg(long, value_name = "public|host")]
+        relay: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1385,6 +1397,10 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         }
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
             "easytier" => set_arg_help(kind, "peer", cat.get("msg-network-add-peer-help")),
+            "tailcat" => {
+                let kind = kind.about(cat.get("msg-network-add-tailcat-help"));
+                set_arg_help(kind, "relay", cat.get("msg-network-add-relay-help"))
+            }
             _ => kind,
         }),
         _ => action,
@@ -4523,11 +4539,16 @@ fn duplicate_peer(peers: &[String]) -> Option<&str> {
         .map(|(_, url)| url.as_str())
 }
 
-/// `lptr network add tailscale|easytier`: read the secret from stdin,
-/// send `network_add` over IPC.
+/// `lptr network add tailscale|easytier|tailcat`: read the secret from
+/// stdin, send `network_add` over IPC.
+///
+/// A Tailcat add with the relay source `public` prints the notice of the
+/// free relay servers on stderr, after the add passed.
 fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Result<(), CliError> {
     use lptr_ipc::{NetworkAddExtraParams, NetworkAddParams, NetworkAddResult};
 
+    // A Tailcat add of the public relay source prints the notice.
+    let mut public_notice = false;
     // Build the params from the CLI arguments.
     let (network_type, name, read_stdin, extra) = match &kind {
         NetworkAddKind::Tailscale {
@@ -4546,6 +4567,7 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
                 peer: None,
                 peers: None,
                 address: None,
+                relay: None,
             },
         ),
         NetworkAddKind::Easytier {
@@ -4576,6 +4598,37 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
                     peer: None,
                     peers: Some(peer.clone()),
                     address: Some(address.clone()),
+                    relay: None,
+                },
+            )
+        }
+        NetworkAddKind::Tailcat { name, relay } => {
+            let relay = relay
+                .clone()
+                .unwrap_or_else(|| lptr_ipc::RELAY_PUBLIC.to_string());
+            // A value that is not `public` and not a DNS name is a usage
+            // error. The check runs before any IPC call.
+            if !lptr_ipc::is_relay_value(&relay) {
+                eprintln!(
+                    "{}: {}",
+                    cat.error_prefix(),
+                    cat.get1("usage-network-relay", "value", &relay)
+                );
+                process::exit(lptr_ipc::EXIT_CODE_USAGE);
+            }
+            public_notice = relay == lptr_ipc::RELAY_PUBLIC;
+            (
+                "tailcat".to_string(),
+                name.clone(),
+                false,
+                NetworkAddExtraParams {
+                    control_server: None,
+                    hostname: None,
+                    network_id: None,
+                    peer: None,
+                    peers: None,
+                    address: None,
+                    relay: Some(relay),
                 },
             )
         }
@@ -4612,6 +4665,9 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
     cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_ADD, &params, |body| {
         let result: NetworkAddResult = decode_body(body)?;
         commands::network::print_network_add(cat, &result);
+        if public_notice {
+            eprintln!("{}", cat.get("msg-network-tailcat-notice"));
+        }
         Ok(())
     })
 }

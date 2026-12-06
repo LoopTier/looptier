@@ -1844,6 +1844,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let profile_type = match ap.network_type.as_str() {
         "tailscale" => crate::network::NetworkType::Tailscale,
         "easytier" => crate::network::NetworkType::Easytier,
+        "tailcat" => crate::network::NetworkType::Tailcat,
         _ => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), ap.network_type);
@@ -1860,6 +1861,22 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // client left out.
     if profile_type == crate::network::NetworkType::Tailscale {
         ap.params = Some(tailscale_add_params(ap.params.take()));
+    }
+    // A Tailcat profile stores its relay source alone. The check of the
+    // value runs before any write.
+    if profile_type == crate::network::NetworkType::Tailcat {
+        if !cfg!(feature = "net-tailcat") {
+            return join_failed(
+                lptr_transport::TransportError::UnknownNetwork {
+                    name: crate::network::NetworkType::Tailcat.to_string(),
+                }
+                .to_string(),
+            );
+        }
+        match tailcat_add_params(ap.params.take()) {
+            Ok(params) => ap.params = Some(params),
+            Err(msg) => return msg,
+        }
     }
     let started = tokio::time::Instant::now();
 
@@ -1946,6 +1963,8 @@ async fn add_profile_locked(
     peers: Vec<String>,
     started: tokio::time::Instant,
 ) -> ServerMsg {
+    #[cfg(feature = "net-tailcat")]
+    let tailcat = profile_type == crate::network::NetworkType::Tailcat;
     // A Tailscale add without a key starts the node for a login through
     // the browser.
     let keyless = profile_type == crate::network::NetworkType::Tailscale
@@ -1967,6 +1986,17 @@ async fn add_profile_locked(
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
+        // A Point holds one Tailcat profile. The check runs under the
+        // lock of the registry, so two adds cannot both pass it.
+        if profile_type == crate::network::NetworkType::Tailcat && reg.has_type(&profile_type) {
+            let mut args = BTreeMap::new();
+            args.insert("type".to_string(), profile_type.to_string());
+            return ServerMsg::err(IpcError::with_args(
+                lptr_ipc::ERR_NETWORK_TYPE_EXISTS,
+                "error-network-type-exists",
+                args,
+            ));
+        }
         if let Err(_e) = reg.add(
             profile_id.clone(),
             profile_type,
@@ -2062,6 +2092,20 @@ async fn add_profile_locked(
     // Mark the profile as joining.
     if let Ok(mut reg) = daemon.network_registry().lock() {
         reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
+    }
+
+    #[cfg(feature = "net-tailcat")]
+    if tailcat {
+        let Some(net_dir) = data_dir.as_ref().map(|d| d.join("net").join(&profile_id)) else {
+            rollback_profile(daemon, &profile_id, None);
+            return internal_error("lock poisoned");
+        };
+        let relay = ap
+            .params
+            .as_ref()
+            .and_then(|p| p.relay.clone())
+            .unwrap_or_else(|| lptr_ipc::RELAY_PUBLIC.to_string());
+        return add_tailcat_locked(daemon, ap.name, profile_id, net_dir, relay, started).await;
     }
 
     // Start the embedded stack.
@@ -2321,6 +2365,144 @@ async fn join_added_profile(
     }
 }
 
+/// The params of a Tailcat add: the relay source alone.
+///
+/// An absent relay value reads as `public`. A value that is not `public`
+/// and not a DNS name gets the invalid-params error. The other fields of
+/// the client stay out of the profile.
+fn tailcat_add_params(
+    params: Option<lptr_ipc::NetworkAddExtraParams>,
+) -> Result<lptr_ipc::NetworkAddExtraParams, ServerMsg> {
+    let relay = params
+        .and_then(|p| p.relay)
+        .unwrap_or_else(|| lptr_ipc::RELAY_PUBLIC.to_string());
+    if !lptr_ipc::is_relay_value(&relay) {
+        return Err(invalid_params(
+            "relay: the value is not public and not a DNS name".to_string(),
+        ));
+    }
+    Ok(lptr_ipc::NetworkAddExtraParams {
+        control_server: None,
+        hostname: None,
+        network_id: None,
+        peer: None,
+        peers: None,
+        address: None,
+        relay: Some(relay),
+    })
+}
+
+/// Start the node of a new Tailcat profile and wait for `joined`.
+///
+/// The caller holds the lifecycle lock of the profile, and the registry
+/// holds its entry. The call reads or makes the keys, then starts the
+/// tunnel server on a blocking thread. It waits for the first relay
+/// check until the join deadline. A failure closes the node and rolls
+/// the entry and the state folder back, with the key file.
+#[cfg(feature = "net-tailcat")]
+async fn add_tailcat_locked(
+    daemon: &Arc<Daemon>,
+    name: String,
+    profile_id: String,
+    net_dir: std::path::PathBuf,
+    relay: String,
+    started: tokio::time::Instant,
+) -> ServerMsg {
+    let fail = |detail: String| {
+        rollback_profile(daemon, &profile_id, Some(&net_dir));
+        join_failed(detail)
+    };
+    let mut keys = match crate::network::tailcat::load_or_create(&net_dir) {
+        Ok(keys) => keys,
+        Err(e) => return fail(format!("the key file: {e}")),
+    };
+    let config = crate::network::tailcat::node_config(&keys, &relay);
+    let deadline = started + crate::NETWORK_JOIN_DEADLINE;
+    // The start blocks. A start past the deadline ends on its thread,
+    // and the drop of its result closes the node.
+    let start =
+        tokio::task::spawn_blocking(move || lptr_transport::tailcat::TailcatNode::start(&config));
+    let node = match tokio::time::timeout_at(deadline, start).await {
+        Ok(Ok(Ok(node))) => Arc::new(node),
+        Ok(Ok(Err(e))) => return fail(e.to_string()),
+        Ok(Err(e)) => return fail(format!("the join task stopped: {e}")),
+        Err(_) => return fail(join_deadline_detail()),
+    };
+    let address = node.address().to_string();
+    let region = node.region_id();
+    let stack: Arc<dyn lptr_transport::stack::NetworkStack> = node;
+    let saved = match wait_for_relay_check(&stack, deadline).await {
+        Ok(()) => crate::network::tailcat::save_region(&net_dir, &mut keys, region)
+            .map_err(|e| format!("the key file: {e}")),
+        Err(cause) => Err(cause),
+    };
+    drop(keys);
+    if let Err(detail) = saved {
+        close_stack(daemon, &stack, &profile_id).await;
+        return fail(detail);
+    }
+    if !daemon.install_stack(&profile_id, &stack) {
+        close_stack(daemon, &stack, &profile_id).await;
+        rollback_profile(daemon, &profile_id, Some(&net_dir));
+        return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
+    }
+    let state = crate::network::NetworkState::Joined;
+    if let Ok(mut reg) = daemon.network_registry().lock() {
+        reg.set_state(&profile_id, state.clone(), Some(address));
+    }
+    let result = lptr_ipc::NetworkAddResult {
+        id: profile_id,
+        name,
+        state: state.to_string(),
+        auth_url: None,
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The detail of a join that passed the join deadline.
+#[cfg(feature = "net-tailcat")]
+fn join_deadline_detail() -> String {
+    format!(
+        "the network did not answer within {} seconds",
+        crate::NETWORK_JOIN_DEADLINE.as_secs()
+    )
+}
+
+/// Wait until the first relay check of a Tailcat node passed.
+///
+/// The node reads `joined` after a passed check. It reads `error` with
+/// its cause after two failed checks. The answer is that cause, or the
+/// detail of the deadline when no state came in time.
+#[cfg(feature = "net-tailcat")]
+async fn wait_for_relay_check(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    use lptr_transport::stack::StackState;
+    loop {
+        let reader = Arc::clone(stack);
+        let state = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || reader.state_sync()),
+        )
+        .await
+        .map_err(|_| join_deadline_detail())?
+        .map_err(|e| format!("the state read stopped: {e}"))?;
+        match state {
+            StackState::Joined => return Ok(()),
+            StackState::Error(cause) => return Err(cause),
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(join_deadline_detail());
+        }
+        tokio::time::sleep(LOGIN_POLL_STEP).await;
+    }
+}
+
 /// The Tailscale params of an add with the defaults of the Service.
 ///
 /// A missing or empty control server takes the upstream control plane.
@@ -2336,6 +2518,7 @@ pub(crate) fn tailscale_add_params(
         peer: None,
         peers: None,
         address: None,
+        relay: None,
     });
     if params.control_server.as_deref().is_none_or(str::is_empty) {
         params.control_server = Some(crate::DEFAULT_CONTROL_URL.to_string());
@@ -2819,6 +3002,12 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 peers,
             })
         }
+        crate::network::NetworkType::Tailcat => {
+            let relay = crate::network::tailcat::relay_of(file_profile_params.as_ref());
+            lptr_ipc::NetworkShowResult::Tailcat(
+                tailcat_show(daemon, &profile, enabled, relay).await,
+            )
+        }
         crate::network::NetworkType::Unknown(_) => {
             lptr_ipc::NetworkShowResult::Local(lptr_ipc::NetworkLocalResult {
                 state: "unsupported".to_string(),
@@ -2835,6 +3024,63 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
+    }
+}
+
+/// Build the `network show` result of a Tailcat profile.
+///
+/// The state and the tunnel address come from the live node. A node in
+/// the `error` state gives its cause apart from the state word. A
+/// profile without a node gives the state of the registry and no
+/// address. The region comes from the key file. No field holds a key
+/// or a token.
+async fn tailcat_show(
+    daemon: &Daemon,
+    profile: &crate::network::NetworkProfile,
+    enabled: bool,
+    relay: String,
+) -> lptr_ipc::NetworkShowTailcat {
+    let live = match stack_of(daemon, &profile.id) {
+        Some(stack) => tokio::task::spawn_blocking(move || {
+            let state = stack.state_sync();
+            let address = stack.self_addrs_sync().first().map(|ip| ip.to_string());
+            (state, address)
+        })
+        .await
+        .ok(),
+        None => None,
+    };
+    let (state, cause, address) = match live {
+        Some((lptr_transport::stack::StackState::Error(cause), address)) => {
+            ("error".to_string(), Some(cause), address)
+        }
+        Some((state, address)) => {
+            let word = crate::stack_state_word(&state, enabled);
+            // A stopped node carries no traffic, so show prints no
+            // address.
+            let address = address.filter(|_| word != "stopped");
+            (word, None, address)
+        }
+        None => (profile.state.to_string(), None, None),
+    };
+    let dir = daemon
+        .network_registry()
+        .lock()
+        .ok()
+        .map(|reg| reg.data_dir().join("net").join(&profile.id));
+    let region = dir
+        .as_deref()
+        .and_then(crate::network::tailcat::read_region);
+    lptr_ipc::NetworkShowTailcat {
+        id: profile.id.clone(),
+        name: profile.display_name.clone(),
+        network_type: crate::network::NetworkType::Tailcat.to_string(),
+        state,
+        cause,
+        enabled,
+        address,
+        relay,
+        region,
     }
 }
 
@@ -4671,6 +4917,80 @@ pub(crate) fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
 mod tests {
     use super::*;
 
+    /// The add params of one Tailcat profile with a relay value.
+    #[cfg(feature = "net-tailcat")]
+    fn tailcat_add_request(name: &str, relay: &str) -> Vec<u8> {
+        lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+            network_type: "tailcat".to_string(),
+            name: name.to_string(),
+            secret: None,
+            params: Some(lptr_ipc::NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: None,
+                peer: None,
+                peers: None,
+                address: None,
+                relay: Some(relay.to_string()),
+            }),
+        })
+        .expect("the params encode")
+    }
+
+    /// A relay value that is not `public` and not a DNS name over IPC is
+    /// a parameter error. No profile enters the registry, and no file
+    /// comes.
+    ///
+    /// Falsification: drop the value check of `tailcat_add_params`. The
+    /// add then runs, and the code goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_bad_relay_value_is_invalid_params() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        for bad in ["not a host", "", "a..b", "tcp://relay.example.org"] {
+            let reply = route(&daemon, CMD_NETWORK_ADD, &tailcat_add_request("cat", bad)).await;
+            assert_eq!(reply_detail(reply).0, "invalid_params", "{bad:?}");
+        }
+        let profiles = daemon.network_registry().lock().unwrap().profiles();
+        assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+        assert!(
+            !tmp.path().join("networks.json").exists(),
+            "no registry file"
+        );
+        assert!(!tmp.path().join("net").exists(), "no state folder");
+    }
+
+    /// A second Tailcat profile is refused with `network_type_exists`,
+    /// before any write. The registry file keeps its bytes.
+    ///
+    /// Falsification: drop the type check of `add_profile_locked`. The
+    /// add then writes its entry, and the code goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_second_tailcat_profile_is_network_type_exists() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                "tailcat-0011223344556677".to_string(),
+                crate::network::NetworkType::Tailcat,
+                "cat".to_string(),
+                Some(serde_json::json!({ "relay": "public" })),
+            )
+            .unwrap();
+        let before = std::fs::read(tmp.path().join("networks.json")).unwrap();
+        let request = tailcat_add_request("second", "relay.example.org");
+        let reply = route(&daemon, CMD_NETWORK_ADD, &request).await;
+        assert_eq!(reply_detail(reply).0, lptr_ipc::ERR_NETWORK_TYPE_EXISTS);
+        let after = std::fs::read(tmp.path().join("networks.json")).unwrap();
+        assert_eq!(after, before, "the registry file keeps its bytes");
+        assert!(!tmp.path().join("net").exists(), "no state folder");
+    }
+
     /// A duplicate peer URL over IPC is a parameter error.
     ///
     /// The request carries one URL twice under `peers`. The reply is
@@ -4693,6 +5013,7 @@ mod tests {
                 peer: None,
                 peers: Some(vec!["tcp://a:1".to_string(), "tcp://a:1".to_string()]),
                 address: Some("auto".to_string()),
+                relay: None,
             }),
         })
         .expect("the params encode");
@@ -4716,6 +5037,7 @@ mod tests {
                 peer: None,
                 peers: Some(vec!["tcp://a:1".to_string()]),
                 address: Some("auto".to_string()),
+                relay: None,
             }),
         })
         .expect("the params encode")
@@ -5197,6 +5519,7 @@ mod tests {
                     peer: None,
                     peers: Some(vec!["tcp://a:1".to_string()]),
                     address: Some(address.to_string()),
+                    relay: None,
                 }),
             })
             .expect("the params encode")
@@ -8344,6 +8667,7 @@ mod tests {
             peer: None,
             peers: None,
             address: None,
+            relay: None,
         }));
         assert_eq!(given.control_server.as_deref(), Some("http://127.0.0.1:1"));
         assert_eq!(given.hostname.as_deref(), Some("node-a"));
@@ -8354,6 +8678,7 @@ mod tests {
             peer: None,
             peers: None,
             address: None,
+            relay: None,
         }));
         assert_eq!(
             empty.control_server, filled.control_server,

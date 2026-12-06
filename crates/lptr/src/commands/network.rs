@@ -230,7 +230,56 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
                 println!("{}", peer_line(cat, peer));
             }
         }
+        NetworkShowResult::Tailcat(tc) => {
+            for line in tailcat_show_lines(cat, tc) {
+                println!("{line}");
+            }
+        }
     }
+}
+
+/// The lines of `network show` of a Tailcat profile.
+///
+/// The six fields are the type, the state, the enabled flag, the tunnel
+/// address, the relay source, and the relay region. An `error` state
+/// adds the line of its cause after the state. A field without a value
+/// reads `-`. The state words and the causes stay English.
+pub fn tailcat_show_lines(cat: &Catalog, tc: &lptr_ipc::NetworkShowTailcat) -> Vec<String> {
+    let mut lines = vec![
+        format!("{}: {}", cat.get("label-type"), tc.network_type),
+        format!("{}: {}", cat.get("label-state"), tc.state),
+    ];
+    if let Some(cause) = &tc.cause {
+        lines.push(format!(
+            "{}: {}",
+            cat.get("label-cause"),
+            visible_one_line(cause)
+        ));
+    }
+    let region = tc.region.map(|r| r.to_string());
+    lines.extend([
+        format!(
+            "{}: {}",
+            cat.get("label-enabled"),
+            if tc.enabled { "true" } else { "false" }
+        ),
+        format!(
+            "{}: {}",
+            cat.get("label-tunnel-address"),
+            tc.address.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "{}: {}",
+            cat.get("label-relay"),
+            visible_one_line(&tc.relay)
+        ),
+        format!(
+            "{}: {}",
+            cat.get("label-relay-region"),
+            region.as_deref().unwrap_or("-")
+        ),
+    ]);
+    lines
 }
 
 /// The Tailscale lines of `network show` after the auth state.
@@ -613,6 +662,46 @@ pub fn print_network_logout(cat: &Catalog, result: &NetworkLifecycleResult) {
 mod tests {
     use super::*;
     use lptr_ipc::NetworkPeerRow;
+
+    /// The show lines of a Tailcat profile hold the six fields. An
+    /// `error` state adds its cause, and an absent value reads `-`.
+    ///
+    /// Falsification: drop the cause line of `tailcat_show_lines`. The
+    /// second assertion then goes RED.
+    #[test]
+    fn tailcat_show_lines_hold_the_six_fields() {
+        let cat = Catalog::english();
+        let mut tc = lptr_ipc::NetworkShowTailcat {
+            id: "tailcat-01".to_string(),
+            name: "cat".to_string(),
+            network_type: "tailcat".to_string(),
+            state: "joined".to_string(),
+            cause: None,
+            enabled: true,
+            address: Some("fd7a:115c:a1e0::1".to_string()),
+            relay: "relay.example.org".to_string(),
+            region: Some(900),
+        };
+        assert_eq!(
+            tailcat_show_lines(&cat, &tc),
+            [
+                "Type: tailcat",
+                "State: joined",
+                "Enabled: true",
+                "Tunnel address: fd7a:115c:a1e0::1",
+                "Relay: relay.example.org",
+                "Relay region: 900",
+            ]
+        );
+        tc.state = "error".to_string();
+        tc.cause = Some("relay_unreachable".to_string());
+        tc.address = None;
+        tc.region = None;
+        let lines = tailcat_show_lines(&cat, &tc);
+        assert_eq!(lines[1..3], ["State: error", "Cause: relay_unreachable"]);
+        assert_eq!(lines[4], "Tunnel address: -");
+        assert_eq!(lines[6], "Relay region: -");
+    }
 
     /// Build a login result for the network "home" in the state joined.
     fn login_result(identity_changed: bool) -> lptr_ipc::NetworkLoginResult {

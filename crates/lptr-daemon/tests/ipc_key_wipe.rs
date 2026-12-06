@@ -283,6 +283,7 @@ fn whole_add_params() -> Vec<u8> {
             peer: None,
             peers: Some(vec!["tcp://127.0.0.1:9".to_string()]),
             address: None,
+            relay: None,
         }),
     })
     .expect("the params encode")

@@ -169,6 +169,20 @@ error-secret-empty = the secret is empty; pipe it to stdin
 error-duplicate-name = a profile named "{ $name }" already exists
 error-join-failed = join failed: { $detail }
 usage-network-duplicate-peer = the peer URL { $url } appears twice
+error-network-type-exists = this Point has a { $type } network already. A Point holds one network of this type.
+usage-network-relay = the relay value "{ $value }" is not "public" and not a DNS name
+msg-network-add-tailcat-help = Add a Tailcat network. It needs no account and no control server.
+msg-network-add-relay-help = The relay source: "public" for the free relay servers of Tailscale, or the DNS name of your relay server. The default is "public".
+msg-network-tailcat-notice =
+    notice: this network uses the free relay servers of Tailscale (tailcat.dev).
+      They limit the data rate and promise no uptime. Tailscale can end the access at any time.
+      A relay server sees the tunnel keys, the network addresses, and the timing of your Points.
+      It cannot read your data: LoopTier encrypts all data end to end.
+      A relay server of your own: lptr network set <name> --relay <host>
+label-cause = Cause
+label-tunnel-address = Tunnel address
+label-relay = Relay
+label-relay-region = Relay region
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = restarted "{ $name }" ({ $state })
 msg-network-sessions-closed = sessions closed: { $count }

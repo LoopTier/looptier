@@ -1399,6 +1399,7 @@ fn lan_add_failure_reports_the_stack_reason() {
             peer: Some("not-a-url".to_string()),
             peers: None,
             address: Some("auto".to_string()),
+            relay: None,
         }),
     })
     .expect("the failed add parameters must encode");
@@ -1490,6 +1491,7 @@ fn lan_occupied_listener_port_fails_the_add() {
             peer: None,
             peers: None,
             address: Some(SEED_ADDR.to_string()),
+            relay: None,
         }),
     })
     .expect("the occupied add parameters must encode");
@@ -2238,6 +2240,7 @@ fn lan_add_with_two_peers_dials_both() {
             peer: None,
             peers: Some(vec![unreachable_peer_url()]),
             address: Some("auto".to_string()),
+            relay: None,
         }),
     })
     .expect("the add parameters must encode");

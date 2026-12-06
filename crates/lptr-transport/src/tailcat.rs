@@ -44,6 +44,14 @@ use crate::{Connection, DEFAULT_PORT, TransportError};
 // into a buffer. Each one copies its input texts and keeps no pointer
 // of the caller.
 unsafe extern "C" {
+    fn TailcatNewKeys(
+        key_out: *mut c_char,
+        key_len: c_int,
+        psk_out: *mut c_char,
+        psk_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
     fn TailcatKeyPublic(
         private_key: *const c_char,
         pub_out: *mut c_char,
@@ -204,6 +212,28 @@ pub const CAUSE_REFUSED: &str = "relay_refused";
 /// Only a build with the test hooks reads it.
 #[cfg(looptier_test_hooks)]
 pub const MAP_URL_VAR: &str = "LPTR_TEST_TAILCAT_MAP_URL";
+
+/// The test variable of the relay region of the test relay server.
+///
+/// Only a build with the test hooks reads it. [`host_region`] then keeps
+/// the address, the ports, and the pin of that region.
+#[cfg(looptier_test_hooks)]
+pub const RELAY_VAR: &str = "LPTR_TEST_TAILCAT_RELAY";
+
+/// The number of the relay region of a relay server of the user.
+///
+/// Tailscale keeps the numbers 900 to 999 for the relay servers of a
+/// user.
+pub const OWN_REGION_ID: i32 = 900;
+
+/// The TCP port of a relay server of the user.
+const OWN_RELAY_PORT: u16 = 443;
+
+/// The UDP port of the STUN server of a relay server of the user.
+const OWN_STUN_PORT: u16 = 3478;
+
+/// The size of the buffer of one key text.
+const KEY_BYTES: usize = 256;
 
 /// The relay source of a tunnel server.
 #[derive(Debug, Clone)]
@@ -444,6 +474,60 @@ fn call_error(context: &str, (rc, text): (c_int, String)) -> TransportError {
     } else {
         io_error(context, format!("code {rc}: {text}"))
     }
+}
+
+/// Make one private node key and one pre-shared key, as texts.
+///
+/// Both texts are secrets. The call clears its buffers at their drop.
+pub fn new_keys() -> Result<(Zeroizing<String>, Zeroizing<String>), TransportError> {
+    let mut key = Zeroizing::new(vec![0u8; KEY_BYTES]);
+    let mut psk = Zeroizing::new(vec![0u8; KEY_BYTES]);
+    let mut err = vec![0u8; ERROR_BYTES];
+    // SAFETY: the three buffers are writable and carry their true
+    // length.
+    let rc = unsafe {
+        TailcatNewKeys(
+            key.as_mut_ptr().cast(),
+            c_len(&key),
+            psk.as_mut_ptr().cast(),
+            c_len(&psk),
+            err.as_mut_ptr().cast(),
+            c_len(&err),
+        )
+    };
+    if rc != 0 {
+        return Err(call_error("make the keys", (rc, text_of(&err))));
+    }
+    Ok((Zeroizing::new(text_of(&key)), Zeroizing::new(text_of(&psk))))
+}
+
+/// The relay region of one relay server of the user, as its JSON text.
+///
+/// The region names `host` on TCP port 443 and on UDP port 3478. A
+/// build with the test hooks reads the region of the test relay server
+/// from [`RELAY_VAR`]. It keeps that region and puts `host` in as the
+/// host name.
+pub fn host_region(host: &str) -> String {
+    #[cfg(looptier_test_hooks)]
+    if let Some(mut region) = std::env::var(RELAY_VAR)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    {
+        region["Nodes"][0]["HostName"] = serde_json::Value::from(host);
+        return region.to_string();
+    }
+    serde_json::json!({
+        "RegionID": OWN_REGION_ID,
+        "RegionCode": "own",
+        "Nodes": [{
+            "Name": "1",
+            "RegionID": OWN_REGION_ID,
+            "HostName": host,
+            "DERPPort": OWN_RELAY_PORT,
+            "STUNPort": OWN_STUN_PORT,
+        }],
+    })
+    .to_string()
 }
 
 /// Give the public key of a private key text.
@@ -1723,6 +1807,22 @@ mod tests {
     use super::{PATH_BOUND, PathKind, PathRow, sweep};
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
     use std::time::{Duration, Instant};
+
+    /// The region of a relay server of the user names the host on the
+    /// ports of the spec, in a region of the user. The test variable is
+    /// not set, so the region takes the form of a release build.
+    #[test]
+    fn the_region_of_an_own_relay_names_the_host_and_its_ports() {
+        let region: serde_json::Value =
+            serde_json::from_str(&super::host_region("relay.example.org")).expect("JSON");
+        assert_eq!(region["RegionID"], super::OWN_REGION_ID);
+        let node = &region["Nodes"][0];
+        assert_eq!(node["HostName"], "relay.example.org");
+        assert_eq!(node["RegionID"], super::OWN_REGION_ID);
+        assert_eq!(node["DERPPort"], 443);
+        assert_eq!(node["STUNPort"], 3478);
+        assert!(node.get("CertName").is_none(), "no pin in this form");
+    }
 
     /// A path sweep ends at its bound, and the next sweep goes on with
     /// the next client.

@@ -3970,6 +3970,12 @@ impl Daemon {
                         .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
                         .map_err(|e| e.to_string())
                     }
+                    #[cfg(feature = "net-tailcat")]
+                    network::NetworkType::Tailcat => network::tailcat::start_saved(
+                        &state_dir,
+                        &network::tailcat::relay_of(Some(&params)),
+                    )
+                    .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>),
                     // The type check of the caller already rejected
                     // these. The discard keeps the captures live in a
                     // build that enables one overlay feature only.
@@ -4407,7 +4413,11 @@ impl Daemon {
             }
             Err(ProfileStartError::ShuttingDown) => Err("the service is shutting down".to_string()),
             Err(ProfileStartError::Failed(e)) => {
-                if let Ok(mut reg) = self.network_registry().lock() {
+                // A type that this build does not know keeps the state
+                // `unsupported` of the registry, as in the rejoin.
+                if type_support(&profile.network_type) != TypeSupport::Unknown
+                    && let Ok(mut reg) = self.network_registry().lock()
+                {
                     reg.set_state(profile_id, network::NetworkState::Error, None);
                 }
                 lptr_log::emit!(
@@ -8664,6 +8674,13 @@ fn type_support(network_type: &network::NetworkType) -> TypeSupport {
     let compiled = match network_type {
         network::NetworkType::Tailscale => cfg!(feature = "net-tailscale"),
         network::NetworkType::Easytier => cfg!(feature = "net-easytier"),
+        // A build without the feature does not know the type. A profile
+        // of an enabled entry then reads `unsupported`, as one of a type
+        // from a later version.
+        network::NetworkType::Tailcat if !cfg!(feature = "net-tailcat") => {
+            return TypeSupport::Unknown;
+        }
+        network::NetworkType::Tailcat => true,
         network::NetworkType::Local => true,
         network::NetworkType::Unknown(_) => return TypeSupport::Unknown,
     };

@@ -358,7 +358,8 @@ impl Registry {
     /// Order: Local first, then configured profiles in add order. A
     /// profile without a runtime state reads `stopped` when its flag
     /// is off. It reads `unsupported` for an unknown type, and
-    /// `joining` else.
+    /// `joining` else. A build without the Tailcat feature does not know
+    /// the Tailcat type, so such a profile reads `unsupported`.
     pub fn profiles(&self) -> Vec<NetworkProfile> {
         let mut result = vec![self.local.clone()];
         for fp in &self.file_profiles {
@@ -370,7 +371,10 @@ impl Registry {
                         NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
                             NetworkState::Joining
                         }
-                        NetworkType::Unknown(_) => NetworkState::Unsupported,
+                        NetworkType::Tailcat if cfg!(feature = "net-tailcat") => {
+                            NetworkState::Joining
+                        }
+                        NetworkType::Tailcat | NetworkType::Unknown(_) => NetworkState::Unsupported,
                     }
                 };
                 (s, None)
@@ -400,6 +404,13 @@ impl Registry {
             .iter()
             .map(|p| p.display_name.clone())
             .collect()
+    }
+
+    /// Whether the registry holds a profile of `network_type`.
+    pub fn has_type(&self, network_type: &NetworkType) -> bool {
+        self.file_profiles
+            .iter()
+            .any(|fp| fp.profile_type == *network_type)
     }
 
     /// Return the file profile entry by ID.
