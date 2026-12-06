@@ -6,6 +6,10 @@
 # with the name of the archive. lptr, lptr.1, and the folder completions
 # are in it.
 #
+# The archive of each system and processor sits in an on_macos or on_linux
+# block, with an on_arm or on_intel block inside. Homebrew reads each block
+# for each platform, so "brew fetch --all-platforms" gets all four archives.
+#
 # The formula has no service block and runs no step after the install. The
 # sandbox of Homebrew denies a write below the home in such a step, so the
 # caveat text gives the commands of the Service to the person.
@@ -13,24 +17,26 @@ class Lptr < Formula
   desc "Cross-platform, decentralized device connection and remote control tool"
   homepage "https://github.com/LoopTier/looptier"
   version "@VERSION@"
-  if OS.mac?
-    if Hardware::CPU.arm?
+  on_macos do
+    on_arm do
       url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-aarch64-apple-darwin.tar.gz"
       sha256 "@SHA256_aarch64-apple-darwin@"
     end
-    if Hardware::CPU.intel?
+    on_intel do
       url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-x86_64-apple-darwin.tar.gz"
       sha256 "@SHA256_x86_64-apple-darwin@"
     end
   end
-  if OS.linux?
-    # A 32-bit ARM system also gives arm?. No archive of this formula runs
-    # there.
-    if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "@SHA256_aarch64-unknown-linux-gnu@"
+  on_linux do
+    on_arm do
+      # A 32-bit ARM system also takes the block on_arm. No archive of this
+      # formula runs there.
+      if Hardware::CPU.is_64_bit?
+        url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-aarch64-unknown-linux-gnu.tar.gz"
+        sha256 "@SHA256_aarch64-unknown-linux-gnu@"
+      end
     end
-    if Hardware::CPU.intel?
+    on_intel do
       url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "@SHA256_x86_64-unknown-linux-gnu@"
     end

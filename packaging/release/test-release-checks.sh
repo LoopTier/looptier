@@ -977,29 +977,33 @@ the_formula_gets_the_version_and_four_checksums() {
     done
 }
 
-# Each archive address sits below the condition of its system and
-# processor. On Linux, the ARM archive also needs a 64-bit processor.
+# Each archive address sits in the on-block of its system and processor.
+# On Linux, the ARM archive also needs a 64-bit processor. The reader
+# prints each address with the open blocks above it. A block opens with an
+# "on_<name> do" or "if" line, and it closes at the "end" line with the
+# same indent. An address outside each block prints an empty path.
 the_formula_selects_the_archive_of_each_platform() {
     render_formula
     want 0 "render the formula" || return 1
-    : >"$dir/selected"
-    for os in mac linux; do
-        condition=
-        block_of "  if OS.$os?" "$dir/lptr.rb" | while IFS= read -r line; do
-            case $line in
-                'if '*) condition=$line ;;
-                'url '*)
-                    target=${line##*lptr-0.1.0-rc.1-}
-                    printf '%s: %s: %s\n' "$os" "$condition" "${target%.tar.gz\"}"
-                    ;;
-            esac
-        done >>"$dir/selected"
-    done
+    awk '
+        { match($0, /^ */); indent = RLENGTH; text = substr($0, indent + 1) }
+        text ~ /^on_[a-z]+ do$/ || text ~ /^if / { open[indent] = text; next }
+        text == "end" { delete open[indent]; next }
+        text ~ /^url / {
+            path = ""
+            for (i = 0; i < indent; i++) {
+                if (i in open) { path = path (path == "" ? "" : " > ") open[i] }
+            }
+            sub(/^.*lptr-0[.]1[.]0-rc[.]1-/, "", text)
+            sub(/[.]tar[.]gz"$/, "", text)
+            print path ": " text
+        }
+    ' "$dir/lptr.rb" >"$dir/selected"
     cat >"$dir/expected" <<'EOF'
-mac: if Hardware::CPU.arm?: aarch64-apple-darwin
-mac: if Hardware::CPU.intel?: x86_64-apple-darwin
-linux: if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?: aarch64-unknown-linux-gnu
-linux: if Hardware::CPU.intel?: x86_64-unknown-linux-gnu
+on_macos do > on_arm do: aarch64-apple-darwin
+on_macos do > on_intel do: x86_64-apple-darwin
+on_linux do > on_arm do > if Hardware::CPU.is_64_bit?: aarch64-unknown-linux-gnu
+on_linux do > on_intel do: x86_64-unknown-linux-gnu
 EOF
     if ! cmp -s "$dir/expected" "$dir/selected"; then
         why="the archives of the conditions differ: $(diff "$dir/expected" "$dir/selected" | tr '\n' ' ')"
