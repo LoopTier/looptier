@@ -6,8 +6,8 @@
 # Each test prints one line: "pass <test>" or "FAIL <test>: <cause>". The
 # last line gives the counts.
 #
-# A local bare repository is the tap. Its default branch is trunk, and it
-# holds the tag v0.1.0. The clone of the job is a clone of depth 1, as the
+# A local bare repository is the tap. Its default branch is trunk, or
+# main in one test, and it holds the tag v0.1.0. The clone of the job is a clone of depth 1, as the
 # checkout of the job makes it. No test reaches a host. Each git call
 # gets a HOME in the temporary folder. It reads no system configuration.
 # The release files are test texts. render.sh
@@ -54,12 +54,12 @@ seed_git() {
 }
 
 # Make the tap $dir/tap.git and the clone $dir/clone of the job. The
-# branch trunk holds Formula/lptr.rb of 0.1.0 and README.md. With the
-# argument prerelease, the branch prerelease holds a formula of
-# 0.2.0-rc.1 in a commit after trunk.
+# default branch has the name $default_branch. It holds Formula/lptr.rb
+# of 0.1.0 and README.md. With the argument prerelease, the branch
+# prerelease holds a formula of 0.2.0-rc.1 in a commit after it.
 seed_tap() {
     seed=$dir/seed
-    g init --quiet -b trunk "$seed" &&
+    g init --quiet -b "$default_branch" "$seed" &&
         mkdir "$seed/Formula" &&
         printf 'class Lptr < Formula\n  version "0.1.0"\nend\n' >"$seed/Formula/lptr.rb" &&
         printf 'The tap of lptr.\n' >"$seed/README.md" &&
@@ -72,7 +72,7 @@ seed_tap() {
             g -C "$seed" add Formula/lptr.rb &&
             seed_git -C "$seed" commit --quiet -m "lptr 0.2.0-rc.1" || return 1
     fi
-    g init --quiet --bare -b trunk "$dir/tap.git" &&
+    g init --quiet --bare -b "$default_branch" "$dir/tap.git" &&
         g -C "$seed" push --quiet "$dir/tap.git" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' &&
         g clone --quiet --depth 1 "file://$dir/tap.git" "$dir/clone"
 }
@@ -97,10 +97,10 @@ write_release() {
     "$here/render.sh" "$template" "$dir/files/formula/lptr.rb" "$version" "$@" >/dev/null
 }
 
-# Run update-tap.sh for the tag $1. Keep its exit status in $status, and
-# its output in $dir/out and $dir/err.
+# Run update-tap.sh for the tag $1 with the PATH $update_path. Keep its
+# exit status in $status, and its output in $dir/out and $dir/err.
 update() {
-    env -i PATH="$PATH" HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 LC_ALL=C TMPDIR="$work" \
+    env -i PATH="$update_path" HOME="$work/home" GIT_CONFIG_NOSYSTEM=1 LC_ALL=C TMPDIR="$work" \
         "$script" "$1" "$dir/files/formula/lptr.rb" "$dir/files/release/SHA256SUMS" "$dir/clone" \
         >"$dir/out" 2>"$dir/err"
     status=$?
@@ -149,6 +149,11 @@ holds_formula() {
         why="the branch $1 lost README.md"
         return 1
     fi
+    changed=$(g -C "$dir/tap.git" diff-tree -r --name-only "$2" "refs/heads/$1")
+    if [ "$changed" != Formula/lptr.rb ]; then
+        why="the commit of the branch $1 changes the paths \"$(printf '%s' "$changed" | tr '\n' ' ')\", not only Formula/lptr.rb"
+        return 1
+    fi
 }
 
 # The refs of the tap are the refs of the file $1, other than the
@@ -190,13 +195,15 @@ stops_before_any_commit() {
     fi
 }
 
+# The default branch of this tap has the name main.
 a_release_tag_writes_the_default_branch() {
     version=0.2.0
+    default_branch=main
     seed_tap prerelease && write_release "$version" && refs >"$dir/refs-start" || return 1
-    old=$(tip trunk)
+    old=$(tip main)
     update v0.2.0
     want 0 "the release tag" || return 1
-    holds_formula trunk "$old" && other_refs_stay "$dir/refs-start" trunk
+    holds_formula main "$old" && other_refs_stay "$dir/refs-start" main
 }
 
 a_pre_release_tag_writes_prerelease_and_keeps_the_default_branch() {
@@ -335,6 +342,37 @@ a_push_that_the_tap_refuses_fails_the_script() {
     fi
 }
 
+# A git of the test runs the real git. After the first fetch, it adds a
+# commit of another writer to the branch trunk of the tap. The push of
+# the script then is no fast-forward. The tap must refuse it.
+a_branch_that_moves_after_the_fetch_keeps_its_new_tip() {
+    version=0.2.0
+    seed_tap && write_release "$version" || return 1
+    real=$(command -v git) || return 1
+    mkdir "$dir/bin" && cat >"$dir/bin/git" <<EOF && chmod 755 "$dir/bin/git" || return 1
+#!/bin/sh
+"$real" "\$@" || exit
+[ "\$3" = fetch ] && [ ! -e "$dir/moved" ] || exit 0
+GIT_AUTHOR_NAME='Other Writer' GIT_AUTHOR_EMAIL='other@example.invalid' \\
+    GIT_COMMITTER_NAME='Other Writer' GIT_COMMITTER_EMAIL='other@example.invalid' \\
+    "$real" -C "$dir/seed" commit --quiet --allow-empty -m 'a commit of another writer' &&
+    "$real" -C "$dir/seed" push --quiet "$dir/tap.git" HEAD:refs/heads/trunk &&
+    "$real" -C "$dir/seed" rev-parse HEAD >"$dir/moved"
+EOF
+    update_path=$dir/bin:$PATH
+    update v0.2.0
+    want 1 "the push after a move of the branch" || return 1
+    has_err "the tap refused the push of lptr 0.2.0 to the branch trunk" || return 1
+    if ! moved=$(cat "$dir/moved" 2>/dev/null) || [ -z "$moved" ]; then
+        why="the git of the test did not move the branch trunk"
+        return 1
+    fi
+    if [ "$(tip trunk)" != "$moved" ]; then
+        why="the branch trunk is at $(tip trunk), not at the moved tip $moved"
+        return 1
+    fi
+}
+
 the_commit_has_the_subject_and_the_bot_author() {
     version=0.2.0-rc.1
     seed_tap && write_release "$version" || return 1
@@ -377,6 +415,7 @@ an_archive_of_another_target_in_a_block_stops_the_script
 a_sha256sums_without_an_archive_of_the_formula_stops_the_script
 a_template_mark_stops_the_script
 a_push_that_the_tap_refuses_fails_the_script
+a_branch_that_moves_after_the_fetch_keeps_its_new_tip
 the_commit_has_the_subject_and_the_bot_author
 a_tag_of_another_form_is_refused
 "
@@ -387,6 +426,8 @@ for test in $tests; do
     dir=$work/$test
     mkdir "$dir" || { printf 'test-update-tap: cannot make %s\n' "$dir" >&2; exit 2; }
     why=
+    default_branch=trunk
+    update_path=$PATH
     if "$test"; then
         echo "pass $test"
         passed=$((passed + 1))
