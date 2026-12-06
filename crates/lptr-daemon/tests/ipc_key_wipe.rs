@@ -845,6 +845,7 @@ fn set_params(network: &str) -> Vec<u8> {
         peers: None,
         address: None,
         hostname: None,
+        relay: None,
     })
     .expect("the params encode")
 }

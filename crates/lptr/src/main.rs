@@ -4503,6 +4503,7 @@ fn cmd_network_set(
         peers: (!peer.is_empty()).then_some(peer),
         address,
         hostname,
+        relay: None,
     })
     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
     cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_SET, &params, |body| {

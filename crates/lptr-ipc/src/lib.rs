@@ -517,9 +517,10 @@ mod wiped {
         }
     }
 
-    /// The six field names of [`NetworkSetParams`] on the wire.
-    const NETWORK_SET_FIELDS: &[&str] =
-        &["network", "name", "secret", "peers", "address", "hostname"];
+    /// The seven field names of [`NetworkSetParams`] on the wire.
+    const NETWORK_SET_FIELDS: &[&str] = &[
+        "network", "name", "secret", "peers", "address", "hostname", "relay",
+    ];
 
     /// The visitor of [`NetworkSetParams`].
     struct NetworkSetVisitor;
@@ -538,6 +539,7 @@ mod wiped {
             let mut peers: Option<Option<Vec<String>>> = None;
             let mut address: Option<Option<String>> = None;
             let mut hostname: Option<Option<String>> = None;
+            let mut relay: Option<Option<String>> = None;
             while let Some(Key(key)) = map.next_key_seed(KeySeed(NETWORK_SET_FIELDS))? {
                 match key {
                     Some("network") => once(&mut map, &mut network, "network")?,
@@ -546,6 +548,7 @@ mod wiped {
                     Some("peers") => once(&mut map, &mut peers, "peers")?,
                     Some("address") => once(&mut map, &mut address, "address")?,
                     Some("hostname") => once(&mut map, &mut hostname, "hostname")?,
+                    Some("relay") => once(&mut map, &mut relay, "relay")?,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -559,6 +562,7 @@ mod wiped {
                 peers: peers.flatten(),
                 address: address.flatten(),
                 hostname: hostname.flatten(),
+                relay: relay.flatten(),
             })
         }
     }
@@ -2055,6 +2059,11 @@ pub struct NetworkSetParams {
     /// The new hostname of a Tailscale node. The node takes it live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// The new relay source of a Tailcat profile: `public` or the DNS
+    /// name of one relay server of the user. At most [`MAX_RELAY_LEN`]
+    /// bytes. The Service runs the check of `network_add`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 impl std::fmt::Debug for NetworkSetParams {
@@ -2066,6 +2075,7 @@ impl std::fmt::Debug for NetworkSetParams {
             .field("peers", &self.peers)
             .field("address", &self.address)
             .field("hostname", &self.hostname)
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -5533,6 +5543,8 @@ mod tests {
             pub(super) address: Option<String>,
             #[serde(default)]
             pub(super) hostname: Option<String>,
+            #[serde(default)]
+            pub(super) relay: Option<String>,
         }
     }
 
@@ -6139,7 +6151,7 @@ mod tests {
     /// The hand-written decode of the set params gives the result of the
     /// derived decode, for good and for bad maps.
     ///
-    /// The inputs cover all six fields in two orders. They cover a missing
+    /// The inputs cover all seven fields in two orders. They cover a missing
     /// and a null secret, and a null of each other optional field. Other
     /// cases hold an unknown field, a missing `network`, and only the
     /// secret. An empty map and a duplicate field are cases too. Further
@@ -6160,6 +6172,7 @@ mod tests {
         let peers = ("peers", V::Array(vec![text("tcp://127.0.0.1:1")]));
         let address = ("address", text("auto"));
         let hostname = ("hostname", text("box"));
+        let relay = ("relay", text("relay.example.org"));
         let all = [
             net.clone(),
             name.clone(),
@@ -6167,6 +6180,7 @@ mod tests {
             peers.clone(),
             address.clone(),
             hostname.clone(),
+            relay.clone(),
         ];
         let mut reversed = all.clone();
         reversed.reverse();
@@ -6184,6 +6198,7 @@ mod tests {
                     ("peers", V::Null),
                     ("address", V::Null),
                     ("hostname", V::Null),
+                    ("relay", V::Null),
                 ]),
             ),
             (
@@ -6232,19 +6247,26 @@ mod tests {
                     secret: Option<String>,
                     peers: Option<Vec<String>>,
                     address: Option<String>,
-                    hostname: Option<String>| {
-            format!("{network} {name:?} {secret:?} {peers:?} {address:?} {hostname:?}")
+                    hostname: Option<String>,
+                    relay: Option<String>| {
+            format!("{network} {name:?} {secret:?} {peers:?} {address:?} {hostname:?} {relay:?}")
         };
         let mut differ = Vec::new();
         for (case, value) in cases {
             let encoded = encode_body(&value).expect("the case encodes");
             let ours = outcome(decode_body::<NetworkSetParams>(&encoded), true, |p| {
-                form(p.network, p.name, p.secret, p.peers, p.address, p.hostname)
+                form(
+                    p.network, p.name, p.secret, p.peers, p.address, p.hostname, p.relay,
+                )
             });
             let derived = outcome(
                 decode_body::<derived::NetworkSetParams>(&encoded),
                 true,
-                |p| form(p.network, p.name, p.secret, p.peers, p.address, p.hostname),
+                |p| {
+                    form(
+                        p.network, p.name, p.secret, p.peers, p.address, p.hostname, p.relay,
+                    )
+                },
             );
             if ours != derived {
                 differ.push(format!("{case}: ours {ours} / derived {derived}"));

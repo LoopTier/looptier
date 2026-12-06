@@ -1826,9 +1826,13 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 /// ([`add_profile_locked`]).
 ///
 /// A refused or failed add leaves no profile of the new ID. The call
-/// then drops the lifecycle lock of that ID after the guard. The lock
-/// map thus keeps no entry of it. A command that waits for that lock
-/// reads the profile again and finds nothing.
+/// reads that fact under the guard, and it drops the lifecycle lock of
+/// that ID after the guard. The lock map thus keeps no entry of it. A
+/// command that waits for that lock reads the profile again and finds
+/// nothing. A second add of the same ID that waits for the lock keeps
+/// the entry ([`Daemon::drop_idle_profile_lock`]).
+///
+/// The registry reads of the add recover a poisoned registry lock.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let mut ap: lptr_ipc::NetworkAddParams = match decode_keyed_params(params) {
         Ok(v) => v,
@@ -1927,6 +1931,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         return invalid_params(format!("{field}: {detail}"));
     }
 
+    // A unit test can give two adds one profile ID.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    let profile_id = daemon.take_add_id(&ap.name).unwrap_or(profile_id);
+
     // The lifecycle lock of the new profile stands from the registry
     // add to the stack insert or the rollback. A command on the name
     // waits for it, so a stop or a removal never crosses the join.
@@ -1942,9 +1950,12 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         started,
     )
     .await;
+    // The read runs under the lock, so a second add of the same ID
+    // cannot change the answer. A poisoned registry is recovered.
+    let exists = daemon.registry_guard().file_profile(&profile_id).is_some();
     drop(guard);
-    if matches!(daemon.configured_profile(&profile_id), Ok(None)) {
-        daemon.drop_profile_lock(&profile_id);
+    if !exists {
+        daemon.drop_idle_profile_lock(&profile_id, &lock);
     }
     reply
 }
@@ -2653,10 +2664,10 @@ fn join_failure_detail(raw: String, secret: Option<&str>) -> String {
 }
 
 /// Remove a profile from the registry and delete its state directory.
+///
+/// A poisoned registry lock is recovered, so the removal still runs.
 fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::path::Path>) {
-    if let Ok(mut reg) = daemon.network_registry().lock()
-        && let Err(e) = reg.remove_by_id(profile_id)
-    {
+    if let Err(e) = daemon.registry_guard().remove_by_id(profile_id) {
         lptr_log::emit!(
             lptr_log::catalog::ROLLBACK_REGISTRY_REMOVE_FAILED,
             error = e
@@ -2722,12 +2733,18 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
         return msg;
     }
     // Collect all data under the lock, then drop the guard before await.
-    let (profiles, stack_map) = {
+    let (profiles, causes, stack_map) = {
         let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
         let profiles = reg.profiles();
+        // A profile whose stack did not start keeps the cause of its
+        // error in the registry.
+        let causes: Vec<Option<String>> = profiles
+            .iter()
+            .map(|p| reg.cause(&p.id).map(str::to_string))
+            .collect();
         let overlay = daemon.overlay_state().lock().ok();
         let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>, bool)> = profiles
             .iter()
@@ -2740,7 +2757,7 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
                     .map(|s| (i, s, enabled))
             })
             .collect();
-        (profiles, smap)
+        (profiles, causes, smap)
     };
     // The _sync calls block, so run them on blocking threads.
     let mut live: std::collections::HashMap<usize, (String, String)> =
@@ -2766,9 +2783,15 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let (state, addr) = live
-                .remove(&i)
-                .unwrap_or_else(|| (p.state.to_string(), p.self_addr.clone().unwrap_or_default()));
+            let (state, addr) = live.remove(&i).unwrap_or_else(|| {
+                // The form of the word is that of a stack in the error
+                // state: `error: <cause>`.
+                let state = match &causes[i] {
+                    Some(cause) => format!("{}: {cause}", p.state),
+                    None => p.state.to_string(),
+                };
+                (state, p.self_addr.clone().unwrap_or_default())
+            });
             lptr_ipc::NetworkListRow {
                 id: p.id.clone(),
                 network_type: p.network_type.to_string(),
@@ -3031,9 +3054,9 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 ///
 /// The state and the tunnel address come from the live node. A node in
 /// the `error` state gives its cause apart from the state word. A
-/// profile without a node gives the state of the registry and no
-/// address. The region comes from the key file. No field holds a key
-/// or a token.
+/// profile without a node gives the state of the registry, the cause of
+/// its last failed start, and no address. The region comes from the key
+/// file. No field holds a key or a token.
 async fn tailcat_show(
     daemon: &Daemon,
     profile: &crate::network::NetworkProfile,
@@ -3061,7 +3084,13 @@ async fn tailcat_show(
             let address = address.filter(|_| word != "stopped");
             (word, None, address)
         }
-        None => (profile.state.to_string(), None, None),
+        None => {
+            let cause = daemon
+                .registry_guard()
+                .cause(&profile.id)
+                .map(str::to_string);
+            (profile.state.to_string(), cause, None)
+        }
     };
     let dir = daemon
         .network_registry()
@@ -4549,12 +4578,16 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     if sp.hostname.is_some() && profile.network_type != crate::network::NetworkType::Tailscale {
         return invalid_params(format!("{} takes no hostname field", profile.network_type));
     }
+    if sp.relay.is_some() && profile.network_type != crate::network::NetworkType::Tailcat {
+        return invalid_params(format!("{} takes no relay field", profile.network_type));
+    }
     let changes = crate::ProfileChanges {
         name: sp.name.clone(),
         secret,
         peers: sp.peers,
         address: sp.address,
         hostname: sp.hostname,
+        relay: sp.relay,
     };
     match daemon.set_profile(&profile.id, changes).await {
         Ok(outcome) => {
@@ -5326,6 +5359,159 @@ mod tests {
         assert_eq!(lock_entries(&daemon), before, "no entry of the failed add");
     }
 
+    /// The holders of the lock of `id` in the lock map, if the map has
+    /// an entry.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn lock_holders(daemon: &crate::Daemon, id: &str) -> Option<usize> {
+        daemon
+            .profile_locks
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(Arc::strong_count)
+    }
+
+    /// An add whose registry lock a panic poisons during the join keeps
+    /// its lock entry. The add recovers the registry lock.
+    ///
+    /// The add parks at the join hold. A thread then panics while it
+    /// holds the registry lock. After the release the add ends: its
+    /// profile stays, and so does its lock entry. The registry lock is
+    /// no longer poisoned.
+    ///
+    /// Falsification: read the existence at the end of the add with a
+    /// plain lock, and take a poisoned lock as "no profile". The lock
+    /// entry then goes, and the map assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poisoned_registry_keeps_the_add_lock() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        daemon.set_rejoin_result("poisoned", Ok(Arc::new(crate::tests::IdleStack)));
+        let release = daemon.hold_join("poisoned");
+        let add = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("poisoned")).await
+            })
+        };
+        wait_for_name(&daemon, "poisoned").await;
+        let registry = Arc::clone(daemon.network_registry());
+        let panicked = std::thread::spawn(move || {
+            let _held = registry.lock().unwrap();
+            panic!("this test poisons the registry lock");
+        })
+        .join();
+        assert!(panicked.is_err(), "the thread panicked");
+        assert!(
+            daemon.network_registry().is_poisoned(),
+            "the lock is poisoned"
+        );
+        drop(release);
+        let reply = tokio::time::timeout(Duration::from_secs(10), add)
+            .await
+            .expect("the add ends")
+            .expect("the add task");
+        assert!(
+            matches!(reply, ServerMsg::Final { ok: true, .. }),
+            "the add joins: {reply:?}"
+        );
+        assert!(
+            !daemon.network_registry().is_poisoned(),
+            "the add recovers the registry lock"
+        );
+        let id = daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .find_by_name("poisoned")
+            .map(|p| p.id.clone())
+            .expect("the profile stays");
+        assert!(
+            lock_entries(&daemon).contains(&id),
+            "the add keeps its lock entry: {:?}",
+            lock_entries(&daemon)
+        );
+    }
+
+    /// Two adds with one profile ID keep one lock. The first add fails
+    /// while the second waits for the lock, and the entry stays.
+    ///
+    /// A test hook gives both adds the same ID. The first add parks at
+    /// its join hold with the lock. The second add then waits for that
+    /// lock. The first join fails, so its profile goes. At the end of
+    /// the first add, the map still holds the lock of the second. The
+    /// second add then joins with that lock.
+    ///
+    /// Falsification: drop the holder check of
+    /// `Daemon::drop_idle_profile_lock`. The first add then removes the
+    /// entry, and the map assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn two_adds_with_one_id_keep_the_lock_of_each_other() {
+        const ID: &str = "easytier-00000000000000aa";
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        daemon.set_add_id("one", ID);
+        daemon.set_add_id("two", ID);
+        daemon.set_rejoin_result("one", Err("the first join fails in this test".to_string()));
+        daemon.set_rejoin_result("two", Ok(Arc::new(crate::tests::IdleStack)));
+        let release = daemon.hold_join("one");
+        let spawn_add = |name: &'static str| {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                route(&daemon, CMD_NETWORK_ADD, &easytier_add_params(name)).await
+            })
+        };
+        let first = spawn_add("one");
+        wait_for_name(&daemon, "one").await;
+        let second = spawn_add("two");
+        // The map, the first add, and the second add hold the lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while lock_holders(&daemon, ID) != Some(3) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the second add waits for the lock: {:?} holders",
+                lock_holders(&daemon, ID)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(release);
+        let reply = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the first add ends")
+            .expect("the first add task");
+        assert_eq!(reply_code(reply), ERR_JOIN_FAILED);
+        assert!(
+            lock_holders(&daemon, ID).is_some(),
+            "the first add keeps the lock of the second: {:?}",
+            lock_entries(&daemon)
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the second add ends")
+            .expect("the second add task");
+        assert!(
+            matches!(reply, ServerMsg::Final { ok: true, .. }),
+            "the second add joins: {reply:?}"
+        );
+        assert_eq!(
+            daemon
+                .network_registry()
+                .lock()
+                .unwrap()
+                .find_by_name("two")
+                .map(|p| p.id.clone())
+                .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            lock_holders(&daemon, ID),
+            Some(1),
+            "the map keeps the one lock of the profile"
+        );
+    }
+
     /// The set params of one network with no field.
     fn set_params(network: &str) -> lptr_ipc::NetworkSetParams {
         lptr_ipc::NetworkSetParams {
@@ -5335,6 +5521,86 @@ mod tests {
             peers: None,
             address: None,
             hostname: None,
+            relay: None,
+        }
+    }
+
+    /// A relay change of a Tailcat profile reaches the file and drops
+    /// the saved region. A bad value is `invalid_params` and changes
+    /// nothing. A profile of another type takes no relay field.
+    ///
+    /// The profile is stopped, so the change starts no node.
+    ///
+    /// Falsification: drop the write of the relay in `set_profile`. The
+    /// file then keeps `public`, and the params assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_relay_change_reaches_the_file_and_a_bad_value_changes_nothing() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let (cat, et) = ("tailcat-00112233445566a1", "easytier-00112233445566a2");
+        {
+            let mut registry = daemon.network_registry().lock().unwrap();
+            registry
+                .add(
+                    cat.to_string(),
+                    crate::network::NetworkType::Tailcat,
+                    "cat".to_string(),
+                    Some(serde_json::json!({ "relay": "public" })),
+                )
+                .unwrap();
+            registry.set_enabled(cat, false).unwrap();
+            registry
+                .add(
+                    et.to_string(),
+                    crate::network::NetworkType::Easytier,
+                    "et".to_string(),
+                    None,
+                )
+                .unwrap();
+        }
+        let dir = tmp.path().join("net").join(cat);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = crate::network::tailcat::load_or_create(&dir).unwrap();
+        crate::network::tailcat::save_region(&dir, &mut keys, 902).unwrap();
+        let key_text = |dir: &std::path::Path| -> serde_json::Value {
+            let file = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+            serde_json::from_str(&file).unwrap()
+        };
+        let before = key_text(&dir);
+        let set = |network: &str, relay: &str| {
+            let params = lptr_ipc::NetworkSetParams {
+                relay: Some(relay.to_string()),
+                ..set_params(network)
+            };
+            lptr_ipc::encode_body(&params).expect("the params encode")
+        };
+        let relay_of = |daemon: &crate::Daemon| {
+            let registry = daemon.network_registry().lock().unwrap();
+            crate::network::tailcat::relay_of(registry.file_profile(cat).unwrap().params.as_ref())
+        };
+
+        let (code, detail) =
+            reply_detail(route(&daemon, CMD_NETWORK_SET, &set("cat", "not a host")).await);
+        assert_eq!(code, "invalid_params");
+        assert_eq!(detail, "relay: the value is not public and not a DNS name");
+        assert_eq!(relay_of(&daemon), "public", "a bad value changes nothing");
+        assert_eq!(key_text(&dir), before, "a bad value keeps the region");
+
+        let (code, detail) =
+            reply_detail(route(&daemon, CMD_NETWORK_SET, &set("et", "relay.example.org")).await);
+        assert_eq!(code, "invalid_params");
+        assert_eq!(detail, "easytier takes no relay field");
+
+        let reply = route(&daemon, CMD_NETWORK_SET, &set("cat", "relay.example.org")).await;
+        let result: lptr_ipc::NetworkLifecycleResult = reply_body(reply);
+        assert_eq!(result.changed, vec!["relay"]);
+        assert!(!result.restarted, "a stopped profile starts no node");
+        assert_eq!(relay_of(&daemon), "relay.example.org");
+        let after = key_text(&dir);
+        assert!(after["region"].is_null(), "the saved region goes: {after}");
+        for key in ["node_key", "psk", "check_key"] {
+            assert_eq!(after[key], before[key], "the {key} stays");
         }
     }
 

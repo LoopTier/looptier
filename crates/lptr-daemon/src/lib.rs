@@ -1024,6 +1024,10 @@ pub struct Daemon {
     /// task stays here until it ends. The next node start of the
     /// profile waits for it, so two nodes never use one state folder.
     pending_closes: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
+    /// The retry task of each Tailcat profile whose node did not start,
+    /// by profile ID. A new retry, a stop, a removal, a manual start, and
+    /// the Service stop end the task.
+    tailcat_retries: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// The holds of a join, by profile ID. A unit test parks the join
     /// of a profile at the hold until it drops the sender. The add of
     /// a new profile reads its hold by the display name.
@@ -1044,6 +1048,10 @@ pub struct Daemon {
     /// The add of a new profile reads its result by the display name.
     #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
     rejoin_results: Mutex<HashMap<String, RejoinResult>>,
+    /// The profile IDs that a unit test gives the next add of a display
+    /// name. Two adds can then share one ID.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    add_ids: Mutex<HashMap<String, String>>,
     /// The key update triggers of a new Session. Test use only.
     ///
     /// A simulation lowers the volume trigger, so a short flow crosses
@@ -2520,6 +2528,7 @@ impl Daemon {
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             profile_locks: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(HashMap::new()),
+            tailcat_retries: Mutex::new(HashMap::new()),
             #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
             join_holds: Mutex::new(HashMap::new()),
             #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
@@ -2542,6 +2551,8 @@ impl Daemon {
             files_input_hold: Mutex::new(None),
             #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
             rejoin_results: Mutex::new(HashMap::new()),
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            add_ids: Mutex::new(HashMap::new()),
         })
     }
 
@@ -3650,6 +3661,9 @@ impl Daemon {
     /// the embedded stack, and spawns an overlay accept loop. A profile
     /// that fails does not stop the service; its error state is recorded.
     /// No loop retries a failed rejoin: `network reconnect` is the retry.
+    /// A Tailcat profile is the one exception: its start runs in a retry
+    /// task ([`Daemon::spawn_tailcat_retry`]), and the loop goes on at
+    /// once.
     ///
     /// A profile with the enabled flag off is stopped. The loop records
     /// the stopped state and one `info` line, and it starts no stack.
@@ -3739,6 +3753,17 @@ impl Daemon {
                     );
                     continue;
                 }
+            }
+
+            // A Tailcat profile starts in its retry task, so the loop
+            // does not wait for it. The other profiles start meanwhile.
+            #[cfg(feature = "net-tailcat")]
+            if profile.network_type == network::NetworkType::Tailcat {
+                if let Ok(mut reg) = self.network_registry().lock() {
+                    reg.set_state(&profile.id, network::NetworkState::Joining, None);
+                }
+                self.spawn_tailcat_retry(&profile.id, true);
+                continue;
             }
 
             match self.join_profile(&profile, &data_dir).await {
@@ -4193,12 +4218,17 @@ impl Daemon {
 
     /// Report whether one profile is a Tailscale profile.
     fn is_tailscale(&self, profile_id: &str) -> bool {
+        self.is_type(profile_id, &network::NetworkType::Tailscale)
+    }
+
+    /// Report whether one profile has the type `network_type`.
+    fn is_type(&self, profile_id: &str, network_type: &network::NetworkType) -> bool {
         self.network_registry()
             .lock()
             .ok()
             .and_then(|reg| {
                 reg.file_profile(profile_id)
-                    .map(|fp| fp.profile_type == network::NetworkType::Tailscale)
+                    .map(|fp| fp.profile_type == *network_type)
             })
             .unwrap_or(false)
     }
@@ -4228,6 +4258,7 @@ impl Daemon {
     pub async fn stop_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
+        self.end_tailcat_retry(profile_id);
         let kept = if self.is_tailscale(profile_id) {
             self.stack_of(profile_id)
         } else {
@@ -4288,6 +4319,7 @@ impl Daemon {
     pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<StartOutcome, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
+        let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
         if self.is_tailscale(profile_id) {
             return self.start_tailscale_locked(profile_id).await;
         }
@@ -4295,6 +4327,43 @@ impl Daemon {
             return Ok(StartOutcome::Running);
         }
         self.start_stack_locked(profile_id).await?;
+        self.check_after_start(profile_id, deadline).await
+    }
+
+    /// The outcome of a started stack.
+    ///
+    /// A Tailcat node waits for its first relay check until `deadline`,
+    /// as the add does. A passed check gives [`StartOutcome::Joined`]. A
+    /// failed check gives its cause, and the node stays: its own check
+    /// runs again. No result at the deadline gives
+    /// [`StartOutcome::Started`]. Every other stack gives
+    /// [`StartOutcome::Started`] at once.
+    async fn check_after_start(
+        &self,
+        profile_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<StartOutcome, String> {
+        #[cfg(feature = "net-tailcat")]
+        if self.is_type(profile_id, &network::NetworkType::Tailcat) {
+            use lptr_transport::stack::StackState;
+            let stack = self
+                .stack_of(profile_id)
+                .ok_or_else(|| "the node left the Service".to_string())?;
+            loop {
+                let reader = Arc::clone(&stack);
+                let state = tokio::task::spawn_blocking(move || reader.state_sync())
+                    .await
+                    .unwrap_or(StackState::Joining);
+                match state {
+                    StackState::Joined => return Ok(StartOutcome::Joined),
+                    StackState::Error(cause) => return Err(cause),
+                    _ if tokio::time::Instant::now() >= deadline => break,
+                    _ => tokio::time::sleep(LIFECYCLE_POLL_STEP).await,
+                }
+            }
+        }
+        #[cfg(not(feature = "net-tailcat"))]
+        let _ = (profile_id, deadline);
         Ok(StartOutcome::Started)
     }
 
@@ -4390,6 +4459,9 @@ impl Daemon {
     /// The caller holds the lifecycle lock of the profile. A flag that
     /// is set gets no write.
     async fn start_stack_locked(self: &Arc<Self>, profile_id: &str) -> Result<(), String> {
+        // A start by a command replaces the retry. A failed start of a
+        // Tailcat profile hands the profile to a new retry.
+        self.end_tailcat_retry(profile_id);
         let (profile, data_dir) = {
             let mut reg = self
                 .network_registry()
@@ -4413,6 +4485,12 @@ impl Daemon {
             }
             Err(ProfileStartError::ShuttingDown) => Err("the service is shutting down".to_string()),
             Err(ProfileStartError::Failed(e)) => {
+                #[cfg(feature = "net-tailcat")]
+                if profile.network_type == network::NetworkType::Tailcat {
+                    self.record_tailcat_failure(profile_id, &e);
+                    self.spawn_tailcat_retry(profile_id, false);
+                    return Err(e);
+                }
                 // A type that this build does not know keeps the state
                 // `unsupported` of the registry, as in the rejoin.
                 if type_support(&profile.network_type) != TypeSupport::Unknown
@@ -4455,10 +4533,12 @@ impl Daemon {
             return Ok(None);
         }
         if !self.is_tailscale(profile_id) {
+            let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
             let closed = self.restart_locked(profile_id).await?;
+            let outcome = self.check_after_start(profile_id, deadline).await?;
             return Ok(Some(Restarted {
                 sessions_closed: closed,
-                outcome: StartOutcome::Started,
+                outcome,
             }));
         }
         let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
@@ -4504,8 +4584,9 @@ impl Daemon {
     /// one runs.
     ///
     /// The call holds the lifecycle lock of the profile. The name goes
-    /// to the registry. The peer list and the address go to the params
-    /// of the entry. The secret goes to the secret file of the profile
+    /// to the registry. The peer list, the address, and the relay source
+    /// go to the params of the entry. A new relay source drops the saved
+    /// relay region of the key file. The secret goes to the secret file of the profile
     /// through a temporary file with mode 0600 and a rename. A change
     /// of a profile with a running stack ends in a restart, so the
     /// instance reads the new values. A profile without a stack keeps
@@ -4543,7 +4624,11 @@ impl Daemon {
                 })?;
                 changed.push("name".to_string());
             }
-            if changes.peers.is_some() || changes.address.is_some() || changes.hostname.is_some() {
+            if changes.peers.is_some()
+                || changes.address.is_some()
+                || changes.hostname.is_some()
+                || changes.relay.is_some()
+            {
                 // A file entry can hold params of another shape. An
                 // object takes their place, so the field writes below
                 // cannot panic.
@@ -4566,6 +4651,18 @@ impl Daemon {
                 if let Some(hostname) = &changes.hostname {
                     params["hostname"] = serde_json::Value::String(hostname.clone());
                     changed.push("hostname".to_string());
+                }
+                if let Some(relay) = &changes.relay {
+                    // A new relay source drops the saved region of the
+                    // old source. The next start picks or names its own.
+                    if network::tailcat::relay_of(Some(&params)) != *relay {
+                        let dir = reg.data_dir().join("net").join(profile_id);
+                        network::tailcat::clear_region(&dir).map_err(|e| {
+                            SetError::Failed(format!("the key file write failed: {e}"))
+                        })?;
+                    }
+                    params["relay"] = serde_json::Value::String(relay.clone());
+                    changed.push("relay".to_string());
                 }
                 reg.update_params(profile_id, Some(params))
                     .map_err(|e| SetError::Failed(format!("registry write: {e}")))?;
@@ -4626,6 +4723,7 @@ impl Daemon {
         let lock = self.profile_lock(profile_id);
         let (closed, machine_kept) = {
             let _guard = lock.lock().await;
+            self.end_tailcat_retry(profile_id);
             let closed = self
                 .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
                 .await
@@ -4732,6 +4830,97 @@ impl Daemon {
         }
     }
 
+    /// End the retry task of a Tailcat profile, if one runs.
+    ///
+    /// The caller holds the lifecycle lock of the profile. A try of the
+    /// retry holds that lock too, so the end never cuts a try: the task
+    /// waits for its next try or for the lock.
+    fn end_tailcat_retry(&self, profile_id: &str) {
+        let retry = self
+            .tailcat_retries
+            .lock()
+            .ok()
+            .and_then(|mut retries| retries.remove(profile_id));
+        if let Some(retry) = retry {
+            retry.abort();
+        }
+    }
+
+    /// Start the retry task of a Tailcat profile whose node did not
+    /// start.
+    ///
+    /// The task tries the start after each wait of the retry
+    /// ([`network::tailcat::retry`]). With `at_once`, the first try comes
+    /// before the first wait: the Service start uses it. A new task ends
+    /// the earlier task of the profile. The caller holds the lifecycle
+    /// lock of the profile.
+    #[cfg(feature = "net-tailcat")]
+    fn spawn_tailcat_retry(self: &Arc<Self>, profile_id: &str, at_once: bool) {
+        let daemon = Arc::clone(self);
+        let id = profile_id.to_string();
+        let task = tokio::spawn(async move {
+            if at_once && daemon.try_tailcat_start(&id).await != network::tailcat::Try::Failed {
+                return;
+            }
+            network::tailcat::retry(|| daemon.try_tailcat_start(&id)).await;
+        });
+        let earlier =
+            self.tailcat_retries.lock().ok().and_then(|mut retries| {
+                retries.insert(profile_id.to_string(), task.abort_handle())
+            });
+        if let Some(earlier) = earlier {
+            earlier.abort();
+        }
+    }
+
+    /// Run one try of the retry of a Tailcat profile.
+    ///
+    /// The try holds the lifecycle lock of the profile. A profile that
+    /// is gone, stopped, or already running ends the retry, and so does a
+    /// Service stop. A failed start records the `error` state with its
+    /// cause.
+    #[cfg(feature = "net-tailcat")]
+    async fn try_tailcat_start(self: &Arc<Self>, profile_id: &str) -> network::tailcat::Try {
+        use network::tailcat::Try;
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        if self.is_shutting_down() || self.has_stack(profile_id) {
+            return Try::Ended;
+        }
+        let profile = match self.configured_profile(profile_id) {
+            Ok(Some(profile)) => profile,
+            _ => return Try::Ended,
+        };
+        if !self.profile_enabled(profile_id).unwrap_or(false) {
+            return Try::Ended;
+        }
+        let data_dir = self.registry_guard().data_dir().to_path_buf();
+        match self.join_profile(&profile, &data_dir).await {
+            Ok(()) => {
+                lptr_log::emit!(lptr_log::catalog::PROFILE_STARTED, profile = profile_id);
+                Try::Running
+            }
+            Err(ProfileStartError::ShuttingDown) => Try::Ended,
+            Err(ProfileStartError::Failed(e)) => {
+                self.record_tailcat_failure(profile_id, &e);
+                Try::Failed
+            }
+        }
+    }
+
+    /// Record a failed start of a Tailcat node: the `error` state, its
+    /// cause, and one log line.
+    #[cfg(feature = "net-tailcat")]
+    fn record_tailcat_failure(&self, profile_id: &str, error: &str) {
+        self.registry_guard()
+            .set_error(profile_id, network::tailcat::start_cause(error));
+        lptr_log::emit!(
+            lptr_log::catalog::PROFILE_START_FAILED,
+            profile = profile_id,
+            error = error
+        );
+    }
+
     /// Drop the lifecycle lock of a removed profile.
     ///
     /// The caller holds no guard of the lock at this point.
@@ -4739,6 +4928,44 @@ impl Daemon {
         if let Ok(mut locks) = self.profile_locks.lock() {
             locks.remove(profile_id);
         }
+    }
+
+    /// Drop the lifecycle lock `held` of an add that left no profile,
+    /// when no other command holds it.
+    ///
+    /// The caller holds `held` but no guard of it. A second add of the
+    /// same profile ID can wait for the same lock. The map then keeps
+    /// the entry, so the two adds keep one lock. A poisoned map gives
+    /// its data: each change of the map keeps it whole.
+    pub(crate) fn drop_idle_profile_lock(
+        &self,
+        profile_id: &str,
+        held: &Arc<tokio::sync::Mutex<()>>,
+    ) {
+        let mut locks = self
+            .profile_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The map and the caller hold the lock. A third holder waits
+        // for it.
+        if locks
+            .get(profile_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, held) && Arc::strong_count(entry) == 2)
+        {
+            locks.remove(profile_id);
+        }
+    }
+
+    /// The registry under its lock. A poisoned lock is recovered.
+    ///
+    /// Each change of the registry writes the file before memory, so the
+    /// data of a poisoned lock is whole. The call clears the poison mark,
+    /// so the later readers take the lock again.
+    pub(crate) fn registry_guard(&self) -> std::sync::MutexGuard<'_, network::registry::Registry> {
+        self.network_registry.lock().unwrap_or_else(|poisoned| {
+            self.network_registry.clear_poison();
+            poisoned.into_inner()
+        })
     }
 
     /// Delete every hint of one profile from the route records.
@@ -4849,6 +5076,11 @@ impl Daemon {
         // The lifecycle commands end before the close. Each lock waits
         // under one shared bound, and the guards stand until the end.
         let (_held, busy) = self.take_profile_locks().await;
+        if let Ok(mut retries) = self.tailcat_retries.lock() {
+            for (_, retry) in retries.drain() {
+                retry.abort();
+            }
+        }
         // Take stacks + tasks under one lock, then close and join
         // outside the lock.
         let (stacks, tasks) = {
@@ -8488,6 +8720,9 @@ pub struct ProfileChanges {
     pub address: Option<String>,
     /// The new hostname of a Tailscale node.
     pub hostname: Option<String>,
+    /// The new relay source of a Tailcat profile: `public` or the DNS
+    /// name of one relay server of the user.
+    pub relay: Option<String>,
 }
 
 impl ProfileChanges {
@@ -8498,14 +8733,24 @@ impl ProfileChanges {
             && self.peers.is_none()
             && self.address.is_none()
             && self.hostname.is_none()
+            && self.relay.is_none()
     }
 
     /// Check the new values before any write.
     ///
     /// The rules of the secret and the address are those of
     /// [`check_stack_values`]. A hostname is one word of visible
-    /// characters.
+    /// characters. A relay source passes the check of the add
+    /// ([`lptr_ipc::is_relay_value`]).
     fn check_values(&self) -> Result<(), SetError> {
+        if let Some(relay) = &self.relay
+            && !lptr_ipc::is_relay_value(relay)
+        {
+            return Err(SetError::InvalidValue {
+                field: "relay",
+                detail: "the value is not public and not a DNS name".to_string(),
+            });
+        }
         check_stack_values(
             self.secret.as_deref().map(String::as_str),
             self.address.as_deref(),
@@ -8577,6 +8822,7 @@ impl std::fmt::Debug for ProfileChanges {
             .field("peers", &self.peers)
             .field("address", &self.address)
             .field("hostname", &self.hostname)
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -8703,6 +8949,18 @@ impl Daemon {
     /// Take the result that a unit test set for `profile_id`.
     fn take_rejoin_result(&self, profile_id: &str) -> Option<RejoinResult> {
         self.rejoin_results.lock().ok()?.remove(profile_id)
+    }
+
+    /// Give the next add of the display name `name` the profile ID `id`.
+    fn set_add_id(&self, name: &str, id: &str) {
+        if let Ok(mut ids) = self.add_ids.lock() {
+            ids.insert(name.to_string(), id.to_string());
+        }
+    }
+
+    /// Take the profile ID that a unit test set for the add of `name`.
+    fn take_add_id(&self, name: &str) -> Option<String> {
+        self.add_ids.lock().ok()?.remove(name)
     }
 
     /// Park the next injected join of `profile_id` until the answer

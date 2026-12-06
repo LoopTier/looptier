@@ -149,6 +149,9 @@ pub struct Registry {
     file_profiles: Vec<FileProfile>,
     /// Runtime states for configured profiles, keyed by profile ID.
     runtime_states: std::collections::HashMap<String, (NetworkState, Option<String>)>,
+    /// The cause of the `error` state of a profile without a running
+    /// stack, keyed by profile ID. A new state clears it.
+    causes: std::collections::HashMap<String, String>,
     /// The receiver of the runtime changes, when one is set.
     sink: Option<RegistrySink>,
 }
@@ -174,6 +177,7 @@ impl Registry {
             local,
             file_profiles,
             runtime_states: std::collections::HashMap::new(),
+            causes: std::collections::HashMap::new(),
             sink: None,
         }
     }
@@ -282,6 +286,7 @@ impl Registry {
         write_registry_file(&self.data_dir, &without)?;
         self.file_profiles = without;
         self.runtime_states.remove(id);
+        self.causes.remove(id);
         if existed {
             self.emit(RegistryEvent::ProfileRemoved { id: id.to_string() });
         }
@@ -344,13 +349,32 @@ impl Registry {
     }
 
     /// Update the runtime state for a profile.
+    ///
+    /// The call clears the cause of an earlier `error` state.
     pub fn set_state(&mut self, id: &str, state: NetworkState, addr: Option<String>) {
         let word = state.to_string();
+        self.causes.remove(id);
         self.runtime_states.insert(id.to_string(), (state, addr));
         self.emit(RegistryEvent::ProfileState {
             id: id.to_string(),
             state: word,
         });
+    }
+
+    /// Record the `error` state of a profile with its cause.
+    ///
+    /// A profile whose stack did not start keeps the cause here. The
+    /// list and the show of the profile print it. The next state clears
+    /// it.
+    pub fn set_error(&mut self, id: &str, cause: String) {
+        self.set_state(id, NetworkState::Error, None);
+        self.causes.insert(id.to_string(), cause);
+    }
+
+    /// The cause of the `error` state of a profile, if the registry
+    /// holds one.
+    pub fn cause(&self, id: &str) -> Option<&str> {
+        self.causes.get(id).map(String::as_str)
     }
 
     /// Return all profiles in the registry.
@@ -689,6 +713,30 @@ mod tests {
         registry.remove_by_id("easytier-002").unwrap();
         registry.remove_by_id("easytier-002").unwrap();
         assert_eq!(*events.lock().unwrap(), vec!["easytier-002".to_string()]);
+    }
+
+    /// An error with a cause keeps the cause until the next state. A
+    /// removal drops it.
+    #[test]
+    fn an_error_cause_lasts_until_the_next_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        registry
+            .add(
+                "cat-01".to_string(),
+                NetworkType::Tailcat,
+                "c".to_string(),
+                None,
+            )
+            .unwrap();
+        registry.set_error("cat-01", "relay_map_failed".to_string());
+        assert_eq!(registry.profiles()[1].state, NetworkState::Error);
+        assert_eq!(registry.cause("cat-01"), Some("relay_map_failed"));
+        registry.set_state("cat-01", NetworkState::Joining, None);
+        assert_eq!(registry.cause("cat-01"), None, "a new state clears it");
+        registry.set_error("cat-01", "relay_map_failed".to_string());
+        registry.remove_by_id("cat-01").unwrap();
+        assert_eq!(registry.cause("cat-01"), None, "a removal drops it");
     }
 
     /// A removal whose file write fails keeps the profile in memory.

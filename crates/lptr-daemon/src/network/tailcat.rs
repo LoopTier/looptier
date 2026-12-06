@@ -9,8 +9,14 @@
 //! The file has mode 0600, and the folder has mode 0700. Each write goes
 //! through a temporary file and one rename. A start reads the saved keys
 //! and the saved region, so the token of the Point stays the same.
+//!
+//! An enabled profile whose node did not start tries again by itself
+//! ([`retry`]). The first wait is 5 s. Each later wait is twice the last
+//! one, up to 60 s.
 
 use std::path::Path;
+#[cfg(feature = "net-tailcat")]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -97,6 +103,21 @@ pub fn read_keys(dir: &Path) -> Option<TailcatKeys> {
 /// Read the saved relay region of the folder `dir`, if any.
 pub fn read_region(dir: &Path) -> Option<i32> {
     read_keys(dir).and_then(|keys| keys.region)
+}
+
+/// Forget the saved relay region of the folder `dir`.
+///
+/// A new relay source starts with no saved region, so a start of the
+/// public source picks a region again. A folder without a complete key
+/// file changes nothing.
+pub fn clear_region(dir: &Path) -> Result<(), std::io::Error> {
+    match read_keys(dir) {
+        Some(mut keys) if keys.region.is_some() => {
+            keys.region = None;
+            write_keys(dir, &keys)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Write the key file of the folder `dir`.
@@ -198,6 +219,82 @@ pub fn start_saved(
     Ok(node)
 }
 
+/// The cause of a failed start of a node, from the error text.
+///
+/// A failed fetch of the relay map gives `relay_map_failed`. Another
+/// failure gives its own text.
+pub fn start_cause(error: &str) -> String {
+    #[cfg(feature = "net-tailcat")]
+    if error.contains(lptr_transport::tailcat::CAUSE_MAP_FAILED) {
+        return lptr_transport::tailcat::CAUSE_MAP_FAILED.to_string();
+    }
+    error.to_string()
+}
+
+/// The first wait of the retry of a profile that is not joined.
+#[cfg(feature = "net-tailcat")]
+pub const RETRY_FIRST_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest wait of the retry.
+#[cfg(feature = "net-tailcat")]
+pub const RETRY_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// The waits of one retry: [`RETRY_FIRST_WAIT`], then twice the last
+/// wait, up to [`RETRY_WAIT_LIMIT`].
+#[cfg(feature = "net-tailcat")]
+#[derive(Debug, Default)]
+pub struct RetryWaits {
+    /// The last wait, after the first one.
+    last: Option<Duration>,
+}
+
+#[cfg(feature = "net-tailcat")]
+impl RetryWaits {
+    /// The next wait of the retry.
+    pub fn next_wait(&mut self) -> Duration {
+        let wait = match self.last {
+            None => RETRY_FIRST_WAIT,
+            Some(last) => last.saturating_mul(2).min(RETRY_WAIT_LIMIT),
+        };
+        self.last = Some(wait);
+        wait
+    }
+}
+
+/// The result of one try of the retry.
+#[cfg(feature = "net-tailcat")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Try {
+    /// The node of the profile runs. The retry ends.
+    Running,
+    /// The start failed. The retry waits and tries again.
+    Failed,
+    /// The profile is stopped, removed, or started by a command, or the
+    /// Service stops. The retry ends.
+    Ended,
+}
+
+/// Try again after each wait of [`RetryWaits`], until a try gives
+/// [`Try::Running`] or [`Try::Ended`].
+///
+/// The first try comes after the first wait. A later retry of the same
+/// profile starts again with the first wait.
+#[cfg(feature = "net-tailcat")]
+pub async fn retry<F, Fut>(mut attempt: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Try>,
+{
+    let mut waits = RetryWaits::default();
+    loop {
+        tokio::time::sleep(waits.next_wait()).await;
+        match attempt().await {
+            Try::Failed => {}
+            Try::Running | Try::Ended => return,
+        }
+    }
+}
+
 #[cfg(all(test, feature = "net-tailcat"))]
 mod tests {
     use super::*;
@@ -274,5 +371,69 @@ mod tests {
         assert_eq!(relay_of(Some(&host)), "relay.example.org");
         assert_eq!(relay_of(Some(&serde_json::json!({}))), "public");
         assert_eq!(relay_of(None), "public");
+    }
+
+    /// One retry of a list of try results. Give the waits before each
+    /// try and whether the retry ended inside one hour.
+    async fn waits_of(results: Vec<Try>) -> (Vec<Duration>, bool) {
+        let tries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&tries);
+        let mut results = results.into_iter();
+        let task = tokio::spawn(retry(move || {
+            seen.lock().unwrap().push(tokio::time::Instant::now());
+            // Past the list, each try reads as running.
+            let result = results.next().unwrap_or(Try::Running);
+            async move { result }
+        }));
+        let start = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(Duration::from_secs(3600), task)
+            .await
+            .is_ok();
+        let mut last = start;
+        let waits = tries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&at| {
+                let wait = at - last;
+                last = at;
+                wait
+            })
+            .collect();
+        (waits, ended)
+    }
+
+    /// The retry waits 5 s, then twice the last wait, to the limit of
+    /// 60 s. A running node ends the retry. A new retry starts again at
+    /// 5 s.
+    ///
+    /// The clock of the test runtime moves only when each task waits, so
+    /// the test has no real wait.
+    ///
+    /// Falsification: let `RetryWaits::next_wait` keep the first wait.
+    /// The second wait then reads 5 s, and the first assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_waits_double_to_the_limit() {
+        let secs = |list: &[u64]| -> Vec<Duration> {
+            list.iter().map(|&s| Duration::from_secs(s)).collect()
+        };
+        let mut results = vec![Try::Failed; 6];
+        results.push(Try::Running);
+        let (waits, ended) = waits_of(results).await;
+        assert_eq!(
+            waits[..5],
+            secs(&[5, 10, 20, 40, 60])[..],
+            "the waits of five failed starts"
+        );
+        assert_eq!(
+            waits[5..],
+            secs(&[60, 60])[..],
+            "the limit holds, and a running node ends the retry"
+        );
+        assert!(ended, "the retry ends after the node runs");
+
+        let (waits, ended) = waits_of(vec![Try::Failed, Try::Ended]).await;
+        assert_eq!(waits, secs(&[5, 10]), "a new retry starts at 5 s");
+        assert!(ended, "an ended profile ends the retry");
     }
 }
