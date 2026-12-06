@@ -386,6 +386,21 @@ the_commit_has_the_subject_and_the_bot_author() {
     fi
 }
 
+# A pre-release tag must not write the default branch of the tap.
+a_tap_with_the_default_branch_prerelease_is_refused() {
+    version=0.2.0-rc.1
+    default_branch=prerelease
+    seed_tap && write_release "$version" && refs >"$dir/refs-before" || return 1
+    update v0.2.0-rc.1
+    want 2 "the default branch prerelease" || return 1
+    has_err "the default branch of the tap has the name prerelease" || return 1
+    refs >"$dir/refs-after" || return 1
+    if ! cmp -s "$dir/refs-before" "$dir/refs-after"; then
+        why="a ref of the tap changed after the refusal"
+        return 1
+    fi
+}
+
 a_tag_of_another_form_is_refused() {
     version=0.2.0
     seed_tap && write_release "$version" && refs >"$dir/refs-before" || return 1
@@ -417,6 +432,7 @@ a_template_mark_stops_the_script
 a_push_that_the_tap_refuses_fails_the_script
 a_branch_that_moves_after_the_fetch_keeps_its_new_tip
 the_commit_has_the_subject_and_the_bot_author
+a_tap_with_the_default_branch_prerelease_is_refused
 a_tag_of_another_form_is_refused
 "
 

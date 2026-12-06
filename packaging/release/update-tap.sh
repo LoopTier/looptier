@@ -14,7 +14,8 @@
 # A release tag writes the default branch of the tap. A pre-release tag
 # writes the branch "prerelease". When that branch does not exist, the
 # script makes it from the default branch. The default branch then does
-# not change.
+# not change. The script refuses a tap whose default branch has the name
+# prerelease.
 #
 # Before any commit, the script renders the template of the tree with
 # render.sh. The render takes the version of the tag and the values of
@@ -34,7 +35,8 @@
 #   1  a check of the formula failed, or the tap refused the push. stderr
 #      names the cause. No commit reached the tap.
 #   2  a usage error or a tag of another form. Or the render, cmp, or a
-#      git command other than the push failed.
+#      git command other than the push failed. Or the default branch of
+#      the tap has the name prerelease.
 set -eu
 
 usage() {
@@ -153,6 +155,7 @@ git -C "$clone" ls-remote --symref "$remote" HEAD refs/heads/prerelease >"$work/
     git_fail "git ls-remote cannot read the tap"
 default=$(LC_ALL=C awk -F '\t' '$1 ~ /^ref: refs\/heads\// && $2 == "HEAD" { sub(/^ref: refs\/heads\//, "", $1); print $1; exit }' "$work/refs")
 [ -n "$default" ] || git_fail "the tap names no default branch"
+[ "$default" != prerelease ] || git_fail "the default branch of the tap has the name prerelease"
 base_branch=$default
 if [ -z "$branch" ]; then
     branch=$default
