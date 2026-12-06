@@ -21,6 +21,9 @@
 //! What the scan cannot see: a copy that stays alive, a copy on the
 //! stack, and a freed block that a later write changed before its
 //! release. The cases observe the release of each heap copy only.
+//!
+//! The last cases read and write the key file of a Tailcat profile. The
+//! scan also searches for the node key of that file.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::os::unix::fs::MetadataExt;
@@ -43,6 +46,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// process holds it.
 const KEY: &str = "wipe-probe-key-5c1e7a93d0b4f";
 
+/// The hex part of the node key of the key file cases. No other value
+/// of the process holds it.
+const FILE_KEY_HEX: &str = "7a3f9c1e5b2d8046e1c9a7f3b5d2086493c5e7a1f8b2d046c2e4a6f8b1d3e5a7";
+
 /// Whether the allocator searches the freed blocks.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -64,21 +71,25 @@ fn serial() -> MutexGuard<'static, ()> {
 /// The system allocator with a search of each freed block.
 struct Scanning;
 
-/// Whether the block at `block` of `size` bytes holds [`KEY`].
+/// Whether the block at `block` of `size` bytes holds [`KEY`] or
+/// [`FILE_KEY_HEX`].
 ///
 /// # Safety
 ///
 /// `block` must point to `size` readable bytes.
 unsafe fn holds_key(block: *const u8, size: usize) -> bool {
-    if size < KEY.len() {
-        return false;
-    }
-    // SAFETY: the caller gives `size` readable bytes at `block`, and the
-    // key is a static of `KEY.len()` bytes. `memmem` reads both as
-    // unsigned bytes and writes nothing. It also reads a byte that Rust
-    // treats as undefined, such as padding, without undefined behavior.
-    let found = unsafe { libc::memmem(block.cast(), size, KEY.as_ptr().cast(), KEY.len()) };
-    !found.is_null()
+    [KEY, FILE_KEY_HEX].iter().any(|key| {
+        if size < key.len() {
+            return false;
+        }
+        // SAFETY: the caller gives `size` readable bytes at `block`, and
+        // the key is a static of `key.len()` bytes. `memmem` reads both
+        // as unsigned bytes and writes nothing. It also reads a byte that
+        // Rust treats as undefined, such as padding, without undefined
+        // behavior.
+        let found = unsafe { libc::memmem(block.cast(), size, key.as_ptr().cast(), key.len()) };
+        !found.is_null()
+    })
 }
 
 // SAFETY: each method passes its call to the system allocator with the
@@ -972,4 +983,77 @@ fn a_set_to_an_unknown_network_leaves_no_plain_copy() {
     let served = serve_armed(bytes);
     assert_eq!(error_code(&served.reply), ERR_UNKNOWN_NETWORK);
     assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The text of a key file with valid keys. The node key holds
+/// [`FILE_KEY_HEX`].
+fn key_file_text() -> String {
+    serde_json::json!({
+        "v": 1,
+        "node_key": format!("privkey:{FILE_KEY_HEX}"),
+        "psk": format!("psk:{}", "4d".repeat(32)),
+        "region": null,
+        "check_key": format!("privkey:{}", "3b".repeat(32)),
+    })
+    .to_string()
+}
+
+/// Count the plain frees of `work` with the arm on. The caller holds
+/// [`serial`].
+fn plain_frees_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    PLAIN_FREES.store(0, Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
+    let answer = work();
+    ARMED.store(false, Ordering::SeqCst);
+    (answer, PLAIN_FREES.load(Ordering::SeqCst))
+}
+
+/// A write of the key file frees no plain copy of a key.
+///
+/// The case reads a key file with valid keys, then saves a new region.
+/// The write passes, and no freed block holds the node key.
+///
+/// Falsification: let `write_keys` of the Tailcat key file serialize
+/// into a plain buffer. The release of that buffer then frees the node
+/// key, and the count goes RED.
+#[test]
+fn a_key_file_write_leaves_no_plain_copy() {
+    let _one = serial();
+    let tmp = tempfile::TempDir::new().expect("a folder");
+    let path = tmp.path().join(lptr_daemon::network::tailcat::KEYS_FILE);
+    std::fs::write(&path, key_file_text()).expect("the key file");
+    let mut keys = lptr_daemon::network::tailcat::read_keys(tmp.path()).expect("valid keys");
+    let (saved, plain_frees) =
+        plain_frees_of(|| lptr_daemon::network::tailcat::save_region(tmp.path(), &mut keys, 902));
+    saved.expect("the write passes");
+    drop(keys);
+    assert_eq!(
+        lptr_daemon::network::tailcat::read_region(tmp.path()),
+        Some(902),
+        "the file holds the new region"
+    );
+    assert_eq!(plain_frees, 0, "a freed block held the node key");
+}
+
+/// A failed decode of the key file frees no plain copy of a key.
+///
+/// The file holds the node key, then a pre-shared key that is a number.
+/// The decode fails after it read the node key, and no freed block holds
+/// that key.
+///
+/// Falsification: let the decode of a key field of the Tailcat key file
+/// keep the decoded text in a plain owner. The failed decode then frees
+/// the plain node key, and the count goes RED.
+#[test]
+fn a_failed_key_file_decode_leaves_no_plain_copy() {
+    let _one = serial();
+    let tmp = tempfile::TempDir::new().expect("a folder");
+    let path = tmp.path().join(lptr_daemon::network::tailcat::KEYS_FILE);
+    let text = format!("{{\"v\":1,\"node_key\":\"privkey:{FILE_KEY_HEX}\",\"psk\":5}}");
+    std::fs::write(&path, &text).expect("the key file");
+    drop(text);
+    let (keys, plain_frees) =
+        plain_frees_of(|| lptr_daemon::network::tailcat::read_keys(tmp.path()).is_some());
+    assert!(!keys, "the file reads as no keys");
+    assert_eq!(plain_frees, 0, "a freed block held the node key");
 }

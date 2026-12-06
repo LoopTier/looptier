@@ -59,6 +59,7 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatPresharedKeyCheck(psk: *const c_char, err_out: *mut c_char, err_len: c_int) -> c_int;
     fn TailcatServerStart(
         node_key: *const c_char,
         psk: *const c_char,
@@ -540,6 +541,26 @@ fn key_public(private_key: &str) -> Result<String, TransportError> {
     })
     .map(|text| text.to_string())
     .map_err(|e| call_error("the public key", e))
+}
+
+/// Whether the three key texts of a tunnel server are valid.
+///
+/// The check runs the parse of [`TailcatNode::start`] on each text: the
+/// node key, the pre-shared key, and the private key of the relay check
+/// client. The call clears its key buffers at their drop.
+pub fn keys_are_valid(node_key: &str, psk: &str, check_key: &str) -> bool {
+    if key_public(node_key).is_err() || key_public(check_key).is_err() {
+        return false;
+    }
+    let Ok(psk) = key_buffer(psk, "the pre-shared key") else {
+        return false;
+    };
+    // SAFETY: the key buffer ends with a NUL byte. The error buffer is
+    // writable and carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatPresharedKeyCheck(psk.as_ptr().cast(), err, err_len)
+    })
+    .is_ok()
 }
 
 /// The public facts of a token.
@@ -1831,6 +1852,27 @@ mod tests {
         assert_eq!(node["DERPPort"], 443);
         assert_eq!(node["STUNPort"], 3478);
         assert!(node.get("CertName").is_none(), "no pin in this form");
+    }
+
+    /// The key check takes the parse of the start. Made keys pass. A
+    /// damaged text, a zero pre-shared key, and a key of the wrong kind
+    /// each fail.
+    ///
+    /// Falsification: let `keys_are_valid` skip the check of the
+    /// pre-shared key. The damaged pre-shared key then passes, and the
+    /// second assertion goes RED.
+    #[test]
+    fn the_key_check_takes_the_parse_of_the_start() {
+        let (node, psk) = super::new_keys().expect("the keys");
+        let (check, _) = super::new_keys().expect("the check key");
+        assert!(super::keys_are_valid(&node, &psk, &check), "made keys");
+        assert!(!super::keys_are_valid(&node, "damaged", &check), "psk");
+        assert!(!super::keys_are_valid("damaged", &psk, &check), "node key");
+        assert!(!super::keys_are_valid(&node, &psk, "damaged"), "check key");
+        let zero = format!("psk:{}", "0".repeat(64));
+        assert!(!super::keys_are_valid(&node, &zero, &check), "zero psk");
+        assert!(!super::keys_are_valid(&node, &node, &check), "wrong kind");
+        assert!(!super::keys_are_valid(&psk, &psk, &check), "wrong kind");
     }
 
     /// A path sweep ends at its bound, and the next sweep goes on with

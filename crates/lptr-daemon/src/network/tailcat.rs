@@ -10,6 +10,10 @@
 //! through a temporary file and one rename. A start reads the saved keys
 //! and the saved region, so the token of the Point stays the same.
 //!
+//! Each buffer that holds a key clears its bytes before its release: the
+//! write buffer, the text of a read, and each key field, also after a
+//! failed decode.
+//!
 //! An enabled profile whose node did not start tries again by itself
 //! ([`retry`]). The first wait is 5 s. Each later wait is twice the last
 //! one, up to 60 s.
@@ -18,8 +22,8 @@ use std::path::Path;
 #[cfg(feature = "net-tailcat")]
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 /// The name of the key file in the state folder of a profile.
 pub const KEYS_FILE: &str = "keys.json";
@@ -27,22 +31,46 @@ pub const KEYS_FILE: &str = "keys.json";
 /// The version of the key file.
 const KEYS_VERSION: u32 = 1;
 
+/// The size of the buffer of one key file write.
+///
+/// A key file of this build holds about 300 bytes. The serializer writes
+/// into this fixed buffer and never grows it, so it frees no copy of a
+/// key. A longer file fails the write.
+const KEYS_TEXT_BYTES: usize = 1024;
+
 /// The tunnel keys of one Tailcat profile, as the key file holds them.
 ///
-/// The drop clears each key text. The debug form names no key.
+/// Each key field clears its text at its drop. The decode reads each key
+/// into such a field when the key arrives, so a failed decode frees no
+/// plain copy. The debug form names no key.
 #[derive(Serialize, Deserialize)]
 pub struct TailcatKeys {
     /// The version of the file.
     v: u32,
     /// The text of the private node key of the tunnel server.
-    node_key: String,
+    #[serde(serialize_with = "key_text", deserialize_with = "wiped_key")]
+    node_key: Zeroizing<String>,
     /// The text of the pre-shared key of the tunnel server.
-    psk: String,
+    #[serde(serialize_with = "key_text", deserialize_with = "wiped_key")]
+    psk: Zeroizing<String>,
     /// The number of the relay region of the tunnel server. It is
     /// absent until the first start picks the region.
     region: Option<i32>,
     /// The text of the private key of the relay check client.
-    check_key: String,
+    #[serde(serialize_with = "key_text", deserialize_with = "wiped_key")]
+    check_key: Zeroizing<String>,
+}
+
+/// Write one key field as its text.
+fn key_text<S: Serializer>(text: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(text)
+}
+
+/// Read one key field into an owner that clears it at its drop.
+///
+/// The decoded text moves into the owner without a copy.
+fn wiped_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
 }
 
 impl TailcatKeys {
@@ -51,22 +79,26 @@ impl TailcatKeys {
         self.region
     }
 
-    /// Whether the file form is complete: the version of this build and
-    /// a text for each key.
-    fn is_complete(&self) -> bool {
-        self.v == KEYS_VERSION
-            && !self.node_key.is_empty()
-            && !self.psk.is_empty()
-            && !self.check_key.is_empty()
+    /// Whether the file form is usable: the version of this build and a
+    /// valid text for each key.
+    fn is_valid(&self) -> bool {
+        self.v == KEYS_VERSION && keys_parse(&self.node_key, &self.psk, &self.check_key)
     }
 }
 
-impl Drop for TailcatKeys {
-    fn drop(&mut self) {
-        self.node_key.zeroize();
-        self.psk.zeroize();
-        self.check_key.zeroize();
-    }
+/// Whether the start of a node takes the three key texts.
+///
+/// The check runs the parse of the start on each text.
+#[cfg(feature = "net-tailcat")]
+fn keys_parse(node_key: &str, psk: &str, check_key: &str) -> bool {
+    lptr_transport::tailcat::keys_are_valid(node_key, psk, check_key)
+}
+
+/// Whether each key text is present. A build without the Tailcat type
+/// starts no node, so it has no parse of the start.
+#[cfg(not(feature = "net-tailcat"))]
+fn keys_parse(node_key: &str, psk: &str, check_key: &str) -> bool {
+    !node_key.is_empty() && !psk.is_empty() && !check_key.is_empty()
 }
 
 impl std::fmt::Debug for TailcatKeys {
@@ -90,14 +122,28 @@ pub fn relay_of(params: Option<&serde_json::Value>) -> String {
         .to_string()
 }
 
+/// Read the text of the key file of the folder `dir`.
+///
+/// The text clears its bytes at its drop.
+fn read_text(dir: &Path) -> Result<Zeroizing<String>, std::io::Error> {
+    std::fs::read_to_string(dir.join(KEYS_FILE)).map(Zeroizing::new)
+}
+
+/// The keys of a key file text.
+///
+/// A text that does not parse, an incomplete file, and a value that is
+/// no key each give `None`.
+fn parse_keys(text: &str) -> Option<TailcatKeys> {
+    let keys: TailcatKeys = serde_json::from_str(text).ok()?;
+    keys.is_valid().then_some(keys)
+}
+
 /// Read the key file of the folder `dir`.
 ///
-/// A missing file, a file that does not parse, and an incomplete file
-/// each give `None`.
+/// A missing file, a file that does not parse, an incomplete file, and
+/// a value that is no key each give `None`.
 pub fn read_keys(dir: &Path) -> Option<TailcatKeys> {
-    let text = Zeroizing::new(std::fs::read_to_string(dir.join(KEYS_FILE)).ok()?);
-    let keys: TailcatKeys = serde_json::from_str(&text).ok()?;
-    keys.is_complete().then_some(keys)
+    parse_keys(&read_text(dir).ok()?)
 }
 
 /// Read the saved relay region of the folder `dir`, if any.
@@ -126,8 +172,11 @@ pub fn clear_region(dir: &Path) -> Result<(), std::io::Error> {
 /// failed write leaves the old file and no temporary file. The error
 /// text names no key.
 fn write_keys(dir: &Path, keys: &TailcatKeys) -> Result<(), std::io::Error> {
-    let text = Zeroizing::new(serde_json::to_string_pretty(keys)?);
-    super::hints::replace_file(&dir.join(KEYS_FILE), text.as_bytes())
+    let mut buffer = Zeroizing::new(vec![0u8; KEYS_TEXT_BYTES]);
+    let mut rest: &mut [u8] = &mut buffer[..];
+    serde_json::to_writer_pretty(&mut rest, keys)?;
+    let len = KEYS_TEXT_BYTES - rest.len();
+    super::hints::replace_file(&dir.join(KEYS_FILE), &buffer[..len])
 }
 
 /// Give the folder `dir` mode 0700. The folder must exist.
@@ -145,24 +194,44 @@ fn close_folder(dir: &Path) -> Result<(), std::io::Error> {
 
 /// Read the keys of the folder `dir`, or make and save new keys.
 ///
-/// The folder must exist: the caller made it. The call gives the folder
+/// The call makes the folder when it is missing, and it gives the folder
 /// mode 0700 first. A missing or a broken key file gives new keys with
-/// no region.
+/// no region. A read error other than a missing file also gives new
+/// keys, and the Service logs the kind of that error.
 #[cfg(feature = "net-tailcat")]
 pub fn load_or_create(dir: &Path) -> Result<TailcatKeys, std::io::Error> {
+    std::fs::create_dir_all(dir)?;
     close_folder(dir)?;
-    if let Some(keys) = read_keys(dir) {
-        return Ok(keys);
+    match read_text(dir) {
+        Ok(text) => {
+            if let Some(keys) = parse_keys(&text) {
+                return Ok(keys);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            // The line names the profile and the kind of the error, and
+            // no path, key, or file content.
+            let profile = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            lptr_log::emit!(
+                lptr_log::catalog::PROFILE_SECRET_READ_FAILED,
+                profile = profile,
+                error = e.kind()
+            );
+        }
     }
     let key_error = |e: lptr_transport::TransportError| std::io::Error::other(e.to_string());
     let (node_key, psk) = lptr_transport::tailcat::new_keys().map_err(key_error)?;
     let (check_key, _) = lptr_transport::tailcat::new_keys().map_err(key_error)?;
     let keys = TailcatKeys {
         v: KEYS_VERSION,
-        node_key: node_key.as_str().to_string(),
-        psk: psk.as_str().to_string(),
+        node_key,
+        psk,
         region: None,
-        check_key: check_key.as_str().to_string(),
+        check_key,
     };
     write_keys(dir, &keys)?;
     Ok(keys)
@@ -183,9 +252,9 @@ pub fn node_config(keys: &TailcatKeys, relay: &str) -> lptr_transport::tailcat::
         TailcatRelay::Region(host_region(relay))
     };
     TailcatConfig {
-        node_key: Zeroizing::new(keys.node_key.clone()),
-        psk: Zeroizing::new(keys.psk.clone()),
-        check_key: Zeroizing::new(keys.check_key.clone()),
+        node_key: keys.node_key.clone(),
+        psk: keys.psk.clone(),
+        check_key: keys.check_key.clone(),
         relay,
     }
 }
@@ -356,11 +425,123 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join(KEYS_FILE), "{ not json").unwrap();
         let keys = load_or_create(tmp.path()).unwrap();
-        assert!(keys.is_complete());
+        assert!(keys.is_valid());
         let debug = format!("{keys:?}");
-        assert!(!debug.contains(&keys.node_key), "{debug}");
-        assert!(!debug.contains(&keys.psk), "{debug}");
-        assert!(!debug.contains(&keys.check_key), "{debug}");
+        assert!(!debug.contains(keys.node_key.as_str()), "{debug}");
+        assert!(!debug.contains(keys.psk.as_str()), "{debug}");
+        assert!(!debug.contains(keys.check_key.as_str()), "{debug}");
+    }
+
+    /// A key file that parses but holds a value that is no key gives new
+    /// keys, for each of the three keys. The new file holds valid keys.
+    ///
+    /// Falsification: let `is_valid` skip the parse of the keys. The
+    /// damaged file then reads as keys, and the first assertion goes RED.
+    #[test]
+    fn a_damaged_key_value_gives_new_keys() {
+        for field in ["node_key", "psk", "check_key"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let dir = tmp.path().join("tailcat-01");
+            let first = load_or_create(&dir).unwrap();
+            let path = dir.join(KEYS_FILE);
+            let mut file: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file[field] = serde_json::Value::from("damaged");
+            std::fs::write(&path, file.to_string()).unwrap();
+            assert!(
+                read_keys(&dir).is_none(),
+                "{field}: the damaged file reads as no keys"
+            );
+            let second = load_or_create(&dir).unwrap();
+            assert!(second.is_valid(), "{field}: new keys");
+            assert_ne!(second.node_key, first.node_key, "{field}: a new node key");
+            let saved = read_keys(&dir).expect("the new file holds valid keys");
+            assert_eq!(saved.node_key, second.node_key, "{field}: the new file");
+        }
+    }
+
+    /// A missing folder of a saved profile does not stop the load. The
+    /// load makes the folder with mode 0700 and a new key file.
+    ///
+    /// Falsification: drop the folder creation of `load_or_create`. The
+    /// mode change of the folder then fails, and the load goes RED.
+    #[test]
+    fn a_missing_folder_gets_made_with_new_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("net").join("tailcat-01");
+        let keys = load_or_create(&dir).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode_of(&dir), 0o700, "the folder");
+        let saved = read_keys(&dir).expect("a new key file");
+        assert_eq!(saved.node_key, keys.node_key);
+    }
+
+    /// A key file that cannot be read gives new keys and one warning
+    /// line. The line names the profile and the kind of the error. It
+    /// holds no key and no file content.
+    ///
+    /// Falsification: drop the line from `load_or_create`. The line
+    /// count then goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_gives_new_keys_and_one_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("tailcat-0011223344556677");
+        let first = load_or_create(&dir).unwrap();
+        let path = dir.join(KEYS_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (second, lines) = lptr_log::capture::lines(|| load_or_create(&dir).unwrap());
+        assert_ne!(second.node_key, first.node_key, "new keys");
+        let warnings: Vec<&String> = lines
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning: {lines:?}");
+        let line = warnings[0];
+        assert!(
+            line.contains("tailcat-0011223344556677"),
+            "the profile: {line}"
+        );
+        assert!(line.contains("permission denied"), "the kind: {line}");
+        for key in [&first.node_key, &first.psk, &first.check_key] {
+            assert!(!line.contains(key.as_str()), "no key: {line}");
+        }
+        assert!(!line.contains(KEYS_FILE), "no path: {line}");
+    }
+
+    /// A failed write keeps the old bytes of the key file and leaves no
+    /// temporary file.
+    ///
+    /// The folder has mode 0500, so the temporary file cannot be made.
+    /// The key file itself stays writable for its owner.
+    ///
+    /// Falsification: write the key file in place in `write_keys`. The
+    /// write then passes and changes the bytes, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_key_write_keeps_the_old_bytes_and_leaves_no_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("tailcat-01");
+        let mut keys = load_or_create(&dir).unwrap();
+        let before = std::fs::read(dir.join(KEYS_FILE)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = save_region(&dir, &mut keys, 902);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "the write fails");
+        assert_eq!(
+            std::fs::read(dir.join(KEYS_FILE)).unwrap(),
+            before,
+            "the old bytes stay"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![KEYS_FILE.to_string()], "no temporary file");
     }
 
     /// A relay source of the params reads as stored. An entry without

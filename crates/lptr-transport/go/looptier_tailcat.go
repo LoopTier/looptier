@@ -446,6 +446,40 @@ func parseNodeKey(text *C.char) (key.NodePrivate, error) {
 	return k, nil
 }
 
+// parsePresharedKey reads the text of a pre-shared key. A nil text
+// gives a new key. A zero key is not valid.
+func parsePresharedKey(text *C.char) (tailcat.PresharedKey, error) {
+	if text == nil {
+		return tailcat.NewPresharedKey(), nil
+	}
+	var p tailcat.PresharedKey
+	if err := p.UnmarshalText([]byte(C.GoString(text))); err != nil || p.IsZero() {
+		return tailcat.PresharedKey{}, errors.New("looptier: the pre-shared key is not valid")
+	}
+	return p, nil
+}
+
+// TailcatPresharedKeyCheck checks the text of a pre-shared key with the
+// parse of the server start.
+//
+// The caller owns the text. The call copies it, and it keeps no pointer
+// of the caller. The caller clears the buffer of the key when it no
+// longer needs it.
+//
+// It returns 0 for a valid key, and -1 for a key text that is not valid.
+//
+//export TailcatPresharedKeyCheck
+func TailcatPresharedKeyCheck(pskText *C.char, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	if pskText == nil {
+		return failTailcat(errOut, errLen, errors.New("looptier: no pre-shared key"))
+	}
+	if _, err := parsePresharedKey(pskText); err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	return 0
+}
+
 // TailcatNewKeys makes one private node key and one pre-shared key.
 //
 // The text of the node key goes into keyOut, and the text of the
@@ -553,11 +587,9 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
-	var p tailcat.PresharedKey
-	if psk == nil {
-		p = tailcat.NewPresharedKey()
-	} else if err := p.UnmarshalText([]byte(C.GoString(psk))); err != nil || p.IsZero() {
-		return failTailcat(errOut, errLen, errors.New("looptier: the pre-shared key is not valid"))
+	p, err := parsePresharedKey(psk)
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
 	}
 	ts := &tailcatServer{route: route, allow: map[key.NodePublic]bool{}}
 	srv = &tailcat.Server{Key: k, PresharedKey: p, Logf: logger.WithPrefix(route.logf, "tunnel server: "), AllowClient: ts.allows}
