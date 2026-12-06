@@ -172,6 +172,9 @@ edit_formula() {
         mv "$dir/files/formula/lptr.rb.new" "$dir/files/formula/lptr.rb"
 }
 
+# The error of a formula that differs from the render of the template.
+differs="is not the template of the tree with the version 0.2.0 and the values of SHA256SUMS"
+
 # A failed check leaves each ref of the tap as it was, and the error
 # names the check.
 stops_before_any_commit() {
@@ -245,7 +248,7 @@ a_wrong_version_stops_the_script_before_any_commit() {
     version=0.2.0
     seed_tap && write_release "$version" &&
         edit_formula '  version "0.2.0"' '  version "0.2.1"' || return 1
-    stops_before_any_commit "the version line does not hold 0.2.0"
+    stops_before_any_commit "$differs"
 }
 
 a_checksum_that_sha256sums_does_not_hold_stops_the_script() {
@@ -253,7 +256,57 @@ a_checksum_that_sha256sums_does_not_hold_stops_the_script() {
     seed_tap && write_release "$version" || return 1
     sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
     edit_formula "$sum" '      sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' || return 1
-    stops_before_any_commit "SHA256SUMS holds no line 0123456789abcdef"
+    stops_before_any_commit "$differs"
+}
+
+# The formula swaps the values of the two Mac archives. SHA256SUMS holds
+# both values.
+a_swapped_value_stops_the_script() {
+    version=0.2.0
+    seed_tap && write_release "$version" || return 1
+    first=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") &&
+        second=$(grep -E '^ +sha256 "' "$dir/files/formula/lptr.rb" | sed -n 2p) &&
+        [ -n "$second" ] && [ "$first" != "$second" ] || return 1
+    edit_formula "$first" '      sha256 "swap"' &&
+        edit_formula "$second" "$first" &&
+        edit_formula '      sha256 "swap"' "$second" || return 1
+    stops_before_any_commit "$differs"
+}
+
+# The Mac ARM block names install.sh on another host, with the value of
+# install.sh in SHA256SUMS.
+an_address_of_another_host_stops_the_script() {
+    version=0.2.0
+    seed_tap && write_release "$version" || return 1
+    url=$(grep -F 'aarch64-apple-darwin.tar.gz"' "$dir/files/formula/lptr.rb") &&
+        sum=$(awk '$2 == "install.sh" { print $1 }' "$dir/files/release/SHA256SUMS") &&
+        old_sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
+    edit_formula "$url" '      url "https://example.invalid/x/install.sh"' &&
+        edit_formula "$old_sum" "      sha256 \"$sum\"" || return 1
+    stops_before_any_commit "$differs"
+}
+
+# The Mac ARM block names the archive of the 32-bit ARM Linux target, with
+# its value in SHA256SUMS.
+an_archive_of_another_target_in_a_block_stops_the_script() {
+    version=0.2.0
+    seed_tap && write_release "$version" || return 1
+    name=lptr-0.2.0-armv7-unknown-linux-gnueabihf.tar.gz
+    url=$(grep -F 'aarch64-apple-darwin.tar.gz"' "$dir/files/formula/lptr.rb") &&
+        sum=$(awk -v name="$name" '$2 == name { print $1 }' "$dir/files/release/SHA256SUMS") &&
+        old_sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
+    edit_formula "$url" "      url \"https://github.com/LoopTier/looptier/releases/download/v0.2.0/$name\"" &&
+        edit_formula "$old_sum" "      sha256 \"$sum\"" || return 1
+    stops_before_any_commit "$differs"
+}
+
+# SHA256SUMS holds no line for the archive of one target of the formula.
+a_sha256sums_without_an_archive_of_the_formula_stops_the_script() {
+    version=0.2.0
+    seed_tap && write_release "$version" || return 1
+    grep -v -F 'lptr-0.2.0-x86_64-unknown-linux-gnu.tar.gz' "$dir/files/release/SHA256SUMS" >"$dir/sums" &&
+        mv "$dir/sums" "$dir/files/release/SHA256SUMS" || return 1
+    stops_before_any_commit "SHA256SUMS holds no single line for lptr-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
 }
 
 # The test block of the formula keeps its template mark. The version
@@ -263,7 +316,7 @@ a_template_mark_stops_the_script() {
     seed_tap && write_release "$version" || return 1
     line=$(grep -F 'assert_match "lptr 0.2.0+"' "$dir/files/formula/lptr.rb") || return 1
     edit_formula "$line" '    assert_match "lptr @VERSION@+", shell_output("#{bin}/lptr --version")' || return 1
-    stops_before_any_commit "a template mark stays"
+    stops_before_any_commit "$differs"
 }
 
 # The tap refuses each push with a hook of the bare repository.
@@ -318,6 +371,10 @@ the_first_pre_release_run_makes_the_branch
 a_second_run_of_one_tag_makes_no_commit
 a_wrong_version_stops_the_script_before_any_commit
 a_checksum_that_sha256sums_does_not_hold_stops_the_script
+a_swapped_value_stops_the_script
+an_address_of_another_host_stops_the_script
+an_archive_of_another_target_in_a_block_stops_the_script
+a_sha256sums_without_an_archive_of_the_formula_stops_the_script
 a_template_mark_stops_the_script
 a_push_that_the_tap_refuses_fails_the_script
 the_commit_has_the_subject_and_the_bot_author

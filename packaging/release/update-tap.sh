@@ -16,11 +16,9 @@
 # script makes it from the default branch. The default branch then does
 # not change.
 #
-# Before any commit, the script checks the formula. Its one version line
-# must hold the version of the tag. Each archive address must have its
-# sha256 line on the next line. The value must be the value of
-# SHA256SUMS for the file name at the end of the address. No template
-# mark of render.sh may stay in the formula.
+# Before any commit, the script renders the template of the tree with
+# render.sh. The render takes the version of the tag and the values of
+# SHA256SUMS. The formula must equal the result, byte for byte.
 #
 # The script makes the commit with the git plumbing commands, in a
 # temporary index file. So the work tree of the clone does not change.
@@ -35,8 +33,8 @@
 #      formula
 #   1  a check of the formula failed, or the tap refused the push. stderr
 #      names the cause. No commit reached the tap.
-#   2  a usage error, a tag of another form, or a git command other than
-#      the push failed
+#   2  a usage error or a tag of another form. Or the render, cmp, or a
+#      git command other than the push failed.
 set -eu
 
 usage() {
@@ -84,53 +82,10 @@ if [ ! -d "$clone" ]; then
     exit 2
 fi
 
-# The checks of the formula. awk reads SHA256SUMS first and keeps each
-# line of the form "<64 hex digits>  <name>". It then prints one line for
-# each fault of the formula.
-faults=$(LC_ALL=C awk -v version="$version" '
-    FILENAME == ARGV[1] {
-        if ($0 ~ /^[0-9a-f]+  [^ ]+$/ && length($1) == 64) known[$0] = 1
-        next
-    }
-    /@VERSION@|@SHA256_[A-Za-z0-9_-]+@/ { print FNR ": a template mark stays: " $0 }
-    /^[ ]*version[ ]+"/ {
-        versions++
-        value = $0
-        sub(/^[ ]*version[ ]+"/, "", value)
-        if (value != (version "\"")) print FNR ": the version line does not hold " version ": " $0
-    }
-    /^[ ]*sha256[ ]+"/ {
-        if (address != FNR - 1) print FNR ": the sha256 line has no address line before it"
-        else {
-            sum = $0
-            sub(/^[ ]*sha256[ ]+"/, "", sum)
-            sub(/"[ ]*$/, "", sum)
-            if (!((sum "  " name) in known)) print FNR ": SHA256SUMS holds no line " sum "  " name
-        }
-    }
-    address == FNR - 1 && address > 0 && $0 !~ /^[ ]*sha256[ ]+"/ {
-        print address ": the address line has no sha256 line after it"
-    }
-    /^[ ]*url[ ]+"/ {
-        addresses++
-        address = FNR
-        name = $0
-        sub(/"[ ]*$/, "", name)
-        sub(/^.*\//, "", name)
-    }
-    END {
-        if (address == FNR && address > 0) print address ": the address line has no sha256 line after it"
-        if (versions != 1) print "the formula has " versions + 0 " version lines, not 1"
-        if (addresses == 0) print "the formula has no archive address"
-    }
-' "$sums" "$formula") || {
-    echo "update-tap: awk cannot read the formula or SHA256SUMS" >&2
-    exit 2
-}
-if [ -n "$faults" ]; then
-    printf 'update-tap: the formula %s fails its checks; no commit was made:\n%s\n' "$formula" "$faults" >&2
-    exit 1
-fi
+here=$(cd "$(dirname "$0")" && pwd)
+template=$here/../homebrew/lptr.rb.in
+# The four targets of the formula, as in package.sh.
+formula_targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/update-tap.XXXXXX") || {
     echo "update-tap: cannot make a temporary folder" >&2
@@ -140,6 +95,40 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# The check of the formula. SHA256SUMS must hold exactly one line
+# "<64 hex digits>  <name>" for the archive of each target. The render
+# takes these values in the form of package.sh.
+set --
+for target in $formula_targets; do
+    sum=$(LC_ALL=C awk -v name="lptr-$version-$target.tar.gz" '
+        $0 ~ /^[0-9a-f]+  [^ ]+$/ && length($1) == 64 && $2 == name { print $1; lines++ }
+        END { exit lines != 1 }
+    ' "$sums") || {
+        printf 'update-tap: SHA256SUMS holds no single line for lptr-%s-%s.tar.gz; no commit was made\n' "$version" "$target" >&2
+        exit 1
+    }
+    set -- "$@" "$target=$sum"
+done
+if ! "$here/render.sh" "$template" "$work/lptr.rb" "$version" "$@" >/dev/null; then
+    printf 'update-tap: the render of the template %s failed\n' "$template" >&2
+    exit 2
+fi
+set +e
+cmp -- "$work/lptr.rb" "$formula" >&2
+status=$?
+set -e
+case $status in
+    0) ;;
+    1)
+        printf 'update-tap: the formula %s is not the template of the tree with the version %s and the values of SHA256SUMS; no commit was made\n' "$formula" "$version" >&2
+        exit 1
+        ;;
+    *)
+        printf 'update-tap: cmp cannot compare the formula %s\n' "$formula" >&2
+        exit 2
+        ;;
+esac
 
 git_fail() {
     printf 'update-tap: %s\n' "$1" >&2
