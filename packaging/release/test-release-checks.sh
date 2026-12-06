@@ -1458,14 +1458,19 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
     fi
 }
 
-# Only the job sign-macos names a secret. It names the five signing
-# secrets, each one time, and each in the "env:" block of a step:
+# Only the jobs sign-macos and update-tap name a secret. The job
+# sign-macos names the five signing secrets, each one time, and each in
+# the "env:" block of a step:
 #   <NAME>: ${{ secrets.<NAME> }}
 # with 10 spaces before it, below "env:" with 8 spaces. The two
 # certificate secrets are in the step that runs "sign-macos.sh keychain".
 # The three notary secrets are in the step that runs "sign-macos.sh
-# notarize". No line of a run block names a secret. No line names
-# TAP_DEPLOY_KEY. No job passes
+# notarize". The workflow names TAP_DEPLOY_KEY one time, in this line:
+#   ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+# with 10 spaces before it, below "with:" with 8 spaces, in the job
+# update-tap. Its step uses actions/checkout with a commit pin and has
+# "repository: LoopTier/homebrew-tap". No line of a run block names a
+# secret. No job passes
 # "secrets: inherit". Only the job release names the token of the run,
 # in any letter case. The reader sees three forms of the token:
 # "github.token", "GITHUB_TOKEN", and the index form "github['token']"
@@ -1488,6 +1493,7 @@ read_secrets() {
         { indent = match($0, /[^ ]/) - 1 }
         in_run && indent <= run_indent { in_run = 0 }
         in_env && indent <= 8 { in_env = 0 }
+        in_with && indent <= 8 { in_with = 0 }
         indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = "" }
         indent == 2 && in_jobs {
             job = $0
@@ -1499,6 +1505,7 @@ read_secrets() {
         }
         indent == 4 { in_steps = ($0 ~ /^    steps:[[:space:]]*$/) }
         job == "sign-macos" && in_steps && /^      -[[:space:]]/ { step++ }
+        job == "update-tap" && in_steps && /^      -[[:space:]]/ { tap_step++ }
         !in_run && /^[[:space:]]*(-[[:space:]]+)?["'\'']?run["'\'']?[[:space:]]*:/ {
             in_run = 1
             key = $0
@@ -1508,7 +1515,28 @@ read_secrets() {
         in_run && job == "sign-macos" && /sign-macos\.sh[[:space:]]+keychain([[:space:]]|$)/ { kind[step] = kind[step] " keychain" }
         in_run && job == "sign-macos" && /sign-macos\.sh[[:space:]]+notarize([[:space:]]|$)/ { kind[step] = kind[step] " notarize" }
         !in_run && job == "sign-macos" && $0 ~ /^        env:[[:space:]]*$/ { in_env = 1; next }
-        /TAP_DEPLOY_KEY/ { print FNR ": " $0; next }
+        !in_run && job == "update-tap" && in_steps && $0 ~ /^        with:[[:space:]]*$/ { in_with = 1; next }
+        !in_run && job == "update-tap" && in_steps && /^      [- ] uses:[[:space:]]/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]].*$/, "", value)
+            tap_uses[tap_step] = value
+        }
+        !in_run && in_with && /^          repository:[[:space:]]/ {
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            tap_repo[tap_step] = value
+        }
+        /TAP_DEPLOY_KEY/ {
+            if (!in_run && in_with && $0 ~ /^          ssh-key: \$\{\{ secrets\.TAP_DEPLOY_KEY \}\}$/) {
+                tap_keys++
+                key_step = tap_step
+                next
+            }
+            print FNR ": " $0
+            next
+        }
         /(^|[^[:alnum:]_-])secrets([^[:alnum:]_-]|$)/ {
             line = $0
             if (!in_run && in_env && job == "sign-macos" &&
@@ -1538,6 +1566,13 @@ read_secrets() {
             }
         }
         END {
+            pin = "actions/checkout@"
+            if (tap_keys != 1) {
+                print "the job update-tap names TAP_DEPLOY_KEY in an ssh-key input " tap_keys + 0 " times, not 1 time"
+            } else if (tap_repo[key_step] != "LoopTier/homebrew-tap" || index(tap_uses[key_step], pin) != 1 ||
+                tap_uses[key_step] !~ /@[0-9a-f]+$/ || length(tap_uses[key_step]) != length(pin) + 40) {
+                print "the ssh-key line is in the step " key_step " of update-tap, which is not the pinned checkout of LoopTier/homebrew-tap"
+            }
             for (i = 1; i <= n; i++) {
                 if (seen[signing[i]] != 1) {
                     print "the env blocks of the steps of sign-macos name the secret " signing[i] " " seen[signing[i]] + 0 " times, not 1 time"
@@ -1941,6 +1976,112 @@ read_sign_steps() {
     fi
 }
 
+# The job update-tap holds the deploy key of the tap. awk prints a line
+# for each break of these rules:
+#   - the jobs block has one job update-tap, with one line "needs:
+#     [release]" or "needs: release";
+#   - no line of the job has the key "if" or "continue-on-error", outside
+#     a run block;
+#   - each "uses" value of the job is actions/checkout or
+#     actions/download-artifact;
+#   - the job has one run key. Its value is one line that starts with
+#     "packaging/release/update-tap.sh ". It holds no ";", "&", "|", "<",
+#     ">", backquote, or "$(". So no step starts a file of the artifact;
+#   - no word of a run block starts with --force or "+", or is -f;
+#   - no word of a run block is --delete, -d, -D, --mirror, or --prune, or
+#     starts with ":".
+# A word loses its quotes before the compare. A step starts at a "- "
+# line with 6 spaces below "steps:" of the job. The reader skips comment
+# lines. The rule of the key is part of the secrets reader.
+read_tap_job() {
+    found=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
+            if (k !~ /:/) {
+                return ""
+            }
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        in_run && indent <= run_indent { in_run = 0 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        in_jobs && indent == 2 {
+            job = key_of($0)
+            if (job == "update-tap") {
+                jobs++
+            }
+            next
+        }
+        job != "update-tap" { next }
+        in_run {
+            words = $0
+        }
+        !in_run {
+            key = key_of($0)
+            value = $0
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            words = ""
+        }
+        !in_run && indent == 4 && key == "needs" {
+            needs++
+            if (value != "[release]" && value != "release") {
+                print FNR ": the job update-tap needs another job than release: " value
+            }
+        }
+        !in_run && (key == "if" || key == "continue-on-error") {
+            print FNR ": the job update-tap has the key " key
+        }
+        !in_run && key == "uses" && value !~ /^actions\/(checkout|download-artifact)@/ {
+            print FNR ": the job update-tap uses another action: " value
+        }
+        !in_run && key == "run" {
+            runs++
+            in_run = 1
+            rest = $0
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", rest)
+            run_indent = length($0) - length(rest)
+            if (index(value, "packaging/release/update-tap.sh ") != 1 || value ~ /[;&|<>`]/ || index(value, "$(") > 0) {
+                print FNR ": the run block does more than one start of update-tap.sh: " value
+            }
+            words = value
+        }
+        words != "" {
+            k = split(words, w, /[[:space:]]+/)
+            for (i = 1; i <= k; i++) {
+                word = w[i]
+                gsub(/["'\'']/, "", word)
+                if (word ~ /^--force/ || word == "-f") {
+                    print FNR ": a run block forces: " word
+                }
+                if (word ~ /^\+/) {
+                    print FNR ": a run block has a forced refspec: " word
+                }
+                if (word == "--delete" || word == "-d" || word == "-D" || word == "--mirror" || word == "--prune" || word ~ /^:/) {
+                    print FNR ": a run block deletes: " word
+                }
+            }
+        }
+        END {
+            if (jobs != 1 || needs != 1) {
+                print "the workflow has " jobs + 0 " jobs update-tap with " needs + 0 " needs lines, not one of each"
+            }
+            if (runs != 1) {
+                print "the job update-tap has " runs + 0 " run keys, not 1"
+            }
+        }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: the job update-tap breaks these rules: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # The workspace reader of the secrets reads a subset of YAML. It cannot
 # place a line with an anchor or an alias in a value place, also inside
 # a quoted value. So no line other than a comment line has ": &x",
@@ -1979,6 +2120,28 @@ variant_replace() {
         END { exit done ? 0 : 1 }
     ' "$testdata/workflow-good.yml" >"$dir/$1"; then
         why="the good fixture has no line $2 for the variant $1"
+        return 1
+    fi
+}
+
+# Write the file $dir/<name>: the good fixture, with <text> after
+# (mode after) or in place of (mode replace) the first line of the job
+# <job> that matches the pattern <ERE>.
+variant_in_job() {
+    if ! awk -v job="$2" -v mode="$3" -v pattern="$4" -v text="$5" '
+        /^  [^ ]/ { in_job = ($0 == "  " job ":") }
+        !done && in_job && $0 ~ pattern {
+            if (mode == "after") {
+                print
+            }
+            print text
+            done = 1
+            next
+        }
+        { print }
+        END { exit done ? 0 : 1 }
+    ' "$testdata/workflow-good.yml" >"$dir/$1"; then
+        why="the job $2 of the good fixture has no line $4 for the variant $1"
         return 1
     fi
 }
@@ -2170,6 +2333,51 @@ no_file_of_the_build_starts_while_the_job_holds_a_credential() {
         "$dir/sign-step-between.yml"
 }
 
+# The deploy key of the tap is in the ssh-key input of the checkout step
+# of the tap, and nowhere else.
+only_the_tap_checkout_step_reads_the_tap_key() {
+    # The text ${{ ... }} is a workflow expression. The shell must not
+    # expand it, so it stays in single quotes.
+    # shellcheck disable=SC2016
+    key_line='          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}'
+    awk -v line="$key_line" '
+        $0 == line { next }
+        { print }
+        /^  check:$/ { in_check = 1 }
+        in_check && /^        uses: actions\/checkout@/ { print "        with:"; print line; in_check = 0 }
+    ' "$testdata/workflow-good.yml" >"$dir/tap-key-other-job.yml" || return 1
+    awk -v line="$key_line" '
+        $0 == line { next }
+        { print }
+        /^          path: release-files$/ { print line }
+    ' "$testdata/workflow-good.yml" >"$dir/tap-key-other-step.yml" || return 1
+    # shellcheck disable=SC2016
+    variant_in_job tap-key-twice.yml update-tap after '^          repository:' "$key_line" &&
+        variant_in_job tap-key-in-env.yml update-tap after '^          TAG:' '          TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY }}' &&
+        variant_in_job tap-key-other-repo.yml update-tap replace '^          repository:' '          repository: LoopTier/looptier' ||
+        return 1
+    check_reader read_secrets workflow-good.yml "$dir/tap-key-other-job.yml" "$dir/tap-key-other-step.yml" \
+        "$dir/tap-key-twice.yml" "$dir/tap-key-in-env.yml" "$dir/tap-key-other-repo.yml"
+}
+
+the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact() {
+    run_line=$(grep -E '^        run: packaging/release/update-tap\.sh ' "$testdata/workflow-good.yml") || {
+        why="the good fixture has no run line of update-tap.sh"
+        return 1
+    }
+    variant_in_job tap-needs.yml update-tap replace '^    needs:' '    needs: [package]' &&
+        variant_in_job tap-if.yml update-tap after '^    needs:' '    if: always()' &&
+        variant_in_job tap-continue.yml update-tap after '^        run: ' '        continue-on-error: true' &&
+        variant_in_job tap-force.yml update-tap replace '^        run: ' "$run_line --force" &&
+        variant_in_job tap-plus.yml update-tap replace '^        run: ' "$run_line +HEAD:refs/heads/trunk" &&
+        variant_in_job tap-delete.yml update-tap replace '^        run: ' "$run_line --delete" &&
+        variant_in_job tap-start.yml update-tap after '^          path: release-files$' '      - run: release-files/formula/lptr.rb' &&
+        variant_in_job tap-action.yml update-tap after '^          path: release-files$' '      - uses: ./release-files/formula' ||
+        return 1
+    check_reader read_tap_job workflow-good.yml "$dir/tap-needs.yml" "$dir/tap-if.yml" "$dir/tap-continue.yml" \
+        "$dir/tap-force.yml" "$dir/tap-plus.yml" "$dir/tap-delete.yml" "$dir/tap-start.yml" "$dir/tap-action.yml"
+}
+
 the_workflow_has_no_anchor_and_no_alias() {
     variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
         variant yaml-alias.yml '^  build:$' '    env: *shared' &&
@@ -2247,6 +2455,8 @@ the_release_job_drafts_uploads_and_publishes_in_order
 no_step_of_sign_macos_or_package_skips_a_failure
 the_package_job_needs_the_signed_files
 no_file_of_the_build_starts_while_the_job_holds_a_credential
+only_the_tap_checkout_step_reads_the_tap_key
+the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact
 the_workflow_has_no_anchor_and_no_alias
 "
 

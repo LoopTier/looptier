@@ -9,13 +9,15 @@
 # step. The run block that fetches a file with curl checks its SHA-256.
 # The build matrix names the five targets with their runners. One entry
 # has its keys in another order and with quotes. Only the jobs attest and
-# release have a write permission. Only the job sign-macos reads a secret.
-# It reads the five signing secrets, each in the env of the step that uses
-# it. Only the job release makes a release. The job release reads the
-# release list with one gh api call. The job package needs sign-macos, and
+# release have a write permission. The job sign-macos reads the five
+# signing secrets, each in the env of the step that uses it. Only the job
+# release makes a release. The job release reads the release list with
+# one gh api call. The job package needs sign-macos, and
 # sign-macos needs build. In sign-macos, the cleanup step comes directly
 # after the notarize step, and the check step comes after the cleanup
-# step. No line holds a YAML anchor or alias.
+# step. No line holds a YAML anchor or alias. The job update-tap needs
+# release. Only its checkout step of the tap names TAP_DEPLOY_KEY, in the
+# input ssh-key. Its one run block starts update-tap.sh only.
 name: release
 
 on:
@@ -131,3 +133,26 @@ jobs:
             *) set -- ;;
           esac
           gh release edit "$TAG" --draft=false "$@"
+  update-tap:
+    needs: [release]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LoopTier/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          persist-credentials: true
+          path: tap
+      - name: Write the formula into the tap
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/release/update-tap.sh "$TAG" release-files/formula/lptr.rb release-files/release/SHA256SUMS tap
