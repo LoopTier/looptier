@@ -4327,11 +4327,12 @@ const RESTART_DIALS_LIMIT: Duration = Duration::from_secs(40);
 /// A node dials a peer again after the peer restarted with the same
 /// keys. The near node does not restart.
 ///
-/// B dials A once, so the entry of B holds a client. A then closes, and
-/// a new node starts with the same keys and the same token. The new
-/// node takes the entry of B again. B keeps its node and its entry. A
-/// dial of B must pass inside two dials, and its connection must pass
-/// bytes.
+/// B dials A once, so the entry of B holds a client. B then gets the
+/// same peer list again, so its entry keeps the client and the mark of
+/// its passed dial. A then closes, and a new node starts with the same
+/// keys and the same token. The new node takes the entry of B again. B
+/// keeps its node and its entry. A dial of B must pass inside two
+/// dials, and its connection must pass bytes.
 #[test]
 fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() {
     let region = start_test_relay();
@@ -4355,6 +4356,8 @@ fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() 
     rt.block_on(async {
         let (first, accepted) = connect(&a, &b).await;
         drop((first, accepted));
+        b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+            .expect("the same peers of b must set again");
         let token = a.token();
         a.close().await;
         drop(a);
