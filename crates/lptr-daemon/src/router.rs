@@ -2665,13 +2665,16 @@ fn join_failure_detail(raw: String, secret: Option<&str>) -> String {
 
 /// Remove a profile from the registry and delete its state directory.
 ///
-/// A poisoned registry lock is recovered, so the removal still runs.
+/// A poisoned registry lock is recovered, so the removal still runs. A
+/// failed registry write keeps the profile in the registry. The state
+/// directory then stays too, so the profile keeps its key file.
 fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::path::Path>) {
     if let Err(e) = daemon.registry_guard().remove_by_id(profile_id) {
         lptr_log::emit!(
             lptr_log::catalog::ROLLBACK_REGISTRY_REMOVE_FAILED,
             error = e
         );
+        return;
     }
     if let Some(dir) = net_dir
         && let Err(e) = std::fs::remove_dir_all(dir)
