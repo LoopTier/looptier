@@ -1808,9 +1808,9 @@ mod tests {
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
     use std::time::{Duration, Instant};
 
-    /// The region of a relay server of the user names the host on the
-    /// ports of the spec, in a region of the user. The test variable is
-    /// not set, so the region takes the form of a release build.
+    /// The region of a relay server of the user names the host and the
+    /// ports of the spec. The test variable is not set, so the region
+    /// takes the form of a release build.
     #[test]
     fn the_region_of_an_own_relay_names_the_host_and_its_ports() {
         let region: serde_json::Value =

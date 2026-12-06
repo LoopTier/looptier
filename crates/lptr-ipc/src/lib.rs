@@ -4731,8 +4731,9 @@ mod tests {
     use super::*;
 
     /// The relay check takes `public` and a DNS name. It refuses a text
-    /// with a space, an empty label, a label with a hyphen at an end, a
-    /// label over 63 bytes, and a name over 253 bytes.
+    /// with a space and an empty label. It refuses a label with a hyphen
+    /// at an end and a label over 63 bytes. It refuses a name over 253
+    /// bytes.
     #[test]
     fn the_relay_value_is_public_or_a_dns_name() {
         for good in ["public", "relay.example.org", "a-1.b2", "localhost"] {

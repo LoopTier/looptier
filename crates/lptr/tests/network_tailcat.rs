@@ -257,7 +257,7 @@ fn a_bad_relay_value_is_a_usage_error() {
 }
 
 /// `network show` of a Tailcat profile on a relay server of the user
-/// prints the six fields, and `--json` gives the same fields in one
+/// prints the six fields. `--json` gives the same fields in one
 /// document. The add of that profile prints no notice.
 ///
 /// Falsification: give the relay source `public` in `tailcat_show` of
@@ -312,9 +312,9 @@ fn show_prints_the_six_fields() {
 /// four values. No output holds a key or a token.
 ///
 /// The search reads `networks.json`, the log of the Service, and each
-/// `--json` output. It looks for each key text, the part after its
-/// prefix, and each long word that starts with `tc`, the form of a
-/// token.
+/// `--json` output. It looks for each key text and the part after its
+/// prefix. It also looks for each long word that starts with `tc`, the
+/// form of a token.
 ///
 /// Falsification: put the node key into the cause of `tailcat_show` in
 /// `lptr-daemon/src/router.rs`. The scan of the show output goes RED.

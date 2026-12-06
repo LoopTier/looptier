@@ -40,7 +40,7 @@ const TEXT_BUFFER: usize = 4096;
 /// The certificate of the test relay server names `*.example.com`. The
 /// pin of the region also checks the host name, so the name must be in
 /// that certificate. The test variable keeps the loopback address of
-/// the test relay server, so the dial runs no lookup of the name.
+/// the test relay server. The dial therefore runs no lookup of the name.
 pub const OWN_RELAY_HOST: &str = "relay.example.com";
 
 /// The prefix of a tunnel address: `fd7a:115c:a1e0::/48`.

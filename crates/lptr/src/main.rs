@@ -4543,7 +4543,7 @@ fn duplicate_peer(peers: &[String]) -> Option<&str> {
 /// stdin, send `network_add` over IPC.
 ///
 /// A Tailcat add with the relay source `public` prints the notice of the
-/// free relay servers on stderr, after the add passed.
+/// free relay servers on stderr. The notice comes after a passed add.
 fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Result<(), CliError> {
     use lptr_ipc::{NetworkAddExtraParams, NetworkAddParams, NetworkAddResult};
 

@@ -240,10 +240,11 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 
 /// The lines of `network show` of a Tailcat profile.
 ///
-/// The six fields are the type, the state, the enabled flag, the tunnel
-/// address, the relay source, and the relay region. An `error` state
-/// adds the line of its cause after the state. A field without a value
-/// reads `-`. The state words and the causes stay English.
+/// The six fields are the type, the state, and the enabled flag. Then
+/// come the tunnel address, the relay source, and the relay region. An
+/// `error` state adds the line of its cause after the state. A field
+/// without a value reads `-`. The state words and the causes stay
+/// English.
 pub fn tailcat_show_lines(cat: &Catalog, tc: &lptr_ipc::NetworkShowTailcat) -> Vec<String> {
     let mut lines = vec![
         format!("{}: {}", cat.get("label-type"), tc.network_type),

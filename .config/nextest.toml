@@ -28,7 +28,7 @@ threads-required = "num-test-threads"
 # engines of tunnel servers and tunnel clients. They carry the
 # `lan_tailscale_` prefix, so the prefix rule selects them. The
 # `network_tailcat` tests of the `lptr` crate start a Service with a
-# tunnel server, so they join the group by their binary.
+# tunnel server. Their binary therefore joins the group.
 #
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
