@@ -381,7 +381,7 @@ pub trait NetworkStack: Send + Sync {
     /// Return the Tailcat node behind this stack, if it is one.
     ///
     /// The Service gives the peer entries of the linked Points to that
-    /// node, and it reads the token of the node. The default answers
+    /// node. It also reads the token of the node. The default answers
     /// `None`: the stack is of another type.
     #[cfg(feature = "net-tailcat")]
     fn as_tailcat(&self) -> Option<&crate::tailcat::TailcatNode> {

@@ -48,8 +48,10 @@ const PEER_VERSION: u32 = 1;
 /// buffer and never grows it, so it frees no copy of a secret.
 const PEER_TEXT_BYTES: usize = 4096;
 
-/// The bound of each wait of one exchange: the answer of the gate, the
-/// message of the far end, and its close.
+/// The bound of each wait of one exchange.
+///
+/// An exchange waits for the answer of the gate, for the message of the
+/// far end, and for its close.
 pub const EXCHANGE_BOUND: Duration = Duration::from_secs(15);
 
 /// The prefix of the text form of a public client key.
@@ -508,8 +510,10 @@ pub(crate) enum ExchangeEnd {
     WriteFailed,
 }
 
-/// The offer state of the Service: the own client key of each peer, the
-/// cause of each peer, and the order of the file writes.
+/// The offer state of the Service.
+///
+/// The state holds the own client key and the cause of each peer. It
+/// also keeps the order of the file writes.
 pub struct PathOffers {
     /// The own client key of each peer before its file exists.
     ///
@@ -662,12 +666,13 @@ impl PathOffers {
 
     /// Run the exchange as the Target of the stream.
     ///
-    /// The Target reads one message and answers with one message: its own
-    /// offer, or `path_none` when it has no Tailcat profile or the offer
-    /// names another network. It then waits for the close of the opener.
-    /// A second message, a body that does not parse, and a body over a
-    /// bound close the stream, and the call saves nothing. A valid offer
-    /// lands in the peer file after the close of the opener.
+    /// The Target reads one message and answers with one message. The
+    /// answer is its own offer, or `path_none`. It is `path_none` when the
+    /// Target has no Tailcat profile or the offer names another network.
+    /// The Target then waits for the close of the opener. Three faults
+    /// close the stream and save nothing: a second message, a body that
+    /// does not parse, and a body over a bound. A valid offer lands in
+    /// the peer file after the close of the opener.
     pub(crate) async fn answer<S: PathStream>(
         &self,
         stream: &mut S,
@@ -962,8 +967,9 @@ impl TailcatPaths {
 
     /// Whether this end opens an exchange with `peer` now.
     ///
-    /// A node runs, the peer did not confirm the current own offer, and
-    /// no exchange of this end with the peer runs. The answer holds the
+    /// The call needs three facts. A node runs. The peer did not confirm
+    /// the current own offer. No exchange of this end with the peer runs.
+    /// The answer holds the
     /// mark of the new exchange.
     pub(crate) fn begin_offer(self: &Arc<Self>, peer: &DeviceId) -> Option<(OpeningMark, OwnSide)> {
         let own = self.own_side()?;

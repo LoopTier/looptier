@@ -612,7 +612,7 @@ pub struct TokenFacts {
 /// The error text of a token that the library does not read.
 ///
 /// The text is fixed. The error of the library can quote a part of the
-/// token, so the call gives this text in its place.
+/// token. The call therefore gives this text in its place.
 pub const TOKEN_NOT_VALID: &str = "the token is not valid";
 
 /// Read the three values of a token that the Service checks.
@@ -642,7 +642,9 @@ pub fn client_public_key(private_key: &str) -> Result<String, TransportError> {
 }
 
 /// The test variable that takes the `path` purpose out of the stream
-/// table of a Service, as in a build before the path exchange.
+/// table of a Service.
+///
+/// The Service then acts as a build before the path exchange.
 ///
 /// Only a build with the test hooks reads it.
 #[cfg(looptier_test_hooks)]

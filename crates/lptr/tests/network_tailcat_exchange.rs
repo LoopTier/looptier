@@ -43,8 +43,8 @@ const LOG_FILTER: &str = "info,lptr_daemon=debug";
 
 /// Run one async case body on a runtime of its own.
 ///
-/// The call starts the test relay server and gives its region to the
-/// Service of the test process through the test variable. It sets the
+/// The call starts the test relay server. The test variable gives its
+/// region to the Service of the test process. It sets the
 /// variable before the runtime starts.
 fn run_case<F, Fut>(body: F)
 where
@@ -54,7 +54,7 @@ where
     let relay = TestRelay::start();
     // SAFETY: the runner gives each test its own process, and no runtime
     // thread exists yet. No other thread of this process reads the
-    // environment at this point: the relay threads of the overlay read
+    // environment at this point. The relay threads of the overlay read
     // their own copy of it.
     unsafe { std::env::set_var(RELAY_VAR, relay.region()) };
     tokio::runtime::Builder::new_multi_thread()
@@ -390,12 +390,12 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
 /// A peer file that does not parse is deleted at its read. A new
 /// Session then writes a good file again within 60 s.
 ///
-/// The Service of the test process keeps its folder only while it runs,
-/// so B is the Point that stops and holds the broken file.
+/// The Service of the test process keeps its folder only while it runs.
+/// B is therefore the Point that stops and holds the broken file.
 ///
 /// Falsification: drop the delete of a broken file in `load_path`. The
-/// broken file then stays, B thinks that A did not confirm, and still
-/// no good file comes: the wait goes RED.
+/// broken file then stays. B finds no confirmation of A, and no good
+/// file comes. The wait goes RED.
 #[test]
 fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
     run_case(|relay| async move {

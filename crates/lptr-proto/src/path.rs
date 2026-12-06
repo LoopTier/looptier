@@ -37,7 +37,7 @@ pub const PATH_CLIENT_KEY_BYTES: usize = 32;
 ///
 /// The value is the encoded size of an offer with each value at its
 /// bound. A longer body holds a value over a bound or a field outside
-/// the message, and the decode refuses it before it reads a field.
+/// the message. The decode refuses it before it reads a field.
 pub const PATH_BODY_MAX_BYTES: usize = 1120;
 
 /// The `type` value of an offer.
@@ -121,8 +121,8 @@ impl std::fmt::Debug for PathMsg {
 
 /// The flat wire form of each path message.
 ///
-/// Serde reads a tagged enum through a buffer of its own, and that
-/// buffer frees a plain copy of the token. This form has no tag, so the
+/// Serde reads a tagged enum through a buffer of its own. That buffer
+/// frees a plain copy of the token. This form has no tag, so the
 /// decode moves the token into its owner at once.
 #[derive(Serialize, Deserialize)]
 struct WireForm {
@@ -216,8 +216,8 @@ fn check_token(token: &str) -> Result<(), PathMsgError> {
 
 /// Encode one path message as a CBOR body.
 ///
-/// The body buffer has its full size before the write, so it never grows
-/// and frees no copy of the token. The buffer clears its bytes at its
+/// The body buffer has its full size before the write. It never grows,
+/// so it frees no copy of the token. The buffer clears its bytes at its
 /// drop. A value over its bound gives an error and no body.
 pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError> {
     check_network(msg.network())?;

@@ -897,7 +897,8 @@ mod tests {
 
     /// A valid offer lands in the peer file with mode 0600, in a folder
     /// of mode 0700. The file holds the token and the client key of the
-    /// peer, an own client key, and the mark of the sent offer. The
+    /// peer. It also holds an own client key and the mark of the sent
+    /// offer. The
     /// answer is the own offer with the same client key. The peer then
     /// confirmed the current own offer.
     ///
