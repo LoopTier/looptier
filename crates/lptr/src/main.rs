@@ -1366,7 +1366,8 @@ fn localize_file_agent_help(action: clap::Command, cat: &Catalog) -> clap::Comma
 /// Set the help texts of the `network` rows from the catalog.
 ///
 /// The summaries of `up`, `down`, and `reconnect` come from the
-/// catalog. So does the help of `--peer` of `add easytier`.
+/// catalog. So does the help of `--peer` of `add easytier`. The summary
+/// and the long help of `add tailcat` come from the catalog too.
 fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
     group.mut_subcommands(|action| match action.get_name() {
         "up" => action.about(cat.get("msg-network-up-help")),
@@ -1398,7 +1399,12 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
             "easytier" => set_arg_help(kind, "peer", cat.get("msg-network-add-peer-help")),
             "tailcat" => {
-                let kind = kind.about(cat.get("msg-network-add-tailcat-help"));
+                let kind = set_about(
+                    kind,
+                    cat,
+                    cat.get("msg-network-add-tailcat-help"),
+                    "`lptr network add tailcat --name home`",
+                );
                 set_arg_help(kind, "relay", cat.get("msg-network-add-relay-help"))
             }
             _ => kind,

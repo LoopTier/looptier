@@ -642,3 +642,42 @@ fn holder_help_comes_from_the_catalog() {
         );
     }
 }
+
+/// The long help of `network add tailcat` comes from the catalog of the
+/// language.
+///
+/// Under German, the help holds the summary of the German catalog and
+/// the German example line. It holds no English example line. The
+/// summary waits for its translation, so the German catalog gives the
+/// English text for it.
+///
+/// Falsification: let `localize_network_help` in `main.rs` set only the
+/// summary of `add tailcat`. The long help then keeps the doc comment
+/// with its English example line, and the test goes RED.
+#[test]
+fn the_long_help_of_add_tailcat_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::load(&["de".parse().expect("a tag")]);
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let output = lptr_cmd(tmp.path())
+        .env("LANG", "de_DE.UTF-8")
+        .env("LC_ALL", "de_DE.UTF-8")
+        .args(["network", "add", "tailcat", "--help"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("the help must run");
+    assert_eq!(output.status.code(), Some(0), "the help exits 0");
+    let help = flat(&String::from_utf8_lossy(&output.stdout));
+    let example = cat.service_help_example("`lptr network add tailcat --name home`");
+    assert!(
+        example.starts_with("Beispiel:"),
+        "the German example line: {example}"
+    );
+    assert!(help.contains(&flat(&example)), "{example}: {help}");
+    let about = cat.get("msg-network-add-tailcat-help");
+    assert!(help.contains(&flat(&about)), "{about}: {help}");
+    assert!(
+        !help.contains("Example:"),
+        "no English example line: {help}"
+    );
+}
