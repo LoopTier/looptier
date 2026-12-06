@@ -1993,10 +1993,16 @@ read_sign_steps() {
 #     ">", backquote, or "$(". So no step starts a file of the artifact;
 #   - no word of a run block starts with --force or "+", or is -f;
 #   - no word of a run block is --delete, -d, -D, --mirror, or --prune, or
-#     starts with ":".
-# A word loses its quotes before the compare. A step starts at a "- "
-# line with 6 spaces below "steps:" of the job. The reader skips comment
-# lines. The rule of the key is part of the secrets reader.
+#     starts with ":";
+#   - each step has only the with keys of its action. The key step has
+#     repository, ssh-key, persist-credentials, and path, and the path is
+#     tap. Another checkout step has persist-credentials. The download step
+#     has name and path, and the path is release-files;
+#   - the workflow has no env key at the top level.
+# A word loses its quotes before the compare. A step starts at each dash
+# line with the dash column of the first step, also with more spaces after
+# the dash. The reader skips comment lines. The rule of the key is part of
+# the secrets reader.
 read_tap_job() {
     found=$(awk '
         function key_of(line,    k) {
@@ -2013,7 +2019,14 @@ read_tap_job() {
         /^[[:space:]]*(#|$)/ { next }
         { indent = match($0, /[^ ]/) - 1 }
         in_run && indent <= run_indent { in_run = 0 }
-        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        indent == 0 {
+            if (key_of($0) == "env") {
+                print FNR ": the workflow has an env key at the top level"
+            }
+            in_jobs = ($0 ~ /^jobs:/)
+            job = ""
+            next
+        }
         in_jobs && indent == 2 {
             job = key_of($0)
             if (job == "update-tap") {
@@ -2041,8 +2054,9 @@ read_tap_job() {
         !in_run && in_env && col <= env_col { in_env = 0 }
         !in_run && in_with && col <= with_col { in_with = 0 }
         !in_run && indent == 4 && $0 !~ /^[ ]*-[ ]/ { in_steps = (key == "steps") }
-        !in_run && in_steps && $0 ~ /^[ ]*-[ ]/ && (step_col == 0 || col <= step_col) {
+        !in_run && in_steps && $0 ~ /^[ ]*-[ ]/ && (step_dash == 0 || indent <= step_dash) {
             step++
+            step_dash = indent
             step_col = col
         }
         !in_run && in_steps && col == step_col {
@@ -2052,6 +2066,9 @@ read_tap_job() {
             if (key == "with") {
                 in_with = 1
                 with_col = col
+            }
+            if (key == "uses") {
+                action[step] = value
             }
         }
         !in_run && (key == "with" || key == "env") && value != "" {
@@ -2123,16 +2140,28 @@ read_tap_job() {
             if (runs != 1) {
                 print "the job update-tap has " runs + 0 " run keys, not 1"
             }
-            if (key_step) {
-                printf "%s", with_bad[key_step]
-                k = split(with_keys[key_step], w, " ")
+            # The with keys and the path of each step, by its action.
+            for (s = 1; s <= step; s++) {
+                printf "%s", with_bad[s]
+                allowed = " "
+                want_path = ""
+                if (s == key_step) {
+                    allowed = " repository ssh-key persist-credentials path "
+                    want_path = "[tap]"
+                } else if (action[s] ~ /^actions\/checkout@/) {
+                    allowed = " persist-credentials "
+                } else if (action[s] ~ /^actions\/download-artifact@/) {
+                    allowed = " name path "
+                    want_path = "[release-files]"
+                }
+                k = split(with_keys[s], w, " ")
                 for (i = 1; i <= k; i++) {
-                    if (w[i] != "repository" && w[i] != "ssh-key" && w[i] != "persist-credentials" && w[i] != "path") {
-                        print "the key step of the job update-tap has the with key " w[i]
+                    if (index(allowed, " " w[i] " ") == 0) {
+                        print "the step " s " of the job update-tap has the with key " w[i]
                     }
                 }
-                if (path[key_step] != "[tap]") {
-                    print "the key step of the job update-tap has the path " path[key_step] ", not [tap]"
+                if (path[s] != want_path) {
+                    print "the step " s " of the job update-tap has the path " path[s] ", not " want_path
                 }
             }
         }
@@ -2500,6 +2529,51 @@ the_tap_job_has_only_the_allowed_keys() {
         "$dir/tap-run-line.yml" "$dir/tap-path.yml" "$dir/tap-ssh-strict.yml" "$dir/tap-with-flow.yml"
 }
 
+# Each step of the job update-tap has only the with keys of its action.
+# The download path is release-files.
+each_step_of_the_tap_job_has_only_the_with_keys_of_its_action() {
+    variant_in_job tap-tree-with.yml update-tap after '^      - uses: actions/checkout@' \
+        '        with:\n          repository: LoopTier/homebrew-tap' &&
+        variant_in_job tap-download-with.yml update-tap after '^          name: release-files$' \
+            '          repository: LoopTier/homebrew-tap' &&
+        variant_in_job tap-download-path.yml update-tap replace '^          path: release-files$' \
+            '          path: packaging' ||
+        return 1
+    check_reader read_tap_job workflow-good.yml "$dir/tap-tree-with.yml" "$dir/tap-download-with.yml" \
+        "$dir/tap-download-path.yml"
+}
+
+# A dash line with more spaces after the dash starts a step too. Its keys
+# then get the rules of the step keys. In the variant, the run step has
+# this form and a working-directory key. It follows a step with no with.
+a_dash_line_with_wide_spaces_starts_a_step_of_the_tap_job() {
+    # shellcheck disable=SC2016
+    awk '
+        /^  [^ ]/ { in_job = ($0 == "  update-tap:") }
+        in_job && /^      - name: Write the formula into the tap$/ { skip = 1 }
+        skip { next }
+        { print }
+        in_job && /^      - uses: actions\/checkout@/ {
+            print "      -   name: Write the formula into the tap"
+            print "          working-directory: release-files"
+            print "          env:"
+            print "            TAG: ${{ github.ref_name }}"
+            print "          run: packaging/release/update-tap.sh \"$TAG\" release-files/formula/lptr.rb release-files/release/SHA256SUMS tap"
+        }
+    ' "$testdata/workflow-good.yml" >"$dir/tap-wide-dash.yml" || return 1
+    if [ "$(grep -c -E -e '^ *run: packaging/release/update-tap[.]sh ' "$dir/tap-wide-dash.yml")" -ne 1 ]; then
+        why="the variant tap-wide-dash.yml has no one run line of update-tap.sh"
+        return 1
+    fi
+    check_reader read_tap_job workflow-good.yml "$dir/tap-wide-dash.yml"
+}
+
+# An env key at the top level of the workflow reaches the job update-tap.
+the_workflow_has_no_env_key_at_the_top_level() {
+    variant_replace top-env.yml '^jobs:$' 'env:\n  BASH_ENV: release-files/formula/lptr.rb\njobs:' || return 1
+    check_reader read_tap_job workflow-good.yml "$dir/top-env.yml"
+}
+
 the_workflow_has_no_anchor_and_no_alias() {
     variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
         variant yaml-alias.yml '^  build:$' '    env: *shared' &&
@@ -2580,6 +2654,9 @@ no_file_of_the_build_starts_while_the_job_holds_a_credential
 only_the_tap_checkout_step_reads_the_tap_key
 the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact
 the_tap_job_has_only_the_allowed_keys
+each_step_of_the_tap_job_has_only_the_with_keys_of_its_action
+a_dash_line_with_wide_spaces_starts_a_step_of_the_tap_job
+the_workflow_has_no_env_key_at_the_top_level
 the_workflow_has_no_anchor_and_no_alias
 "
 
