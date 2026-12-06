@@ -8,9 +8,9 @@
 #
 # A local bare repository is the tap. Its default branch is trunk, and it
 # holds the tag v0.1.0. The clone of the job is a clone of depth 1, as the
-# checkout of the job makes it. No test reaches a host. Each git call of
-# a test and of the script gets a HOME in the temporary folder and no
-# system configuration. The release files are test texts. render.sh
+# checkout of the job makes it. No test reaches a host. Each git call
+# gets a HOME in the temporary folder. It reads no system configuration.
+# The release files are test texts. render.sh
 # writes the formula from the template of the tree.
 #
 # Exit codes:
@@ -77,9 +77,9 @@ seed_tap() {
         g clone --quiet --depth 1 "file://$dir/tap.git" "$dir/clone"
 }
 
-# Write the release files of the version $1 into $dir/files: test
-# archives, install.sh, and SHA256SUMS in release/, and the formula in
-# formula/lptr.rb.
+# Write the release files of the version $1 into $dir/files. The folder
+# release/ gets test archives, install.sh, and SHA256SUMS. The file
+# formula/lptr.rb gets the formula.
 write_release() {
     release=$dir/files/release
     mkdir -p "$release" "$dir/files/formula" || return 1
@@ -132,8 +132,8 @@ tip() {
     g -C "$dir/tap.git" rev-parse --verify --quiet "refs/heads/$1^{commit}"
 }
 
-# The branch $1 of the tap holds the formula of the release files in a
-# commit whose one parent is $2. README.md stays.
+# The branch $1 of the tap holds the formula of the release files. Its
+# commit has the one parent $2. README.md stays.
 holds_formula() {
     if ! g -C "$dir/tap.git" show "refs/heads/$1:Formula/lptr.rb" >"$dir/tap-formula" ||
         ! cmp -s "$dir/tap-formula" "$dir/files/formula/lptr.rb"; then

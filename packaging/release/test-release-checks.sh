@@ -1465,10 +1465,10 @@ x86_64-unknown-linux-gnu ubuntu-22.04'
 # with 10 spaces before it, below "env:" with 8 spaces. The two
 # certificate secrets are in the step that runs "sign-macos.sh keychain".
 # The three notary secrets are in the step that runs "sign-macos.sh
-# notarize". The workflow names TAP_DEPLOY_KEY one time, in this line:
+# notarize". The workflow names TAP_DEPLOY_KEY one time, in the job
+# update-tap, in this line:
 #   ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
-# with 10 spaces before it, below "with:" with 8 spaces, in the job
-# update-tap. Its step uses actions/checkout with a commit pin and has
+# The line has 10 spaces before it, below "with:" with 8 spaces. Its step uses actions/checkout with a commit pin and has
 # "repository: LoopTier/homebrew-tap". No line of a run block names a
 # secret. No job passes
 # "secrets: inherit". Only the job release names the token of the run,
@@ -2124,9 +2124,10 @@ variant_replace() {
     fi
 }
 
-# Write the file $dir/<name>: the good fixture, with <text> after
-# (mode after) or in place of (mode replace) the first line of the job
-# <job> that matches the pattern <ERE>.
+# Write the file $dir/<name>: the good fixture with one change in the
+# job <job>. The change is at the first line of the job that matches the
+# pattern <ERE>. Mode after puts <text> after that line. Mode replace
+# puts <text> in its place.
 variant_in_job() {
     if ! awk -v job="$2" -v mode="$3" -v pattern="$4" -v text="$5" '
         /^  [^ ]/ { in_job = ($0 == "  " job ":") }
@@ -2348,8 +2349,8 @@ no_file_of_the_build_starts_while_the_job_holds_a_credential() {
         "$dir/sign-step-between.yml" "$dir/sign-check-before-keychain.yml"
 }
 
-# The deploy key of the tap is in the ssh-key input of the checkout step
-# of the tap, and nowhere else.
+# The deploy key of the tap is only in the ssh-key input of the checkout
+# step of the tap.
 only_the_tap_checkout_step_reads_the_tap_key() {
     # The text ${{ ... }} is a workflow expression. The shell must not
     # expand it, so it stays in single quotes.
