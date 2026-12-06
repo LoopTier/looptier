@@ -1700,8 +1700,8 @@ fn child_sockets() -> usize {
 /// thread opens a listener record, an accepted connection, and a
 /// dialed connection in a loop. It closes them again in each round. Each child counts its sockets.
 ///
-/// Falsification: make the socket pair first and set the flag after
-/// it. A child that starts between the two steps then holds a socket,
+/// Falsification: make the two connected sockets first and set the flag
+/// after that. A child that starts between the two steps then holds a socket,
 /// and the test goes red.
 #[cfg(target_os = "linux")]
 #[test]
