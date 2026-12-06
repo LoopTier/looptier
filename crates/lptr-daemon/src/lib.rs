@@ -1028,6 +1028,9 @@ pub struct Daemon {
     /// by profile ID. A new retry, a stop, a removal, a manual start, and
     /// the Service stop end the task.
     tailcat_retries: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// The path exchange of the Service: the offer state, the running
+    /// Tailcat node, and the peer files.
+    tailcat_paths: Arc<network::tailcat::TailcatPaths>,
     /// The holds of a join, by profile ID. A unit test parks the join
     /// of a profile at the hold until it drops the sender. The add of
     /// a new profile reads its hold by the display name.
@@ -1422,6 +1425,8 @@ enum GatedPurpose {
     Capability(Capability),
     /// The reverse grant stream.
     Grant,
+    /// The path stream: the exchange of the path offers.
+    Path,
 }
 
 impl GatedPurpose {
@@ -1434,8 +1439,33 @@ impl GatedPurpose {
         if purpose == GRANT_STREAM_PURPOSE {
             return Some(GatedPurpose::Grant);
         }
+        if purpose == lptr_proto::PATH_STREAM_PURPOSE && !path_purpose_removed() {
+            return Some(GatedPurpose::Path);
+        }
         Capability::from_wire(purpose).map(GatedPurpose::Capability)
     }
+}
+
+/// Whether the stream table of this Service leaves out the `path`
+/// purpose. Only a test build of the Tailcat type can do so.
+fn path_purpose_removed() -> bool {
+    #[cfg(feature = "net-tailcat")]
+    {
+        lptr_transport::tailcat::path_purpose_removed()
+    }
+    #[cfg(not(feature = "net-tailcat"))]
+    {
+        false
+    }
+}
+
+/// A stream that the gate admitted, and its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admitted {
+    /// The provider of a capability serves the stream.
+    Capability(Capability),
+    /// The path exchange of the Service serves the stream.
+    Path,
 }
 
 /// What the stream gate answers for one opened stream.
@@ -1446,6 +1476,9 @@ enum GateAnswer {
     /// The caller holds a grant, and this Point wrote its control-link
     /// marker for it. The stream carries the answer and nothing else.
     GrantWritten,
+    /// The caller is a linked Point. The path exchange serves the
+    /// stream, with or without a grant, and outside the credit.
+    AdmitPath,
     /// The Target refuses the stream with this code.
     Refuse(&'static str),
     /// The purpose is outside the table. The Target sends no answer.
@@ -1545,6 +1578,8 @@ pub struct StreamGate {
     agent: Option<Arc<AgentService>>,
     /// The Agent sessions of the Service, when it serves them.
     agent_sessions: Option<Arc<agent_session::AgentSessions>>,
+    /// The path exchange of the Service, when it serves it.
+    paths: Option<Arc<network::tailcat::TailcatPaths>>,
 }
 
 impl StreamGate {
@@ -1565,7 +1600,16 @@ impl StreamGate {
             clipboard: None,
             agent: None,
             agent_sessions: None,
+            paths: None,
         }
+    }
+
+    /// Give the gate the path exchange of the Service.
+    ///
+    /// A gate without it closes every admitted path stream.
+    pub fn with_paths(mut self, paths: Option<Arc<network::tailcat::TailcatPaths>>) -> Self {
+        self.paths = paths;
+        self
     }
 
     /// Give the gate the Agent sessions of the Service.
@@ -1751,7 +1795,32 @@ impl StreamGate {
                 Err(error) => GateAnswer::Refuse(error.code()),
             },
             GatedPurpose::Grant => self.write_reverse_link(peer),
+            GatedPurpose::Path => self.admit_path(peer),
         }
+    }
+
+    /// Answer the path stream of one caller.
+    ///
+    /// Each linked Point takes part in the path exchange, with or
+    /// without a grant. The check reads the trust store of this Point
+    /// with the Device ID of the handshake.
+    fn admit_path(&self, peer: &DeviceId) -> GateAnswer {
+        match self.trust_store.lock() {
+            Ok(store) if store.get(peer).is_some() => GateAnswer::AdmitPath,
+            Ok(_) => GateAnswer::Refuse(lptr_ipc::ERR_NO_LINK),
+            Err(_) => GateAnswer::StoreFailed,
+        }
+    }
+
+    /// Give one admitted path stream to the path exchange.
+    ///
+    /// A gate without the path exchange closes the stream.
+    fn serve_path(&self, handle: StreamHandle, peer: &DeviceId) -> bool {
+        let Some(paths) = &self.paths else {
+            return false;
+        };
+        tokio::spawn(Arc::clone(paths).answer_stream(handle, peer.clone()));
+        true
     }
 
     /// Answer the reverse grant stream of one caller.
@@ -2258,6 +2327,67 @@ fn grant_stream_answer(body: &[u8]) -> GrantStreamAnswer {
     }
 }
 
+/// Why the Service opened no path stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathOpenEnd {
+    /// The Session ended, or it took no new stream.
+    SessionEnded,
+    /// The peer closed the stream with no answer of its gate, or it
+    /// stayed silent to the bound. A Point of an older build does so.
+    NoAnswer,
+    /// The gate of the peer refused the stream.
+    Refused,
+}
+
+impl PathOpenEnd {
+    /// The words of the end, for a debug line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PathOpenEnd::SessionEnded => "the session ended",
+            PathOpenEnd::NoAnswer => "the peer gave no answer",
+            PathOpenEnd::Refused => "the peer refused the stream",
+        }
+    }
+}
+
+/// Open a `path` stream on one linked Session, and read the answer of
+/// the gate of the peer.
+///
+/// The call dials nothing: it uses the Session of `sender`. The stream
+/// carries no credit. A peer that closes the stream with no answer gives
+/// [`PathOpenEnd::NoAnswer`], and the Session stays.
+pub(crate) async fn open_path_stream(
+    sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+) -> Result<StreamHandle, PathOpenEnd> {
+    let bound = network::tailcat::EXCHANGE_BOUND;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    sender
+        .try_send(SessionCmd::OpenStream {
+            purpose: lptr_proto::PATH_STREAM_PURPOSE.to_string(),
+            reply: reply_tx,
+        })
+        .map_err(|_| PathOpenEnd::SessionEnded)?;
+    let mut handle = match tokio::time::timeout(bound, reply_rx).await {
+        Ok(Ok(Ok(handle))) => handle,
+        _ => return Err(PathOpenEnd::SessionEnded),
+    };
+    match tokio::time::timeout(bound, handle.recv()).await {
+        Ok(Some(StreamEvent::Data(body))) => match decode_stream_msg(&body) {
+            Ok(StreamMsg::StreamAck { ok: true, .. }) => Ok(handle),
+            Ok(StreamMsg::StreamAck { ok: false, .. }) => Err(PathOpenEnd::Refused),
+            Err(_) => {
+                handle.close().await;
+                Err(PathOpenEnd::NoAnswer)
+            }
+        },
+        Ok(_) => Err(PathOpenEnd::NoAnswer),
+        Err(_) => {
+            handle.close().await;
+            Err(PathOpenEnd::NoAnswer)
+        }
+    }
+}
+
 /// Why a ping probe carries no round-trip time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -2477,6 +2607,9 @@ impl Daemon {
             }
         }
 
+        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new(Arc::clone(
+            &trust_store,
+        )));
         Ok(Self {
             identity,
             trust_store,
@@ -2529,6 +2662,7 @@ impl Daemon {
             profile_locks: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(HashMap::new()),
             tailcat_retries: Mutex::new(HashMap::new()),
+            tailcat_paths,
             #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
             join_holds: Mutex::new(HashMap::new()),
             #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
@@ -2653,12 +2787,62 @@ impl Daemon {
         )
         .with_clipboard(Some(Arc::clone(&self.clipboard)))
         .with_agent(Some(Arc::clone(&self.agent)))
-        .with_agent_sessions(Some(Arc::clone(&self.agent_sessions)));
+        .with_agent_sessions(Some(Arc::clone(&self.agent_sessions)))
+        .with_paths(Some(Arc::clone(&self.tailcat_paths)));
         #[cfg(any(test, feature = "test-util"))]
         {
             gate.echo = Arc::clone(&self.echo_streams);
         }
         gate
+    }
+
+    /// Return the path exchange of the Service.
+    pub fn tailcat_paths(&self) -> &Arc<network::tailcat::TailcatPaths> {
+        &self.tailcat_paths
+    }
+
+    /// Open a path exchange with one linked Point, when one is due.
+    ///
+    /// An exchange is due while a Tailcat node runs and the Point did not
+    /// confirm the current own offer. The exchange runs on the open
+    /// linked Session of the Point. It dials nothing. A Point with no
+    /// open Session gets no exchange here. The exchange never blocks the
+    /// caller, and it never closes a Session.
+    pub fn offer_path(self: &Arc<Self>, peer: &DeviceId) {
+        let Some((mark, own)) = self.tailcat_paths.begin_offer(peer) else {
+            return;
+        };
+        let sender = self
+            .session_channels
+            .lock()
+            .ok()
+            .and_then(|channels| channels.get(peer).cloned());
+        let Some(sender) = sender else {
+            return;
+        };
+        let paths = Arc::clone(&self.tailcat_paths);
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            match open_path_stream(&sender).await {
+                Ok(handle) => paths.open_stream(handle, peer, own, mark).await,
+                Err(end) => {
+                    tracing::debug!("no path exchange with {}: {}", peer.short(), end.as_str());
+                }
+            }
+        });
+    }
+
+    /// Open a path exchange with each linked Point that has an open
+    /// Session. The own offer changed, or a node started.
+    pub fn offer_path_to_open_sessions(self: &Arc<Self>) {
+        let peers: Vec<DeviceId> = self
+            .session_channels
+            .lock()
+            .map(|channels| channels.keys().cloned().collect())
+            .unwrap_or_default();
+        for peer in peers {
+            self.offer_path(&peer);
+        }
     }
 
     /// Serve every admitted terminal stream with an echo. Test use only.
@@ -3892,8 +4076,45 @@ impl Daemon {
         };
         if inserted {
             self.follow_peers(profile_id, stack);
+            #[cfg(feature = "net-tailcat")]
+            if stack.as_tailcat().is_some() {
+                self.take_tailcat_node(profile_id, stack);
+            }
         }
         inserted
+    }
+
+    /// Give the started node of a Tailcat profile to the path exchange.
+    ///
+    /// The node takes the saved peer entries first. The own offer is new
+    /// then, so each linked Point with an open Session gets an exchange.
+    #[cfg(feature = "net-tailcat")]
+    fn take_tailcat_node(
+        self: &Arc<Self>,
+        profile_id: &str,
+        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) {
+        let Ok((dir, relay)) = self.network_registry().lock().map(|registry| {
+            (
+                registry.data_dir().join("net").join(profile_id),
+                network::tailcat::relay_of(
+                    registry
+                        .file_profile(profile_id)
+                        .and_then(|profile| profile.params.as_ref()),
+                ),
+            )
+        }) else {
+            return;
+        };
+        let paths = Arc::clone(&self.tailcat_paths);
+        let stack = Arc::clone(stack);
+        let daemon = Arc::clone(self);
+        let id = profile_id.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || paths.set_node(&id, &dir, &relay, &stack))
+                .await;
+            daemon.offer_path_to_open_sessions();
+        });
     }
 
     /// Run the blocking join of one profile from its file entry.
@@ -4075,6 +4296,7 @@ impl Daemon {
         let Some(stack) = stack else {
             return false;
         };
+        self.tailcat_paths.clear_node(profile_id);
         self.close_stack_bounded(profile_id, stack).await;
         let had_peers = self
             .overlay_peers
@@ -6307,9 +6529,10 @@ struct GatedSession<'a> {
 /// the table closes the stream without an answer, and the session
 /// stays open.
 ///
-/// The return value names the capability of an admitted stream. The
-/// caller then gives that stream to its provider. An error is the
-/// reason that ends the session.
+/// The return value names the owner of an admitted stream: the
+/// provider of a capability, or the path exchange. The caller then
+/// gives that stream to its owner. An error is the reason that ends the
+/// session.
 ///
 /// A `refusal` code skips the gate and refuses the stream with that
 /// code. A draining Session answers every open of the peer this way.
@@ -6320,7 +6543,7 @@ async fn answer_stream_open<S>(
     stream_id: u32,
     purpose: &str,
     refusal: Option<&'static str>,
-) -> Result<Option<Capability>, SessionCloseReason>
+) -> Result<Option<Admitted>, SessionCloseReason>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
@@ -6356,6 +6579,13 @@ where
                 "the reverse grant stream wrote the control-link marker"
             );
         }
+        GateAnswer::AdmitPath => {
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                "the path stream goes to the path exchange"
+            );
+        }
         GateAnswer::Refuse(code) => log_stream_refusal(peer_id, purpose, code),
         GateAnswer::StoreFailed => {
             tracing::debug!(
@@ -6389,7 +6619,9 @@ where
             .map_err(|_| SessionCloseReason::LockPoisoned)?;
         let session = session_by_id(&mut table, peer_id, session_id)?;
         let body = match answer {
-            GateAnswer::Admit | GateAnswer::GrantWritten => Some(StreamMsg::admit()),
+            GateAnswer::Admit | GateAnswer::GrantWritten | GateAnswer::AdmitPath => {
+                Some(StreamMsg::admit())
+            }
             GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
             GateAnswer::UnknownPurpose | GateAnswer::NoGate | GateAnswer::StoreFailed => None,
         };
@@ -6407,8 +6639,12 @@ where
         };
         // An admitted stream stays open for its provider. The reverse
         // grant stream carries the answer only, and the caller closes
-        // it after the write of the grant.
-        let close = if matches!(answer, GateAnswer::Admit | GateAnswer::GrantWritten) {
+        // it after the write of the grant. The path stream stays open
+        // for the path exchange.
+        let close = if matches!(
+            answer,
+            GateAnswer::Admit | GateAnswer::GrantWritten | GateAnswer::AdmitPath
+        ) {
             None
         } else {
             let frame = session
@@ -6427,7 +6663,8 @@ where
         write_session_frame(stream, key_update, frame, write_stall).await?;
     }
     Ok(match answer {
-        GateAnswer::Admit => Capability::from_wire(purpose),
+        GateAnswer::Admit => Capability::from_wire(purpose).map(Admitted::Capability),
+        GateAnswer::AdmitPath => Some(Admitted::Path),
         _ => None,
     })
 }
@@ -7354,13 +7591,16 @@ where
                                     // owns the stream from here. A
                                     // capability without a handler
                                     // closes its stream.
-                                    if let Some(capability) = admitted {
+                                    if let Some(admitted) = admitted {
                                         let handle =
                                             hand_out_stream(&mut open_streams, stream_id);
                                         let served = gate
                                             .as_ref()
-                                            .is_some_and(|gate| {
-                                                gate.serve(capability, handle, &peer_id)
+                                            .is_some_and(|gate| match admitted {
+                                                Admitted::Capability(capability) => {
+                                                    gate.serve(capability, handle, &peer_id)
+                                                }
+                                                Admitted::Path => gate.serve_path(handle, &peer_id),
                                             });
                                         if !served
                                             && let Err(reason) = close_handed_stream(

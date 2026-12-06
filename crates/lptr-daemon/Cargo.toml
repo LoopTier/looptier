@@ -61,6 +61,9 @@ rustls = { workspace = true }
 getrandom = "0.4"
 serde = { workspace = true }
 serde_json = "1"
+# The mark of a confirmed path offer is a digest of the offer. The crate
+# is in the lock already: the identity crate and the trust crate use it.
+sha2 = "0.11.0"
 thiserror = { workspace = true }
 toml = "1.1.4"
 tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "sync", "signal"] }
@@ -86,8 +89,6 @@ data-encoding = "2.11.1"
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
-# A clipboard test builds the hash of the item that it sets.
-sha2 = "0.11.0"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }

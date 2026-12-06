@@ -567,8 +567,12 @@ pub fn keys_are_valid(node_key: &str, psk: &str, check_key: &str) -> bool {
 /// The public facts of a token.
 #[derive(serde::Deserialize)]
 struct TokenInfo {
+    #[serde(default)]
+    node_key: String,
     address: String,
     relays: Vec<TokenRelay>,
+    #[serde(default)]
+    insecure_for_tests: bool,
 }
 
 /// One relay server of a token.
@@ -589,6 +593,75 @@ fn token_info(token: &str) -> Result<TokenInfo, TransportError> {
     })
     .map_err(|e| call_error("the token", e))?;
     serde_json::from_str(&text).map_err(|e| io_error("the token", e.to_string()))
+}
+
+/// The three values of a token that the Service checks.
+///
+/// The values are public: no value of this type is a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenFacts {
+    /// The text of the public node key of the tunnel server.
+    pub node_key: String,
+    /// The host name of each relay server that the token names.
+    pub relay_hosts: Vec<String>,
+    /// True when a relay server of the token skips the check of its
+    /// certificate.
+    pub insecure: bool,
+}
+
+/// The error text of a token that the library does not read.
+///
+/// The text is fixed. The error of the library can quote a part of the
+/// token, so the call gives this text in its place.
+pub const TOKEN_NOT_VALID: &str = "the token is not valid";
+
+/// Read the three values of a token that the Service checks.
+///
+/// The library reads the token. Core keeps the token as an opaque text.
+/// The call clears its buffer of the token at its drop. The error text
+/// is [`TOKEN_NOT_VALID`] and holds no part of the token.
+pub fn token_facts(token: &str) -> Result<TokenFacts, TransportError> {
+    let info = token_info(token).map_err(|_| io_error("the token", TOKEN_NOT_VALID))?;
+    if info.node_key.is_empty() {
+        return Err(io_error("the token", TOKEN_NOT_VALID));
+    }
+    Ok(TokenFacts {
+        node_key: info.node_key,
+        relay_hosts: info.relays.into_iter().map(|relay| relay.host).collect(),
+        insecure: info.insecure_for_tests,
+    })
+}
+
+/// Give the text of the public key of a private client key.
+///
+/// The path offer names the tunnel client that a Point keeps for a peer
+/// by this key. The call clears its buffer of the private key at its
+/// drop. The error text names no key.
+pub fn client_public_key(private_key: &str) -> Result<String, TransportError> {
+    key_public(private_key)
+}
+
+/// The test variable that takes the `path` purpose out of the stream
+/// table of a Service, as in a build before the path exchange.
+///
+/// Only a build with the test hooks reads it.
+#[cfg(looptier_test_hooks)]
+pub const NO_PATH_PURPOSE_VAR: &str = "LPTR_TEST_TAILCAT_NO_PATH_PURPOSE";
+
+/// Whether the stream table of this Service leaves out the `path`
+/// purpose.
+///
+/// A release build gives false. A build with the test hooks gives true
+/// when [`NO_PATH_PURPOSE_VAR`] is set.
+pub fn path_purpose_removed() -> bool {
+    #[cfg(looptier_test_hooks)]
+    {
+        std::env::var_os(NO_PATH_PURPOSE_VAR).is_some()
+    }
+    #[cfg(not(looptier_test_hooks))]
+    {
+        false
+    }
 }
 
 /// The host and the port of the first relay server of a token.
@@ -1621,6 +1694,10 @@ fn close_all(shared: &Shared) {
 }
 
 impl NetworkStack for TailcatNode {
+    fn as_tailcat(&self) -> Option<&TailcatNode> {
+        Some(self)
+    }
+
     fn state_sync(&self) -> StackState {
         lock(&self.shared.inner).state.clone()
     }

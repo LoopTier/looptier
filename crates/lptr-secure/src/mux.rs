@@ -70,9 +70,10 @@ fn encode_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, SecureError> {
 /// The purposes that carry no credit.
 ///
 /// The link stream runs the link ceremony, and the grant stream carries
-/// one answer. Both are short and bounded by their own flows. Every
-/// other purpose runs under the credit rule.
-pub const CREDIT_EXEMPT_PURPOSES: [&str; 2] = ["link", "grant"];
+/// one answer. The path stream carries one message in each direction.
+/// Each is short and bounded by its own flow. Every other purpose runs
+/// under the credit rule.
+pub const CREDIT_EXEMPT_PURPOSES: [&str; 3] = ["link", "grant", lptr_proto::PATH_STREAM_PURPOSE];
 
 /// The credit that one DATA frame of a gated stream takes.
 ///

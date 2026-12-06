@@ -520,6 +520,84 @@ async fn terminal_stream_without_grant_gets_no_grant() {
     );
 }
 
+/// A linked Point with no grant opens a path stream, and the gate
+/// admits it. A terminal stream of the same Point gets `no_grant`. The
+/// path stream carries no credit at either end, and it starts no work of
+/// a provider.
+///
+/// Falsification: take `path` out of the purposes with no credit in
+/// `lptr-secure/src/mux.rs`. The credit of the stream then reads the
+/// first window, and the test goes RED. Let `admit_path` in
+/// `lptr-daemon/src/lib.rs` ask for a grant. The path stream then gets
+/// `no_grant`, and the first assertion goes RED.
+#[tokio::test]
+async fn the_path_purpose_needs_no_grant() {
+    use lptr_secure::mux::CreditDirection;
+
+    let fixture = Fixture::start(Relation::ControlLink);
+    fixture
+        .daemon
+        .providers()
+        .lock()
+        .expect("the registry lock must hold")
+        .register(Arc::new(StubProvider(Capability::Terminal)));
+    let mut controller = fixture.linked_controller().await;
+
+    let path = controller.open(lptr_proto::PATH_STREAM_PURPOSE).await;
+    let answer = controller.answer(path).await;
+    assert!(
+        answer.admits(),
+        "the path stream needs no grant: {answer:?}"
+    );
+    assert!(!answer.closed, "the admitted path stream stays open");
+    assert!(
+        controller.session.mux().data_stream_ids().contains(&path),
+        "the path stream is open at the Controller"
+    );
+    for direction in [CreditDirection::Send, CreditDirection::Receive] {
+        assert_eq!(
+            controller.session.mux().credit_for(path, direction),
+            None,
+            "the path stream carries no credit at the Controller"
+        );
+    }
+    {
+        let table = fixture
+            .daemon
+            .sessions()
+            .lock()
+            .expect("the session table lock must hold");
+        let session = table
+            .get(&fixture.peer.device_id())
+            .expect("the Service holds the Session");
+        assert!(
+            session.mux().data_stream_ids().contains(&path),
+            "the path stream is open at the Service"
+        );
+        for direction in [CreditDirection::Send, CreditDirection::Receive] {
+            assert_eq!(
+                session.mux().credit_for(path, direction),
+                None,
+                "the path stream carries no credit at the Service"
+            );
+        }
+    }
+
+    let terminal = controller.open("terminal").await;
+    let answer = controller.answer(terminal).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "the terminal stream still needs a grant: {answer:?}"
+    );
+    assert!(answer.closed, "the Target closes the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "the path stream starts no work of a provider"
+    );
+}
+
 /// A peer cannot open a stream on a Session that drains.
 ///
 /// The peer holds a grant and opens a terminal stream on its first

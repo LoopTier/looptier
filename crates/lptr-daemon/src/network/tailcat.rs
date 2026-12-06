@@ -23,6 +23,14 @@ use std::path::Path;
 #[cfg(feature = "net-tailcat")]
 use std::time::Duration;
 
+mod offer;
+
+pub use offer::{
+    CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelaySource,
+    TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer, offer_mark, peer_path,
+    peers_dir, saved_peers, token_form,
+};
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -466,6 +474,7 @@ where
 
 #[cfg(all(test, feature = "net-tailcat"))]
 mod tests {
+    use super::offer::{ExchangeEnd, OwnSide, PathStream};
     use super::*;
 
     /// The mode bits of a path.
@@ -751,5 +760,394 @@ mod tests {
         let (waits, ended) = waits_of(vec![Try::Failed, Try::Ended]).await;
         assert_eq!(waits, secs(&[5, 10]), "a new retry starts at 5 s");
         assert!(ended, "an ended profile ends the retry");
+    }
+
+    // -- The offer state --
+
+    /// The host of the relay server of the user in the offer tests.
+    const OWN_HOST: &str = "relay.example.com";
+
+    /// Build a connection token by hand: the text `tc` and the base64url
+    /// form of the CBOR fields of the library. The token names one relay
+    /// server. `insecure` turns its certificate check off.
+    fn hand_token(host: &str, insecure: bool, seed: u8) -> String {
+        use ciborium::Value;
+        let mut node = vec![
+            (Value::Text("h".into()), Value::Text(host.into())),
+            (Value::Text("d".into()), Value::Integer(443.into())),
+        ];
+        if insecure {
+            node.push((Value::Text("x".into()), Value::Bool(true)));
+        }
+        let region = Value::Map(vec![(
+            Value::Text("N".into()),
+            Value::Array(vec![Value::Map(node)]),
+        )]);
+        let info = Value::Map(vec![
+            (Value::Text("p".into()), Value::Bytes(vec![seed; 32])),
+            (
+                Value::Text("q".into()),
+                Value::Bytes(vec![seed.wrapping_add(1); 32]),
+            ),
+            (Value::Text("r".into()), Value::Array(vec![region])),
+        ]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&info, &mut bytes).unwrap();
+        format!("tc{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
+    }
+
+    /// One fake stream of a path exchange.
+    ///
+    /// The stream gives its messages in order, then the close of the far
+    /// end. It records each sent body and its own close.
+    struct FakeStream {
+        inbound: std::collections::VecDeque<Vec<u8>>,
+        sent: Vec<Vec<u8>>,
+        closed: bool,
+    }
+
+    impl FakeStream {
+        fn new(inbound: Vec<Vec<u8>>) -> Self {
+            Self {
+                inbound: inbound.into(),
+                sent: Vec::new(),
+                closed: false,
+            }
+        }
+    }
+
+    impl PathStream for FakeStream {
+        async fn recv(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+            self.inbound.pop_front().map(Zeroizing::new)
+        }
+
+        async fn send(&mut self, body: Zeroizing<Vec<u8>>) -> bool {
+            self.sent.push(body.to_vec());
+            true
+        }
+
+        async fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    /// The body of an offer of `network` with `token`.
+    fn offer_body(network: &str, token: &str) -> Vec<u8> {
+        lptr_proto::encode_path_msg(&lptr_proto::PathMsg::Offer {
+            network: network.to_string(),
+            token: Zeroizing::new(token.to_string()),
+            client_key: [9u8; lptr_proto::PATH_CLIENT_KEY_BYTES],
+        })
+        .unwrap()
+        .to_vec()
+    }
+
+    /// The own side of an exchange: a hand token on the relay server of
+    /// the user, and a profile folder.
+    fn own_side(dir: &Path) -> OwnSide {
+        OwnSide {
+            token: Zeroizing::new(hand_token(OWN_HOST, false, 1)),
+            source: RelaySource::of_hosts([OWN_HOST]),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// The Device of the peer of the offer tests.
+    fn peer() -> lptr_identity::DeviceId {
+        lptr_identity::DeviceId::from_spki(b"the peer of the offer tests")
+    }
+
+    /// Run the Target side of one exchange with a fake stream. Give the
+    /// end, the stream, and the lines of the log.
+    fn answer_with(
+        offers: &PathOffers,
+        own: &OwnSide,
+        inbound: Vec<Vec<u8>>,
+    ) -> (ExchangeEnd, FakeStream, Vec<String>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut stream = FakeStream::new(inbound);
+        let (end, lines) = lptr_log::capture::lines(|| {
+            runtime.block_on(offers.answer(&mut stream, Some(own), &peer()))
+        });
+        let lines = lines.into_iter().map(|(_, line)| line).collect();
+        (end, stream, lines)
+    }
+
+    /// Assert that an offer with `token` is not saved and that each line
+    /// holds no part of the token. Give the lines.
+    fn assert_not_saved(token: &str, end: ExchangeEnd, dir: &Path, lines: &[String]) {
+        assert!(
+            matches!(end, ExchangeEnd::Refused(_) | ExchangeEnd::Broken),
+            "{end:?}"
+        );
+        assert!(load_peer(dir, &peer()).is_none(), "the offer is not saved");
+        assert!(
+            !peers_dir(dir)
+                .join(format!("{}.json", peer().full()))
+                .exists()
+        );
+        let part = &token[token.len().saturating_sub(24)..];
+        for line in lines {
+            assert!(!line.contains(part), "no token in a line: {line}");
+        }
+    }
+
+    /// A valid offer lands in the peer file with mode 0600, in a folder
+    /// of mode 0700. The file holds the token and the client key of the
+    /// peer, an own client key, and the mark of the sent offer. The
+    /// answer is the own offer with the same client key. The peer then
+    /// confirmed the current own offer.
+    ///
+    /// Falsification: save the mark of the token alone in `take_offer`.
+    /// The mark assertion then goes RED.
+    #[test]
+    fn a_valid_offer_is_saved_with_the_confirmed_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved, "{lines:?}");
+        assert!(stream.closed, "the Target closes the stream");
+        assert_eq!(stream.sent.len(), 1, "one answer");
+        let Ok(lptr_proto::PathMsg::Offer {
+            network,
+            token: sent_token,
+            client_key,
+        }) = lptr_proto::decode_path_msg(&stream.sent[0])
+        else {
+            panic!("the answer is the own offer");
+        };
+        assert_eq!(network, "tailcat");
+        assert_eq!(*sent_token, *own.token);
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), token);
+        assert_eq!(file.peer_client_key(), client_key_text(&[9u8; 32]));
+        let own_public = lptr_transport::tailcat::client_public_key(file.own_client_key()).unwrap();
+        assert_eq!(client_key_bytes(&own_public), Some(client_key));
+        assert_eq!(
+            file.confirmed_offer(),
+            Some(offer_mark(&own.token, &own_public).as_str())
+        );
+        assert!(offers.confirmed(&own, &peer()));
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&peer_path(tmp.path(), &peer())), 0o600, "the file");
+            assert_eq!(mode_of(&peers_dir(tmp.path())), 0o700, "the folder");
+        }
+        let debug = format!("{file:?}");
+        assert!(!debug.contains(&token[2..20]), "{debug}");
+    }
+
+    /// An offer whose token does not start with `tc` is not saved. The
+    /// line names the cause and holds no token.
+    ///
+    /// Falsification: let `token_form` take any prefix. The library
+    /// then reads the token body, and the offer is saved: the test goes
+    /// RED.
+    #[test]
+    fn a_token_of_another_form_is_not_saved() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let good = hand_token(OWN_HOST, false, 7);
+        let token = format!("xx{}", &good[2..]);
+        let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::Form));
+        assert_not_saved(&token, end, tmp.path(), &lines);
+        assert!(
+            lines.iter().any(|line| line.contains("token_form")),
+            "the line names the cause: {lines:?}"
+        );
+        assert_eq!(offers.cause_of(&peer()), None, "no relay cause");
+    }
+
+    /// An offer with a token of 1025 bytes is not saved. The stream
+    /// closes, the line names the cause, and it holds no token.
+    ///
+    /// Falsification: let `refused_body` give `Broken` for a token over
+    /// its bound. The end then reads `Broken`, and the first assertion
+    /// goes RED.
+    #[test]
+    fn a_token_over_the_bound_is_not_saved() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = format!("tc{}", "A".repeat(lptr_proto::PATH_TOKEN_MAX_BYTES - 1));
+        assert_eq!(token.len(), lptr_proto::PATH_TOKEN_MAX_BYTES + 1);
+        // The encode refuses the value, so the body comes from the CBOR
+        // form of the message.
+        let body = {
+            use ciborium::Value;
+            let map = Value::Map(vec![
+                (Value::Text("type".into()), Value::Text("path_offer".into())),
+                (Value::Text("network".into()), Value::Text("tailcat".into())),
+                (Value::Text("token".into()), Value::Text(token.clone())),
+                (
+                    Value::Text("client_key".into()),
+                    Value::Bytes(vec![9u8; 32]),
+                ),
+            ]);
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&map, &mut bytes).unwrap();
+            bytes
+        };
+        let (end, stream, lines) = answer_with(&offers, &own, vec![body]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::Bound));
+        assert!(stream.closed, "the stream closes");
+        assert!(stream.sent.is_empty(), "no answer");
+        assert_not_saved(&token, end, tmp.path(), &lines);
+        assert!(
+            lines.iter().any(|line| line.contains("token_bound")),
+            "the line names the cause: {lines:?}"
+        );
+        assert_eq!(check_offer(&token, &own.source), Err(OfferFault::Bound));
+    }
+
+    /// An offer whose token names another relay host is not saved. The
+    /// cause `relay_differs` stands for that Point. The line names the
+    /// cause and holds no token. A later valid offer clears the cause.
+    ///
+    /// Falsification: let check two of `check_offer` pass each host. The
+    /// offer is then saved, and the test goes RED.
+    #[test]
+    fn a_relay_outside_the_own_source_reads_relay_differs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token("relay.example.org", false, 7);
+        let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_not_saved(&token, end, tmp.path(), &lines);
+        assert_eq!(offers.cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS));
+        assert!(
+            lines.iter().any(|line| line.contains(CAUSE_RELAY_DIFFERS)),
+            "the line names the cause: {lines:?}"
+        );
+        assert_eq!(stream.sent.len(), 1, "the Target still sends its offer");
+
+        let good = hand_token(&OWN_HOST.to_ascii_uppercase(), false, 7);
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &good)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert_eq!(
+            offers.cause_of(&peer()),
+            None,
+            "a saved offer clears the cause"
+        );
+    }
+
+    /// An offer whose token turns the certificate check off is refused.
+    /// The line names the cause and holds no token.
+    ///
+    /// Falsification: drop check three of `check_offer`. The offer is
+    /// then saved, and the test goes RED.
+    #[test]
+    fn a_token_without_the_certificate_check_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, true, 7);
+        let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::Insecure));
+        assert_not_saved(&token, end, tmp.path(), &lines);
+        assert!(
+            lines.iter().any(|line| line.contains("relay_insecure")),
+            "the line names the cause: {lines:?}"
+        );
+        assert_eq!(offers.cause_of(&peer()), None, "no relay cause");
+    }
+
+    /// A second message on one stream closes the stream, and the Target
+    /// saves nothing. So does a body that does not parse. The exchange
+    /// reports no violation of the Session.
+    ///
+    /// Falsification: let `PathOffers::answer` save the offer before it
+    /// reads the close of the opener. The second message then leaves a
+    /// peer file, and the test goes RED.
+    #[test]
+    fn a_second_message_closes_the_stream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let (end, stream, lines) = answer_with(
+            &offers,
+            &own,
+            vec![offer_body("tailcat", &token), offer_body("tailcat", &token)],
+        );
+        assert_eq!(end, ExchangeEnd::Broken);
+        assert!(stream.closed, "the stream closes");
+        assert_not_saved(&token, end, tmp.path(), &lines);
+
+        let (end, stream, lines) = answer_with(&offers, &own, vec![b"{".to_vec()]);
+        assert_eq!(end, ExchangeEnd::Broken);
+        assert!(stream.closed, "the stream closes");
+        assert!(
+            stream.sent.is_empty(),
+            "no answer to a body that does not parse"
+        );
+        assert!(load_peer(tmp.path(), &peer()).is_none());
+        assert!(
+            lines.iter().any(|line| line.contains("message_form")),
+            "the line names the cause: {lines:?}"
+        );
+    }
+
+    /// An offer with the network value `other` gets `path_none`, and the
+    /// Target saves nothing. A Target with no Tailcat profile answers
+    /// `path_none` to a Tailcat offer.
+    ///
+    /// Falsification: let `PathOffers::answer` take an offer of each
+    /// network. The answer then is the own offer, and the test goes RED.
+    #[test]
+    fn an_unknown_network_gets_path_none() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = hand_token(OWN_HOST, false, 7);
+        let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("other", &token)]);
+        assert_eq!(end, ExchangeEnd::Nothing);
+        assert_eq!(
+            lptr_proto::decode_path_msg(&stream.sent[0]),
+            Ok(lptr_proto::PathMsg::None {
+                network: "other".to_string()
+            })
+        );
+        assert!(load_peer(tmp.path(), &peer()).is_none());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
+        let end = runtime.block_on(offers.answer(&mut stream, None, &peer()));
+        assert_eq!(end, ExchangeEnd::Nothing);
+        assert_eq!(
+            lptr_proto::decode_path_msg(&stream.sent[0]),
+            Ok(lptr_proto::PathMsg::None {
+                network: "tailcat".to_string()
+            })
+        );
+    }
+
+    /// A peer file that does not parse reads as no file, and the read
+    /// deletes it.
+    ///
+    /// Falsification: drop the delete of `load_path`. The broken file
+    /// then stays, and the test goes RED.
+    #[test]
+    fn a_broken_peer_file_is_deleted_at_its_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(peers_dir(tmp.path())).unwrap();
+        let path = peer_path(tmp.path(), &peer());
+        std::fs::write(&path, "{").unwrap();
+        assert!(load_peer(tmp.path(), &peer()).is_none());
+        assert!(!path.exists(), "the broken file is gone");
+        std::fs::write(&path, "{").unwrap();
+        assert!(saved_peers(tmp.path()).is_empty());
+        assert!(!path.exists(), "the list deletes the broken file too");
     }
 }

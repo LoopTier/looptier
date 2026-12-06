@@ -1400,6 +1400,12 @@ impl Daemon {
             connection.acknowledge_cancel();
         }
         drop(connection);
+        // The Session is active. A Point that did not confirm the current
+        // own offer gets a path exchange on it. The exchange runs in its
+        // own task, so the Session start never waits for it.
+        if let Ok(request) = &admitted {
+            self.offer_path(&request.peer);
+        }
         admitted
     }
 
