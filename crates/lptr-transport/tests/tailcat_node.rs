@@ -4857,3 +4857,56 @@ fn lan_tailscale_tunnel_a_node_close_waits_for_a_given_up_client() {
         a.close().await;
     });
 }
+
+/// Two dials that fail together on a client that passed before each
+/// give their own dial error.
+///
+/// B dials A once, so the entry of B holds a client that passed. Two
+/// calls of that client then stay inside its gate, and two dials of B
+/// to a port of A with no listener start. The watch thread of B can
+/// take one of the two holds with a path read. After the release, the
+/// first failed dial gives the client up. The entry then no longer
+/// owns the client at the end of the other dial. Each dial must still
+/// give the error of its export.
+#[test]
+fn lan_tailscale_tunnel_two_failed_dials_on_one_client_keep_their_errors() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (a, b, _) = joined_pair(&region);
+    rt.block_on(async {
+        let (dialed, accepted) = connect(&a, &b).await;
+        drop((dialed, accepted));
+        let client = the_live_client(&a.token());
+        arm_call_hold(client);
+        arm_call_hold(client);
+        let releasing = std::thread::spawn(|| {
+            let held = wait_call_hold();
+            release_call_hold();
+            release_call_hold();
+            held
+        });
+        let (first, second) = tokio::join!(
+            tokio::time::timeout(FAILED_DIAL_LIMIT, b.dial(a.address(), OTHER_PORT)),
+            tokio::time::timeout(FAILED_DIAL_LIMIT, b.dial(a.address(), OTHER_PORT)),
+        );
+        let held = join_within(releasing, CLOSE_WAIT, "the release thread");
+        let texts: Vec<String> = [first, second]
+            .into_iter()
+            .map(|dialed| match dialed {
+                Ok(Err(e)) => e.to_string(),
+                Ok(Ok(_)) => "the dial passed".to_owned(),
+                Err(_) => "the dial passed its bound".to_owned(),
+            })
+            .collect();
+        println!("two failed dials: {texts:?}");
+        assert!(held, "two calls of the client must reach the hold");
+        for text in &texts {
+            assert!(
+                text.starts_with("dial: code "),
+                "each failed dial must give the error of its export: {texts:?}"
+            );
+        }
+        a.close().await;
+        b.close().await;
+    });
+}

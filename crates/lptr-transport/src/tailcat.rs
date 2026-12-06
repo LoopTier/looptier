@@ -1632,7 +1632,10 @@ impl NetworkStack for TailcatNode {
                     // new owner closes it: the peer list call, the
                     // thread of a given-up client, or the close of the
                     // node. A close here could run beside that close,
-                    // and the node close could then miss it.
+                    // and the node close could then miss it. A failed
+                    // dial keeps its own error. A dial that passed
+                    // drops its connection.
+                    drop(dialed?);
                     return Err(io_error(
                         "dial",
                         format!("the peer {addr} was removed during the dial"),
