@@ -329,8 +329,8 @@ struct Inner {
     /// The state of the relay check.
     state: StackState,
     /// The tunnel clients that a failed dial or a peer list call gave
-    /// up, until the close of each one ended. The node owns them. The
-    /// close of the node waits until the list is empty.
+    /// up. Each one stays until its close ended. The node owns them.
+    /// The close of the node waits until the list is empty.
     given_up: Vec<c_int>,
 }
 

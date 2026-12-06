@@ -5380,8 +5380,8 @@ mod tests {
     /// no longer poisoned.
     ///
     /// Falsification: read the existence at the end of the add with a
-    /// plain lock, and take a poisoned lock as "no profile". The lock
-    /// entry then goes, and the map assertion goes RED.
+    /// plain lock. Take a poisoned lock as "no profile". The lock entry
+    /// then goes, and the map assertion goes RED.
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_poisoned_registry_keeps_the_add_lock() {

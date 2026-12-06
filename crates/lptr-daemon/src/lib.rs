@@ -3661,9 +3661,8 @@ impl Daemon {
     /// the embedded stack, and spawns an overlay accept loop. A profile
     /// that fails does not stop the service; its error state is recorded.
     /// No loop retries a failed rejoin: `network reconnect` is the retry.
-    /// A Tailcat profile is the one exception: its start runs in a retry
-    /// task ([`Daemon::spawn_tailcat_retry`]), and the loop goes on at
-    /// once.
+    /// A Tailcat profile is the one exception. Its start runs in a retry
+    /// task ([`Daemon::spawn_tailcat_retry`]). The loop goes on at once.
     ///
     /// A profile with the enabled flag off is stopped. The loop records
     /// the stopped state and one `info` line, and it starts no stack.
@@ -4833,8 +4832,8 @@ impl Daemon {
     /// End the retry task of a Tailcat profile, if one runs.
     ///
     /// The caller holds the lifecycle lock of the profile. A try of the
-    /// retry holds that lock too, so the end never cuts a try: the task
-    /// waits for its next try or for the lock.
+    /// retry holds that lock too, so the end never cuts a try. The task
+    /// ends while it waits for its next try or for the lock.
     fn end_tailcat_retry(&self, profile_id: &str) {
         let retry = self
             .tailcat_retries
