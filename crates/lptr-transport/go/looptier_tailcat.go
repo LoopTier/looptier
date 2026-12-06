@@ -1222,8 +1222,9 @@ type tailcatTokenInfo struct {
 
 // TailcatTokenInfo reads a token, and gives its public facts as JSON.
 //
-// The facts are the public node key of the server, its tunnel address,
-// and the region number of the public relay map. A token that embeds
+// The facts are the public node key of the server and its tunnel
+// address. They also hold the region number of the public relay map.
+// A token that embeds
 // its relay nodes has the region number 0. The facts also give each
 // relay node with its addresses, its ports, and the name of its
 // certificate. A relay port of zero reads 443. The flag

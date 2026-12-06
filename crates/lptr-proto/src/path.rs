@@ -273,9 +273,9 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
 /// Decode one path message from a CBOR body.
 ///
 /// The call refuses a body over [`PATH_BODY_MAX_BYTES`] before it reads
-/// a field. It refuses a body with bytes after the message, each value
-/// over its bound, an unknown type, and an offer with no token or no
-/// client key. The caller clears the body.
+/// a field. It refuses a body with bytes after the message and each
+/// value over its bound. It refuses an unknown type and an offer with
+/// no token or no client key. The caller clears the body.
 ///
 /// The decoder reads each text through a scratch buffer of the call. The
 /// buffer holds the whole body, so each text of a body fits in it. The

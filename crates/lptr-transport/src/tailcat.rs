@@ -249,7 +249,7 @@ static TEST_RELAY_REGION: Mutex<Option<String>> = Mutex::new(None);
 ///
 /// A child Service reads the region from [`RELAY_VAR`] in the
 /// environment of its command. A Service in the test process reads this
-/// value first, so the test writes nothing into the environment of its
+/// value first. So the test writes nothing into the environment of its
 /// process. Only a build with the test hooks holds this call.
 #[cfg(looptier_test_hooks)]
 pub fn set_test_relay_region(region: &str) {
@@ -640,8 +640,8 @@ pub struct RelayNode {
     /// The TCP port of the relay server. A token without a port reads
     /// 443.
     pub port: u16,
-    /// The name that the certificate of the relay server holds, or an
-    /// empty text when that name is the host name.
+    /// The name that the certificate of the relay server holds. The text
+    /// is empty when that name is the host name.
     #[serde(default)]
     pub cert_name: String,
 }

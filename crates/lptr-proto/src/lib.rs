@@ -1070,7 +1070,7 @@ mod tests {
 
     /// The decode reads a token only as a text of one definite length.
     /// A text in parts would grow a buffer that frees plain copies of
-    /// the token, so the decode refuses that form. A body with values
+    /// the token. So the decode refuses that form. A body with values
     /// nested deeper than the limit of the decoder is refused too, with
     /// no crash.
     ///

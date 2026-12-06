@@ -767,8 +767,8 @@ mod tests {
     /// The host of the relay server of the user in the offer tests.
     const OWN_HOST: &str = "relay.example.com";
 
-    /// The relay node of the user in the offer tests: the host, both
-    /// addresses, the port, and the name of the certificate.
+    /// The relay node of the user in the offer tests. It holds the host,
+    /// both addresses, the port, and the name of the certificate.
     fn own_node() -> serde_json::Value {
         serde_json::json!({
             "HostName": OWN_HOST,
@@ -797,7 +797,7 @@ mod tests {
         token.as_str().to_string()
     }
 
-    /// A token of the library with new keys that names the region
+    /// A token of the library with new keys. It names the region
     /// `region` of the public relay map and holds no relay node.
     fn region_token(region: i64) -> String {
         let token = lptr_transport::tailcat::test_token(region, &serde_json::json!([]))
@@ -881,8 +881,8 @@ mod tests {
         .to_vec()
     }
 
-    /// The own side of an exchange: a token of the library on the relay
-    /// server of the user, and a profile folder.
+    /// The own side of an exchange. It holds a profile folder and a
+    /// token of the library on the relay server of the user.
     fn own_side(dir: &Path) -> OwnSide {
         OwnSide {
             token: Zeroizing::new(node_token(own_node())),
@@ -1183,7 +1183,7 @@ mod tests {
         assert_eq!(**file.peer_token(), upper);
     }
 
-    /// With the relay source `public`, a token that names a region of the
+    /// The relay source is `public`. A token that names a region of the
     /// public map and holds no relay node is saved. Two region numbers
     /// both pass. A token with a relay node is refused with
     /// `relay_differs`, and so are the region numbers 0 and -1.
@@ -1325,9 +1325,10 @@ mod tests {
         assert_eq!(**file.peer_token(), token);
     }
 
-    /// The Target saves a valid offer at each end of the stream: the
-    /// close of the opener, the end of the Session, and the end of the
-    /// wait bound. The opener of a late close does not stop the save.
+    /// The Target saves a valid offer at each end of the stream. The
+    /// stream ends by the close of the opener, by the end of the Session,
+    /// or by the end of the wait bound. A late close does not stop the
+    /// save.
     ///
     /// Falsification: let `PathOffers::answer` give `Broken` at the end of
     /// its wait bound. The late close then saves nothing, and the test
@@ -1422,8 +1423,8 @@ mod tests {
     /// One end of two fake streams that carry the messages of each other.
     ///
     /// The close of this end waits for `close_delay` first. The close
-    /// then ends the stream at both ends: the far end reads the end of
-    /// its queue, and this end reads the rest of its own queue.
+    /// then ends the stream at both ends. The far end reads the end of
+    /// its queue. This end reads the rest of its own queue.
     struct LinkEnd {
         tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,

@@ -317,8 +317,8 @@ pub enum RelaySource {
     /// the map, a number above 0, and holds no relay node.
     Public,
     /// A relay server of the user. A token passes when it names no
-    /// region of the public map, holds one relay node or more, and each
-    /// node equals a node of this list.
+    /// region of the public map and holds one relay node or more. Each
+    /// node must equal a node of this list.
     Own(Vec<RelayNode>),
 }
 
@@ -671,9 +671,9 @@ impl PathOffers {
     /// reads each message that the far end sent before the close. A
     /// second message breaks the order of the stream, and the opener
     /// saves nothing. Else a valid offer of the peer lands in the peer
-    /// file with the mark of the sent offer. The end of the queue, the
-    /// end of the Session, and the end of the wait bound each count as
-    /// the end of the stream.
+    /// file with the mark of the sent offer. Three events end the
+    /// stream. They are the end of the queue, the end of the Session, and
+    /// the end of the wait bound.
     ///
     /// A far end with no Tailcat profile answers `path_none`, and the
     /// call saves nothing. A far end that closes the stream with no
@@ -730,9 +730,10 @@ impl PathOffers {
     /// The Target reads one message and answers with one message. The
     /// answer is its own offer, or `path_none`. It is `path_none` when the
     /// Target has no Tailcat profile or the offer names another network.
-    /// The Target then waits for the end of the stream: the close of the
-    /// opener, the end of the Session, or the end of the wait bound. A
-    /// valid offer lands in the peer file at each of the three ends. A
+    /// The Target then waits for the end of the stream. Three events end
+    /// it. They are the close of the opener, the end of the Session, and
+    /// the end of the wait bound. A valid offer lands in the peer file at each
+    /// of the three ends. A
     /// second message closes the stream and saves nothing. So do a body
     /// that does not parse and a body over a bound.
     pub(crate) async fn answer<S: PathStream>(
