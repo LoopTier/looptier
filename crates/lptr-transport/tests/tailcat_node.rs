@@ -4328,7 +4328,7 @@ const RESTART_DIALS_LIMIT: Duration = Duration::from_secs(40);
 /// keys. The near node does not restart.
 ///
 /// B dials A once, so the entry of B holds a client. B then gets the
-/// same peer list again, so its entry keeps the client and the mark of
+/// same peer list again. Its entry keeps the client and the mark of
 /// its passed dial. A then closes, and a new node starts with the same
 /// keys and the same token. The new node takes the entry of B again. B
 /// keeps its node and its entry. A dial of B must pass inside two
@@ -4743,7 +4743,7 @@ fn hold_a_call_of(client: c_int) -> std::thread::JoinHandle<bool> {
 /// call of that client then stays inside its gate. B dials a port of A
 /// with no listener, and the far stack refuses the dial. The dial gives
 /// its error inside its bound and one second. The close of the given-up
-/// client still waits for the held call, and it already ended the
+/// client still waits for the held call. It already ended the
 /// connection of the first dial. After the release, the client leaves
 /// the table. The counts of the descriptors, the goroutines, and the
 /// connection records fall back to their base before the first dial.
@@ -4865,8 +4865,8 @@ fn lan_tailscale_tunnel_a_node_close_waits_for_a_given_up_client() {
 /// give their own dial error.
 ///
 /// B dials A once, so the entry of B holds a client that passed. Two
-/// calls of that client then stay inside its gate, and two dials of B
-/// to a port of A with no listener start. The watch thread of B can
+/// calls of that client then stay inside its gate. Two dials of B then
+/// go to a port of A with no listener. The watch thread of B can
 /// take one of the two holds with a path read. After the release, the
 /// first failed dial gives the client up. The entry then no longer
 /// owns the client at the end of the other dial. Each dial must still

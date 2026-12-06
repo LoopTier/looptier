@@ -1144,10 +1144,10 @@ fn close_client(client: c_int) {
 ///
 /// The caller holds the lock of `inner`, and the entry no longer holds
 /// the client. The call puts the handle into the list of the given-up
-/// clients. A thread of the node then closes the client, and it takes
-/// the handle out of the list after the close ended. So the dial gives
-/// its error without a wait for the close. The close of the node waits
-/// for each client in the list.
+/// clients. A thread of the node then closes the client. After the
+/// close ended, the thread takes the handle out of the list. So the
+/// dial gives its error without a wait for the close. The close of the
+/// node waits for each client in the list.
 ///
 /// The call gives false when the thread does not start. The dial then
 /// closes the client itself, with [`close_given_up`].
@@ -1161,7 +1161,7 @@ fn give_up_client(shared: &Arc<Shared>, inner: &mut Inner, client: c_int) -> boo
         .is_ok()
 }
 
-/// Close a given-up client, then take it out of the list of the node
+/// Close a given-up client. Then take it out of the list of the node,
 /// and wake the close of the node.
 fn close_given_up(shared: &Shared, client: c_int) {
     close_client(client);
@@ -1629,9 +1629,9 @@ impl NetworkStack for TailcatNode {
                 if !owned {
                     // A removal or a change of the entry ran beside the
                     // dial. The entry no longer owns this client. Its
-                    // new owner closes it: the peer list call, the
-                    // thread of a given-up client, or the close of the
-                    // node. A close here could run beside that close,
+                    // new owner closes it. That owner is the peer list
+                    // call, the thread of a given-up client, or the
+                    // close of the node. A close here could run beside that close,
                     // and the node close could then miss it. A failed
                     // dial keeps its own error. A dial that passed
                     // drops its connection.
