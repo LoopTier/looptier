@@ -26,8 +26,8 @@ use std::time::Duration;
 mod offer;
 
 pub use offer::{
-    CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelaySource,
-    TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer, offer_mark, peer_path,
+    CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
+    RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer, offer_mark, peer_path,
     peers_dir, saved_peers, token_form,
 };
 
@@ -767,33 +767,47 @@ mod tests {
     /// The host of the relay server of the user in the offer tests.
     const OWN_HOST: &str = "relay.example.com";
 
-    /// Build a connection token by hand: the text `tc` and the base64url
-    /// form of the CBOR fields of the library. The token names one relay
-    /// server. `insecure` turns its certificate check off.
-    fn hand_token(host: &str, insecure: bool, seed: u8) -> String {
-        use ciborium::Value;
-        let mut node = vec![
-            (Value::Text("h".into()), Value::Text(host.into())),
-            (Value::Text("d".into()), Value::Integer(443.into())),
-        ];
-        if insecure {
-            node.push((Value::Text("x".into()), Value::Bool(true)));
-        }
-        let region = Value::Map(vec![(
-            Value::Text("N".into()),
-            Value::Array(vec![Value::Map(node)]),
-        )]);
-        let info = Value::Map(vec![
-            (Value::Text("p".into()), Value::Bytes(vec![seed; 32])),
-            (
-                Value::Text("q".into()),
-                Value::Bytes(vec![seed.wrapping_add(1); 32]),
-            ),
-            (Value::Text("r".into()), Value::Array(vec![region])),
-        ]);
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&info, &mut bytes).unwrap();
-        format!("tc{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
+    /// The relay node of the user in the offer tests: the host, both
+    /// addresses, the port, and the name of the certificate.
+    fn own_node() -> serde_json::Value {
+        serde_json::json!({
+            "HostName": OWN_HOST,
+            "IPv4": "192.0.2.10",
+            "IPv6": "2001:db8::10",
+            "DERPPort": 8443,
+            "CertName": format!("sha256-raw:{}", "ab".repeat(32)),
+        })
+    }
+
+    /// The node `node` with one field set to `value`.
+    fn with(
+        mut node: serde_json::Value,
+        field: &str,
+        value: impl Into<serde_json::Value>,
+    ) -> serde_json::Value {
+        node[field] = value.into();
+        node
+    }
+
+    /// A token of the library with new keys that holds the relay node
+    /// `node` and no region number.
+    fn node_token(node: serde_json::Value) -> String {
+        let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+            .expect("the library makes the token");
+        token.as_str().to_string()
+    }
+
+    /// A token of the library with new keys that names the region
+    /// `region` of the public relay map and holds no relay node.
+    fn region_token(region: i64) -> String {
+        let token = lptr_transport::tailcat::test_token(region, &serde_json::json!([]))
+            .expect("the library makes the token");
+        token.as_str().to_string()
+    }
+
+    /// The relay source of a profile on the relay server of the user.
+    fn own_source() -> RelaySource {
+        RelaySource::of_profile(OWN_HOST, &node_token(own_node()))
     }
 
     /// What the far end of a fake stream does after its messages.
@@ -867,12 +881,12 @@ mod tests {
         .to_vec()
     }
 
-    /// The own side of an exchange: a hand token on the relay server of
-    /// the user, and a profile folder.
+    /// The own side of an exchange: a token of the library on the relay
+    /// server of the user, and a profile folder.
     fn own_side(dir: &Path) -> OwnSide {
         OwnSide {
-            token: Zeroizing::new(hand_token(OWN_HOST, false, 1)),
-            source: RelaySource::of_hosts([OWN_HOST]),
+            token: Zeroizing::new(node_token(own_node())),
+            source: own_source(),
             dir: dir.to_path_buf(),
         }
     }
@@ -963,7 +977,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Saved, "{lines:?}");
         assert!(stream.closed, "the Target closes the stream");
@@ -1008,7 +1022,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let good = hand_token(OWN_HOST, false, 7);
+        let good = node_token(own_node());
         let token = format!("xx{}", &good[2..]);
         assert!(token_form(&good), "the hand token has the form");
         assert!(!token_form(&token), "the form check refuses the token");
@@ -1076,7 +1090,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token("relay.example.org", false, 7);
+        let token = node_token(with(own_node(), "HostName", "relay.example.org"));
         let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
         assert_not_saved(&token, end, tmp.path(), &lines);
@@ -1087,7 +1101,7 @@ mod tests {
         );
         assert_eq!(stream.sent.len(), 1, "the Target still sends its offer");
 
-        let good = hand_token(&OWN_HOST.to_ascii_uppercase(), false, 7);
+        let good = node_token(with(own_node(), "HostName", OWN_HOST.to_ascii_uppercase()));
         let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &good)]);
         assert_eq!(end, ExchangeEnd::Saved);
         assert_eq!(
@@ -1095,6 +1109,103 @@ mod tests {
             None,
             "a saved offer clears the cause"
         );
+    }
+
+    /// A token that names the own relay host with another address,
+    /// another port, or another certificate name is not saved. So is a
+    /// token that names a region of the public map. Each one sets the
+    /// cause `relay_differs`. The own host in another letter case passes.
+    ///
+    /// Falsification: drop the comparison of the IPv4 address in
+    /// `RelayNode::same_server`. The token with another IPv4 address is
+    /// then saved, and the test goes RED.
+    #[test]
+    fn an_own_relay_node_with_another_address_or_certificate_reads_relay_differs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let with_region = lptr_transport::tailcat::test_token(2, &serde_json::json!([own_node()]))
+            .expect("the library makes the token");
+        let cases = [
+            ("another IPv4 address", node_token(with(own_node(), "IPv4", "198.51.100.7"))),
+            ("another IPv6 address", node_token(with(own_node(), "IPv6", "2001:db8::99"))),
+            ("another port", node_token(with(own_node(), "DERPPort", 443))),
+            (
+                "another certificate name",
+                node_token(with(own_node(), "CertName", "relay.example.org")),
+            ),
+            ("a region number only", region_token(2)),
+            ("a region number and the own node", with_region.as_str().to_string()),
+        ];
+        for (what, token) in cases {
+            assert_eq!(
+                check_offer(&token, &own.source),
+                Err(OfferFault::RelayDiffers),
+                "{what}"
+            );
+            let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+            assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers), "{what}");
+            assert_not_saved(&token, end, tmp.path(), &lines);
+            assert_eq!(offers.cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS), "{what}");
+        }
+        let unread = RelaySource::of_profile(OWN_HOST, "not a token");
+        assert_eq!(
+            check_offer(&node_token(own_node()), &unread),
+            Err(OfferFault::RelayDiffers),
+            "an own token that the library does not read takes no offer"
+        );
+
+        let upper = node_token(with(own_node(), "HostName", OWN_HOST.to_ascii_uppercase()));
+        assert_eq!(check_offer(&upper, &own.source), Ok(()));
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &upper)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), upper);
+    }
+
+    /// With the relay source `public`, a token that names a region of the
+    /// public map and holds no relay node is saved. Two region numbers
+    /// both pass. A token with a relay node is refused with
+    /// `relay_differs`, and so are the region numbers 0 and -1.
+    ///
+    /// Falsification: let the public rule of `RelaySource::takes` take a
+    /// token with a relay node. That token is then saved, and the test
+    /// goes RED.
+    #[test]
+    fn the_public_source_takes_a_region_number_and_refuses_a_relay_node() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = OwnSide {
+            token: Zeroizing::new(region_token(1)),
+            source: RelaySource::of_profile(lptr_ipc::RELAY_PUBLIC, &node_token(own_node())),
+            dir: tmp.path().to_path_buf(),
+        };
+        assert_eq!(own.source, RelaySource::Public, "no host of the own token");
+        let offers = PathOffers::new();
+        let cases = [
+            ("a relay node", node_token(own_node())),
+            ("the region number 0", region_token(0)),
+            ("the region number -1", region_token(-1)),
+        ];
+        for (what, token) in cases {
+            assert_eq!(
+                check_offer(&token, &own.source),
+                Err(OfferFault::RelayDiffers),
+                "{what}"
+            );
+            let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+            assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers), "{what}");
+            assert_not_saved(&token, end, tmp.path(), &lines);
+            assert_eq!(offers.cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS), "{what}");
+        }
+
+        let other_region = region_token(7);
+        assert_eq!(check_offer(&other_region, &own.source), Ok(()));
+        let token = region_token(2);
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let file = load_peer(tmp.path(), &peer()).expect("the peer file");
+        assert_eq!(**file.peer_token(), token);
+        assert_eq!(offers.cause_of(&peer()), None, "the save clears the cause");
     }
 
     /// An offer whose token turns the certificate check off is refused.
@@ -1107,7 +1218,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, true, 7);
+        let token = node_token(with(own_node(), "InsecureForTests", true));
         let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::Insecure));
         assert_not_saved(&token, end, tmp.path(), &lines);
@@ -1130,7 +1241,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let (end, stream, lines) = answer_with(
             &offers,
             &own,
@@ -1167,7 +1278,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let answer = offer_body("tailcat", &token);
         let (end, stream, _) = open_with(
             &offers,
@@ -1198,7 +1309,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let mut stream = FakeStream::with_tail(vec![offer_body("tailcat", &token)], Tail::Silent);
         let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer()));
         assert_eq!(end, ExchangeEnd::Saved);
@@ -1264,7 +1375,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let (end, _, time) = open_with(
             &offers,
             &own,
@@ -1339,8 +1450,8 @@ mod tests {
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the link test");
         let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
         let b_own = OwnSide {
-            token: Zeroizing::new(hand_token(OWN_HOST, false, 20)),
-            source: RelaySource::of_hosts([OWN_HOST]),
+            token: Zeroizing::new(node_token(own_node())),
+            source: own_source(),
             dir: b_dir.path().to_path_buf(),
         };
         let exchange = |a_own: &OwnSide, delay: Duration| {
@@ -1354,8 +1465,8 @@ mod tests {
         };
 
         let old = OwnSide {
-            token: Zeroizing::new(hand_token(OWN_HOST, false, 10)),
-            source: RelaySource::of_hosts([OWN_HOST]),
+            token: Zeroizing::new(node_token(own_node())),
+            source: own_source(),
             dir: a_dir.path().to_path_buf(),
         };
         let ((a_end, b_end), _) = exchange(&old, Duration::ZERO);
@@ -1364,7 +1475,7 @@ mod tests {
         assert_eq!(**held.peer_token(), *old.token);
 
         let new = OwnSide {
-            token: Zeroizing::new(hand_token(OWN_HOST, false, 11)),
+            token: Zeroizing::new(node_token(own_node())),
             ..old
         };
         let late = EXCHANGE_BOUND + Duration::from_secs(5);
@@ -1390,7 +1501,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         let offers = PathOffers::new();
-        let token = hand_token(OWN_HOST, false, 7);
+        let token = node_token(own_node());
         let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("other", &token)]);
         assert_eq!(end, ExchangeEnd::Nothing);
         assert_eq!(

@@ -89,6 +89,8 @@ data-encoding = "2.11.1"
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
+# The offer tests make tokens of the library through its test hooks.
+lptr-transport = { path = "../lptr-transport", default-features = false, features = ["tsnet-test-hooks"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }

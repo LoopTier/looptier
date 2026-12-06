@@ -154,6 +154,22 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+// SAFETY: this function is an export of the overlay file
+// `go/looptier_tailcat_testhooks.go`. Only a build with the test hooks
+// holds it. It takes a C string that ends with a NUL byte and buffers
+// with their length. It writes at most that length into a buffer, and
+// it keeps no pointer of the caller.
+#[cfg(looptier_test_hooks)]
+unsafe extern "C" {
+    fn TailcatTestToken(
+        spec: *const c_char,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
+}
+
 /// The size of each text buffer of a call. A token has at most a few
 /// hundred bytes. A status holds one short row for each client.
 const TEXT_BYTES: usize = 64 * 1024;
@@ -598,17 +614,36 @@ struct TokenInfo {
     #[serde(default)]
     node_key: String,
     address: String,
-    relays: Vec<TokenRelay>,
+    #[serde(default)]
+    region_id: i64,
+    relays: Vec<RelayNode>,
     #[serde(default)]
     insecure_for_tests: bool,
 }
 
-/// One relay server of a token.
-#[derive(serde::Deserialize)]
-struct TokenRelay {
-    host: String,
-    ipv4: String,
-    port: u16,
+/// One relay node of a token: the fields that decide the relay server
+/// and its certificate.
+///
+/// The values are public. No value of this type is a secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RelayNode {
+    /// The host name of the relay server.
+    pub host: String,
+    /// The IPv4 address of the relay server, or an empty text. The text
+    /// `none` turns IPv4 off.
+    #[serde(default)]
+    pub ipv4: String,
+    /// The IPv6 address of the relay server, or an empty text. The text
+    /// `none` turns IPv6 off.
+    #[serde(default)]
+    pub ipv6: String,
+    /// The TCP port of the relay server. A token without a port reads
+    /// 443.
+    pub port: u16,
+    /// The name that the certificate of the relay server holds, or an
+    /// empty text when that name is the host name.
+    #[serde(default)]
+    pub cert_name: String,
 }
 
 /// Read the public facts of a token.
@@ -623,15 +658,18 @@ fn token_info(token: &str) -> Result<TokenInfo, TransportError> {
     serde_json::from_str(&text).map_err(|e| io_error("the token", e.to_string()))
 }
 
-/// The three values of a token that the Service checks.
+/// The values of a token that the Service checks.
 ///
 /// The values are public: no value of this type is a secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenFacts {
     /// The text of the public node key of the tunnel server.
     pub node_key: String,
-    /// The host name of each relay server that the token names.
-    pub relay_hosts: Vec<String>,
+    /// The number of the region of the public relay map that the token
+    /// names. A token that holds its relay nodes has the number 0.
+    pub region_id: i64,
+    /// Each relay node that the token names.
+    pub relays: Vec<RelayNode>,
     /// True when a relay server of the token skips the check of its
     /// certificate.
     pub insecure: bool,
@@ -643,7 +681,7 @@ pub struct TokenFacts {
 /// token. The call therefore gives this text in its place.
 pub const TOKEN_NOT_VALID: &str = "the token is not valid";
 
-/// Read the three values of a token that the Service checks.
+/// Read the values of a token that the Service checks.
 ///
 /// The library reads the token. Core keeps the token as an opaque text.
 /// The call clears its buffer of the token at its drop. The error text
@@ -655,9 +693,31 @@ pub fn token_facts(token: &str) -> Result<TokenFacts, TransportError> {
     }
     Ok(TokenFacts {
         node_key: info.node_key,
-        relay_hosts: info.relays.into_iter().map(|relay| relay.host).collect(),
+        region_id: info.region_id,
+        relays: info.relays,
         insecure: info.insecure_for_tests,
     })
+}
+
+/// Make a token of the library with new keys. Test use only.
+///
+/// `region_id` names a region of the public relay map. `nodes` is a JSON
+/// array of relay nodes in the form of the relay map. A token with nodes
+/// holds one region of them. No server runs, and the call uses no
+/// network. Only a build with the test hooks holds this call.
+#[cfg(looptier_test_hooks)]
+pub fn test_token(
+    region_id: i64,
+    nodes: &serde_json::Value,
+) -> Result<Zeroizing<String>, TransportError> {
+    let spec = serde_json::json!({ "region_id": region_id, "nodes": nodes }).to_string();
+    let spec = c_text(&spec, "the token spec")?;
+    // SAFETY: the spec ends with a NUL byte. Both buffers are writable
+    // and carry their true length.
+    text_call(|out, len, err, err_len| unsafe {
+        TailcatTestToken(spec.as_ptr(), out, len, err, err_len)
+    })
+    .map_err(|e| call_error("the test token", e))
 }
 
 /// Give the text of the public key of a private client key.

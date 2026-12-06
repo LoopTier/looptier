@@ -1208,23 +1208,27 @@ type tailcatRelay struct {
 	IPv6     string `json:"ipv6"`
 	Port     int    `json:"port"`
 	STUNPort int    `json:"stun_port"`
+	CertName string `json:"cert_name"`
 }
 
 // tailcatTokenInfo is the answer of TailcatTokenInfo.
 type tailcatTokenInfo struct {
 	NodeKey          string         `json:"node_key"`
 	Address          string         `json:"address"`
+	RegionID         int64          `json:"region_id"`
 	Relays           []tailcatRelay `json:"relays"`
 	InsecureForTests bool           `json:"insecure_for_tests"`
 }
 
 // TailcatTokenInfo reads a token, and gives its public facts as JSON.
 //
-// The facts are the public node key of the server, its tunnel
-// address, and each relay server with its ports. A relay port of zero
-// reads 443. The token does not carry the number of its region. The flag insecure_for_tests is true
-// when a relay server of the token skips the check of its
-// certificate. The answer holds no pre-shared key.
+// The facts are the public node key of the server, its tunnel address,
+// and the region number of the public relay map. A token that embeds
+// its relay nodes has the region number 0. The facts also give each
+// relay node with its addresses, its ports, and the name of its
+// certificate. A relay port of zero reads 443. The flag
+// insecure_for_tests is true when a relay node of the token skips the
+// check of its certificate. The answer holds no pre-shared key.
 //
 // The caller owns each buffer. The call copies the token, and it keeps
 // no pointer of the caller. The caller clears the buffer of the token
@@ -1244,9 +1248,10 @@ func TailcatTokenInfo(token *C.char, out *C.char, outLen C.int, errOut *C.char, 
 		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the token: %w", err))
 	}
 	info := tailcatTokenInfo{
-		NodeKey: ci.ServerPublic.NodePublic.String(),
-		Address: tunnelAddrOf(ci.ServerPublic.NodePublic).String(),
-		Relays:  []tailcatRelay{},
+		NodeKey:  ci.ServerPublic.NodePublic.String(),
+		Address:  tunnelAddrOf(ci.ServerPublic.NodePublic).String(),
+		RegionID: ci.RegionID.Int64(),
+		Relays:   []tailcatRelay{},
 	}
 	for _, r := range ci.Region {
 		if r == nil {
@@ -1262,6 +1267,7 @@ func TailcatTokenInfo(token *C.char, out *C.char, outLen C.int, errOut *C.char, 
 			}
 			info.Relays = append(info.Relays, tailcatRelay{
 				Host: n.HostName, IPv4: n.IPv4, IPv6: n.IPv6, Port: port, STUNPort: n.STUNPort,
+				CertName: n.CertName,
 			})
 			if n.InsecureForTests {
 				info.InsecureForTests = true

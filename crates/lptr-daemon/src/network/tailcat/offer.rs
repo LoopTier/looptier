@@ -22,7 +22,7 @@
 //! Its outputs are a stream open, a file write, and the peer list of the
 //! node.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -309,41 +309,80 @@ fn is_mark(text: &str) -> bool {
 
 /// The relay servers that the own profile takes in an offer.
 ///
-/// A relay server of the user gives its host name. The source `public`
-/// gives the relay servers of the own token.
+/// The own token is the reference, because the own node made it from
+/// the own relay source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelaySource {
-    /// The host names, in lower case.
-    hosts: BTreeSet<String>,
+pub enum RelaySource {
+    /// The public relay map. A token passes when it names a region of
+    /// the map, a number above 0, and holds no relay node.
+    Public,
+    /// A relay server of the user. A token passes when it names no
+    /// region of the public map, holds one relay node or more, and each
+    /// node equals a node of this list.
+    Own(Vec<RelayNode>),
+}
+
+/// One relay node of a token: the fields that decide the relay server
+/// and its certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayNode {
+    /// The host name of the relay server.
+    pub host: String,
+    /// The IPv4 address of the relay server, or an empty text.
+    pub ipv4: String,
+    /// The IPv6 address of the relay server, or an empty text.
+    pub ipv6: String,
+    /// The TCP port of the relay server.
+    pub port: u16,
+    /// The name that the certificate of the relay server holds, or an
+    /// empty text.
+    pub cert_name: String,
+}
+
+impl RelayNode {
+    /// Whether both nodes name the same relay server with the same
+    /// certificate. The host name ignores the letter case. Each other
+    /// field must be equal.
+    fn same_server(&self, other: &RelayNode) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.ipv4 == other.ipv4
+            && self.ipv6 == other.ipv6
+            && self.port == other.port
+            && self.cert_name == other.cert_name
+    }
 }
 
 impl RelaySource {
     /// The source of a profile: its relay value and its own token.
     ///
-    /// A token that the library does not read gives an empty source, and
-    /// the check then refuses each offer.
+    /// The value `public` gives the public relay map. Each other value
+    /// gives the relay nodes of the own token. A token that the library
+    /// does not read gives no node, and the check then refuses each
+    /// offer.
     pub fn of_profile(relay: &str, own_token: &str) -> Self {
-        let hosts = if relay == lptr_ipc::RELAY_PUBLIC {
-            library::facts(own_token)
-                .map(|facts| facts.relay_hosts)
-                .unwrap_or_default()
+        if relay == lptr_ipc::RELAY_PUBLIC {
+            RelaySource::Public
         } else {
-            vec![relay.to_string()]
-        };
-        Self::of_hosts(hosts)
+            RelaySource::Own(
+                library::facts(own_token)
+                    .map(|facts| facts.relays)
+                    .unwrap_or_default(),
+            )
+        }
     }
 
-    /// The source of a list of host names.
-    pub fn of_hosts<I, S>(hosts: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        Self {
-            hosts: hosts
-                .into_iter()
-                .map(|host| host.as_ref().to_ascii_lowercase())
-                .collect(),
+    /// Whether the relay of a token belongs to this source.
+    fn takes(&self, facts: &library::Facts) -> bool {
+        match self {
+            RelaySource::Public => facts.region_id > 0 && facts.relays.is_empty(),
+            RelaySource::Own(nodes) => {
+                facts.region_id == 0
+                    && !facts.relays.is_empty()
+                    && facts
+                        .relays
+                        .iter()
+                        .all(|relay| nodes.iter().any(|node| node.same_server(relay)))
+            }
         }
     }
 }
@@ -356,7 +395,7 @@ pub enum OfferFault {
     Form,
     /// The token is longer than its bound.
     Bound,
-    /// A relay server of the token lies outside the own relay source.
+    /// The relay of the token lies outside the own relay source.
     RelayDiffers,
     /// A relay server of the token skips the check of its certificate.
     Insecure,
@@ -377,11 +416,10 @@ impl OfferFault {
 /// Check one offer token against the own relay source.
 ///
 /// The checks run in order. One: the token has the form of a connection
-/// token, at most 1024 bytes, and the library reads it. Two: each relay
-/// server of the token belongs to the own relay source. A token that
-/// names no relay server fails this check, because its client would read
-/// the public relay map. Three: no relay server of the token skips the
-/// check of its certificate.
+/// token, at most 1024 bytes, and the library reads it. Two: the relay
+/// of the token belongs to the own relay source, by the rules of
+/// [`RelaySource`]. Three: no relay node of the token skips the check of
+/// its certificate.
 pub fn check_offer(token: &str, own: &RelaySource) -> Result<(), OfferFault> {
     if token.len() > lptr_proto::PATH_TOKEN_MAX_BYTES {
         return Err(OfferFault::Bound);
@@ -390,12 +428,7 @@ pub fn check_offer(token: &str, own: &RelaySource) -> Result<(), OfferFault> {
         return Err(OfferFault::Form);
     }
     let facts = library::facts(token).ok_or(OfferFault::Form)?;
-    if facts.relay_hosts.is_empty()
-        || !facts
-            .relay_hosts
-            .iter()
-            .all(|host| own.hosts.contains(&host.to_ascii_lowercase()))
-    {
+    if !own.takes(&facts) {
         return Err(OfferFault::RelayDiffers);
     }
     if facts.insecure {
@@ -409,13 +442,16 @@ pub fn check_offer(token: &str, own: &RelaySource) -> Result<(), OfferFault> {
 /// A build without the Tailcat type has no library. Each call then gives
 /// `None`, and the Service has no own offer.
 mod library {
+    use super::RelayNode;
     use zeroize::Zeroizing;
 
     /// The values of a token that the checks read.
     pub(super) struct Facts {
-        /// The host names of the relay servers of the token.
-        pub(super) relay_hosts: Vec<String>,
-        /// True when a relay server skips the check of its certificate.
+        /// The region number of the public relay map, or 0.
+        pub(super) region_id: i64,
+        /// The relay nodes of the token.
+        pub(super) relays: Vec<RelayNode>,
+        /// True when a relay node skips the check of its certificate.
         pub(super) insecure: bool,
     }
 
@@ -426,7 +462,18 @@ mod library {
         lptr_transport::tailcat::token_facts(token)
             .ok()
             .map(|facts| Facts {
-                relay_hosts: facts.relay_hosts,
+                region_id: facts.region_id,
+                relays: facts
+                    .relays
+                    .into_iter()
+                    .map(|relay| RelayNode {
+                        host: relay.host,
+                        ipv4: relay.ipv4,
+                        ipv6: relay.ipv6,
+                        port: relay.port,
+                        cert_name: relay.cert_name,
+                    })
+                    .collect(),
                 insecure: facts.insecure,
             })
     }

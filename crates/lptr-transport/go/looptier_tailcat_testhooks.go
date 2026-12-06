@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tailscale/tailcat"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
@@ -285,6 +286,45 @@ func TailcatTestClientPing(h C.int, timeoutMs C.int, latencyOut *C.int, errOut *
 		*latencyOut = C.int(res.Latency.Microseconds())
 	}
 	return 0
+}
+
+// testTokenSpec is the input of TailcatTestToken.
+//
+// The region number names a region of the public relay map. The nodes
+// are relay nodes in the JSON form of the relay map. A spec with nodes
+// gives a token with one region of these nodes.
+type testTokenSpec struct {
+	RegionID int64               `json:"region_id"`
+	Nodes    []*tailcfg.DERPNode `json:"nodes"`
+}
+
+// TailcatTestToken makes a token of the library from the JSON text of
+// a testTokenSpec, with new keys. No server runs, and the call uses no
+// network.
+//
+// It returns 0 on success, and ERANGE when the buffer is too short. It
+// returns -1 for a spec that does not parse, with the error text in
+// errOut.
+//
+//export TailcatTestToken
+func TailcatTestToken(spec *C.char, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	if spec == nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: no token spec"))
+	}
+	var s testTokenSpec
+	if err := json.Unmarshal([]byte(C.GoString(spec)), &s); err != nil {
+		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the token spec: %w", err))
+	}
+	ci := tailcat.ConnInfo{
+		ServerPublic: tailcat.NodePublic{NodePublic: key.NewNode().Public()},
+		PresharedKey: tailcat.NewPresharedKey(),
+		RegionID:     tailcfg.DERPRegionID(s.RegionID),
+	}
+	if len(s.Nodes) > 0 {
+		ci.Region = []*tailcfg.DERPRegion{{RegionID: testRelayRegionID, Nodes: s.Nodes}}
+	}
+	return textOut(out, outLen, string(ci.Addr()))
 }
 
 // serveTestSTUN answers each STUN binding request on conn.
