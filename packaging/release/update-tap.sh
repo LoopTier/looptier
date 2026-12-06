@@ -19,7 +19,8 @@
 #
 # Before any commit, the script renders the template of the tree with
 # render.sh. The render takes the version of the tag and the values of
-# SHA256SUMS. The formula must equal the result, byte for byte.
+# SHA256SUMS. The formula must equal the result, byte for byte. The commit
+# takes the render, so a later change of <formula> does not reach the tap.
 #
 # The script makes the commit with the git plumbing commands, in a
 # temporary index file. So the work tree of the clone does not change.
@@ -168,7 +169,7 @@ git -C "$clone" fetch --quiet --no-tags "$remote" "refs/heads/$base_branch" ||
 base=$(git -C "$clone" rev-parse --verify --quiet 'FETCH_HEAD^{commit}') ||
     git_fail "the fetch of $base_branch gave no commit"
 
-blob=$(git -C "$clone" hash-object -w --stdin <"$formula") ||
+blob=$(git -C "$clone" hash-object -w --stdin <"$work/lptr.rb") ||
     git_fail "git cannot store the formula"
 old=$(git -C "$clone" rev-parse --verify --quiet "$base:Formula/lptr.rb") || old=
 if [ "$blob" = "$old" ]; then

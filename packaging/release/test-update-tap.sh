@@ -373,6 +373,33 @@ EOF
     fi
 }
 
+# A git of the test runs the real git. After the first fetch, it adds a
+# line to the formula of the release files. The compare is then done, so
+# the commit must hold the render of the script, not the changed file.
+the_commit_holds_the_render_of_the_script() {
+    version=0.2.0
+    seed_tap && write_release "$version" && cp "$dir/files/formula/lptr.rb" "$dir/render.rb" || return 1
+    real=$(command -v git) || return 1
+    mkdir "$dir/bin" && cat >"$dir/bin/git" <<EOF && chmod 755 "$dir/bin/git" || return 1
+#!/bin/sh
+"$real" "\$@" || exit
+[ "\$3" = fetch ] && [ ! -e "$dir/changed" ] || exit 0
+echo '# a line after the compare' >>"$dir/files/formula/lptr.rb" && : >"$dir/changed"
+EOF
+    update_path=$dir/bin:$PATH
+    update v0.2.0
+    want 0 "the release tag" || return 1
+    if [ ! -e "$dir/changed" ] || cmp -s "$dir/render.rb" "$dir/files/formula/lptr.rb"; then
+        why="the git of the test did not change the formula of the release files"
+        return 1
+    fi
+    if ! g -C "$dir/tap.git" show "refs/heads/trunk:Formula/lptr.rb" >"$dir/tap-formula" ||
+        ! cmp -s "$dir/tap-formula" "$dir/render.rb"; then
+        why="the branch trunk does not hold the render of the script: $(tail -n 1 "$dir/tap-formula" 2>/dev/null)"
+        return 1
+    fi
+}
+
 the_commit_has_the_subject_and_the_bot_author() {
     version=0.2.0-rc.1
     seed_tap && write_release "$version" || return 1
@@ -431,6 +458,7 @@ a_sha256sums_without_an_archive_of_the_formula_stops_the_script
 a_template_mark_stops_the_script
 a_push_that_the_tap_refuses_fails_the_script
 a_branch_that_moves_after_the_fetch_keeps_its_new_tip
+the_commit_holds_the_render_of_the_script
 the_commit_has_the_subject_and_the_bot_author
 a_tap_with_the_default_branch_prerelease_is_refused
 a_tag_of_another_form_is_refused
