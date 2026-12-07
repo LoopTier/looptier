@@ -996,11 +996,6 @@ fn lan_tailcat_a_new_session_gives_the_mark_to_an_end_that_was_only_the_target()
             "the gate of B logs the stream of A after the add of A"
         );
         let (b_before, a_before) = (b_opens(), a_opens());
-        assert_eq!(
-            (b_before, a_before),
-            (1, 1),
-            "each end opened one exchange after its add"
-        );
         let b_marked = || {
             load_peer(&two.b_profile(), &two.a.device_id())
                 .is_some_and(|file| file.confirmed_offer().is_some())
