@@ -731,15 +731,19 @@ impl PathOffers {
 
     /// Run the exchange as the Target of the stream.
     ///
-    /// The Target reads one message and answers with one message. The
-    /// answer is its own offer, or `path_none`. It is `path_none` when the
-    /// Target has no Tailcat profile or the offer names another network.
-    /// The Target then waits for the end of the stream. Three events end
-    /// it. They are the close of the opener, the end of the Session, and
-    /// the end of the wait bound. A valid offer lands in the peer file at each
-    /// of the three ends. A
-    /// second message closes the stream and saves nothing. So do a body
-    /// that does not parse and a body over a bound.
+    /// The Target reads one message and answers with one message. A
+    /// valid offer of the peer lands in the peer file first, with the
+    /// mark of the own offer. The Target then answers with its own offer.
+    /// So the answer is the proof of the save. A failed save sends no
+    /// answer and closes the stream. An offer that fails a check gets the
+    /// own offer as the answer, and nothing is saved. The answer is
+    /// `path_none` when the Target has no Tailcat profile or the offer
+    /// names another network.
+    ///
+    /// The Target then waits for the end of the stream, up to its wait
+    /// bound. A second message closes the stream, and a save stays. A
+    /// body that does not parse and a body over a bound close the stream
+    /// with no answer and no save.
     pub(crate) async fn answer<S: PathStream>(
         &self,
         stream: &mut S,
@@ -761,9 +765,7 @@ impl PathOffers {
                 return refused_body(peer, error);
             }
         };
-        // The offer of the peer, with the own key and mark of the answer.
-        let mut taken = None;
-        let reply = match (first, own) {
+        let (reply, end) = match (first, own) {
             (
                 PathMsg::Offer {
                     network,
@@ -773,35 +775,44 @@ impl PathOffers {
                 Some(own),
             ) if network == PATH_NETWORK_TAILCAT => match self.own_offer(own, peer) {
                 Some((offer, own_key, mark)) => {
-                    taken = Some((own, token, client_key, own_key, mark));
-                    offer
+                    let end = self.take_offer(own, peer, &token, &client_key, own_key, mark);
+                    if end == ExchangeEnd::WriteFailed {
+                        stream.close().await;
+                        return end;
+                    }
+                    (offer, end)
                 }
-                None => PathMsg::None { network },
+                None => (PathMsg::None { network }, ExchangeEnd::Nothing),
             },
             (PathMsg::Offer { network, .. }, _) | (PathMsg::None { network }, _) => {
-                PathMsg::None { network }
+                (PathMsg::None { network }, ExchangeEnd::Nothing)
             }
         };
         let Ok(body) = encode_path_msg(&reply) else {
             stream.close().await;
-            return ExchangeEnd::Broken;
+            return end;
         };
         if !stream.send(body).await {
-            return ExchangeEnd::Nothing;
+            return end;
         }
         // The opener closes the stream after the answer. A second message
         // breaks the order of the stream. The close, the end of the
         // Session, and the end of the bound each end the stream.
-        if let Ok(Some(_)) = tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
-            stream.close().await;
-            return ExchangeEnd::Broken;
-        }
+        let second = matches!(
+            tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await,
+            Ok(Some(_))
+        );
         stream.close().await;
-        match taken {
-            Some((own, token, client_key, own_key, mark)) => {
-                self.take_offer(own, peer, &token, &client_key, own_key, mark)
+        match end {
+            ExchangeEnd::Saved if second => {
+                tracing::debug!(
+                    "the path stream of {} broke its order; the save stays",
+                    peer.short()
+                );
+                end
             }
-            None => ExchangeEnd::Nothing,
+            _ if second => ExchangeEnd::Broken,
+            _ => end,
         }
     }
 
