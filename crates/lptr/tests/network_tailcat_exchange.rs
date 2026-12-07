@@ -68,8 +68,8 @@ where
 
 /// Run one async case body with a relay map of two regions.
 ///
-/// The setters of the test build give the region and the address of the
-/// map to the Service of the test process.
+/// The setters of the test build give the region and the map address to
+/// the Service of the test process.
 fn run_public_case<F, Fut>(body: F)
 where
     F: FnOnce(TestRelay) -> Fut,
@@ -473,7 +473,7 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
 ///
 /// Falsification: let check two of the source `public` take the nodes of
 /// the region of the own server only. A Point on the other region is then
-/// refused, and the wait for the files goes RED when the regions differ.
+/// refused. The wait for the files then goes RED.
 #[test]
 fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
     run_public_case(|relay| async move {

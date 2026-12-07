@@ -1077,7 +1077,7 @@ impl TailcatNode {
             .map_err(|e| call_error("the tunnel address", e))?;
             let info = token_info(&token)?;
             // The source `public` gives each node of the fetched map. A
-            // start on a region of the caller has no map: the source then
+            // start on a region of the caller has no map. The source then
             // gives the nodes of the own token.
             let relays = match server_relays(server)? {
                 Some(relays) => relays,

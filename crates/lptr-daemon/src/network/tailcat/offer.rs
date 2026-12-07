@@ -324,8 +324,8 @@ fn is_mark(text: &str) -> bool {
 ///
 /// Each relay source gives one list. For a relay server of the user, the
 /// list holds the relay nodes of the own token. For the source `public`,
-/// it holds each relay node of the public relay map that the own tunnel
-/// server read at its start. A token passes on three conditions. It
+/// it holds each relay node of the public relay map. The own tunnel
+/// server read that map at its start. A token passes on three conditions. It
 /// names no region of the public map by its number. It holds one relay
 /// node or more. Each node equals a node of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -698,8 +698,8 @@ pub(crate) enum ExchangeEnd {
 /// The order of the locks of the path exchange is: the life of a
 /// profile, then `own_keys`, then `causes`. The node slot and the set of
 /// open exchanges of [`TailcatPaths`] are short locks. No step takes
-/// another lock while it holds one of them, and no step holds one of
-/// them while it waits for the life of a profile.
+/// another lock while it holds one of them. No step holds one of them
+/// while it waits for the life of a profile.
 pub struct PathOffers {
     /// The own client key of each peer before its file exists.
     ///
@@ -906,8 +906,8 @@ impl PathOffers {
     ///
     /// The Target then waits for the end of the stream, up to its wait
     /// bound. A second message closes the stream, and a save stays. A
-    /// body that does not parse and a body over a bound close the stream
-    /// with no answer and no save.
+    /// body that does not parse closes the stream with no answer and no
+    /// save. A body over a bound does the same.
     pub(crate) async fn answer<S: PathStream>(
         &self,
         stream: &mut S,
@@ -1221,7 +1221,7 @@ impl TailcatPaths {
     ///
     /// The call is short and calls no function of the node beyond the read
     /// of its relay list. The Service calls it together with the install
-    /// of the stack, so a later end of the profile finds the slot. The
+    /// of the stack. So a later end of the profile finds the slot. The
     /// caller then gives the saved peer entries to the node
     /// ([`Self::apply_peers`]). It also opens an exchange with each linked
     /// Point that has an open Session.
@@ -1344,9 +1344,9 @@ impl TailcatPaths {
     ///
     /// The own offer can change while the exchange runs. A trigger in that
     /// time opens nothing, because the exchange runs. So the end of the
-    /// exchange checks one time. It opens one more exchange when the peer
-    /// did not confirm the current offer and the current token differs
-    /// from `sent`. An offer that the peer refused keeps its token, so it
+    /// exchange checks one time. It opens one more exchange on two
+    /// conditions. The peer did not confirm the current offer. The
+    /// current token differs from `sent`. An offer that the peer refused keeps its token, so it
     /// starts no loop.
     pub(crate) fn offer_changed(&self, peer: &DeviceId, sent: &str) -> bool {
         let Some(now) = self.own_side() else {
@@ -1378,8 +1378,8 @@ impl TailcatPaths {
             let Some(node) = stack.as_tailcat() else {
                 return false;
             };
-            // The read of the saved peers and the call of the node run as
-            // one step under the life of the profile. A second call waits,
+            // The read of the saved peers and the call of the node are one
+            // step. The step holds the life of the profile. A second call waits,
             // so an older list never lands after a newer one. The node
             // takes the list only while the profile lives.
             let Some(_live) = life.hold() else {

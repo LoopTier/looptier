@@ -1198,8 +1198,8 @@ mod tests {
         assert_eq!(**file.peer_token(), upper);
     }
 
-    /// The relay node of one region of the test relay map: the host
-    /// `host` with its own addresses and its certificate name.
+    /// The relay node of one region of the test relay map. It has the
+    /// host `host`, its own addresses, and its certificate name.
     fn map_node(host: &str, last: u8) -> RelayNode {
         RelayNode {
             host: host.to_string(),
@@ -1223,9 +1223,9 @@ mod tests {
 
     /// The relay source is `public`, and the test relay map holds two
     /// regions. A token of the other region passes and is saved. A token
-    /// with a node outside the map is refused with `relay_differs`. So
-    /// is a token with a host of the map and another address or another
-    /// certificate name, and a token with no relay node.
+    /// with a node outside the map is refused with `relay_differs`. A
+    /// token with a host of the map and another address is refused too.
+    /// So are another certificate name and a token with no relay node.
     ///
     /// Falsification: let `RelaySource::takes` take a token whose nodes
     /// are all outside the list. The token with a node outside the map is
@@ -1662,8 +1662,9 @@ mod tests {
         ends
     }
 
-    /// Whether the mark of X is true: X holds no mark, or Y holds the
-    /// current token of X and the client key of the file of X.
+    /// Whether the mark of X is true. X holds no mark, or Y holds the
+    /// current token of X. Y then also holds the client key of the file
+    /// of X.
     fn mark_is_true(
         x: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
         y: (&Path, &lptr_identity::DeviceId),
@@ -1680,9 +1681,9 @@ mod tests {
 
     /// The marks stay true. A holds a new token, and an exchange of A
     /// with B meets one fault of the list. The mark of the opener A is
-    /// then true. One more exchange, opened by the end with no mark,
-    /// leaves both ends with the current token of each other and two
-    /// true marks.
+    /// then true. The end with no mark then opens one more exchange.
+    /// After it, each end holds the current token of the other end, and
+    /// both marks are true.
     ///
     /// Falsification: let `PathOffers::answer` send its answer before the
     /// save. A failed save of B then leaves the mark of A, and the test
@@ -1864,11 +1865,11 @@ mod tests {
     }
 
     /// Two exchanges of A with one peer B run at one time, one from each
-    /// end. The lookup of the own client key of A in the exchange of A
-    /// stops after its read of the peer file. The exchange of B then
-    /// runs, and B saves last. Both peer files then hold one key pair
-    /// that fits: the own client key of each file is the client key of
-    /// the other file.
+    /// end. In the exchange of A, the lookup of the own client key stops
+    /// after its read of the peer file. The exchange of B then runs, and
+    /// B saves last. Both peer files then hold one key pair that fits.
+    /// The own client key of each file is the client key of the other
+    /// file.
     ///
     /// Falsification: let `own_client_key` take the lock of the keys
     /// after its read of the peer file. A then sends two keys, and the
@@ -2094,8 +2095,8 @@ mod tests {
         );
     }
 
-    /// A refused offer leaves the saved file of the peer as it was: the
-    /// same bytes, so also the same mark.
+    /// A refused offer leaves the saved file of the peer as it was. The
+    /// file keeps its bytes, so it also keeps its mark.
     ///
     /// Falsification: let a refused offer write the mark of the own offer
     /// into the old file. The bytes then change, and the test goes RED.
