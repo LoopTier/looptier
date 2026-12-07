@@ -901,6 +901,7 @@ mod tests {
         network: &str,
         token: Option<&str>,
         key: Option<&[u8]>,
+        number: Option<u64>,
     ) -> Vec<u8> {
         let mut map = vec![
             (
@@ -922,6 +923,12 @@ mod tests {
             map.push((
                 ciborium::Value::Text("client_key".into()),
                 ciborium::Value::Bytes(key.to_vec()),
+            ));
+        }
+        if let Some(number) = number {
+            map.push((
+                ciborium::Value::Text("number".into()),
+                ciborium::Value::from(number),
             ));
         }
         let mut body = Vec::new();
@@ -950,6 +957,7 @@ mod tests {
             network: network_at.clone(),
             token: zeroize::Zeroizing::new(token_at.clone()),
             client_key: key,
+            number: u64::MAX,
         };
         let body = encode_path_msg(&offer).expect("each value at its bound encodes");
         assert!(body.len() <= PATH_BODY_MAX_BYTES, "{} bytes", body.len());
@@ -958,9 +966,15 @@ mod tests {
             network: PATH_NETWORK_TAILCAT.to_string(),
             token: zeroize::Zeroizing::new(token_at.clone()),
             client_key: key,
+            number: 7,
         };
         let good = encode_path_msg(&tailcat).expect("the largest good offer encodes");
         assert!(good.len() <= PATH_BODY_MAX_BYTES, "{} bytes", good.len());
+        // The offer with each value at its bound and the largest number
+        // fills the body bound to its last byte.
+        let largest = encode_path_msg(&offer).expect("the largest offer encodes");
+        assert_eq!(largest.len(), PATH_BODY_MAX_BYTES, "the largest body");
+        assert_eq!(PATH_BODY_MAX_BYTES, 1136);
         const { assert!(PATH_BODY_MAX_BYTES < MAX_FRAME_PAYLOAD) };
         let none = PathMsg::None {
             network: network_at.clone(),
@@ -968,7 +982,7 @@ mod tests {
         let body = encode_path_msg(&none).expect("path_none encodes");
         assert_eq!(decode_path_msg(&body), Ok(none));
         assert_eq!(
-            decode_path_msg(&raw_path_body("path_none", "tailcat", None, None)),
+            decode_path_msg(&raw_path_body("path_none", "tailcat", None, None, None)),
             Ok(PathMsg::None {
                 network: "tailcat".to_string()
             })
@@ -979,6 +993,7 @@ mod tests {
             network: PATH_NETWORK_TAILCAT.to_string(),
             token: zeroize::Zeroizing::new(token_over.clone()),
             client_key: key,
+            number: 1,
         };
         assert_eq!(encode_path_msg(&over_token), Err(PathMsgError::TokenBound));
         let over_network = PathMsg::None {
@@ -990,30 +1005,36 @@ mod tests {
         );
 
         // The decode refuses each value over its bound.
-        let body = raw_path_body("path_offer", "tailcat", Some(&token_over), Some(&key));
+        let body = raw_path_body(
+            "path_offer",
+            "tailcat",
+            Some(&token_over),
+            Some(&key),
+            Some(1),
+        );
         assert!(
             body.len() <= PATH_BODY_MAX_BYTES,
             "the body bound comes later"
         );
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::TokenBound));
-        let body = raw_path_body("path_none", &network_over, None, None);
+        let body = raw_path_body("path_none", &network_over, None, None, None);
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::NetworkBound));
-        let body = raw_path_body("path_offer", &network_over, Some("tc"), Some(&key));
+        let body = raw_path_body("path_offer", &network_over, Some("tc"), Some(&key), Some(1));
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::NetworkBound));
         for len in [PATH_CLIENT_KEY_BYTES - 1, PATH_CLIENT_KEY_BYTES + 1, 0] {
             let short = vec![7u8; len];
-            let body = raw_path_body("path_offer", "tailcat", Some("tc"), Some(&short));
+            let body = raw_path_body("path_offer", "tailcat", Some("tc"), Some(&short), Some(1));
             assert_eq!(
                 decode_path_msg(&body),
                 Err(PathMsgError::ClientKeyLength),
                 "a key of {len} bytes"
             );
         }
-        let body = raw_path_body("path_offer", "tailcat", Some(""), Some(&key));
+        let body = raw_path_body("path_offer", "tailcat", Some(""), Some(&key), Some(1));
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::TokenBound));
-        let body = raw_path_body("path_offer", "tailcat", None, Some(&key));
+        let body = raw_path_body("path_offer", "tailcat", None, Some(&key), Some(1));
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::Incomplete));
-        let body = raw_path_body("path_other", "tailcat", None, None);
+        let body = raw_path_body("path_other", "tailcat", None, None, None);
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::UnknownType));
         assert_eq!(decode_path_msg(b"{"), Err(PathMsgError::NotParsed));
         let long = vec![0u8; PATH_BODY_MAX_BYTES + 1];
@@ -1024,6 +1045,7 @@ mod tests {
         map.insert("type", ciborium::Value::Text("path_offer".into()));
         map.insert("network", ciborium::Value::Text("tailcat".into()));
         map.insert("token", ciborium::Value::Text("tc".into()));
+        map.insert("number", ciborium::Value::from(1u64));
         map.insert(
             "client_key",
             ciborium::Value::Array(key.iter().map(|b| ciborium::Value::from(*b)).collect()),
@@ -1035,6 +1057,49 @@ mod tests {
         // The debug form names no token.
         let debug = format!("{tailcat:?}");
         assert!(!debug.contains(&token_at[..16]), "{debug}");
+    }
+
+    /// An offer carries its number as an unsigned integer of 64 bits. An
+    /// offer with no number does not parse. A number that is negative or
+    /// a text does not parse either. A `path_none` needs no number.
+    ///
+    /// Falsification: let `decode_path_msg` take an offer with no number
+    /// as number 0. The offer with no number then decodes, and the test
+    /// goes RED.
+    #[test]
+    fn a_path_offer_with_no_number_does_not_parse() {
+        let key = [7u8; PATH_CLIENT_KEY_BYTES];
+        let body = raw_path_body("path_offer", "tailcat", Some("tcAAAA"), Some(&key), None);
+        assert_eq!(decode_path_msg(&body), Err(PathMsgError::Incomplete));
+        let body = raw_path_body("path_offer", "tailcat", Some("tcAAAA"), Some(&key), Some(0));
+        let Ok(PathMsg::Offer { number, .. }) = decode_path_msg(&body) else {
+            panic!("an offer with number 0 parses");
+        };
+        assert_eq!(number, 0);
+        for bad in [
+            ciborium::Value::from(-1i64),
+            ciborium::Value::Text("1".into()),
+        ] {
+            let mut map = std::collections::BTreeMap::new();
+            map.insert("type", ciborium::Value::Text("path_offer".into()));
+            map.insert("network", ciborium::Value::Text("tailcat".into()));
+            map.insert("token", ciborium::Value::Text("tcAAAA".into()));
+            map.insert("client_key", ciborium::Value::Bytes(key.to_vec()));
+            map.insert("number", bad);
+            let mut body = Vec::new();
+            ciborium::into_writer(&map, &mut body).unwrap();
+            assert_eq!(decode_path_msg(&body), Err(PathMsgError::NotParsed));
+        }
+        let none = encode_path_msg(&PathMsg::None {
+            network: PATH_NETWORK_TAILCAT.to_string(),
+        })
+        .expect("path_none encodes");
+        assert_eq!(
+            decode_path_msg(&none),
+            Ok(PathMsg::None {
+                network: PATH_NETWORK_TAILCAT.to_string()
+            })
+        );
     }
 
     /// The decode takes a body only when the path message uses each byte
@@ -1049,6 +1114,7 @@ mod tests {
             network: PATH_NETWORK_TAILCAT.to_string(),
             token: zeroize::Zeroizing::new("tc".repeat(100)),
             client_key: [7u8; PATH_CLIENT_KEY_BYTES],
+            number: 3,
         };
         let body = encode_path_msg(&offer).expect("the offer encodes");
         assert_eq!(decode_path_msg(&body), Ok(offer.clone()), "the body alone");
@@ -1079,10 +1145,10 @@ mod tests {
     /// goes RED.
     #[test]
     fn a_token_text_in_parts_is_refused() {
-        // A map of four entries: type, network, the token in two parts,
-        // and the client key.
+        // A map of five entries: type, network, the token in two parts,
+        // the client key, and the number.
         let mut body = Vec::new();
-        body.push(0xa4);
+        body.push(0xa5);
         for (key, value) in [("type", "path_offer"), ("network", "tailcat")] {
             ciborium::into_writer(&key, &mut body).unwrap();
             ciborium::into_writer(&value, &mut body).unwrap();
@@ -1098,6 +1164,8 @@ mod tests {
             &mut body,
         )
         .unwrap();
+        ciborium::into_writer(&"number", &mut body).unwrap();
+        ciborium::into_writer(&1u64, &mut body).unwrap();
         assert_eq!(decode_path_msg(&body), Err(PathMsgError::NotParsed));
 
         // An unknown field with arrays nested 600 deep.

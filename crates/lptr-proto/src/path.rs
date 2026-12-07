@@ -7,7 +7,9 @@
 //!
 //! A `path_offer` carries the connection token of the tunnel server of
 //! the sender and the public key of the tunnel client that the sender
-//! keeps for the receiver. The token is a secret. The debug form of a
+//! keeps for the receiver. It also carries the number of the message.
+//! The numbers of one sender only go up, so the receiver can tell a newer
+//! offer from an older one. The token is a secret. The debug form of a
 //! message names no token, and each buffer that holds a token clears
 //! its bytes at its drop.
 //!
@@ -38,7 +40,7 @@ pub const PATH_CLIENT_KEY_BYTES: usize = 32;
 /// The value is the encoded size of an offer with each value at its
 /// bound. A longer body holds a value over a bound or a field outside
 /// the message. The decode refuses it before it reads a field.
-pub const PATH_BODY_MAX_BYTES: usize = 1120;
+pub const PATH_BODY_MAX_BYTES: usize = 1136;
 
 /// The `type` value of an offer.
 const OFFER_TYPE: &str = "path_offer";
@@ -70,7 +72,7 @@ pub enum PathMsgError {
     /// The `client_key` value does not have its length.
     #[error("the client key does not have its length")]
     ClientKeyLength,
-    /// An offer has no token or no client key.
+    /// An offer has no token, no client key, or no number.
     #[error("the offer is not complete")]
     Incomplete,
 }
@@ -87,6 +89,9 @@ pub enum PathMsg {
         /// The public key of the tunnel client that the sender keeps
         /// for the receiver.
         client_key: [u8; PATH_CLIENT_KEY_BYTES],
+        /// The number of the message. A later message of the same
+        /// sender has a higher number.
+        number: u64,
     },
     /// The sender has no profile of this network type.
     None {
@@ -107,9 +112,12 @@ impl PathMsg {
 impl std::fmt::Debug for PathMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PathMsg::Offer { network, .. } => f
+            PathMsg::Offer {
+                network, number, ..
+            } => f
                 .debug_struct("Offer")
                 .field("network", network)
+                .field("number", number)
                 .finish_non_exhaustive(),
             PathMsg::None { network } => f.debug_struct("None").field("network", network).finish(),
         }
@@ -140,6 +148,8 @@ struct WireForm {
         deserialize_with = "key_of_bytes"
     )]
     client_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<u64>,
 }
 
 /// Write the token as a CBOR text.
@@ -246,6 +256,7 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
             network,
             token,
             client_key,
+            number,
         } => {
             check_token(token)?;
             WireForm {
@@ -253,6 +264,7 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
                 network: network.clone(),
                 token: Some(token.clone()),
                 client_key: Some(client_key.to_vec()),
+                number: Some(*number),
             }
         }
         PathMsg::None { network } => WireForm {
@@ -260,6 +272,7 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
             network: network.clone(),
             token: None,
             client_key: None,
+            number: None,
         },
     };
     let mut body = Zeroizing::new(Vec::with_capacity(PATH_BODY_MAX_BYTES));
@@ -275,7 +288,8 @@ pub fn encode_path_msg(msg: &PathMsg) -> Result<Zeroizing<Vec<u8>>, PathMsgError
 /// The call refuses a body over [`PATH_BODY_MAX_BYTES`] before it reads
 /// a field. It refuses a body with bytes after the message and each
 /// value over its bound. It refuses an unknown type and an offer with
-/// no token or no client key. The caller clears the body.
+/// no token, no client key, or no number. A number is an unsigned
+/// integer of 64 bits. The caller clears the body.
 ///
 /// The decoder reads each text through a scratch buffer of the call. The
 /// buffer holds the whole body, so each text of a body fits in it. The
@@ -295,7 +309,8 @@ pub fn decode_path_msg(body: &[u8]) -> Result<PathMsg, PathMsgError> {
     check_network(&form.network)?;
     match form.kind.as_str() {
         OFFER_TYPE => {
-            let (Some(token), Some(key)) = (form.token, form.client_key) else {
+            let (Some(token), Some(key), Some(number)) = (form.token, form.client_key, form.number)
+            else {
                 return Err(PathMsgError::Incomplete);
             };
             check_token(&token)?;
@@ -307,6 +322,7 @@ pub fn decode_path_msg(body: &[u8]) -> Result<PathMsg, PathMsgError> {
                 network: form.network,
                 token,
                 client_key,
+                number,
             })
         }
         NONE_TYPE => Ok(PathMsg::None {

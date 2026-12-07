@@ -21,6 +21,13 @@
 //! an offer arrives, the own offer changes, and the trust store changes.
 //! Its outputs are a stream open, a file write, and the peer list of the
 //! node.
+//!
+//! Each offer carries a number. The numbers of one Service only go up.
+//! An end takes the values of a peer only from an offer with a number
+//! higher than the highest number that it took from that peer, and only
+//! while the Session of the stream is open. An answer with an offer tells
+//! that the Target holds the offer of the opener. So only the opener sets
+//! its mark, when such an answer arrives.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +39,7 @@ use lptr_proto::{PATH_NETWORK_TAILCAT, PathMsg, decode_path_msg, encode_path_msg
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::number::PathNumbers;
 use super::{key_text, version_number, wiped_key};
 
 /// The name of the folder of the peer files in the state folder of a
@@ -108,13 +116,10 @@ impl PeerFile {
         self.confirmed_offer.as_deref()
     }
 
-    /// Whether both files hold the same values.
-    fn same_as(&self, other: &PeerFile) -> bool {
-        self.v == other.v
-            && *self.peer_token == *other.peer_token
-            && self.peer_client_key == other.peer_client_key
-            && *self.own_client_key == *other.own_client_key
-            && self.confirmed_offer == other.confirmed_offer
+    /// Whether the file holds the values of the peer: the token `token`
+    /// and the client key `client_key`.
+    fn holds(&self, token: &str, client_key: &str) -> bool {
+        *self.peer_token == token && self.peer_client_key == client_key
     }
 
     /// Whether each field has the form that this build writes.
@@ -235,8 +240,9 @@ pub fn saved_peers(dir: &Path) -> Vec<(DeviceId, PeerFile)> {
 }
 
 /// Whether the peer file of `peer` in the profile folder `dir` has mode
-/// 0600, and its folder mode 0700. A host without file modes answers
-/// true.
+/// 0600, and its folder mode 0700. The compare takes each permission bit,
+/// also the bits of the user, the group, and the sticky flag. A host
+/// without file modes answers true.
 fn private_modes(dir: &Path, peer: &DeviceId) -> bool {
     #[cfg(unix)]
     {
@@ -244,7 +250,7 @@ fn private_modes(dir: &Path, peer: &DeviceId) -> bool {
         let mode = |path: &Path| {
             std::fs::metadata(path)
                 .ok()
-                .map(|meta| meta.permissions().mode() & 0o777)
+                .map(|meta| meta.permissions().mode() & 0o7777)
         };
         mode(&peer_path(dir, peer)) == Some(0o600) && mode(&peers_dir(dir)) == Some(0o700)
     }
@@ -547,61 +553,33 @@ mod library {
 
 /// The life of the node of one profile.
 ///
-/// A save and the call of the peer list hold the life while they run.
-/// The end of the profile waits for such a step. A later step finds the
-/// life ended and does nothing. So no step writes below the folder of a
-/// profile after its end.
-///
-/// The life also keeps the order of the exchanges of the profile. Each
-/// exchange takes a place when it starts. A save is refused when an
-/// exchange with a later place already saved for the same peer. So an
-/// older exchange never writes an old token over a newer one.
+/// A compose, a save, and the call of the peer list hold the life while
+/// they run. The end of the profile waits for such a step. A later step
+/// finds the life ended and does nothing. So no step writes below the
+/// folder of a profile after its end, and no message of an old node
+/// takes a number after the end of its life.
 #[derive(Debug)]
-pub(crate) struct ProfileLife(Mutex<LifeState>);
-
-/// The state behind the guard of a [`ProfileLife`].
-#[derive(Debug)]
-struct LifeState {
-    /// False after the end of the profile.
-    live: bool,
-    /// The place of the last exchange that started.
-    last_place: u64,
-    /// The place of the exchange that saved last, for each peer.
-    saved_place: HashMap<DeviceId, u64>,
-}
+pub(crate) struct ProfileLife(Mutex<bool>);
 
 impl ProfileLife {
     /// The life of a node that runs.
     #[cfg(feature = "net-tailcat")]
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(LifeState {
-            live: true,
-            last_place: 0,
-            saved_place: HashMap::new(),
-        })))
+        Arc::new(Self(Mutex::new(true)))
     }
 
     /// Keep the profile alive for one step. `None` means that the
     /// profile ended.
-    fn hold(&self) -> Option<std::sync::MutexGuard<'_, LifeState>> {
-        let state = self.0.lock().ok()?;
-        state.live.then_some(state)
-    }
-
-    /// The place of one exchange that starts now. A later exchange gets a
-    /// higher place.
-    fn place(&self) -> u64 {
-        self.0.lock().map_or(0, |mut state| {
-            state.last_place += 1;
-            state.last_place
-        })
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
+        let live = self.0.lock().ok()?;
+        (*live).then_some(live)
     }
 
     /// End the profile. The call waits for a step that holds the life.
     #[cfg(feature = "net-tailcat")]
     pub(crate) fn end(&self) {
-        if let Ok(mut state) = self.0.lock() {
-            state.live = false;
+        if let Ok(mut live) = self.0.lock() {
+            *live = false;
         }
     }
 }
@@ -826,26 +804,79 @@ pub(crate) trait PathStream {
     async fn close(&mut self);
 }
 
+/// The read of the connection token of the own tunnel server. `None`
+/// means that the node is gone. The token is a secret.
+pub(crate) type TokenRead = Arc<dyn Fn() -> Option<Zeroizing<String>> + Send + Sync>;
+
 /// The own side of one exchange: a Tailcat profile with a running node.
 pub(crate) struct OwnSide {
-    /// The connection token of the own tunnel server. It is a secret.
-    pub(crate) token: Zeroizing<String>,
+    /// The read of the connection token of the own tunnel server. The
+    /// compose step reads the token under the life of the profile.
+    pub(crate) token: TokenRead,
     /// The relay servers that the profile takes in an offer.
     pub(crate) source: RelaySource,
     /// The state folder of the profile.
     pub(crate) dir: PathBuf,
-    /// The life of the node of the profile. A save needs it.
+    /// The life of the node of the profile. A compose and a save need it.
     pub(crate) life: Arc<ProfileLife>,
+}
+
+impl OwnSide {
+    /// The connection token of the own tunnel server now. It is a
+    /// secret.
+    pub(crate) fn token(&self) -> Option<Zeroizing<String>> {
+        (self.token)()
+    }
+}
+
+/// The Session of one path stream.
+///
+/// The value holds a weak sender of the commands of the Session. The
+/// task of the Session closes its command queue at its end. The sender
+/// then reads as closed. A Session with no sender left reads as closed
+/// too.
+#[derive(Clone, Default)]
+pub(crate) struct StreamSession(Option<tokio::sync::mpsc::WeakSender<crate::SessionCmd>>);
+
+impl StreamSession {
+    /// The Session of the command sender `sender`.
+    pub(crate) fn of(sender: &tokio::sync::mpsc::Sender<crate::SessionCmd>) -> Self {
+        Self(Some(sender.downgrade()))
+    }
+
+    /// The Session of the weak command sender `sender`. No sender gives
+    /// a closed Session.
+    pub(crate) fn of_weak(
+        sender: Option<tokio::sync::mpsc::WeakSender<crate::SessionCmd>>,
+    ) -> Self {
+        Self(sender)
+    }
+
+    /// Whether the Session is still open.
+    fn is_open(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+            .is_some_and(|sender| !sender.is_closed())
+    }
 }
 
 /// How one exchange ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExchangeEnd {
-    /// The peer file holds the offer of the peer and the confirmed mark.
+    /// The exchange wrote the peer file. The file holds the values of the
+    /// offer of the peer.
     Saved,
-    /// The peer file already held the same offer and mark. The exchange
-    /// wrote no file, and the node keeps its peer list.
+    /// The peer file already held the values of the offer of the peer.
+    /// The exchange wrote no value, and the node keeps its peer list.
     Kept,
+    /// The number of the offer was not higher than the highest number of
+    /// the peer, and the peer file holds other values or no file. The
+    /// exchange took no value.
+    Stale,
+    /// The Session of the stream closed before the save. The exchange
+    /// took no value.
+    Closed,
     /// The exchange saved nothing, and nothing is wrong. The far end has
     /// no such network, or it does not know the stream.
     Nothing,
@@ -854,65 +885,60 @@ pub(crate) enum ExchangeEnd {
     Broken,
     /// The offer of the peer failed a check. The exchange saved nothing.
     Refused(OfferFault),
-    /// The peer file could not be written.
+    /// The peer file could not be written, or the profile ended.
     WriteFailed,
-    /// An exchange that started later already saved for the peer. This
-    /// exchange saved nothing. The Target sends no answer. The end asks
-    /// for one more exchange.
-    Older,
 }
 
-/// One offer of a peer that an exchange takes, with the own values that
-/// its save keeps.
+/// One offer of a peer that an exchange takes.
 struct Offer<'a> {
     /// The connection token of the peer. It is a secret.
     token: &'a Zeroizing<String>,
     /// The public key of the tunnel client of the peer.
     client_key: &'a [u8; lptr_proto::PATH_CLIENT_KEY_BYTES],
-    /// The private key of the own tunnel client for the peer.
-    own_key: Zeroizing<String>,
-    /// The mark of the own offer that went to the peer.
-    mark: String,
+    /// The number of the message of the peer.
+    number: u64,
+}
+
+/// The own client keys and the records of the peers.
+#[derive(Default)]
+struct PeerBook {
+    /// The own client key of each peer, by the folder of the profile and
+    /// the peer. A key enters at its first read or its making, while the
+    /// life of its profile holds. It stays until the end of that life.
+    own_keys: HashMap<(PathBuf, DeviceId), Zeroizing<String>>,
+    /// The highest number that the Service took from each peer. The
+    /// record outlives each life of a profile. A restart of the Service
+    /// clears it.
+    records: HashMap<DeviceId, u64>,
 }
 
 /// The offer state of the Service.
 ///
-/// The state holds the own client key and the cause of each peer. It
-/// also keeps the order of the file writes.
+/// The state holds the own client key and the cause of each peer, the
+/// highest number of each peer, and the source of the own numbers.
 ///
 /// The order of the locks of the path exchange is: the life of a
-/// profile, then `own_keys`, then `causes`. The life also holds the order
-/// of the exchanges of the profile. That order takes no lock of its own. The start of an exchange takes the life for its place only, and
-/// it holds no other lock then. The node slot and the map of open
-/// exchanges of [`TailcatPaths`] are short locks. No step takes another
-/// lock while it holds one of them. No step holds one of them while it
-/// waits for the life of a profile.
+/// profile, then the book, then the number source, then `causes`. The
+/// node slot and the map of open exchanges of [`TailcatPaths`] are short
+/// locks. No step takes another lock while it holds one of them. No step
+/// holds one of them while it waits for the life of a profile.
 pub struct PathOffers {
-    /// The own client key of each peer before its file exists, by the
-    /// folder of the profile and the peer.
+    /// The own client keys and the records of the peers.
     ///
-    /// Two exchanges with one peer can run at one time, one from each
-    /// end. Both send the same client key, so the far end keeps the key
-    /// that the near end saves. The lock covers the whole lookup (the
-    /// file, then this map, then a new key). It also covers each write of
-    /// a peer file with the removal of the key from this map. So each
-    /// lookup sees either the key in this map or the saved file.
-    /// A key enters the map only while the life of its profile holds.
-    /// The end of the profile removes its keys.
-    own_keys: Mutex<HashMap<(PathBuf, DeviceId), Zeroizing<String>>>,
+    /// One lock covers each step that reads or writes a peer file: the
+    /// compose of a message and the save of an offer. So two exchanges
+    /// with one peer send one client key, and the check of a number, its
+    /// record, and the write of the file are one step.
+    book: Mutex<PeerBook>,
     /// The cause of each peer whose last offer failed a check. A cause
     /// enters the map only while the life of its profile holds. The end of
     /// the profile clears the map: one profile runs a node at one time.
     causes: Mutex<HashMap<DeviceId, &'static str>>,
+    /// The source of the numbers of the own messages.
+    numbers: PathNumbers,
     /// The armed stops of the exchange (test hook).
     #[cfg(any(test, feature = "test-util"))]
     holds: PathHolds,
-}
-
-impl Default for PathOffers {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl std::fmt::Debug for PathOffers {
@@ -922,11 +948,12 @@ impl std::fmt::Debug for PathOffers {
 }
 
 impl PathOffers {
-    /// An offer state with no peer.
-    pub fn new() -> Self {
+    /// An offer state with no peer and the number source `numbers`.
+    pub fn new(numbers: PathNumbers) -> Self {
         Self {
-            own_keys: Mutex::new(HashMap::new()),
+            book: Mutex::new(PeerBook::default()),
             causes: Mutex::new(HashMap::new()),
+            numbers,
             #[cfg(any(test, feature = "test-util"))]
             holds: PathHolds::default(),
         }
@@ -977,8 +1004,8 @@ impl PathOffers {
     /// The trust store changed: a removed Point keeps no client key and
     /// no cause here.
     pub fn retain_peers(&self, kept: &dyn Fn(&DeviceId) -> bool) {
-        if let Ok(mut keys) = self.own_keys.lock() {
-            keys.retain(|(_, peer), _| kept(peer));
+        if let Ok(mut book) = self.book.lock() {
+            book.own_keys.retain(|(_, peer), _| kept(peer));
         }
         if let Ok(mut causes) = self.causes.lock() {
             causes.retain(|peer, _| kept(peer));
@@ -986,11 +1013,12 @@ impl PathOffers {
     }
 
     /// Forget the client keys and the causes of the profile with the
-    /// folder `dir`. The life of the profile ended before the call.
+    /// folder `dir`. The life of the profile ended before the call. The
+    /// records of the peers stay.
     #[cfg(feature = "net-tailcat")]
     pub(crate) fn forget_profile(&self, dir: &Path) {
-        if let Ok(mut keys) = self.own_keys.lock() {
-            keys.retain(|(folder, _), _| folder != dir);
+        if let Ok(mut book) = self.book.lock() {
+            book.own_keys.retain(|(folder, _), _| folder != dir);
         }
         if let Ok(mut causes) = self.causes.lock() {
             causes.clear();
@@ -999,27 +1027,30 @@ impl PathOffers {
 
     /// The private client key that the own side keeps for `peer`.
     ///
-    /// The saved key comes first, then the key of a running exchange of
-    /// the same profile. Else the call makes a new key and keeps it for
-    /// the next exchange. The whole lookup runs under the life of the
-    /// profile and the lock of the keys. A profile that ended keeps no
-    /// new key.
-    fn own_client_key(&self, own: &OwnSide, peer: &DeviceId) -> Option<Zeroizing<String>> {
-        let life = own.life.hold();
-        let mut keys = self.own_keys.lock().ok()?;
-        if let Some(file) = load_peer(&own.dir, peer) {
-            return Some(file.own_client_key.clone());
-        }
-        #[cfg(any(test, feature = "test-util"))]
-        self.holds.wait_at(PathStop::KeyLookup);
+    /// The caller holds the life of the profile and the lock of the book.
+    /// The key in the memory comes first, then the key of the peer file.
+    /// Else the call makes a new key. The memory keeps the key until the
+    /// life of the profile ends. So a deleted or damaged peer file selects
+    /// no other key during that life.
+    fn own_key(
+        &self,
+        book: &mut PeerBook,
+        own: &OwnSide,
+        peer: &DeviceId,
+    ) -> Option<Zeroizing<String>> {
         let slot = (own.dir.clone(), peer.clone());
-        if let Some(key) = keys.get(&slot) {
+        if let Some(key) = book.own_keys.get(&slot) {
             return Some(key.clone());
         }
-        let key = library::new_client_key()?;
-        if life.is_some() {
-            keys.insert(slot, key.clone());
-        }
+        let key = match load_peer(&own.dir, peer) {
+            Some(file) => file.own_client_key,
+            None => {
+                #[cfg(any(test, feature = "test-util"))]
+                self.holds.wait_at(PathStop::KeyLookup);
+                library::new_client_key()?
+            }
+        };
+        book.own_keys.insert(slot, key.clone());
         Some(key)
     }
 
@@ -1028,53 +1059,60 @@ impl PathOffers {
         let Some(file) = load_peer(&own.dir, peer) else {
             return false;
         };
-        let Some(public) = library::public_key(&file.own_client_key) else {
+        let (Some(public), Some(token)) = (library::public_key(&file.own_client_key), own.token())
+        else {
             return false;
         };
-        file.confirmed_offer.as_deref() == Some(offer_mark(&own.token, &public).as_str())
+        file.confirmed_offer.as_deref() == Some(offer_mark(&token, &public).as_str())
     }
 
-    /// The own offer for `peer`, with the mark that a confirmation
-    /// saves.
-    fn own_offer(
-        &self,
-        own: &OwnSide,
-        peer: &DeviceId,
-    ) -> Option<(PathMsg, Zeroizing<String>, String)> {
-        let key = self.own_client_key(own, peer)?;
+    /// Compose one own offer for `peer`, with its mark.
+    ///
+    /// The step holds the life of the profile. It reads the token, selects
+    /// the own client key, and takes the number. A life that ended
+    /// composes no message and reads no key. A stopped number source
+    /// composes no message either.
+    fn compose(&self, own: &OwnSide, peer: &DeviceId) -> Option<(PathMsg, String)> {
+        let _life = own.life.hold()?;
+        let token = own.token()?;
+        let mut book = self.book.lock().ok()?;
+        let key = self.own_key(&mut book, own, peer)?;
         let public = library::public_key(&key)?;
-        let bytes = client_key_bytes(&public)?;
-        let mark = offer_mark(&own.token, &public);
+        let client_key = client_key_bytes(&public)?;
+        let mark = offer_mark(&token, &public);
+        let number = self.numbers.take()?;
         let msg = PathMsg::Offer {
             network: PATH_NETWORK_TAILCAT.to_string(),
-            token: own.token.clone(),
-            client_key: bytes,
+            token,
+            client_key,
+            number,
         };
-        Some((msg, key, mark))
+        Some((msg, mark))
     }
 
     /// Run the exchange as the end that opened the stream.
     ///
-    /// The opener sends its offer, reads one answer, and closes the
-    /// stream. The close ends the stream at both ends. The opener then
-    /// reads each message that the far end sent before the close. A
-    /// second message breaks the order of the stream, and the opener
-    /// saves nothing. Else a valid offer of the peer lands in the peer
-    /// file with the mark of the sent offer. Three events end the
-    /// stream. They are the end of the queue, the end of the Session, and
-    /// the end of the wait bound.
+    /// The opener composes its offer after the open of the stream and
+    /// sends it at once. It reads one answer and closes the stream. The
+    /// close ends the stream at both ends. The opener then reads each
+    /// message that the far end sent before the close. A second message
+    /// breaks the order of the stream: the opener saves nothing and sets
+    /// no mark. Three events end the stream. They are the end of the
+    /// queue, the end of the Session, and the end of the wait bound.
     ///
-    /// A far end with no Tailcat profile answers `path_none`, and the
-    /// call saves nothing. A far end that closes the stream with no
-    /// answer leaves nothing saved and no error.
+    /// An answer with an offer tells that the Target holds the sent offer.
+    /// The opener then takes the values of the answer by the rules of the
+    /// save, and it sets the mark of the sent offer. A far end that
+    /// answers `path_none` or closes the stream with no answer leaves
+    /// nothing saved and no mark.
     pub(crate) async fn open<S: PathStream>(
         &self,
         stream: &mut S,
         own: &OwnSide,
         peer: &DeviceId,
+        session: &StreamSession,
     ) -> ExchangeEnd {
-        let place = own.life.place();
-        let Some((offer, own_key, mark)) = self.own_offer(own, peer) else {
+        let Some((offer, mark)) = self.compose(own, peer) else {
             stream.close().await;
             return ExchangeEnd::Nothing;
         };
@@ -1107,14 +1145,15 @@ impl PathOffers {
                 network,
                 token,
                 client_key,
+                number,
             }) if network == PATH_NETWORK_TAILCAT => {
                 let offer = Offer {
                     token: &token,
                     client_key: &client_key,
-                    own_key,
-                    mark,
+                    number,
                 };
-                self.take_offer(own, peer, offer, place).await
+                self.take_offer(own, peer, offer, Some(&mark), session)
+                    .await
             }
             Ok(_) => {
                 tracing::debug!(
@@ -1129,12 +1168,14 @@ impl PathOffers {
 
     /// Run the exchange as the Target of the stream.
     ///
-    /// The Target reads one message and answers with one message. A
-    /// valid offer of the peer lands in the peer file first, with the
-    /// mark of the own offer. The Target then answers with its own offer.
-    /// So the answer is the proof of the save. A failed save sends no
-    /// answer and closes the stream. An offer that fails a check gets the
-    /// own offer as the answer, and nothing is saved. The answer is
+    /// The Target reads one message and answers with one message. It
+    /// saves a valid offer of the peer first, by the rules of the save.
+    /// It answers with its own offer only when its peer file then holds
+    /// the values of the offer and its life is live. It composes that
+    /// answer after the save. Each other offer of the network gets
+    /// `path_none`: a number that is not higher with other values, a
+    /// closed Session, and a failed check. A failed save sends no answer
+    /// and closes the stream. A Target sets no mark. The answer is
     /// `path_none` when the Target has no Tailcat profile or the offer
     /// names another network.
     ///
@@ -1147,8 +1188,8 @@ impl PathOffers {
         stream: &mut S,
         own: Option<&OwnSide>,
         peer: &DeviceId,
+        session: &StreamSession,
     ) -> ExchangeEnd {
-        let place = own.map_or(0, |own| own.life.place());
         let first = match tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
             Ok(Some(body)) => decode_path_msg(&body),
             Ok(None) => return ExchangeEnd::Nothing,
@@ -1170,25 +1211,28 @@ impl PathOffers {
                     network,
                     token,
                     client_key,
+                    number,
                 },
                 Some(own),
-            ) if network == PATH_NETWORK_TAILCAT => match self.own_offer(own, peer) {
-                Some((offer, own_key, mark)) => {
-                    let taken = Offer {
-                        token: &token,
-                        client_key: &client_key,
-                        own_key,
-                        mark,
-                    };
-                    let end = self.take_offer(own, peer, taken, place).await;
-                    if matches!(end, ExchangeEnd::WriteFailed | ExchangeEnd::Older) {
+            ) if network == PATH_NETWORK_TAILCAT => {
+                let offer = Offer {
+                    token: &token,
+                    client_key: &client_key,
+                    number,
+                };
+                let end = self.take_offer(own, peer, offer, None, session).await;
+                match end {
+                    ExchangeEnd::WriteFailed => {
                         stream.close().await;
                         return end;
                     }
-                    (offer, end)
+                    ExchangeEnd::Saved | ExchangeEnd::Kept => match self.compose(own, peer) {
+                        Some((offer, _)) => (offer, end),
+                        None => (PathMsg::None { network }, end),
+                    },
+                    _ => (PathMsg::None { network }, end),
                 }
-                None => (PathMsg::None { network }, ExchangeEnd::Nothing),
-            },
+            }
             (PathMsg::Offer { network, .. }, _) | (PathMsg::None { network }, _) => {
                 (PathMsg::None { network }, ExchangeEnd::Nothing)
             }
@@ -1221,106 +1265,168 @@ impl PathOffers {
         }
     }
 
-    /// Check one offer of `peer`, and save it with the mark of the own
-    /// offer that went to the peer.
+    /// Check one offer of `peer`, and take its values by the order of the
+    /// numbers.
     ///
-    /// A failed check saves nothing, and it writes one line with the
+    /// A failed check takes nothing, and it writes one line with the
     /// cause and no token. Check two sets the cause `relay_differs` for
-    /// the peer. A saved offer clears the cause. `place` is the place of
-    /// the exchange in the order of the profile. An exchange with a later
-    /// place that saved for the peer refuses this save.
+    /// the peer. A taken or kept offer clears the cause.
+    ///
+    /// `mark` is the mark of the own offer of an opener. The opener sets it
+    /// in its peer file, also when it takes no value of the answer. A
+    /// Target gives no mark: its save keeps the mark of the file.
     async fn take_offer(
         &self,
         own: &OwnSide,
         peer: &DeviceId,
         offer: Offer<'_>,
-        place: u64,
+        mark: Option<&str>,
+        session: &StreamSession,
     ) -> ExchangeEnd {
-        let Offer {
-            token,
-            client_key,
-            own_key,
-            mark,
-        } = offer;
-        if let Err(fault) = check_offer(token, &own.source) {
-            tracing::debug!(
-                "the path offer of {} is not saved: {}",
-                peer.short(),
-                fault.cause()
-            );
-            if fault == OfferFault::RelayDiffers
-                && let Some(_life) = own.life.hold()
-                && let Ok(mut causes) = self.causes.lock()
-            {
-                causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
+        let checked = check_offer(offer.token, &own.source);
+        match checked {
+            Err(fault) => {
+                tracing::debug!(
+                    "the path offer of {} is not saved: {}",
+                    peer.short(),
+                    fault.cause()
+                );
+                if fault == OfferFault::RelayDiffers
+                    && let Some(_life) = own.life.hold()
+                    && let Ok(mut causes) = self.causes.lock()
+                {
+                    causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
+                }
+                if mark.is_none() {
+                    return ExchangeEnd::Refused(fault);
+                }
             }
-            return ExchangeEnd::Refused(fault);
+            Ok(()) => {
+                #[cfg(any(test, feature = "test-util"))]
+                self.holds.wait_in_task_at(PathStop::Save).await;
+            }
         }
-        #[cfg(any(test, feature = "test-util"))]
-        self.holds.wait_in_task_at(PathStop::Save).await;
-        let file = PeerFile {
-            v: PEER_VERSION,
-            peer_token: token.clone(),
-            peer_client_key: client_key_text(client_key),
-            own_client_key: own_key,
-            confirmed_offer: Some(mark),
-        };
         // The profile stays alive while the save runs. A profile that
-        // ended takes no file.
-        let Some(mut life) = own.life.hold() else {
+        // ended takes no file and sets no mark.
+        let Some(_life) = own.life.hold() else {
             tracing::debug!(
                 "the path offer of {} is not saved: the profile ended",
                 peer.short()
             );
             return ExchangeEnd::WriteFailed;
         };
-        if life.saved_place.get(peer).is_some_and(|last| *last > place) {
-            tracing::debug!(
-                "the path offer of {} is not saved: a later exchange saved first",
-                peer.short()
-            );
-            return ExchangeEnd::Older;
-        }
-        // The write and the removal of the key from the map of the keys
-        // run under one lock. A file that holds the same values with the
-        // private modes stays.
-        let written = match self.own_keys.lock() {
-            Ok(mut keys) => {
-                let same = load_peer(&own.dir, peer).is_some_and(|old| old.same_as(&file))
-                    && private_modes(&own.dir, peer);
-                let written = if same {
-                    Ok(false)
-                } else {
-                    write_peer(&own.dir, peer, &file).map(|()| true)
-                };
-                if written.is_ok() {
-                    keys.remove(&(own.dir.clone(), peer.clone()));
-                    life.saved_place.insert(peer.clone(), place);
-                }
-                written
-            }
-            Err(_) => Err(std::io::Error::other("the lock of the keys")),
+        let end = match self.book.lock() {
+            Ok(mut book) => self.save(&mut book, own, peer, &offer, checked, mark, session),
+            Err(_) => ExchangeEnd::WriteFailed,
         };
-        let wrote = match written {
-            Ok(wrote) => wrote,
-            Err(e) => {
-                tracing::debug!(
-                    "the path offer of {} is not saved: the peer file: {}",
-                    peer.short(),
-                    e.kind()
-                );
-                return ExchangeEnd::WriteFailed;
-            }
-        };
-        if let Ok(mut causes) = self.causes.lock() {
+        if matches!(end, ExchangeEnd::Saved | ExchangeEnd::Kept)
+            && let Ok(mut causes) = self.causes.lock()
+        {
             causes.remove(peer);
         }
-        if wrote {
-            ExchangeEnd::Saved
-        } else {
-            ExchangeEnd::Kept
-        }
+        end
     }
+
+    /// The save of one offer. The caller holds the life of the profile
+    /// and the lock of the book, so the checks, the write, and the record
+    /// are one step.
+    ///
+    /// The values of the offer are taken only when the check passed, the
+    /// Session is open, and the number is higher than the record. Equal
+    /// values move the record, and the file is then written only for a new
+    /// mark or for a repair of its modes. An opener sets its mark in the
+    /// file in each case, when a file exists.
+    #[allow(clippy::too_many_arguments)]
+    fn save(
+        &self,
+        book: &mut PeerBook,
+        own: &OwnSide,
+        peer: &DeviceId,
+        offer: &Offer<'_>,
+        checked: Result<(), OfferFault>,
+        mark: Option<&str>,
+        session: &StreamSession,
+    ) -> ExchangeEnd {
+        let old = load_peer(&own.dir, peer);
+        let client_key = client_key_text(offer.client_key);
+        let holds = old
+            .as_ref()
+            .is_some_and(|file| file.holds(offer.token, &client_key));
+        let higher = book
+            .records
+            .get(peer)
+            .is_none_or(|record| offer.number > *record);
+        let end = match checked {
+            Err(fault) => ExchangeEnd::Refused(fault),
+            Ok(()) if !session.is_open() => ExchangeEnd::Closed,
+            Ok(()) if !higher && holds => ExchangeEnd::Kept,
+            Ok(()) if !higher => ExchangeEnd::Stale,
+            Ok(()) => {
+                let Some(own_key) = self.own_key(book, own, peer) else {
+                    return ExchangeEnd::WriteFailed;
+                };
+                let confirmed = match mark {
+                    Some(mark) => Some(mark.to_string()),
+                    None => old.as_ref().and_then(|file| file.confirmed_offer.clone()),
+                };
+                let write = !holds
+                    || old.as_ref().and_then(|file| file.confirmed_offer.as_ref())
+                        != confirmed.as_ref()
+                    || !private_modes(&own.dir, peer);
+                if write {
+                    let file = PeerFile {
+                        v: PEER_VERSION,
+                        peer_token: offer.token.clone(),
+                        peer_client_key: client_key,
+                        own_client_key: own_key,
+                        confirmed_offer: confirmed,
+                    };
+                    if let Err(e) = write_peer(&own.dir, peer, &file) {
+                        return write_failed(peer, &e);
+                    }
+                }
+                book.records.insert(peer.clone(), offer.number);
+                return if write {
+                    ExchangeEnd::Saved
+                } else {
+                    ExchangeEnd::Kept
+                };
+            }
+        };
+        if end == ExchangeEnd::Closed {
+            tracing::debug!(
+                "the path offer of {} is not saved: the Session closed",
+                peer.short()
+            );
+        } else if end == ExchangeEnd::Stale {
+            tracing::debug!(
+                "the path offer of {} is not saved: the number is not higher",
+                peer.short()
+            );
+        }
+        // No value is taken. An opener sets its mark in the file that
+        // exists, and the write keeps each other field.
+        if let (Some(mark), Some(mut file)) = (mark, old)
+            && file.confirmed_offer.as_deref() != Some(mark)
+        {
+            file.confirmed_offer = Some(mark.to_string());
+            if let Err(e) = write_peer(&own.dir, peer, &file) {
+                return write_failed(peer, &e);
+            }
+        }
+        end
+    }
+}
+
+/// The end of a save whose write failed. The line names the kind of the
+/// error and no value of the file.
+fn write_failed(peer: &DeviceId, error: &std::io::Error) -> ExchangeEnd {
+    tracing::debug!(
+        "the path offer of {} is not saved: the peer file: {}",
+        peer.short(),
+        error.kind()
+    );
+    ExchangeEnd::WriteFailed
 }
 
 /// The end of an exchange whose message body did not decode.
@@ -1416,13 +1522,6 @@ pub struct TailcatPaths {
 pub(crate) type SessionSenders =
     Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<crate::SessionCmd>>>>;
 
-#[cfg(not(feature = "net-tailcat"))]
-impl Default for TailcatPaths {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl std::fmt::Debug for TailcatPaths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TailcatPaths").finish_non_exhaustive()
@@ -1463,15 +1562,18 @@ impl Drop for OpeningMark {
 }
 
 impl TailcatPaths {
-    /// The path exchange of a Service with its trust store.
+    /// The path exchange of a Service with its trust store and its data
+    /// folder `data_dir`. The data folder holds the start value of the
+    /// numbers of the own messages.
     ///
     /// A build without the Tailcat type has no node and takes no trust
     /// store.
     pub fn new(
         #[cfg(feature = "net-tailcat")] trust_store: Arc<Mutex<lptr_trust::store::TrustStore>>,
+        data_dir: &Path,
     ) -> Self {
         Self {
-            offers: PathOffers::new(),
+            offers: PathOffers::new(PathNumbers::new(data_dir)),
             #[cfg(feature = "net-tailcat")]
             node: Mutex::new(None),
             #[cfg(feature = "net-tailcat")]
@@ -1501,12 +1603,17 @@ impl TailcatPaths {
 
     /// Take the running node of a Tailcat profile.
     ///
-    /// The call is short and calls no function of the node beyond the read
-    /// of its relay list. The Service calls it together with the install
-    /// of the stack. So a later end of the profile finds the slot. The
-    /// caller then gives the saved peer entries to the node
-    /// ([`Self::apply_peers`]). It also opens an exchange with each linked
-    /// Point that has an open Session.
+    /// The call calls no function of the node beyond the read of its relay
+    /// list. The Service calls it together with the install of the stack.
+    /// So a later end of the profile finds the slot. The caller then gives
+    /// the saved peer entries to the node ([`Self::apply_peers`]). It also
+    /// opens an exchange with each linked Point that has an open Session.
+    ///
+    /// The call ends the life of an old node first, and it clears the
+    /// client keys and the causes of that life. Only then does the new
+    /// node enter the slot. So only one life is live at a time, and a
+    /// message of the new node always takes a higher number than each
+    /// message of the old node.
     #[cfg(feature = "net-tailcat")]
     pub fn set_node(
         &self,
@@ -1531,17 +1638,19 @@ impl TailcatPaths {
                 )
             })
             .unwrap_or_default();
-        let old = self.node.lock().ok().and_then(|mut node| {
-            node.replace(NodeSlot {
+        let old = self.node.lock().ok().and_then(|mut node| node.take());
+        if let Some(old) = old {
+            old.life.end();
+            self.offers.forget_profile(&old.dir);
+        }
+        if let Ok(mut node) = self.node.lock() {
+            *node = Some(NodeSlot {
                 profile_id: profile_id.to_string(),
                 dir: dir.to_path_buf(),
                 source,
                 life: ProfileLife::new(),
                 stack: Arc::downgrade(stack),
-            })
-        });
-        if let Some(old) = old {
-            old.life.end();
+            });
         }
     }
 
@@ -1573,6 +1682,9 @@ impl TailcatPaths {
     }
 
     /// The own side of an exchange, while a node runs.
+    ///
+    /// The own side reads the token of the node at each compose. It holds
+    /// no copy of the token.
     pub(crate) fn own_side(&self) -> Option<OwnSide> {
         #[cfg(feature = "net-tailcat")]
         {
@@ -1580,13 +1692,14 @@ impl TailcatPaths {
                 let node = self.node.lock().ok()?;
                 let slot = node.as_ref()?;
                 (
-                    slot.stack.upgrade()?,
+                    slot.stack.clone(),
                     slot.dir.clone(),
                     slot.source.clone(),
                     Arc::clone(&slot.life),
                 )
             };
-            let token = stack.as_tailcat()?.token();
+            stack.upgrade()?.as_tailcat()?;
+            let token: TokenRead = Arc::new(move || Some(stack.upgrade()?.as_tailcat()?.token()));
             Some(OwnSide {
                 token,
                 source,
@@ -1635,9 +1748,8 @@ impl TailcatPaths {
     /// the wanted mark of [`Self::begin_offer`]. The ends are a save, a
     /// kept file, a refusal, a failed open, and a lost Session. When the
     /// mark is set, the end opens one more exchange on the Session that
-    /// is open then. An `Older` end asks for one more exchange too. An
-    /// offer that the peer refused and a `path_none` answer set nothing,
-    /// so they start no loop.
+    /// is open then. An offer that the peer refused and a `path_none`
+    /// answer set nothing, so they start no loop.
     pub(crate) fn offer_path(self: &Arc<Self>, sessions: &SessionSenders, peer: &DeviceId) {
         let Some((mark, own)) = self.begin_offer(peer) else {
             return;
@@ -1654,10 +1766,11 @@ impl TailcatPaths {
                 None => mark.end(),
                 Some(sender) => match paths.opened(&sender).await {
                     Ok(mut stream) => {
-                        let end = paths.offers.open(&mut stream, &own, &peer).await;
+                        let session = StreamSession::of(&sender);
+                        let end = paths.offers.open(&mut stream, &own, &peer, &session).await;
                         let wanted = mark.end();
                         paths.settle(&peer, end).await;
-                        wanted || end == ExchangeEnd::Older
+                        wanted
                     }
                     Err(end) => {
                         tracing::debug!("no path exchange with {}: {}", peer.short(), end.as_str());
@@ -1753,10 +1866,11 @@ impl TailcatPaths {
                 );
             }
             ExchangeEnd::Kept
+            | ExchangeEnd::Stale
+            | ExchangeEnd::Closed
             | ExchangeEnd::Nothing
             | ExchangeEnd::Refused(_)
-            | ExchangeEnd::WriteFailed
-            | ExchangeEnd::Older => {}
+            | ExchangeEnd::WriteFailed => {}
         }
     }
 
@@ -1772,23 +1886,22 @@ impl TailcatPaths {
         opened
     }
 
-    /// Answer one `path` stream that a peer opened.
+    /// Answer one `path` stream that a peer opened on the Session
+    /// `session`.
     ///
-    /// A Service with no running Tailcat node answers `path_none`. An
-    /// `Older` end asks for one more exchange on the Session of the peer
-    /// in `sessions`.
+    /// A Service with no running Tailcat node answers `path_none`.
     pub(crate) async fn answer_stream(
         self: Arc<Self>,
         mut stream: crate::StreamHandle,
         peer: DeviceId,
-        sessions: SessionSenders,
+        session: StreamSession,
     ) {
         let own = self.own_side();
-        let end = self.offers.answer(&mut stream, own.as_ref(), &peer).await;
+        let end = self
+            .offers
+            .answer(&mut stream, own.as_ref(), &peer, &session)
+            .await;
         self.settle(&peer, end).await;
-        if end == ExchangeEnd::Older {
-            self.offer_path(&sessions, &peer);
-        }
     }
 }
 
@@ -1841,34 +1954,64 @@ mod tests {
 
     /// The end of a profile life waits for a step that holds the life. The
     /// step sees the live profile for its whole time, and the life is over
-    /// after the end.
+    /// after the end. The test uses handshakes with a bound and no lower
+    /// bound on a wait time.
     ///
     /// Falsification: let `ProfileLife::end` take the lock with `try_lock`.
-    /// The end then returns at once and leaves the life on, and the test
+    /// The end then returns while the step holds the life, and the test
     /// goes RED.
     #[cfg(feature = "net-tailcat")]
     #[test]
     fn the_end_of_a_life_waits_for_a_running_step() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
         let life = ProfileLife::new();
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
         let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let step = {
             let life = std::sync::Arc::clone(&life);
+            let ended = std::sync::Arc::clone(&ended);
             std::thread::spawn(move || {
                 let guard = life.hold().expect("the life holds");
                 held_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                go_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the test lets the step go");
+                let ended_while_held = ended.load(Ordering::SeqCst);
                 drop(guard);
+                ended_while_held
             })
         };
-        held_rx.recv().unwrap();
-        let clock = std::time::Instant::now();
-        life.end();
-        let waited = clock.elapsed();
-        step.join().unwrap();
-        assert!(life.hold().is_none(), "the life is over after the end");
+        held_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the step holds the life");
+        let (end_tx, end_rx) = std::sync::mpsc::channel();
+        let ender = {
+            let life = std::sync::Arc::clone(&life);
+            let ended = std::sync::Arc::clone(&ended);
+            std::thread::spawn(move || {
+                life.end();
+                ended.store(true, Ordering::SeqCst);
+                end_tx.send(()).unwrap();
+            })
+        };
+        // A correct end stays blocked here. A slow thread only makes the
+        // wait longer, so it never fails a correct end.
+        let early = end_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        go_tx.send(()).unwrap();
+        let ended_while_held = step.join().unwrap();
+        if !early {
+            end_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the end returns after the step");
+        }
+        ender.join().unwrap();
         assert!(
-            waited >= std::time::Duration::from_millis(200),
-            "the end waits for the step: {waited:?}"
+            !early,
+            "the end does not return while the step holds the life"
         );
+        assert!(!ended_while_held, "the step sees the live profile");
+        assert!(life.hold().is_none(), "the life is over after the end");
     }
 }

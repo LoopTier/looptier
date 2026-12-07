@@ -27,7 +27,7 @@ mod number;
 mod offer;
 
 pub use number::{NUMBER_FILE, PathNumbers};
-pub(crate) use offer::SessionSenders;
+pub(crate) use offer::StreamSession;
 pub use offer::{
     CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
     RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer,
@@ -480,7 +480,7 @@ where
 
 #[cfg(all(test, feature = "net-tailcat"))]
 mod tests {
-    use super::offer::{ExchangeEnd, OwnSide, PathStream, ProfileLife};
+    use super::offer::{ExchangeEnd, OwnSide, PathStream, ProfileLife, StreamSession};
     use super::*;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -887,26 +887,94 @@ mod tests {
         }
     }
 
-    /// The body of an offer of `network` with `token`.
+    /// The number of the next offer body of the tests. Each body takes a
+    /// higher number than each earlier body.
+    static NEXT_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+
+    /// The body of an offer of `network` with `token`. The body takes a
+    /// higher number than each earlier body of the tests.
     fn offer_body(network: &str, token: &str) -> Vec<u8> {
+        let number = NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        numbered_body(network, token, number)
+    }
+
+    /// The body of an offer of `network` with `token` and `number`.
+    fn numbered_body(network: &str, token: &str, number: u64) -> Vec<u8> {
         lptr_proto::encode_path_msg(&lptr_proto::PathMsg::Offer {
             network: network.to_string(),
             token: Zeroizing::new(token.to_string()),
             client_key: [9u8; lptr_proto::PATH_CLIENT_KEY_BYTES],
+            number,
         })
         .unwrap()
         .to_vec()
     }
 
-    /// The own side of an exchange. It holds a profile folder and a
-    /// token of the library on the relay server of the user.
-    fn own_side(dir: &Path) -> OwnSide {
+    /// The offer state of a Service whose number file is in `dir`.
+    fn offers_at(dir: &Path) -> PathOffers {
+        PathOffers::new(PathNumbers::new(dir))
+    }
+
+    /// The offer state of a Service whose number file is in `dir`, with
+    /// the clock `now`.
+    fn offers_at_clock(dir: &Path, now: u64) -> PathOffers {
+        PathOffers::new(PathNumbers::with_clock(dir, move || now))
+    }
+
+    /// The command queue of the open Session of the tests. The test
+    /// process keeps both ends for its whole time.
+    static OPEN_SESSION: std::sync::LazyLock<(
+        tokio::sync::mpsc::Sender<crate::SessionCmd>,
+        tokio::sync::mpsc::Receiver<crate::SessionCmd>,
+    )> = std::sync::LazyLock::new(|| tokio::sync::mpsc::channel(1));
+
+    /// A Session that stays open.
+    fn live() -> StreamSession {
+        StreamSession::of(&OPEN_SESSION.0)
+    }
+
+    /// A Session that the test closes: it drops the receiver.
+    fn session() -> (
+        StreamSession,
+        tokio::sync::mpsc::Sender<crate::SessionCmd>,
+        tokio::sync::mpsc::Receiver<crate::SessionCmd>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        (StreamSession::of(&tx), tx, rx)
+    }
+
+    /// The own side of a Point with `token`, the relay source `source`,
+    /// and the folder `dir`. Its life is live.
+    fn side_with(token: &str, source: RelaySource, dir: &Path) -> OwnSide {
+        let token = Zeroizing::new(token.to_string());
         OwnSide {
-            token: Zeroizing::new(node_token(own_node())),
-            source: own_source(),
+            token: Arc::new(move || Some(token.clone())),
+            source,
             dir: dir.to_path_buf(),
             life: ProfileLife::new(),
         }
+    }
+
+    /// The token of the own side `own`.
+    fn token_of(own: &OwnSide) -> String {
+        own.token().expect("the own side has a token").to_string()
+    }
+
+    /// The own side of an exchange. It holds a profile folder and a
+    /// token of the library on the relay server of the user.
+    fn own_side(dir: &Path) -> OwnSide {
+        side_with(&node_token(own_node()), own_source(), dir)
+    }
+
+    /// The decoded answer of the Target on `stream`.
+    fn answer_of(stream: &FakeStream) -> lptr_proto::PathMsg {
+        assert_eq!(stream.sent.len(), 1, "one answer");
+        lptr_proto::decode_path_msg(&stream.sent[0]).expect("the answer decodes")
+    }
+
+    /// Whether the answer on `stream` is `path_none`.
+    fn is_none_answer(stream: &FakeStream) -> bool {
+        matches!(answer_of(stream), lptr_proto::PathMsg::None { .. })
     }
 
     /// The Device of the peer of the offer tests.
@@ -927,7 +995,7 @@ mod tests {
             .unwrap();
         let mut stream = FakeStream::new(inbound);
         let (end, lines) = lptr_log::capture::lines(|| {
-            runtime.block_on(offers.answer(&mut stream, Some(own), &peer()))
+            runtime.block_on(offers.answer(&mut stream, Some(own), &peer(), &live()))
         });
         let lines = lines.into_iter().map(|(_, line)| line).collect();
         (end, stream, lines)
@@ -958,7 +1026,7 @@ mod tests {
         own: &OwnSide,
         mut stream: FakeStream,
     ) -> (ExchangeEnd, FakeStream, Duration) {
-        let (end, time) = run_paused(offers.open(&mut stream, own, &peer()));
+        let (end, time) = run_paused(offers.open(&mut stream, own, &peer(), &live()));
         (end, stream, time)
     }
 
@@ -983,18 +1051,17 @@ mod tests {
 
     /// A valid offer lands in the peer file with mode 0600, in a folder
     /// of mode 0700. The file holds the token and the client key of the
-    /// peer. It also holds an own client key and the mark of the sent
-    /// offer. The
-    /// answer is the own offer with the same client key. The peer then
-    /// confirmed the current own offer.
+    /// peer, and an own client key. The answer is the own offer with the
+    /// same client key and a number. A Target sets no mark, so the peer
+    /// did not confirm the own offer.
     ///
-    /// Falsification: save the mark of the token alone in `take_offer`.
-    /// The mark assertion then goes RED.
+    /// Falsification: let the save of a Target write the mark of its own
+    /// offer. The file then holds a mark, and the test goes RED.
     #[test]
-    fn a_valid_offer_is_saved_with_the_confirmed_mark() {
+    fn a_valid_offer_is_saved_and_the_target_sets_no_mark() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Saved, "{lines:?}");
@@ -1004,22 +1071,21 @@ mod tests {
             network,
             token: sent_token,
             client_key,
+            number,
         }) = lptr_proto::decode_path_msg(&stream.sent[0])
         else {
             panic!("the answer is the own offer");
         };
         assert_eq!(network, "tailcat");
-        assert_eq!(*sent_token, *own.token);
+        assert_eq!(*sent_token, token_of(&own));
+        assert!(number > 0, "the answer carries a number");
         let file = load_peer(tmp.path(), &peer()).expect("the peer file");
         assert_eq!(**file.peer_token(), token);
         assert_eq!(file.peer_client_key(), client_key_text(&[9u8; 32]));
         let own_public = lptr_transport::tailcat::client_public_key(file.own_client_key()).unwrap();
         assert_eq!(client_key_bytes(&own_public), Some(client_key));
-        assert_eq!(
-            file.confirmed_offer(),
-            Some(offer_mark(&own.token, &own_public).as_str())
-        );
-        assert!(offers.confirmed(&own, &peer()));
+        assert_eq!(file.confirmed_offer(), None, "a Target sets no mark");
+        assert!(!offers.confirmed(&own, &peer()));
         #[cfg(unix)]
         {
             assert_eq!(mode_of(&peer_path(tmp.path(), &peer())), 0o600, "the file");
@@ -1039,7 +1105,7 @@ mod tests {
     fn a_token_of_another_form_is_not_saved() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let good = node_token(own_node());
         let token = format!("xx{}", &good[2..]);
         assert!(token_form(&good), "the hand token has the form");
@@ -1065,7 +1131,7 @@ mod tests {
     fn a_token_over_the_bound_is_not_saved() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = format!("tc{}", "A".repeat(lptr_proto::PATH_TOKEN_MAX_BYTES - 1));
         assert_eq!(token.len(), lptr_proto::PATH_TOKEN_MAX_BYTES + 1);
         // The encode refuses the value, so the body comes from the CBOR
@@ -1080,6 +1146,7 @@ mod tests {
                     Value::Text("client_key".into()),
                     Value::Bytes(vec![9u8; 32]),
                 ),
+                (Value::Text("number".into()), Value::from(1u64)),
             ]);
             let mut bytes = Vec::new();
             ciborium::into_writer(&map, &mut bytes).unwrap();
@@ -1099,7 +1166,8 @@ mod tests {
 
     /// An offer whose token names another relay host is not saved. The
     /// cause `relay_differs` stands for that Point. The line names the
-    /// cause and holds no token. A later valid offer clears the cause.
+    /// cause and holds no token. The Target answers `path_none`. A later
+    /// valid offer clears the cause.
     ///
     /// Falsification: let check two of `check_offer` pass each host. The
     /// offer is then saved, and the test goes RED.
@@ -1107,7 +1175,7 @@ mod tests {
     fn a_relay_outside_the_own_source_reads_relay_differs() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(with(own_node(), "HostName", "relay.example.org"));
         let (end, stream, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
@@ -1117,7 +1185,7 @@ mod tests {
             lines.iter().any(|line| line.contains(CAUSE_RELAY_DIFFERS)),
             "the line names the cause: {lines:?}"
         );
-        assert_eq!(stream.sent.len(), 1, "the Target still sends its offer");
+        assert!(is_none_answer(&stream), "a failed check gets path_none");
 
         let good = node_token(with(own_node(), "HostName", OWN_HOST.to_ascii_uppercase()));
         let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &good)]);
@@ -1141,7 +1209,7 @@ mod tests {
     fn an_own_relay_node_with_another_address_or_certificate_reads_relay_differs() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let with_region = lptr_transport::tailcat::test_token(2, &serde_json::json!([own_node()]))
             .expect("the library makes the token");
         let cases = [
@@ -1238,13 +1306,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let first = map_node("relay-a.example.net", 1);
         let second = map_node("relay-b.example.net", 2);
-        let own = OwnSide {
-            token: Zeroizing::new(node_token(node_json(&first))),
-            source: RelaySource::of_nodes(vec![first.clone(), second.clone()]),
-            dir: tmp.path().to_path_buf(),
-            life: ProfileLife::new(),
-        };
-        let offers = PathOffers::new();
+        let own = side_with(
+            &node_token(node_json(&first)),
+            RelaySource::of_nodes(vec![first.clone(), second.clone()]),
+            tmp.path(),
+        );
+        let offers = offers_at(tmp.path());
         let cases = [
             (
                 "a node outside the map",
@@ -1302,7 +1369,7 @@ mod tests {
     fn a_token_without_the_certificate_check_is_refused() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(with(own_node(), "InsecureForTests", true));
         let (end, _, lines) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::Insecure));
@@ -1325,7 +1392,7 @@ mod tests {
     fn a_second_message_closes_the_stream() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, stream, lines) = answer_with(
             &offers,
@@ -1369,7 +1436,7 @@ mod tests {
     fn the_opener_saves_nothing_with_a_second_answer() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let answer = offer_body("tailcat", &token);
         let (end, stream, _) = open_with(
@@ -1391,8 +1458,8 @@ mod tests {
 
     /// The Target saves a valid offer before it sends its answer. The
     /// Target then ends before the close of the opener: the test drops it
-    /// after the answer. The peer file holds the token of the peer and the
-    /// confirmed mark.
+    /// after the answer. The peer file holds the token of the peer and no
+    /// mark.
     ///
     /// Falsification: let `PathOffers::answer` send its answer before the
     /// save. The file is then missing at the send, and the test goes RED.
@@ -1400,14 +1467,14 @@ mod tests {
     fn the_target_saves_before_its_answer() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let mut stream = FakeStream::with_tail(vec![offer_body("tailcat", &token)], Tail::Hang);
         stream.watch = Some(peer_path(tmp.path(), &peer()));
         let (end, time) = run_paused(async {
             tokio::time::timeout(
                 Duration::from_secs(1),
-                offers.answer(&mut stream, Some(&own), &peer()),
+                offers.answer(&mut stream, Some(&own), &peer(), &live()),
             )
             .await
         });
@@ -1417,7 +1484,7 @@ mod tests {
         assert_eq!(stream.seen_at_send, [true], "the file exists at the answer");
         let file = load_peer(tmp.path(), &peer()).expect("the peer file");
         assert_eq!(**file.peer_token(), token);
-        assert!(offers.confirmed(&own, &peer()), "the Target holds its mark");
+        assert!(!offers.confirmed(&own, &peer()), "a Target sets no mark");
     }
 
     /// The opener waits for the answer up to its bound. A far end that
@@ -1431,7 +1498,7 @@ mod tests {
     fn the_opener_saves_nothing_when_no_answer_comes() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let (end, stream, time) =
             open_with(&offers, &own, FakeStream::with_tail(vec![], Tail::Silent));
         assert_eq!(end, ExchangeEnd::Broken);
@@ -1451,9 +1518,9 @@ mod tests {
     fn the_target_answers_nothing_when_no_offer_comes() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let mut stream = FakeStream::with_tail(vec![], Tail::Silent);
-        let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer()));
+        let (end, time) = run_paused(offers.answer(&mut stream, Some(&own), &peer(), &live()));
         assert_eq!(end, ExchangeEnd::Broken);
         assert!(time >= EXCHANGE_BOUND, "the wait holds its bound: {time:?}");
         assert!(time < 2 * EXCHANGE_BOUND, "one bound: {time:?}");
@@ -1473,7 +1540,7 @@ mod tests {
     fn the_opener_saves_at_the_end_of_its_bound() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, _, time) = open_with(
             &offers,
@@ -1550,7 +1617,8 @@ mod tests {
     }
 
     /// A holds a new token. The close of A comes after the bound of B. B
-    /// then holds the new token of A, and A holds the token of B.
+    /// then holds the new token of A, and A holds the token of B. A, the
+    /// opener, holds the mark. B, the Target, holds none.
     ///
     /// Falsification: let `PathOffers::answer` give `Broken` at the end of
     /// its wait bound. B then keeps the old token of A, and the test goes
@@ -1561,36 +1629,27 @@ mod tests {
         let b_dir = tempfile::TempDir::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the link test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the link test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
-        let b_own = OwnSide {
-            token: Zeroizing::new(node_token(own_node())),
-            source: own_source(),
-            dir: b_dir.path().to_path_buf(),
-            life: ProfileLife::new(),
-        };
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let b_own = own_side(b_dir.path());
+        let session = live();
         let exchange = |a_own: &OwnSide, delay: Duration| {
             let (mut a_end, mut b_end) = link(delay);
             run_paused(async {
                 tokio::join!(
-                    a_offers.open(&mut a_end, a_own, &b_id),
-                    b_offers.answer(&mut b_end, Some(&b_own), &a_id)
+                    a_offers.open(&mut a_end, a_own, &b_id, &session),
+                    b_offers.answer(&mut b_end, Some(&b_own), &a_id, &session)
                 )
             })
         };
 
-        let old = OwnSide {
-            token: Zeroizing::new(node_token(own_node())),
-            source: own_source(),
-            dir: a_dir.path().to_path_buf(),
-            life: ProfileLife::new(),
-        };
+        let old = own_side(a_dir.path());
         let ((a_end, b_end), _) = exchange(&old, Duration::ZERO);
         assert_eq!((a_end, b_end), (ExchangeEnd::Saved, ExchangeEnd::Saved));
         let held = load_peer(b_dir.path(), &a_id).expect("the file of B");
-        assert_eq!(**held.peer_token(), *old.token);
+        assert_eq!(**held.peer_token(), token_of(&old));
 
         let new = OwnSide {
-            token: Zeroizing::new(node_token(own_node())),
+            token: own_side(a_dir.path()).token,
             ..old
         };
         let late = EXCHANGE_BOUND + Duration::from_secs(5);
@@ -1598,11 +1657,18 @@ mod tests {
         assert!(time >= late, "the close of A comes late: {time:?}");
         assert_eq!((a_end, b_end), (ExchangeEnd::Saved, ExchangeEnd::Saved));
         let held = load_peer(b_dir.path(), &a_id).expect("the file of B");
-        assert_eq!(**held.peer_token(), *new.token, "B holds the new token");
+        assert_eq!(**held.peer_token(), token_of(&new), "B holds the new token");
         let held = load_peer(a_dir.path(), &b_id).expect("the file of A");
-        assert_eq!(**held.peer_token(), *b_own.token, "A holds the token of B");
+        assert_eq!(
+            **held.peer_token(),
+            token_of(&b_own),
+            "A holds the token of B"
+        );
         assert!(a_offers.confirmed(&new, &b_id), "A holds the mark");
-        assert!(b_offers.confirmed(&b_own, &a_id), "B holds the mark");
+        assert!(
+            !b_offers.confirmed(&b_own, &a_id),
+            "B, the Target, holds none"
+        );
     }
 
     /// One fault of an exchange in which A opens and B answers.
@@ -1624,12 +1690,7 @@ mod tests {
 
     /// The own side of a Point with `token` and the folder `dir`.
     fn side(token: &str, dir: &Path) -> OwnSide {
-        OwnSide {
-            token: Zeroizing::new(token.to_string()),
-            source: own_source(),
-            dir: dir.to_path_buf(),
-            life: ProfileLife::new(),
-        }
+        side_with(token, own_source(), dir)
     }
 
     /// Run one exchange: the opener `open` and the Target `answer`, with
@@ -1644,14 +1705,15 @@ mod tests {
             _ => Duration::ZERO,
         };
         let (mut a_end, mut b_end) = link(delay);
+        let open_s = live();
         match fault {
             Fault::TargetEndsAfterAnswer => b_end.cut_after_send = true,
             Fault::AnswerLost => b_end.tx = None,
             _ => {}
         }
         let (ends, _) = run_paused(async {
-            tokio::join!(open.0.open(&mut a_end, open.1, answer.2), async {
-                let target = answer.0.answer(&mut b_end, Some(answer.1), open.2);
+            tokio::join!(open.0.open(&mut a_end, open.1, answer.2, &open_s), async {
+                let target = answer.0.answer(&mut b_end, Some(answer.1), open.2, &open_s);
                 match fault {
                     Fault::TargetEndsAfterAnswer => {
                         tokio::time::timeout(Duration::from_secs(1), target)
@@ -1679,13 +1741,13 @@ mod tests {
             return false;
         };
         let x_public = lptr_transport::tailcat::client_public_key(x_file.own_client_key()).unwrap();
-        **y_file.peer_token() == *x.1.token && y_file.peer_client_key() == x_public
+        **y_file.peer_token() == token_of(x.1) && y_file.peer_client_key() == x_public
     }
 
     /// The marks stay true. A holds a new token, and an exchange of A
     /// with B meets one fault of the list. The mark of the opener A is
-    /// then true. The end with no mark then opens one more exchange.
-    /// After it, each end holds the current token of the other end, and
+    /// then true. Each end with no mark then opens one more exchange.
+    /// After them, each end holds the current token of the other end, and
     /// both marks are true.
     ///
     /// Falsification: let `PathOffers::answer` send its answer before the
@@ -1706,7 +1768,7 @@ mod tests {
             let bad = tempfile::NamedTempFile::new().unwrap();
             let a_id = lptr_identity::DeviceId::from_spki(b"point a of the fault test");
             let b_id = lptr_identity::DeviceId::from_spki(b"point b of the fault test");
-            let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+            let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
             let b_own = side(&node_token(own_node()), b_dir.path());
             let old = side(&node_token(own_node()), a_dir.path());
             let ends = exchange_with(
@@ -1723,8 +1785,8 @@ mod tests {
                 _ => side(&new_token, a_dir.path()),
             };
             let b_fault = match fault {
-                Fault::TargetWriteFails => side(&b_own.token, bad.path()),
-                _ => side(&b_own.token, b_dir.path()),
+                Fault::TargetWriteFails => side(&token_of(&b_own), bad.path()),
+                _ => side(&token_of(&b_own), b_dir.path()),
             };
             exchange_with(
                 (&a_offers, &a_fault, &a_id),
@@ -1742,7 +1804,8 @@ mod tests {
                     (&b_offers, &b_own, &b_id),
                     Fault::None,
                 );
-            } else if !b_offers.confirmed(&b_own, &a_id) {
+            }
+            if !b_offers.confirmed(&b_own, &a_id) {
                 exchange_with(
                     (&b_offers, &b_own, &b_id),
                     (&a_offers, &a_new, &a_id),
@@ -1751,7 +1814,7 @@ mod tests {
             }
             let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
             let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
-            assert_eq!(**a_file.peer_token(), *b_own.token, "{fault:?}: A");
+            assert_eq!(**a_file.peer_token(), token_of(&b_own), "{fault:?}: A");
             assert_eq!(**b_file.peer_token(), new_token, "{fault:?}: B");
             assert!(
                 a_offers.confirmed(&a_new, &b_id),
@@ -1785,7 +1848,7 @@ mod tests {
         let bad = tempfile::NamedTempFile::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the write test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the write test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
         let a_own = side(&node_token(own_node()), a_dir.path());
         let b_token = node_token(own_node());
         let ends = exchange_with(
@@ -1811,22 +1874,28 @@ mod tests {
 
     /// A profile that ended takes no file. Its folder still exists, and
     /// the offer passes each check. The Target saves nothing, sends no
-    /// answer, and closes the stream.
+    /// answer, and closes the stream. An opener of that profile composes
+    /// no message and reads no key.
     ///
-    /// Falsification: let `PathOffers::take_offer` skip the check of the
-    /// life of the profile. The file is then saved, and the test goes RED.
+    /// Falsification: let `PathOffers::compose` skip the check of the
+    /// life. The opener then sends a message, and the test goes RED.
     #[test]
     fn a_profile_that_ended_takes_no_file() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
         own.life.end();
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::WriteFailed);
         assert!(stream.sent.is_empty(), "no answer");
         assert!(stream.closed, "the stream closes");
         assert!(!peers_dir(tmp.path()).exists(), "no peer folder");
+        let (end, stream, _) = open_with(&offers, &own, FakeStream::new(vec![]));
+        assert_eq!(end, ExchangeEnd::Nothing);
+        assert!(stream.sent.is_empty(), "an ended life composes nothing");
+        assert!(stream.closed, "the opener closes the stream");
+        assert!(!tmp.path().join(NUMBER_FILE).exists(), "no number taken");
     }
 
     /// A save makes the peer folder only. A profile folder that is gone
@@ -1839,7 +1908,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let gone = tmp.path().join("gone");
         let own = own_side(&gone);
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::WriteFailed);
@@ -1854,6 +1923,17 @@ mod tests {
         answer: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
         delay: Duration,
     ) -> (ExchangeEnd, ExchangeEnd) {
+        exchange_on(open, answer, delay, &live())
+    }
+
+    /// Run one exchange on the Session `session`, on a runtime with the
+    /// real clock. The close of the opener waits for `delay`.
+    fn exchange_on(
+        open: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        answer: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        delay: Duration,
+        session: &StreamSession,
+    ) -> (ExchangeEnd, ExchangeEnd) {
         let (mut a_end, mut b_end) = link(delay);
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1861,8 +1941,8 @@ mod tests {
             .unwrap()
             .block_on(async {
                 tokio::join!(
-                    open.0.open(&mut a_end, open.1, answer.2),
-                    answer.0.answer(&mut b_end, Some(answer.1), open.2)
+                    open.0.open(&mut a_end, open.1, answer.2, session),
+                    answer.0.answer(&mut b_end, Some(answer.1), open.2, session)
                 )
             })
     }
@@ -1874,16 +1954,15 @@ mod tests {
     /// The own client key of each file is the client key of the other
     /// file.
     ///
-    /// Falsification: let `own_client_key` take the lock of the keys
-    /// after its read of the peer file. A then sends two keys, and the
-    /// test goes RED.
+    /// Falsification: let `own_key` keep no key in the memory. A then
+    /// sends two keys, and the test goes RED.
     #[test]
     fn two_exchanges_with_one_peer_keep_one_client_key() {
         let a_dir = tempfile::TempDir::new().unwrap();
         let b_dir = tempfile::TempDir::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the key test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the key test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
         let a_own = side(&node_token(own_node()), a_dir.path());
         let b_own = side(&node_token(own_node()), b_dir.path());
         let hold = a_offers.hold_for_test(super::PathStop::KeyLookup);
@@ -1936,27 +2015,37 @@ mod tests {
         );
     }
 
+    /// Wait until `hold` is reached, with a bound of 10 s.
+    fn reach(hold: &super::PathHold, what: &str) {
+        let clock = std::time::Instant::now();
+        while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hold.is_reached(), "{what}");
+    }
+
     /// A opens an exchange with B, and B answers with its first token. The
     /// save of A stops. B then starts again with a new token and opens an
     /// exchange with A. A saves the new token as the Target. The older save
-    /// of A then goes on, and A refuses it. A holds the new token of B, and
-    /// both marks are true.
+    /// of A then goes on. Its number is lower, and its values differ, so A
+    /// takes nothing. A, the opener, still sets its mark. A holds the new
+    /// token of B, and both marks are true.
     ///
-    /// Falsification: drop the order check of `PathOffers::take_offer`. The
-    /// older save then writes the first token of B over the new one, and
-    /// the test goes RED.
+    /// Falsification: let the number compare of `PathOffers::save` take an
+    /// equal or lower number. The older save then writes the first token
+    /// of B over the new one, and the test goes RED.
     #[test]
-    fn an_older_exchange_never_replaces_a_newer_save() {
+    fn an_older_offer_never_replaces_a_newer_save() {
         let a_dir = tempfile::TempDir::new().unwrap();
         let b_dir = tempfile::TempDir::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the order test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the order test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
-        // Both exchanges of A run in one life of its profile.
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
         let a_own = side(&node_token(own_node()), a_dir.path());
         let b_first = side(&node_token(own_node()), b_dir.path());
         let b_token = node_token(own_node());
-        let (b_again, b_new) = (PathOffers::new(), side(&b_token, b_dir.path()));
+        // B starts again: a new Service on the same data folder.
+        let (b_again, b_new) = (offers_at(b_dir.path()), side(&b_token, b_dir.path()));
         let hold = a_offers.hold_for_test(super::PathStop::Save);
         let (older, newer) = std::thread::scope(|scope| {
             let older = scope.spawn(|| {
@@ -1966,11 +2055,7 @@ mod tests {
                     Duration::ZERO,
                 )
             });
-            let clock = std::time::Instant::now();
-            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(hold.is_reached(), "the older save of A stops");
+            reach(&hold, "the older save of A stops");
             let newer = exchange_in_real_time(
                 (&b_again, &b_new, &b_id),
                 (&a_offers, &a_own, &a_id),
@@ -1985,7 +2070,11 @@ mod tests {
             "A holds the new token of B"
         );
         assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
-        assert_eq!(older.0, ExchangeEnd::Older, "A refuses its older save");
+        assert_eq!(
+            older.0,
+            ExchangeEnd::Stale,
+            "A takes nothing of its older answer"
+        );
         assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
         assert!(b_again.confirmed(&b_new, &a_id), "B holds the mark");
         assert!(mark_is_true(
@@ -2001,24 +2090,25 @@ mod tests {
     /// A is the Target of an exchange that B opens with its first token.
     /// The save of A stops. B comes back with a new token and opens a new
     /// exchange. A saves the new token as the Target. The older save of A
-    /// then goes on. A refuses it and sends no answer, so the old opener of
-    /// B saves nothing. One more exchange then leaves both ends with the
-    /// current token of each other.
+    /// then goes on. Its number is lower and its values differ, so A takes
+    /// nothing and answers `path_none`. The old opener of B then saves
+    /// nothing and sets no mark. One more exchange of each end then leaves
+    /// both ends with the current token of each other and true marks.
     ///
-    /// Falsification: drop the order check of `PathOffers::take_offer`. The
-    /// older save then writes the first token of B over the new one, and
-    /// the test goes RED.
+    /// Falsification: let the Target answer with its offer when the number
+    /// is not higher and the values differ. The old opener of B then sets
+    /// its mark, and the test goes RED.
     #[test]
-    fn a_target_refuses_an_older_save_after_the_peer_came_back() {
+    fn a_target_answers_path_none_to_an_older_offer_after_the_peer_came_back() {
         let a_dir = tempfile::TempDir::new().unwrap();
         let b_dir = tempfile::TempDir::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the target order test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the target order test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
         let a_own = side(&node_token(own_node()), a_dir.path());
         let b_first = side(&node_token(own_node()), b_dir.path());
         let b_token = node_token(own_node());
-        let (b_again, b_new) = (PathOffers::new(), side(&b_token, b_dir.path()));
+        let (b_again, b_new) = (offers_at(b_dir.path()), side(&b_token, b_dir.path()));
         let hold = a_offers.hold_for_test(super::PathStop::Save);
         let (older, newer) = std::thread::scope(|scope| {
             let older = scope.spawn(|| {
@@ -2028,11 +2118,7 @@ mod tests {
                     Duration::ZERO,
                 )
             });
-            let clock = std::time::Instant::now();
-            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(hold.is_reached(), "the Target save of A stops");
+            reach(&hold, "the Target save of A stops");
             let newer = exchange_in_real_time(
                 (&b_again, &b_new, &b_id),
                 (&a_offers, &a_own, &a_id),
@@ -2047,11 +2133,15 @@ mod tests {
             "A holds the new token of B"
         );
         assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
-        assert_eq!(older.1, ExchangeEnd::Older, "A refuses its older save");
+        assert_eq!(older.1, ExchangeEnd::Stale, "A takes nothing");
         assert_eq!(
             older.0,
             ExchangeEnd::Nothing,
-            "the old opener gets no answer"
+            "the old opener gets path_none"
+        );
+        assert!(
+            b_again.confirmed(&b_new, &a_id),
+            "B holds the mark of its new offer"
         );
 
         let ends = exchange_with(
@@ -2070,7 +2160,7 @@ mod tests {
             "A holds the current token of B"
         );
         assert!(
-            **b_file.peer_token() == *a_own.token,
+            **b_file.peer_token() == token_of(&a_own),
             "B holds the current token of A"
         );
         assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
@@ -2079,10 +2169,13 @@ mod tests {
 
     /// The end of a node and the start of a new node each end the life of
     /// the old node. The profile folder and its peer folder stay, so only
-    /// the life refuses the save.
+    /// the life refuses the save. The start of a new node also clears the
+    /// own client keys and the causes of the old life: the new life sends
+    /// a new key after the loss of the peer file.
     ///
-    /// Falsification: let `TailcatPaths::clear_node` or `set_node` skip the
-    /// end of the life. The save then lands, and the test goes RED.
+    /// Falsification: let `TailcatPaths::set_node` put the new node in the
+    /// slot before the end of the old life. The old life then stays live,
+    /// its save lands, and the test goes RED.
     #[test]
     fn lan_tailcat_the_end_of_a_node_ends_its_life() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2091,23 +2184,43 @@ mod tests {
         let store = Arc::new(std::sync::Mutex::new(
             lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
         ));
-        let paths = Arc::new(TailcatPaths::new(store));
+        let paths = Arc::new(TailcatPaths::new(store, store_dir.path()));
         let (stack, node) = start_closed_node();
         let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
             .unwrap()
             .as_str()
             .to_string();
-        let save = |own: &OwnSide| {
-            let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
-            tokio::runtime::Builder::new_current_thread()
+        let answer = |own: &OwnSide, body: Vec<u8>| {
+            let mut stream = FakeStream::new(vec![body]);
+            let end = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(paths.offers().answer(&mut stream, Some(own), &peer()))
+                .block_on(
+                    paths
+                        .offers()
+                        .answer(&mut stream, Some(own), &peer(), &live()),
+                );
+            (end, stream)
         };
+        let save = |own: &OwnSide| answer(own, offer_body("tailcat", &token)).0;
         paths.set_node("cat", tmp.path(), &stack);
         let first = paths.own_side().expect("the node runs");
+        let (end, stream) = answer(&first, offer_body("tailcat", &token));
+        assert_eq!(end, ExchangeEnd::Saved);
+        let first_key = sent_client_key(&stream);
+        std::fs::remove_file(peer_path(tmp.path(), &peer())).unwrap();
+        let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
+        let (end, _) = answer(&first, offer_body("tailcat", &refused));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(paths.offers().cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS));
+
         paths.set_node("cat", tmp.path(), &stack);
+        assert_eq!(
+            paths.offers().cause_of(&peer()),
+            None,
+            "a new node clears the causes of the old life"
+        );
         assert_eq!(
             save(&first),
             ExchangeEnd::WriteFailed,
@@ -2115,28 +2228,42 @@ mod tests {
         );
         assert!(load_peer(tmp.path(), &peer()).is_none());
         let second = paths.own_side().expect("the node runs");
+        let (end, stream) = answer(&second, offer_body("tailcat", &token));
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(
+            sent_client_key(&stream) != first_key,
+            "a new node clears the keys of the old life"
+        );
+        let bytes = std::fs::read(peer_path(tmp.path(), &peer())).unwrap();
         paths.clear_node("cat");
         assert_eq!(
             save(&second),
             ExchangeEnd::WriteFailed,
             "the end of the node ends its life"
         );
-        assert!(load_peer(tmp.path(), &peer()).is_none(), "no file");
+        assert_eq!(
+            std::fs::read(peer_path(tmp.path(), &peer())).unwrap(),
+            bytes,
+            "no write"
+        );
         assert!(peers_dir(tmp.path()).is_dir(), "the peer folder stays");
     }
 
-    /// An older save of the Target sends no answer and closes the stream.
-    /// The opener then saves nothing and holds no mark.
+    /// An older save of the Target with the same values goes on after a
+    /// newer exchange. Its number is lower, but the file holds the values
+    /// of its request. So the Target answers with its own offer, and the
+    /// opener sets its mark. The marks of both ends are then true.
     ///
-    /// Falsification: let `PathOffers::answer` send its answer after an
-    /// `Older` end. The opener then saves, and the test goes RED.
+    /// Falsification: let the Target answer `path_none` to each number
+    /// that is not higher. The opener then sets no mark, and the test goes
+    /// RED.
     #[test]
-    fn an_older_save_of_the_target_sends_no_answer() {
+    fn an_older_equal_offer_of_the_target_gets_the_own_offer() {
         let a_dir = tempfile::TempDir::new().unwrap();
         let b_dir = tempfile::TempDir::new().unwrap();
         let a_id = lptr_identity::DeviceId::from_spki(b"point a of the answer order test");
         let b_id = lptr_identity::DeviceId::from_spki(b"point b of the answer order test");
-        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
         let a_own = side(&node_token(own_node()), a_dir.path());
         let b_own = side(&node_token(own_node()), b_dir.path());
         let hold = b_offers.hold_for_test(super::PathStop::Save);
@@ -2148,11 +2275,7 @@ mod tests {
                     Duration::ZERO,
                 )
             });
-            let clock = std::time::Instant::now();
-            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(hold.is_reached(), "the Target save of B stops");
+            reach(&hold, "the Target save of B stops");
             let newer = exchange_in_real_time(
                 (&b_offers, &b_own, &b_id),
                 (&a_offers, &a_own, &a_id),
@@ -2162,9 +2285,10 @@ mod tests {
             (older.join().unwrap(), newer)
         });
         assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
-        assert_eq!(older.1, ExchangeEnd::Older, "B refuses its older save");
-        assert_eq!(older.0, ExchangeEnd::Nothing, "A gets no answer");
+        assert_eq!(older.1, ExchangeEnd::Kept, "B already holds the values");
+        assert_eq!(older.0, ExchangeEnd::Saved, "A writes its mark");
         assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+        assert!(b_offers.confirmed(&b_own, &a_id), "B holds the mark");
         assert!(mark_is_true(
             (&a_offers, &a_own, &a_id),
             (b_dir.path(), &b_id)
@@ -2241,7 +2365,7 @@ mod tests {
         };
         let first = record("first", 41);
         let second = record("second", 42);
-        let paths = Arc::new(TailcatPaths::new(Arc::clone(&store)));
+        let paths = Arc::new(TailcatPaths::new(Arc::clone(&store), store_dir.path()));
         let (stack, node) = start_closed_node();
         paths.set_node("cat", tmp.path(), &stack);
         let own = paths.own_side().expect("the node runs");
@@ -2255,7 +2379,11 @@ mod tests {
                 .as_str()
                 .to_string();
             let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
-            runtime.block_on(paths.offers().answer(&mut stream, Some(&own), peer))
+            runtime.block_on(
+                paths
+                    .offers()
+                    .answer(&mut stream, Some(&own), peer, &live()),
+            )
         };
         assert_eq!(save(&first), ExchangeEnd::Saved);
         assert!(paths.apply_peers(), "the node takes the first list");
@@ -2285,72 +2413,165 @@ mod tests {
         assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
-    /// The peer file already holds the same token, the same client key,
-    /// and the same mark. A second exchange with the same offer then
-    /// writes no file: the file keeps its inode and its bytes. The answer
-    /// stays the own offer.
+    /// A call of the peer list holds the life of the old node. A new node
+    /// then starts. The new node stays out of the slot until the old life
+    /// ends, so no exchange sees it while the old life still runs. After
+    /// the release, the slot holds the new node.
     ///
-    /// Falsification: let `PathOffers::take_offer` write an equal file.
-    /// The rename then gives the file a new inode, and the test goes RED.
+    /// Falsification: let `TailcatPaths::set_node` put the new node in the
+    /// slot before it ends the old life. The slot then shows the new node
+    /// during the hold, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_new_node_waits_for_the_end_of_the_old_life() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let paths = Arc::new(TailcatPaths::new(store, store_dir.path()));
+        let (stack, _) = start_closed_node();
+        paths.set_node("old", tmp.path(), &stack);
+        let hold = paths.offers().hold_for_test(super::PathStop::PeerList);
+        let seen = std::thread::scope(|scope| {
+            let list = scope.spawn(|| paths.apply_peers());
+            reach(&hold, "the call of the peer list holds the old life");
+            let start = scope.spawn(|| paths.set_node("new", tmp.path(), &stack));
+            // The wait proves that nothing happens while the old life
+            // runs. No state marks the blocked start, so no poll can end
+            // the wait early.
+            let clock = std::time::Instant::now();
+            let mut seen = Vec::new();
+            while clock.elapsed() < Duration::from_millis(500) {
+                seen.push(paths.node_profile_for_test());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            hold.release();
+            list.join().unwrap();
+            start.join().unwrap();
+            seen
+        });
+        assert!(
+            seen.iter().all(|profile| profile.as_deref() != Some("new")),
+            "no exchange sees the new node while the old life runs: {seen:?}"
+        );
+        assert_eq!(paths.node_profile_for_test().as_deref(), Some("new"));
+        paths.clear_node("new");
+    }
+
+    /// The peer file holds the same token and the same client key, and a
+    /// mark of an earlier opener exchange. A second offer with the same
+    /// values and a higher number writes no file: the file keeps its
+    /// inode, its bytes, and its mark. The answer stays the own offer with
+    /// a higher number. A missing file is not equal, and a new token is
+    /// not equal: each one is saved.
+    ///
+    /// Falsification: let `PathOffers::save` write a file with equal
+    /// values. The rename then gives the file a new inode, and the test
+    /// goes RED.
     #[cfg(unix)]
     #[test]
     fn an_equal_offer_writes_nothing() {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, first, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Saved);
         let path = peer_path(tmp.path(), &peer());
+        // An earlier opener exchange left a mark in the file.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["confirmed_offer"] = serde_json::Value::String("ab".repeat(32));
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         let (inode, bytes) = (
             std::fs::metadata(&path).unwrap().ino(),
             std::fs::read(&path).unwrap(),
         );
         let (end, second, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Kept, "the save writes nothing");
-        assert_eq!(second.sent, first.sent, "the same answer");
+        let number = |stream: &FakeStream| match answer_of(stream) {
+            lptr_proto::PathMsg::Offer {
+                token,
+                client_key,
+                number,
+                ..
+            } => (token.to_string(), client_key, number),
+            other => panic!("the answer is the own offer: {other:?}"),
+        };
+        let (first_answer, second_answer) = (number(&first), number(&second));
+        assert_eq!(first_answer.0, second_answer.0, "the same token");
+        assert_eq!(first_answer.1, second_answer.1, "the same client key");
+        assert!(second_answer.2 > first_answer.2, "a higher number");
         assert_eq!(
             std::fs::metadata(&path).unwrap().ino(),
             inode,
             "no new file"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the same bytes");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "the same bytes and mark"
+        );
 
+        std::fs::remove_file(&path).unwrap();
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved, "a missing file is not equal");
+        let inode = std::fs::metadata(&path).unwrap().ino();
         let other = node_token(own_node());
         let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &other)]);
         assert_eq!(end, ExchangeEnd::Saved, "a new token is saved");
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file");
     }
 
-    /// The peer file holds the same offer, but the file has mode 0644 and
-    /// its folder mode 0755. The same offer then writes the file again, and
-    /// both modes are private again.
+    /// The peer file holds the same offer, but one mode is wrong. Each
+    /// fault runs alone: the file with mode 0644, the file with the user
+    /// bit 04600, the folder with mode 0755, and the folder with the group
+    /// bit 02700. The same offer with a higher number then writes the file
+    /// again, and both modes are private again. The repaired file is kept.
     ///
-    /// Falsification: let `PathOffers::take_offer` skip the compare of the
-    /// modes. The offer is then kept, and the test goes RED.
+    /// Falsification: let `private_modes` compare the low nine bits only.
+    /// The file with mode 04600 is then kept, and the test goes RED.
     #[cfg(unix)]
     #[test]
     fn an_equal_offer_repairs_the_file_modes() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::TempDir::new().unwrap();
-        let own = own_side(tmp.path());
-        let offers = PathOffers::new();
-        let token = node_token(own_node());
-        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-        assert_eq!(end, ExchangeEnd::Saved);
-        let path = peer_path(tmp.path(), &peer());
+        let full_mode =
+            |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
         let set = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
         };
-        set(&path, 0o644);
-        set(&peers_dir(tmp.path()), 0o755);
-        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-        assert_eq!(end, ExchangeEnd::Saved, "a wrong mode is no equal file");
-        assert_eq!(mode_of(&path), 0o600);
-        assert_eq!(mode_of(&peers_dir(tmp.path())), 0o700);
-        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-        assert_eq!(end, ExchangeEnd::Kept, "the repaired file is kept");
+        for (what, in_folder, mode) in [
+            ("the file with 0644", false, 0o644),
+            ("the file with 04600", false, 0o4600),
+            ("the folder with 0755", true, 0o755),
+            ("the folder with 02700", true, 0o2700),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let own = own_side(tmp.path());
+            let offers = offers_at(tmp.path());
+            let token = node_token(own_node());
+            let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+            assert_eq!(end, ExchangeEnd::Saved, "{what}");
+            let path = peer_path(tmp.path(), &peer());
+            let target = if in_folder {
+                peers_dir(tmp.path())
+            } else {
+                path.clone()
+            };
+            set(&target, mode);
+            assert_eq!(full_mode(&target), mode, "{what}: the fault is in place");
+            let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+            assert_eq!(
+                end,
+                ExchangeEnd::Saved,
+                "{what}: a wrong mode is no equal file"
+            );
+            assert_eq!(full_mode(&path), 0o600, "{what}");
+            assert_eq!(full_mode(&peers_dir(tmp.path())), 0o700, "{what}");
+            let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+            assert_eq!(end, ExchangeEnd::Kept, "{what}: the repaired file is kept");
+        }
     }
 
     /// The client key of the own offer in one answer.
@@ -2361,33 +2582,47 @@ mod tests {
         }
     }
 
-    /// A refused offer leaves a client key of the profile in the cache.
-    /// Another profile then makes its own key for the same peer. The end of
-    /// the first profile clears its keys: a new life of it makes a new key
-    /// too.
+    /// A profile keeps one own client key for a peer for its whole life.
+    /// The memory keeps the key after a save, and a deleted peer file
+    /// selects no other key. Another profile makes its own key for the
+    /// same peer. The end of the first profile clears its keys and its
+    /// causes: a new life of it makes a new key.
     ///
-    /// Falsification: let the cache of the client keys take the Device ID
-    /// alone as its key. The second profile then sends the key of the
-    /// first, and the test goes RED.
+    /// Falsification: let a save remove the key from the memory. The save
+    /// after the delete of the file then makes a new key, and the test
+    /// goes RED.
     #[test]
     fn a_cached_client_key_stays_with_its_profile() {
         let first_dir = tempfile::TempDir::new().unwrap();
         let other_dir = tempfile::TempDir::new().unwrap();
-        let offers = PathOffers::new();
+        let offers = offers_at(first_dir.path());
+        let token = node_token(own_node());
         let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
         let first = own_side(first_dir.path());
-        let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
-        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
         let cached = sent_client_key(&stream);
-        let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
-        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        std::fs::remove_file(peer_path(first_dir.path(), &peer())).unwrap();
+        let other_token = node_token(own_node());
+        let (end, stream, _) =
+            answer_with(&offers, &first, vec![offer_body("tailcat", &other_token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
         assert!(
             sent_client_key(&stream) == cached,
-            "one profile keeps its key"
+            "one life keeps its key after the loss of the file"
         );
+        let file = load_peer(first_dir.path(), &peer()).expect("the file");
+        let public = lptr_transport::tailcat::client_public_key(file.own_client_key()).unwrap();
+        assert_eq!(
+            client_key_bytes(&public),
+            Some(cached),
+            "the file holds that key"
+        );
+        let (end, _, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
 
         let other = own_side(other_dir.path());
-        let (_, stream, _) = answer_with(&offers, &other, vec![offer_body("tailcat", &refused)]);
+        let (_, stream, _) = answer_with(&offers, &other, vec![offer_body("tailcat", &token)]);
         assert!(
             sent_client_key(&stream) != cached,
             "another profile gets its own key"
@@ -2396,8 +2631,9 @@ mod tests {
         first.life.end();
         offers.forget_profile(first_dir.path());
         assert_eq!(offers.cause_of(&peer()), None, "the end clears the causes");
+        std::fs::remove_file(peer_path(first_dir.path(), &peer())).unwrap();
         let again = own_side(first_dir.path());
-        let (_, stream, _) = answer_with(&offers, &again, vec![offer_body("tailcat", &refused)]);
+        let (_, stream, _) = answer_with(&offers, &again, vec![offer_body("tailcat", &token)]);
         assert!(
             sent_client_key(&stream) != cached,
             "the end clears the keys"
@@ -2426,7 +2662,7 @@ mod tests {
     #[test]
     fn a_refused_offer_leaves_the_saved_file() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, _, _) = answer_with(
             &offers,
@@ -2457,7 +2693,7 @@ mod tests {
     fn an_unknown_network_gets_path_none() {
         let tmp = tempfile::TempDir::new().unwrap();
         let own = own_side(tmp.path());
-        let offers = PathOffers::new();
+        let offers = offers_at(tmp.path());
         let token = node_token(own_node());
         let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("other", &token)]);
         assert_eq!(end, ExchangeEnd::Nothing);
@@ -2474,7 +2710,7 @@ mod tests {
             .build()
             .unwrap();
         let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
-        let end = runtime.block_on(offers.answer(&mut stream, None, &peer()));
+        let end = runtime.block_on(offers.answer(&mut stream, None, &peer(), &live()));
         assert_eq!(end, ExchangeEnd::Nothing);
         assert_eq!(
             lptr_proto::decode_path_msg(&stream.sent[0]),
@@ -2500,5 +2736,577 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(saved_peers(tmp.path()).is_empty());
         assert!(!path.exists(), "the list deletes the broken file too");
+    }
+
+    // -- The order of the offers and the mark of the opener --
+
+    /// The Target takes an offer with number 20. An offer with other
+    /// values and number 10 then changes nothing and gets `path_none`. So
+    /// does an offer with other values and the same number 20. The same
+    /// values with a number that is not higher get the own offer: the file
+    /// already holds them.
+    ///
+    /// Falsification: let the number compare of `PathOffers::save` take an
+    /// equal number. The offer with other values and number 20 is then
+    /// saved, and the test goes RED.
+    #[test]
+    fn a_lower_number_keeps_the_offer_of_the_higher_number() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let (newer, older) = (node_token(own_node()), node_token(own_node()));
+        let (end, stream, _) =
+            answer_with(&offers, &own, vec![numbered_body("tailcat", &newer, 20)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(!is_none_answer(&stream), "the own offer");
+        for number in [10, 20] {
+            let (end, stream, lines) = answer_with(
+                &offers,
+                &own,
+                vec![numbered_body("tailcat", &older, number)],
+            );
+            assert_eq!(end, ExchangeEnd::Stale, "number {number}");
+            assert!(is_none_answer(&stream), "number {number}: path_none");
+            let file = load_peer(tmp.path(), &peer()).expect("the file");
+            assert_eq!(
+                **file.peer_token(),
+                newer,
+                "number {number}: the offer of 20 stays"
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("not higher")),
+                "{lines:?}"
+            );
+        }
+        let (end, stream, _) =
+            answer_with(&offers, &own, vec![numbered_body("tailcat", &newer, 10)]);
+        assert_eq!(end, ExchangeEnd::Kept, "the file holds the values");
+        assert!(!is_none_answer(&stream), "the own offer");
+    }
+
+    /// Run the Target side of one exchange on the Session `session`, in a
+    /// thread of the test. Give the end and the stream.
+    fn answer_on(
+        offers: &PathOffers,
+        own: &OwnSide,
+        body: Vec<u8>,
+        session: &StreamSession,
+    ) -> (ExchangeEnd, FakeStream) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut stream = FakeStream::new(vec![body]);
+        let end = runtime.block_on(offers.answer(&mut stream, Some(own), &peer(), session));
+        (end, stream)
+    }
+
+    /// The save of an old offer stops. A newer offer is saved, and the
+    /// peer file is then deleted. The held save goes on: it writes no
+    /// file, and its answer is `path_none`.
+    ///
+    /// Falsification: let `PathOffers::save` leave the record as it was. The
+    /// held save then finds no record, it writes the old offer, and the test
+    /// goes RED.
+    #[test]
+    fn a_held_old_save_writes_no_file_after_a_newer_offer_and_a_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let (old, new) = (node_token(own_node()), node_token(own_node()));
+        let hold = offers.hold_for_test(super::PathStop::Save);
+        let (held, newer) = std::thread::scope(|scope| {
+            let held = scope
+                .spawn(|| answer_on(&offers, &own, numbered_body("tailcat", &old, 10), &live()));
+            reach(&hold, "the old save stops");
+            let newer = answer_on(&offers, &own, numbered_body("tailcat", &new, 20), &live()).0;
+            std::fs::remove_file(peer_path(tmp.path(), &peer())).unwrap();
+            hold.release();
+            (held.join().unwrap(), newer)
+        });
+        assert_eq!(newer, ExchangeEnd::Saved);
+        assert_eq!(held.0, ExchangeEnd::Stale);
+        assert!(is_none_answer(&held.1), "path_none");
+        assert!(!peer_path(tmp.path(), &peer()).exists(), "no file");
+    }
+
+    /// The save of an offer stops. The Session of its stream then closes.
+    /// The held save goes on: it writes no file, and its answer is
+    /// `path_none`.
+    ///
+    /// Falsification: drop the check of the Session in `PathOffers::save`.
+    /// The held save then writes the file, and the test goes RED.
+    #[test]
+    fn a_held_save_on_a_closed_session_writes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let token = node_token(own_node());
+        let (stream_session, _sender, queue) = session();
+        let hold = offers.hold_for_test(super::PathStop::Save);
+        let held = std::thread::scope(|scope| {
+            let held = scope.spawn(|| {
+                answer_on(
+                    &offers,
+                    &own,
+                    offer_body("tailcat", &token),
+                    &stream_session,
+                )
+            });
+            reach(&hold, "the save stops");
+            drop(queue);
+            hold.release();
+            held.join().unwrap()
+        });
+        assert_eq!(held.0, ExchangeEnd::Closed);
+        assert!(is_none_answer(&held.1), "path_none");
+        assert!(!peer_path(tmp.path(), &peer()).exists(), "no file");
+    }
+
+    /// A holds the offer of B with no mark. A then opens an exchange with
+    /// an offer that fails check two of B. B answers `path_none`, and A
+    /// sets no mark in its file.
+    ///
+    /// Falsification: let the opener set its mark at a `path_none` answer.
+    /// The file of A then holds a mark, and the test goes RED.
+    #[test]
+    fn an_offer_that_fails_check_two_gets_path_none_and_no_mark() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the check test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the check test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(
+            &node_token(with(own_node(), "HostName", "relay.example.org")),
+            a_dir.path(),
+        );
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let ends = exchange_with(
+            (&b_offers, &b_own, &b_id),
+            (&a_offers, &a_own, &a_id),
+            Fault::None,
+        );
+        assert_eq!(
+            ends,
+            (
+                ExchangeEnd::Refused(OfferFault::RelayDiffers),
+                Some(ExchangeEnd::Saved)
+            )
+        );
+        assert!(
+            load_peer(a_dir.path(), &b_id).is_some(),
+            "A holds the offer of B"
+        );
+
+        let ends = exchange_with(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        assert_eq!(
+            ends,
+            (
+                ExchangeEnd::Nothing,
+                Some(ExchangeEnd::Refused(OfferFault::RelayDiffers))
+            )
+        );
+        let file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(file.confirmed_offer(), None, "A sets no mark");
+        assert!(!a_offers.confirmed(&a_own, &b_id));
+        assert!(load_peer(b_dir.path(), &a_id).is_none(), "B saves nothing");
+    }
+
+    /// An opener sets its mark also when it takes no value of the answer.
+    /// The answer of B fails check two of A. A holds a peer file, so A
+    /// sets the mark of its offer, and the write keeps the other fields.
+    ///
+    /// Falsification: let the opener set no mark when the answer fails its
+    /// check. A then holds no mark, and the test goes RED.
+    #[test]
+    fn an_opener_sets_its_mark_when_it_takes_no_value() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the opener mark test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the opener mark test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_good = side(&node_token(own_node()), b_dir.path());
+        let ends = exchange_with(
+            (&b_offers, &b_good, &b_id),
+            (&a_offers, &a_own, &a_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Saved)));
+        let before = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(before.confirmed_offer(), None);
+
+        let b_far = side(
+            &node_token(with(own_node(), "HostName", "relay.example.org")),
+            b_dir.path(),
+        );
+        let ends = exchange_with(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_far, &b_id),
+            Fault::None,
+        );
+        assert_eq!(
+            ends,
+            (
+                ExchangeEnd::Refused(OfferFault::RelayDiffers),
+                Some(ExchangeEnd::Kept)
+            )
+        );
+        let after = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+        assert_eq!(
+            **after.peer_token(),
+            **before.peer_token(),
+            "the token stays"
+        );
+        assert_eq!(after.peer_client_key(), before.peer_client_key());
+        assert_eq!(**after.own_client_key(), **before.own_client_key());
+        assert!(mark_is_true(
+            (&a_offers, &a_own, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+    }
+
+    /// A opens one exchange, and B is only its Target. B then holds no
+    /// mark. At the next linked Session, B opens one exchange. A already
+    /// holds the values, so A writes nothing. B writes only its mark. Both
+    /// ends then hold their mark, so no further exchange follows.
+    ///
+    /// Falsification: let the save of a Target write the mark of its own
+    /// offer. B then holds a mark after the first exchange, and the test
+    /// goes RED.
+    #[test]
+    fn an_end_that_was_only_the_target_opens_one_exchange_for_its_mark() {
+        use std::os::unix::fs::MetadataExt;
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the target mark test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the target mark test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let ends = exchange_with(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Saved)));
+        assert!(
+            a_offers.confirmed(&a_own, &b_id),
+            "the opener holds its mark"
+        );
+        assert!(
+            !b_offers.confirmed(&b_own, &a_id),
+            "the Target holds no mark"
+        );
+        let a_path = peer_path(a_dir.path(), &b_id);
+        let (a_inode, a_bytes) = (
+            std::fs::metadata(&a_path).unwrap().ino(),
+            std::fs::read(&a_path).unwrap(),
+        );
+        let b_before = load_peer(b_dir.path(), &a_id).expect("the file of B");
+
+        let ends = exchange_with(
+            (&b_offers, &b_own, &b_id),
+            (&a_offers, &a_own, &a_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Kept)));
+        assert_eq!(
+            std::fs::metadata(&a_path).unwrap().ino(),
+            a_inode,
+            "A writes nothing"
+        );
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_bytes);
+        let b_after = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(
+            **b_after.peer_token(),
+            **b_before.peer_token(),
+            "B writes only its mark"
+        );
+        assert_eq!(b_after.peer_client_key(), b_before.peer_client_key());
+        assert_eq!(**b_after.own_client_key(), **b_before.own_client_key());
+        assert!(b_offers.confirmed(&b_own, &a_id), "B holds its mark");
+        assert!(a_offers.confirmed(&a_own, &b_id), "A keeps its mark");
+    }
+
+    /// Two messages for one peer, with the start of a new node between
+    /// them. The later message has the higher number and the token of the
+    /// new node. The own side of the old node then composes nothing.
+    ///
+    /// Falsification: let `PathOffers::compose` skip the check of the life.
+    /// The old own side then sends a message, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_new_node_gives_a_higher_number_and_its_own_token() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let paths = Arc::new(TailcatPaths::new(store, store_dir.path()));
+        let message = |stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+                       node: &serde_json::Value| {
+            paths.set_node("cat", tmp.path(), stack);
+            let own = paths.own_side().expect("the node runs");
+            let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+                .unwrap()
+                .as_str()
+                .to_string();
+            let (end, stream) =
+                answer_on(paths.offers(), &own, offer_body("tailcat", &token), &live());
+            assert_eq!(end, ExchangeEnd::Saved);
+            let lptr_proto::PathMsg::Offer { token, number, .. } = answer_of(&stream) else {
+                panic!("the answer is the own offer");
+            };
+            let node_token = stack.as_tailcat().expect("a Tailcat node").token();
+            (own, token.to_string(), number, node_token.to_string())
+        };
+        let (first_stack, first_node) = start_closed_node();
+        let (second_stack, second_node) = start_closed_node();
+        let (first_own, first_token, first_number, first_node_token) =
+            message(&first_stack, &first_node);
+        let (_, second_token, second_number, second_node_token) =
+            message(&second_stack, &second_node);
+        assert_eq!(first_token, first_node_token);
+        assert_eq!(second_token, second_node_token, "the token of the new node");
+        assert_ne!(first_token, second_token);
+        assert!(second_number > first_number, "the higher number");
+        let mut stream = FakeStream::new(vec![]);
+        let (end, _) = run_paused(
+            paths
+                .offers()
+                .open(&mut stream, &first_own, &peer(), &live()),
+        );
+        assert_eq!(end, ExchangeEnd::Nothing);
+        assert!(stream.sent.is_empty(), "an ended life composes nothing");
+        paths.clear_node("cat");
+    }
+
+    /// A opens with its first offer, and the answer of B does not arrive.
+    /// B saved that offer. A starts a new node with a new token. B opens,
+    /// and the save of A stops. The Session then closes, and the save
+    /// goes on. A saves nothing, B gets `path_none`, and no end holds a
+    /// mark. The next linked Session gives each end the current values of
+    /// the other end and a true mark.
+    ///
+    /// Falsification: drop the check of the Session in `PathOffers::save`.
+    /// A then answers with its offer, B sets a mark for an offer that A
+    /// holds, and the count of the marks goes RED.
+    #[test]
+    fn a_target_save_after_the_session_closed_leaves_no_false_mark() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the queued target test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the queued target test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_first = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let ends = exchange_with(
+            (&a_offers, &a_first, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::AnswerLost,
+        );
+        assert_eq!(ends, (ExchangeEnd::Nothing, Some(ExchangeEnd::Saved)));
+        a_first.life.end();
+        a_offers.forget_profile(a_dir.path());
+        let a_new = side(&node_token(own_node()), a_dir.path());
+
+        let (stream_session, _sender, queue) = session();
+        let hold = a_offers.hold_for_test(super::PathStop::Save);
+        let ends = std::thread::scope(|scope| {
+            let queued = scope.spawn(|| {
+                exchange_on(
+                    (&b_offers, &b_own, &b_id),
+                    (&a_offers, &a_new, &a_id),
+                    Duration::ZERO,
+                    &stream_session,
+                )
+            });
+            reach(&hold, "the Target save of A stops");
+            drop(queue);
+            hold.release();
+            queued.join().unwrap()
+        });
+        assert_eq!(ends, (ExchangeEnd::Nothing, ExchangeEnd::Closed));
+        assert!(load_peer(a_dir.path(), &b_id).is_none(), "A saves nothing");
+        let marks = [
+            a_offers.confirmed(&a_new, &b_id),
+            b_offers.confirmed(&b_own, &a_id),
+        ];
+        assert_eq!(marks, [false, false], "no end holds a mark");
+
+        exchange_with(
+            (&a_offers, &a_new, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        exchange_with(
+            (&b_offers, &b_own, &b_id),
+            (&a_offers, &a_new, &a_id),
+            Fault::None,
+        );
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(
+            **b_file.peer_token(),
+            token_of(&a_new),
+            "B holds the new token"
+        );
+        assert!(a_offers.confirmed(&a_new, &b_id) && b_offers.confirmed(&b_own, &a_id));
+        assert!(mark_is_true(
+            (&a_offers, &a_new, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+        assert!(mark_is_true(
+            (&b_offers, &b_own, &b_id),
+            (a_dir.path(), &a_id)
+        ));
+    }
+
+    /// Both ends hold their marks. A loses its number file and its key
+    /// file, and its Service starts again with an earlier clock. Its new
+    /// offer has a lower number, so B takes nothing and answers
+    /// `path_none`. A then holds no mark, and B keeps the old values with
+    /// no false mark. A restart of B clears its record, and the next
+    /// exchange gives B the new values and A its mark.
+    ///
+    /// Falsification: let the Target answer with its offer when the number
+    /// is not higher and the values differ. A then holds a mark of an offer
+    /// that B does not hold, and the test goes RED.
+    #[test]
+    fn an_offer_after_a_lost_number_file_gets_path_none_until_the_peer_restarts() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let (a_data, b_data) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the lost number test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the lost number test");
+        let a_offers = offers_at_clock(a_data.path(), 3000);
+        let b_offers = offers_at_clock(b_data.path(), 1000);
+        let a_first = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        exchange_with(
+            (&a_offers, &a_first, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        exchange_with(
+            (&b_offers, &b_own, &b_id),
+            (&a_offers, &a_first, &a_id),
+            Fault::None,
+        );
+        assert!(a_offers.confirmed(&a_first, &b_id) && b_offers.confirmed(&b_own, &a_id));
+
+        std::fs::remove_file(a_data.path().join(NUMBER_FILE)).unwrap();
+        let a_offers = offers_at_clock(a_data.path(), 5);
+        let a_new = side(&node_token(own_node()), a_dir.path());
+        let ends = exchange_with(
+            (&a_offers, &a_new, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Nothing, Some(ExchangeEnd::Stale)));
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(
+            **b_file.peer_token(),
+            token_of(&a_first),
+            "B keeps the old values"
+        );
+        assert!(!a_offers.confirmed(&a_new, &b_id), "A holds no mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_new, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+        assert!(mark_is_true(
+            (&b_offers, &b_own, &b_id),
+            (a_dir.path(), &a_id)
+        ));
+
+        let b_offers = offers_at_clock(b_data.path(), 1000);
+        let ends = exchange_with(
+            (&a_offers, &a_new, &a_id),
+            (&b_offers, &b_own, &b_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Saved)));
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(
+            **b_file.peer_token(),
+            token_of(&a_new),
+            "B holds the new values"
+        );
+        assert!(a_offers.confirmed(&a_new, &b_id), "A holds its mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_new, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+    }
+
+    /// The save of B of an old offer of A with a high number stops. A loses
+    /// its number file, its Session closes, and its Service starts again
+    /// with a new token and lower numbers. A new exchange gives B the new
+    /// token. The held save then goes on: its Session is closed, so it
+    /// changes nothing, and the mark of A stays true.
+    ///
+    /// Falsification: drop the check of the Session in `PathOffers::save`.
+    /// The held save then writes the old token of A over the new one, and
+    /// the test goes RED.
+    #[test]
+    fn an_older_offer_on_a_closed_session_never_undoes_a_newer_save() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_data = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the closed session test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the closed session test");
+        let a_first_offers = offers_at_clock(a_data.path(), 3000);
+        let b_offers = offers_at(b_dir.path());
+        let a_first = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let (old_session, _sender, queue) = session();
+        let hold = b_offers.hold_for_test(super::PathStop::Save);
+        let a_new = side(&node_token(own_node()), a_dir.path());
+        let a_offers = std::thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                exchange_on(
+                    (&a_first_offers, &a_first, &a_id),
+                    (&b_offers, &b_own, &b_id),
+                    Duration::ZERO,
+                    &old_session,
+                )
+            });
+            reach(&hold, "the save of B of the old offer stops");
+            drop(queue);
+            a_first.life.end();
+            std::fs::remove_file(a_data.path().join(NUMBER_FILE)).unwrap();
+            let a_offers = offers_at_clock(a_data.path(), 2000);
+            let newer = exchange_in_real_time(
+                (&a_offers, &a_new, &a_id),
+                (&b_offers, &b_own, &b_id),
+                Duration::ZERO,
+            );
+            assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
+            hold.release();
+            assert_eq!(
+                older.join().unwrap(),
+                (ExchangeEnd::Nothing, ExchangeEnd::Closed)
+            );
+            a_offers
+        });
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert_eq!(
+            **b_file.peer_token(),
+            token_of(&a_new),
+            "B keeps the new token"
+        );
+        assert!(a_offers.confirmed(&a_new, &b_id), "A holds its mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_new, &a_id),
+            (b_dir.path(), &b_id)
+        ));
     }
 }

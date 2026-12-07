@@ -1814,19 +1814,20 @@ impl StreamGate {
 
     /// Give one admitted path stream to the path exchange.
     ///
-    /// A gate without the path exchange closes the stream.
-    /// The Session senders `sessions` let the exchange ask for one more
-    /// exchange with the peer.
+    /// A gate without the path exchange closes the stream. The weak
+    /// command sender `session` of the Session of the stream lets the
+    /// save check that the Session is still open.
     fn serve_path(
         &self,
         handle: StreamHandle,
         peer: &DeviceId,
-        sessions: &network::tailcat::SessionSenders,
+        session: Option<tokio::sync::mpsc::WeakSender<SessionCmd>>,
     ) -> bool {
         let Some(paths) = &self.paths else {
             return false;
         };
-        tokio::spawn(Arc::clone(paths).answer_stream(handle, peer.clone(), Arc::clone(sessions)));
+        let session = network::tailcat::StreamSession::of_weak(session);
+        tokio::spawn(Arc::clone(paths).answer_stream(handle, peer.clone(), session));
         true
     }
 
@@ -2617,11 +2618,12 @@ impl Daemon {
         // The peer list of the node reads the trust store. A build
         // without the Tailcat type has no node, so it keeps no store.
         #[cfg(feature = "net-tailcat")]
-        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new(Arc::clone(
-            &trust_store,
-        )));
+        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new(
+            Arc::clone(&trust_store),
+            &data_dir,
+        ));
         #[cfg(not(feature = "net-tailcat"))]
-        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new());
+        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new(&data_dir));
         Ok(Self {
             identity,
             trust_store,
@@ -7622,7 +7624,7 @@ where
                                                 Admitted::Path => gate.serve_path(
                                                     handle,
                                                     &peer_id,
-                                                    &session_channels,
+                                                    channel_identity.clone(),
                                                 ),
                                             });
                                         if !served
