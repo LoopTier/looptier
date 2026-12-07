@@ -987,6 +987,7 @@ impl PathOffers {
 
     /// Forget the client keys and the causes of the profile with the
     /// folder `dir`. The life of the profile ended before the call.
+    #[cfg(feature = "net-tailcat")]
     pub(crate) fn forget_profile(&self, dir: &Path) {
         if let Ok(mut keys) = self.own_keys.lock() {
             keys.retain(|(folder, _), _| folder != dir);
