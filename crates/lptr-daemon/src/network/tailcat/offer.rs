@@ -22,7 +22,7 @@
 //! Its outputs are a stream open, a file write, and the peer list of the
 //! node.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -530,28 +530,57 @@ mod library {
 /// The end of the profile waits for such a step. A later step finds the
 /// life ended and does nothing. So no step writes below the folder of a
 /// profile after its end.
+///
+/// The life also keeps the order of the exchanges of the profile. Each
+/// exchange takes a place when it starts. A save is refused when an
+/// exchange with a later place already saved for the same peer. So an
+/// older exchange never writes an old token over a newer one.
 #[derive(Debug)]
-pub(crate) struct ProfileLife(Mutex<bool>);
+pub(crate) struct ProfileLife(Mutex<LifeState>);
+
+/// The state behind the guard of a [`ProfileLife`].
+#[derive(Debug)]
+struct LifeState {
+    /// False after the end of the profile.
+    live: bool,
+    /// The place of the last exchange that started.
+    last_place: u64,
+    /// The place of the exchange that saved last, for each peer.
+    saved_place: HashMap<DeviceId, u64>,
+}
 
 impl ProfileLife {
     /// The life of a node that runs.
     #[cfg(feature = "net-tailcat")]
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(true)))
+        Arc::new(Self(Mutex::new(LifeState {
+            live: true,
+            last_place: 0,
+            saved_place: HashMap::new(),
+        })))
     }
 
     /// Keep the profile alive for one step. `None` means that the
     /// profile ended.
-    fn hold(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
-        let live = self.0.lock().ok()?;
-        (*live).then_some(live)
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, LifeState>> {
+        let state = self.0.lock().ok()?;
+        state.live.then_some(state)
+    }
+
+    /// The place of one exchange that starts now. A later exchange gets a
+    /// higher place.
+    fn place(&self) -> u64 {
+        self.0.lock().map_or(0, |mut state| {
+            state.last_place += 1;
+            state.last_place
+        })
     }
 
     /// End the profile. The call waits for a step that holds the life.
     #[cfg(feature = "net-tailcat")]
     pub(crate) fn end(&self) {
-        if let Ok(mut live) = self.0.lock() {
-            *live = false;
+        if let Ok(mut state) = self.0.lock() {
+            state.live = false;
         }
     }
 }
@@ -570,6 +599,9 @@ pub enum PathStop {
     PeerList,
     /// In the install task of a node, before the call of the peer list.
     Install,
+    /// In an exchange that this end opens, after the answer of the gate of
+    /// the peer. [`PathHold::fail`] then makes the open fail.
+    Open,
 }
 
 /// The longest stop at a [`PathStop`] (test hook).
@@ -579,35 +611,139 @@ pub const HOLD_BOUND: Duration = Duration::from_secs(30);
 /// One armed stop of the path exchange (test hook).
 ///
 /// The first step that reaches the stop waits there until the release,
-/// or until [`HOLD_BOUND`] passes.
+/// or until [`HOLD_BOUND`] passes. The hold records an end by the bound.
+/// A release after that end fails the test: the step then went on with
+/// no release, so the test did not hold the order that it names.
 #[cfg(any(test, feature = "test-util"))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PathHold {
-    reached: std::sync::atomic::AtomicBool,
-    released: std::sync::atomic::AtomicBool,
+    /// The stop of the hold. A failed release names it.
+    stop: PathStop,
+    /// One of the `HOLD_` states below.
+    state: std::sync::atomic::AtomicU8,
 }
+
+/// No step reached the hold.
+#[cfg(any(test, feature = "test-util"))]
+const HOLD_ARMED: u8 = 0;
+/// A step waits at the hold.
+#[cfg(any(test, feature = "test-util"))]
+const HOLD_REACHED: u8 = 1;
+/// The test released the step.
+#[cfg(any(test, feature = "test-util"))]
+const HOLD_RELEASED: u8 = 2;
+/// The bound ended the wait before the release.
+#[cfg(any(test, feature = "test-util"))]
+const HOLD_EXPIRED: u8 = 3;
+/// The test released the step with a fault.
+#[cfg(any(test, feature = "test-util"))]
+const HOLD_FAULTED: u8 = 4;
 
 #[cfg(any(test, feature = "test-util"))]
 impl PathHold {
+    /// An armed hold at `stop`.
+    fn new(stop: PathStop) -> Self {
+        Self {
+            stop,
+            state: std::sync::atomic::AtomicU8::new(HOLD_ARMED),
+        }
+    }
+
     /// Whether a step waits at the stop, or waited there.
     pub fn is_reached(&self) -> bool {
-        self.reached.load(std::sync::atomic::Ordering::SeqCst)
+        self.state.load(std::sync::atomic::Ordering::SeqCst) != HOLD_ARMED
     }
 
     /// Let the step go on.
+    ///
+    /// # Panics
+    ///
+    /// The call fails the test when no step reached the stop, or when
+    /// the bound ended the wait before this call. The text names the
+    /// stop.
+    #[track_caller]
     pub fn release(&self) {
-        self.released
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.end_with(HOLD_RELEASED);
+    }
+
+    /// Let the step go on with a fault. At [`PathStop::Open`], the open of
+    /// the stream then fails. At each other stop, the call is a release.
+    ///
+    /// # Panics
+    ///
+    /// The call fails the test in the cases of [`Self::release`].
+    #[track_caller]
+    pub fn fail(&self) {
+        self.end_with(HOLD_FAULTED);
+    }
+
+    /// End the wait of the step with the state `end`.
+    #[track_caller]
+    fn end_with(&self, end: u8) {
+        use std::sync::atomic::Ordering;
+        match self
+            .state
+            .compare_exchange(HOLD_REACHED, end, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) | Err(HOLD_RELEASED | HOLD_FAULTED) => {}
+            Err(HOLD_EXPIRED) => panic!(
+                "the hold at {:?} ended by its bound of {:?} before its release",
+                self.stop, HOLD_BOUND
+            ),
+            Err(_) => panic!("the hold at {:?} has no step at its release", self.stop),
+        }
+    }
+
+    /// One look at the hold. The answer is `Some(fault)` when the wait
+    /// ends: by the release, by a release with a fault, or by the bound.
+    /// An end by the bound is recorded.
+    fn look(&self, deadline: std::time::Instant) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        match self.state.load(Ordering::SeqCst) {
+            HOLD_RELEASED => Some(false),
+            HOLD_FAULTED => Some(true),
+            _ if std::time::Instant::now() >= deadline
+                && self
+                    .state
+                    .compare_exchange(
+                        HOLD_REACHED,
+                        HOLD_EXPIRED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok() =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
     }
 
     /// Mark the stop as reached, and block the thread until the release
-    /// or the bound.
-    fn wait(&self) {
-        use std::sync::atomic::Ordering;
-        self.reached.store(true, Ordering::SeqCst);
+    /// or the bound. The answer is true for a release with a fault.
+    fn wait(&self) -> bool {
+        self.state
+            .store(HOLD_REACHED, std::sync::atomic::Ordering::SeqCst);
         let deadline = std::time::Instant::now() + HOLD_BOUND;
-        while !self.released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        loop {
+            if let Some(fault) = self.look(deadline) {
+                return fault;
+            }
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The form of [`Self::wait`] for a task. The task gives its thread
+    /// back to the runtime while it waits.
+    async fn wait_in_task(&self) -> bool {
+        self.state
+            .store(HOLD_REACHED, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + HOLD_BOUND;
+        loop {
+            if let Some(fault) = self.look(deadline) {
+                return fault;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
 }
@@ -621,22 +757,33 @@ struct PathHolds(Mutex<Vec<(PathStop, Arc<PathHold>)>>);
 impl PathHolds {
     /// Arm one stop at `stop`.
     fn arm(&self, stop: PathStop) -> Arc<PathHold> {
-        let hold = Arc::new(PathHold::default());
+        let hold = Arc::new(PathHold::new(stop));
         if let Ok(mut armed) = self.0.lock() {
             armed.push((stop, Arc::clone(&hold)));
         }
         hold
     }
 
-    /// Wait at `stop` when a test armed it. The first step there takes
-    /// the stop.
-    fn wait_at(&self, stop: PathStop) {
-        let hold = self.0.lock().ok().and_then(|mut armed| {
+    /// Take the hold at `stop` when a test armed it. The first step there
+    /// takes the stop.
+    fn take(&self, stop: PathStop) -> Option<Arc<PathHold>> {
+        self.0.lock().ok().and_then(|mut armed| {
             let at = armed.iter().position(|(armed, _)| *armed == stop)?;
             Some(armed.remove(at).1)
-        });
-        if let Some(hold) = hold {
-            hold.wait();
+        })
+    }
+
+    /// Wait at `stop` when a test armed it. The answer is true for a
+    /// release with a fault.
+    fn wait_at(&self, stop: PathStop) -> bool {
+        self.take(stop).is_some_and(|hold| hold.wait())
+    }
+
+    /// The form of [`Self::wait_at`] for a task.
+    async fn wait_in_task_at(&self, stop: PathStop) -> bool {
+        match self.take(stop) {
+            Some(hold) => hold.wait_in_task().await,
+            None => false,
         }
     }
 }
@@ -688,6 +835,23 @@ pub(crate) enum ExchangeEnd {
     Refused(OfferFault),
     /// The peer file could not be written.
     WriteFailed,
+    /// An exchange that started later already saved for the peer. This
+    /// exchange saved nothing. The Target sends no answer. The end asks
+    /// for one more exchange.
+    Older,
+}
+
+/// One offer of a peer that an exchange takes, with the own values that
+/// its save keeps.
+struct Offer<'a> {
+    /// The connection token of the peer. It is a secret.
+    token: &'a Zeroizing<String>,
+    /// The public key of the tunnel client of the peer.
+    client_key: &'a [u8; lptr_proto::PATH_CLIENT_KEY_BYTES],
+    /// The private key of the own tunnel client for the peer.
+    own_key: Zeroizing<String>,
+    /// The mark of the own offer that went to the peer.
+    mark: String,
 }
 
 /// The offer state of the Service.
@@ -696,10 +860,13 @@ pub(crate) enum ExchangeEnd {
 /// also keeps the order of the file writes.
 ///
 /// The order of the locks of the path exchange is: the life of a
-/// profile, then `own_keys`, then `causes`. The node slot and the set of
-/// open exchanges of [`TailcatPaths`] are short locks. No step takes
-/// another lock while it holds one of them. No step holds one of them
-/// while it waits for the life of a profile.
+/// profile, then `own_keys`, then `causes`. The life also holds the order
+/// of the exchanges of the profile, so that order takes no lock of its
+/// own. The start of an exchange takes the life for its place only, and
+/// it holds no other lock then. The node slot and the map of open
+/// exchanges of [`TailcatPaths`] are short locks. No step takes another
+/// lock while it holds one of them. No step holds one of them while it
+/// waits for the life of a profile.
 pub struct PathOffers {
     /// The own client key of each peer before its file exists.
     ///
@@ -753,6 +920,23 @@ impl PathOffers {
     #[cfg(all(feature = "net-tailcat", any(test, feature = "test-util")))]
     pub(crate) fn wait_at(&self, stop: PathStop) {
         self.holds.wait_at(stop);
+    }
+
+    /// Hold the answer `opened` of the gate of the peer at
+    /// [`PathStop::Open`] when a test armed it (test hook). A release with
+    /// a fault closes the stream and gives a failed open.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn hold_open(
+        &self,
+        opened: Result<crate::StreamHandle, crate::PathOpenEnd>,
+    ) -> Result<crate::StreamHandle, crate::PathOpenEnd> {
+        if !self.holds.wait_in_task_at(PathStop::Open).await {
+            return opened;
+        }
+        if let Ok(stream) = opened {
+            stream.close().await;
+        }
+        Err(crate::PathOpenEnd::NoAnswer)
     }
 
     /// The cause of the peer whose last offer failed check two.
@@ -846,6 +1030,7 @@ impl PathOffers {
         own: &OwnSide,
         peer: &DeviceId,
     ) -> ExchangeEnd {
+        let place = own.life.place();
         let Some((offer, own_key, mark)) = self.own_offer(own, peer) else {
             stream.close().await;
             return ExchangeEnd::Nothing;
@@ -880,7 +1065,13 @@ impl PathOffers {
                 token,
                 client_key,
             }) if network == PATH_NETWORK_TAILCAT => {
-                self.take_offer(own, peer, &token, &client_key, own_key, mark)
+                let offer = Offer {
+                    token: &token,
+                    client_key: &client_key,
+                    own_key,
+                    mark,
+                };
+                self.take_offer(own, peer, offer, place).await
             }
             Ok(_) => {
                 tracing::debug!(
@@ -914,6 +1105,7 @@ impl PathOffers {
         own: Option<&OwnSide>,
         peer: &DeviceId,
     ) -> ExchangeEnd {
+        let place = own.map_or(0, |own| own.life.place());
         let first = match tokio::time::timeout(EXCHANGE_BOUND, stream.recv()).await {
             Ok(Some(body)) => decode_path_msg(&body),
             Ok(None) => return ExchangeEnd::Nothing,
@@ -939,8 +1131,14 @@ impl PathOffers {
                 Some(own),
             ) if network == PATH_NETWORK_TAILCAT => match self.own_offer(own, peer) {
                 Some((offer, own_key, mark)) => {
-                    let end = self.take_offer(own, peer, &token, &client_key, own_key, mark);
-                    if end == ExchangeEnd::WriteFailed {
+                    let taken = Offer {
+                        token: &token,
+                        client_key: &client_key,
+                        own_key,
+                        mark,
+                    };
+                    let end = self.take_offer(own, peer, taken, place).await;
+                    if matches!(end, ExchangeEnd::WriteFailed | ExchangeEnd::Older) {
                         stream.close().await;
                         return end;
                     }
@@ -985,16 +1183,22 @@ impl PathOffers {
     ///
     /// A failed check saves nothing, and it writes one line with the
     /// cause and no token. Check two sets the cause `relay_differs` for
-    /// the peer. A saved offer clears the cause.
-    fn take_offer(
+    /// the peer. A saved offer clears the cause. `place` is the place of
+    /// the exchange in the order of the profile. An exchange with a later
+    /// place that saved for the peer refuses this save.
+    async fn take_offer(
         &self,
         own: &OwnSide,
         peer: &DeviceId,
-        token: &Zeroizing<String>,
-        client_key: &[u8; lptr_proto::PATH_CLIENT_KEY_BYTES],
-        own_key: Zeroizing<String>,
-        mark: String,
+        offer: Offer<'_>,
+        place: u64,
     ) -> ExchangeEnd {
+        let Offer {
+            token,
+            client_key,
+            own_key,
+            mark,
+        } = offer;
         if let Err(fault) = check_offer(token, &own.source) {
             tracing::debug!(
                 "the path offer of {} is not saved: {}",
@@ -1009,7 +1213,7 @@ impl PathOffers {
             return ExchangeEnd::Refused(fault);
         }
         #[cfg(any(test, feature = "test-util"))]
-        self.holds.wait_at(PathStop::Save);
+        self.holds.wait_in_task_at(PathStop::Save).await;
         let file = PeerFile {
             v: PEER_VERSION,
             peer_token: token.clone(),
@@ -1019,13 +1223,20 @@ impl PathOffers {
         };
         // The profile stays alive while the save runs. A profile that
         // ended takes no file.
-        let Some(_live) = own.life.hold() else {
+        let Some(mut life) = own.life.hold() else {
             tracing::debug!(
                 "the path offer of {} is not saved: the profile ended",
                 peer.short()
             );
             return ExchangeEnd::WriteFailed;
         };
+        if life.saved_place.get(peer).is_some_and(|last| *last > place) {
+            tracing::debug!(
+                "the path offer of {} is not saved: a later exchange saved first",
+                peer.short()
+            );
+            return ExchangeEnd::Older;
+        }
         // The write and the removal of the key from the map of the keys
         // run under one lock. A file that holds the same values stays.
         let written = match self.own_keys.lock() {
@@ -1038,6 +1249,7 @@ impl PathOffers {
                 };
                 if written.is_ok() {
                     keys.remove(peer);
+                    life.saved_place.insert(peer.clone(), place);
                 }
                 written
             }
@@ -1148,9 +1360,15 @@ pub struct TailcatPaths {
     /// The trust store of the Service. A peer entry needs a record.
     #[cfg(feature = "net-tailcat")]
     trust_store: Arc<Mutex<lptr_trust::store::TrustStore>>,
-    /// The peers with an open exchange of this end.
-    opening: Mutex<HashSet<DeviceId>>,
+    /// The peers with an open exchange of this end. The value is true
+    /// when a trigger met the open exchange. The end of the exchange then
+    /// opens one more.
+    opening: Mutex<HashMap<DeviceId, bool>>,
 }
+
+/// The Session senders of the Service, by peer.
+pub(crate) type SessionSenders =
+    Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<crate::SessionCmd>>>>;
 
 #[cfg(not(feature = "net-tailcat"))]
 impl Default for TailcatPaths {
@@ -1165,16 +1383,34 @@ impl std::fmt::Debug for TailcatPaths {
     }
 }
 
-/// The mark of one exchange that this end opened. Its drop ends the
-/// mark, so a later trigger opens the next exchange.
+/// The mark of one exchange that this end opened. Its end lets a later
+/// trigger open the next exchange.
 pub(crate) struct OpeningMark {
     paths: Arc<TailcatPaths>,
     peer: DeviceId,
+    /// False after [`Self::end`].
+    open: bool,
+}
+
+impl OpeningMark {
+    /// End the mark. The answer is true when a trigger met the exchange
+    /// while it ran: the caller then opens one more exchange.
+    fn end(mut self) -> bool {
+        self.open = false;
+        self.paths
+            .opening
+            .lock()
+            .ok()
+            .and_then(|mut opening| opening.remove(&self.peer))
+            .unwrap_or(false)
+    }
 }
 
 impl Drop for OpeningMark {
     fn drop(&mut self) {
-        if let Ok(mut opening) = self.paths.opening.lock() {
+        if self.open
+            && let Ok(mut opening) = self.paths.opening.lock()
+        {
             opening.remove(&self.peer);
         }
     }
@@ -1194,7 +1430,7 @@ impl TailcatPaths {
             node: Mutex::new(None),
             #[cfg(feature = "net-tailcat")]
             trust_store,
-            opening: Mutex::new(HashSet::new()),
+            opening: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1319,40 +1555,73 @@ impl TailcatPaths {
     ///
     /// The call needs three facts. A node runs. The peer did not confirm
     /// the current own offer. No exchange of this end with the peer runs.
-    /// The answer holds the
-    /// mark of the new exchange.
+    /// The answer holds the mark of the new exchange.
+    ///
+    /// A call that meets an open exchange with the peer keeps one more
+    /// exchange as wanted. The end of the open exchange reads it. So no
+    /// trigger is lost while an exchange runs.
     pub(crate) fn begin_offer(self: &Arc<Self>, peer: &DeviceId) -> Option<(OpeningMark, OwnSide)> {
         let own = self.own_side()?;
         if self.offers.confirmed(&own, peer) {
             return None;
         }
         let mut opening = self.opening.lock().ok()?;
-        if !opening.insert(peer.clone()) {
+        if let Some(wanted) = opening.get_mut(peer) {
+            *wanted = true;
             return None;
         }
+        opening.insert(peer.clone(), false);
         Some((
             OpeningMark {
                 paths: Arc::clone(self),
                 peer: peer.clone(),
+                open: true,
             },
             own,
         ))
     }
 
-    /// Whether this end opens one more exchange with `peer` after an
-    /// exchange that it opened with the token `sent`.
+    /// Open a path exchange with one linked Point, when one is due.
     ///
-    /// The own offer can change while the exchange runs. A trigger in that
-    /// time opens nothing, because the exchange runs. So the end of the
-    /// exchange checks one time. It opens one more exchange on two
-    /// conditions. The peer did not confirm the current offer. The
-    /// current token differs from `sent`. An offer that the peer refused keeps its token, so it
-    /// starts no loop.
-    pub(crate) fn offer_changed(&self, peer: &DeviceId, sent: &str) -> bool {
-        let Some(now) = self.own_side() else {
-            return false;
+    /// The exchange runs on the open Session of the Point in `sessions`,
+    /// in its own task. It dials nothing. Each end of the exchange reads
+    /// the wanted mark of [`Self::begin_offer`]: a saved, kept, refused, or
+    /// failed exchange, and an exchange whose Session is gone. When the
+    /// mark is set, the end opens one more exchange on the Session that
+    /// is open then. An `Older` end asks for one more exchange too. An
+    /// offer that the peer refused and a `path_none` answer set nothing,
+    /// so they start no loop.
+    pub(crate) fn offer_path(self: &Arc<Self>, sessions: &SessionSenders, peer: &DeviceId) {
+        let Some((mark, own)) = self.begin_offer(peer) else {
+            return;
         };
-        *now.token != *sent && !self.offers.confirmed(&now, peer)
+        let sender = sessions
+            .lock()
+            .ok()
+            .and_then(|senders| senders.get(peer).cloned());
+        let paths = Arc::clone(self);
+        let sessions = Arc::clone(sessions);
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let again = match sender {
+                None => mark.end(),
+                Some(sender) => match paths.opened(&sender).await {
+                    Ok(mut stream) => {
+                        let end = paths.offers.open(&mut stream, &own, &peer).await;
+                        let wanted = mark.end();
+                        paths.settle(&peer, end).await;
+                        wanted || end == ExchangeEnd::Older
+                    }
+                    Err(end) => {
+                        tracing::debug!("no path exchange with {}: {}", peer.short(), end.as_str());
+                        mark.end()
+                    }
+                },
+            };
+            if again {
+                paths.offer_path(&sessions, &peer);
+            }
+        });
     }
 
     /// Give the saved peer entries to the node.
@@ -1439,33 +1708,85 @@ impl TailcatPaths {
             ExchangeEnd::Kept
             | ExchangeEnd::Nothing
             | ExchangeEnd::Refused(_)
-            | ExchangeEnd::WriteFailed => {}
+            | ExchangeEnd::WriteFailed
+            | ExchangeEnd::Older => {}
         }
+    }
+
+    /// Open a path stream on the Session of `sender`, and read the answer
+    /// of the gate of the peer.
+    async fn opened(
+        &self,
+        sender: &tokio::sync::mpsc::Sender<crate::SessionCmd>,
+    ) -> Result<crate::StreamHandle, crate::PathOpenEnd> {
+        let opened = crate::open_path_stream(sender).await;
+        #[cfg(any(test, feature = "test-util"))]
+        let opened = self.offers.hold_open(opened).await;
+        opened
     }
 
     /// Answer one `path` stream that a peer opened.
     ///
-    /// A Service with no running Tailcat node answers `path_none`.
+    /// A Service with no running Tailcat node answers `path_none`. An
+    /// `Older` end asks for one more exchange on the Session of the peer
+    /// in `sessions`.
     pub(crate) async fn answer_stream(
         self: Arc<Self>,
         mut stream: crate::StreamHandle,
         peer: DeviceId,
+        sessions: SessionSenders,
     ) {
         let own = self.own_side();
         let end = self.offers.answer(&mut stream, own.as_ref(), &peer).await;
         self.settle(&peer, end).await;
+        if end == ExchangeEnd::Older {
+            self.offer_path(&sessions, &peer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOLD_REACHED, PathHold, PathStop};
+
+    /// The text of the panic of one release of `hold`, or nothing.
+    fn release_text(hold: &PathHold) -> Option<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hold.release()))
+            .err()
+            .and_then(|panic| panic.downcast_ref::<String>().cloned())
     }
 
-    /// Run one exchange on a stream that this end opened.
-    pub(crate) async fn open_stream(
-        self: Arc<Self>,
-        mut stream: crate::StreamHandle,
-        peer: DeviceId,
-        own: OwnSide,
-        mark: OpeningMark,
-    ) {
-        let end = self.offers.open(&mut stream, &own, &peer).await;
-        drop(mark);
-        self.settle(&peer, end).await;
+    /// A hold that its bound ended fails its release, and the text names
+    /// the stop. A hold that no step reached fails its release too.
+    ///
+    /// Falsification: let `PathHold::release` pass after the end by the
+    /// bound. The first release then passes, and the test goes RED.
+    #[test]
+    fn a_hold_fails_its_release_after_the_bound_or_with_no_step() {
+        let ended = PathHold::new(PathStop::Save);
+        ended
+            .state
+            .store(HOLD_REACHED, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            ended.look(std::time::Instant::now()),
+            Some(false),
+            "the bound ends the wait"
+        );
+        let text = release_text(&ended).expect("the release of an ended hold fails");
+        assert!(text.contains("Save") && text.contains("bound"), "{text}");
+
+        let unreached = PathHold::new(PathStop::PeerList);
+        let text = release_text(&unreached).expect("the release of an unreached hold fails");
+        assert!(
+            text.contains("PeerList") && text.contains("no step"),
+            "{text}"
+        );
+
+        let released = PathHold::new(PathStop::Open);
+        released
+            .state
+            .store(HOLD_REACHED, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(release_text(&released), None, "a release in time passes");
+        assert_eq!(released.look(std::time::Instant::now()), Some(false));
     }
 }

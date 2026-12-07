@@ -1815,11 +1815,18 @@ impl StreamGate {
     /// Give one admitted path stream to the path exchange.
     ///
     /// A gate without the path exchange closes the stream.
-    fn serve_path(&self, handle: StreamHandle, peer: &DeviceId) -> bool {
+    /// The Session senders `sessions` let the exchange ask for one more
+    /// exchange with the peer.
+    fn serve_path(
+        &self,
+        handle: StreamHandle,
+        peer: &DeviceId,
+        sessions: &network::tailcat::SessionSenders,
+    ) -> bool {
         let Some(paths) = &self.paths else {
             return false;
         };
-        tokio::spawn(Arc::clone(paths).answer_stream(handle, peer.clone()));
+        tokio::spawn(Arc::clone(paths).answer_stream(handle, peer.clone(), Arc::clone(sessions)));
         true
     }
 
@@ -2812,42 +2819,11 @@ impl Daemon {
     /// confirm the current own offer. The exchange runs on the open
     /// linked Session of the Point. It dials nothing. A Point with no
     /// open Session gets no exchange here. The exchange never blocks the
-    /// caller, and it never closes a Session. When the own token changed
-    /// during the exchange, its end opens one more exchange on the same
-    /// Session.
+    /// caller, and it never closes a Session. A trigger that meets an
+    /// open exchange with the Point is kept. The end of that exchange
+    /// then opens one more exchange on the Session that is open then.
     pub fn offer_path(self: &Arc<Self>, peer: &DeviceId) {
-        let Some((mark, own)) = self.tailcat_paths.begin_offer(peer) else {
-            return;
-        };
-        let sender = self
-            .session_channels
-            .lock()
-            .ok()
-            .and_then(|channels| channels.get(peer).cloned());
-        let Some(sender) = sender else {
-            return;
-        };
-        let paths = Arc::clone(&self.tailcat_paths);
-        let peer = peer.clone();
-        let daemon = Arc::clone(self);
-        tokio::spawn(async move {
-            match open_path_stream(&sender).await {
-                Ok(handle) => {
-                    let sent = own.token.clone();
-                    Arc::clone(&paths)
-                        .open_stream(handle, peer.clone(), own, mark)
-                        .await;
-                    // A change of the own offer during the exchange opened
-                    // nothing. The end checks it one time.
-                    if paths.offer_changed(&peer, &sent) {
-                        daemon.offer_path(&peer);
-                    }
-                }
-                Err(end) => {
-                    tracing::debug!("no path exchange with {}: {}", peer.short(), end.as_str());
-                }
-            }
-        });
+        self.tailcat_paths.offer_path(&self.session_channels, peer);
     }
 
     /// Open a path exchange with each linked Point that has an open
@@ -7643,7 +7619,11 @@ where
                                                 Admitted::Capability(capability) => {
                                                     gate.serve(capability, handle, &peer_id)
                                                 }
-                                                Admitted::Path => gate.serve_path(handle, &peer_id),
+                                                Admitted::Path => gate.serve_path(
+                                                    handle,
+                                                    &peer_id,
+                                                    &session_channels,
+                                                ),
                                             });
                                         if !served
                                             && let Err(reason) = close_handed_stream(

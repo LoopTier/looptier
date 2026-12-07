@@ -550,8 +550,10 @@ fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
             "the exchange of B with A reaches the save of A"
         );
         let profile = two.a_profile();
+        let clock = Instant::now();
         remove_a(&two).await;
         assert!(!profile.exists(), "the removal deletes the folder");
+        eprintln!("the hold at the save: released after {:?}", clock.elapsed());
         hold.release();
         assert_eq!(
             watch_removed(&two, &profile).await,
@@ -583,7 +585,12 @@ fn lan_tailcat_a_held_install_leaves_no_node_after_the_removal() {
             "the install task of A reaches its stop"
         );
         let profile = two.a_profile();
+        let clock = Instant::now();
         remove_a(&two).await;
+        eprintln!(
+            "the hold at the install: released after {:?}",
+            clock.elapsed()
+        );
         hold.release();
         assert_eq!(
             watch_removed(&two, &profile).await,
@@ -593,13 +600,142 @@ fn lan_tailcat_a_held_install_leaves_no_node_after_the_removal() {
     });
 }
 
+/// Give A a new token: its key file goes, and `network reconnect` starts
+/// its node again.
+async fn give_a_new_token(two: &Services) {
+    std::fs::remove_file(two.a_profile().join("keys.json")).expect("the key file of A goes");
+    let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
+    assert!(
+        output.status.success(),
+        "the reconnect must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Wait until B holds a token of A other than `old`, and A holds the mark
+/// of the offer that B holds. Give both answers.
+async fn b_holds_a_new_token(two: &Services, old: &PeerFile) -> (bool, bool) {
+    let changed = wait_until(EXCHANGE_WAIT, || {
+        load_peer(&two.b_profile(), &two.a.device_id())
+            .is_some_and(|file| **file.peer_token() != **old.peer_token())
+    })
+    .await;
+    let marked = wait_until(EXCHANGE_WAIT, || {
+        let (Some(a_file), Some(b_file)) = (
+            load_peer(&two.a_profile(), &two.b_id),
+            load_peer(&two.b_profile(), &two.a.device_id()),
+        ) else {
+            return false;
+        };
+        a_file.confirmed_offer()
+            == Some(offer_mark(b_file.peer_token(), b_file.peer_client_key()).as_str())
+    })
+    .await;
+    (changed, marked)
+}
+
+/// Both Points hold the token of each other. The next exchange of A then
+/// holds the answer of the gate of B. A gets a new token, and its exchange
+/// with B opens. The gate answer of that exchange stops. A gets a second
+/// new token. The trigger of that token meets the open exchange. The held
+/// open then fails. The end of the failed exchange opens one more
+/// exchange, and B holds the newest token of A.
+///
+/// Falsification: let the end of a failed open drop the wanted mark. B
+/// then keeps the first token of A, and the test goes RED.
+#[test]
+fn lan_tailcat_a_failed_open_keeps_a_new_token_for_one_more_exchange() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        let session = two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        let (_, first) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Open);
+        let clock = Instant::now();
+        give_a_new_token(&two).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the exchange of A holds the answer of the gate of B"
+        );
+        let reached = clock.elapsed();
+        give_a_new_token(&two).await;
+        eprintln!(
+            "the hold at the open: reached after {reached:?}, failed after {:?}",
+            clock.elapsed()
+        );
+        hold.fail();
+        let (changed, marked) = b_holds_a_new_token(&two, &first).await;
+        assert!(changed, "B holds the newest token of A");
+        assert!(marked, "A holds the mark of the offer that B holds");
+        assert_eq!(two.session_id(), Some(session), "no new Session");
+    });
+}
+
+/// Both Points hold the token of each other. A gets a new token, and its
+/// exchange with B opens. The gate answer of that exchange stops. B then
+/// starts again, so the Session of the exchange ends. A opens a new
+/// Session, and its trigger meets the open exchange. The held exchange
+/// then goes on and ends with no save. Its end opens one more exchange on
+/// the new Session, and B holds the new token of A.
+///
+/// Falsification: let the end of an exchange with an open stream drop the
+/// wanted mark. B then keeps the first token of A, and the test goes RED.
+#[test]
+fn lan_tailcat_a_new_session_during_an_exchange_gets_one_more_exchange() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        let (_, first) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Open);
+        let clock = Instant::now();
+        give_a_new_token(&two).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the exchange of A holds the answer of the gate of B"
+        );
+        let reached = clock.elapsed();
+        two.b.stop_and_collect();
+        two.b = start_b(&relay, two.b_dir.path(), false);
+        two.a.seed_peer_process(two.b_dir.path(), "b", two.b.port);
+        let second = two.open_session().await;
+        eprintln!(
+            "the hold at the open: reached after {reached:?}, released after {:?}",
+            clock.elapsed()
+        );
+        hold.release();
+        let (changed, marked) = b_holds_a_new_token(&two, &first).await;
+        assert!(changed, "B holds the new token of A");
+        assert!(marked, "A holds the mark of the offer that B holds");
+        assert_eq!(two.session_id(), Some(second), "the new Session stays");
+    });
+}
+
 /// A holds its exchange with B before its save. A then gets a new token:
 /// its key file goes, and `network reconnect` starts its node again. The
 /// release ends the held exchange. A then opens one more exchange on the
 /// same Session, and B holds the new token of A.
 ///
-/// Falsification: let the end of an exchange of A skip the check of the
-/// own offer. B then keeps the old token, and the test goes RED.
+/// Falsification: let the end of an exchange of A drop the wanted mark. B
+/// then keeps the old token, and the test goes RED.
 #[test]
 fn lan_tailcat_a_new_token_during_an_exchange_reaches_the_peer() {
     run_case(|relay| async move {
@@ -619,31 +755,12 @@ fn lan_tailcat_a_new_token_during_an_exchange_reaches_the_peer() {
         );
         let old = load_peer(&two.b_profile(), &two.a.device_id())
             .expect("B saved the first token of A before its answer");
-        std::fs::remove_file(two.a_profile().join("keys.json")).expect("the key file of A goes");
-        let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
-        assert!(
-            output.status.success(),
-            "the reconnect must pass: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let clock = Instant::now();
+        give_a_new_token(&two).await;
+        eprintln!("the hold at the save: released after {:?}", clock.elapsed());
         hold.release();
-        let changed = wait_until(EXCHANGE_WAIT, || {
-            load_peer(&two.b_profile(), &two.a.device_id())
-                .is_some_and(|file| **file.peer_token() != **old.peer_token())
-        })
-        .await;
+        let (changed, marked) = b_holds_a_new_token(&two, &old).await;
         assert!(changed, "B holds the new token of A");
-        let marked = wait_until(EXCHANGE_WAIT, || {
-            let (Some(a_file), Some(b_file)) = (
-                load_peer(&two.a_profile(), &two.b_id),
-                load_peer(&two.b_profile(), &two.a.device_id()),
-            ) else {
-                return false;
-            };
-            a_file.confirmed_offer()
-                == Some(offer_mark(b_file.peer_token(), b_file.peer_client_key()).as_str())
-        })
-        .await;
         assert!(marked, "A holds the mark of the offer that B holds");
         assert_eq!(two.session_id(), Some(session), "no new Session");
     });

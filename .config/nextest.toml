@@ -28,7 +28,10 @@ threads-required = "num-test-threads"
 # engines of tunnel servers and tunnel clients. They carry the
 # `lan_tailscale_` prefix, so the prefix rule selects them. A test of
 # the `lptr` crate that starts a Service with a tunnel server carries
-# the `lan_tailcat_` prefix. A second prefix rule selects it.
+# the `lan_tailcat_` prefix. A second prefix rule selects it. A unit
+# test inside a module has the module path before its name, so a third
+# rule matches the `lan_tailcat_` prefix after `::`. Such a test starts
+# a node of its own.
 #
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
@@ -46,7 +49,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | binary_id(=lptr::network_tailcat_exchange) | test(/^lan_tailscale_/) | test(/^lan_tailcat_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | binary_id(=lptr::network_tailcat_exchange) | test(/^lan_tailscale_/) | test(/^lan_tailcat_/) | test(/::lan_tailcat_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
@@ -123,7 +126,7 @@ fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | binary_id(=lptr::network_tailcat_exchange) | test(/^lan_tailscale_/) | test(/^lan_tailcat_/)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | binary_id(=lptr::network_tailcat_exchange) | test(/^lan_tailscale_/) | test(/^lan_tailcat_/) | test(/::lan_tailcat_/)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 

@@ -25,6 +25,7 @@ use std::time::Duration;
 
 mod offer;
 
+pub(crate) use offer::SessionSenders;
 pub use offer::{
     CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
     RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer,
@@ -1931,6 +1932,118 @@ mod tests {
             a_file.peer_client_key(),
             "A holds the key of B"
         );
+    }
+
+    /// A opens an exchange with B, and B answers with its first token. The
+    /// save of A stops. B then starts again with a new token and opens an
+    /// exchange with A. A saves the new token as the Target. The older save
+    /// of A then goes on, and A refuses it. A holds the new token of B, and
+    /// both marks are true.
+    ///
+    /// Falsification: drop the order check of `PathOffers::take_offer`. The
+    /// older save then writes the first token of B over the new one, and
+    /// the test goes RED.
+    #[test]
+    fn an_older_exchange_never_replaces_a_newer_save() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the order test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the order test");
+        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        // Both exchanges of A run in one life of its profile.
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_first = side(&node_token(own_node()), b_dir.path());
+        let b_token = node_token(own_node());
+        let (b_again, b_new) = (PathOffers::new(), side(&b_token, b_dir.path()));
+        let hold = a_offers.hold_for_test(super::PathStop::Save);
+        let (older, newer) = std::thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&a_offers, &a_own, &a_id),
+                    (&b_offers, &b_first, &b_id),
+                    Duration::ZERO,
+                )
+            });
+            let clock = std::time::Instant::now();
+            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hold.is_reached(), "the older save of A stops");
+            let newer = exchange_in_real_time(
+                (&b_again, &b_new, &b_id),
+                (&a_offers, &a_own, &a_id),
+                Duration::ZERO,
+            );
+            hold.release();
+            (older.join().unwrap(), newer)
+        });
+        let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert!(
+            **a_file.peer_token() == b_token,
+            "A holds the new token of B"
+        );
+        assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        assert_eq!(older.0, ExchangeEnd::Older, "A refuses its older save");
+        assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+        assert!(b_again.confirmed(&b_new, &a_id), "B holds the mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_own, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+        assert!(mark_is_true(
+            (&b_again, &b_new, &b_id),
+            (a_dir.path(), &a_id)
+        ));
+    }
+
+    /// An older save of the Target sends no answer and closes the stream.
+    /// The opener then saves nothing and holds no mark.
+    ///
+    /// Falsification: let `PathOffers::answer` send its answer after an
+    /// `Older` end. The opener then saves, and the test goes RED.
+    #[test]
+    fn an_older_save_of_the_target_sends_no_answer() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the answer order test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the answer order test");
+        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let hold = b_offers.hold_for_test(super::PathStop::Save);
+        let (older, newer) = std::thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&a_offers, &a_own, &a_id),
+                    (&b_offers, &b_own, &b_id),
+                    Duration::ZERO,
+                )
+            });
+            let clock = std::time::Instant::now();
+            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hold.is_reached(), "the Target save of B stops");
+            let newer = exchange_in_real_time(
+                (&b_offers, &b_own, &b_id),
+                (&a_offers, &a_own, &a_id),
+                Duration::ZERO,
+            );
+            hold.release();
+            (older.join().unwrap(), newer)
+        });
+        assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        assert_eq!(older.1, ExchangeEnd::Older, "B refuses its older save");
+        assert_eq!(older.0, ExchangeEnd::Nothing, "A gets no answer");
+        assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_own, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+        assert!(mark_is_true(
+            (&b_offers, &b_own, &b_id),
+            (a_dir.path(), &a_id)
+        ));
     }
 
     /// Start a node on a relay region of a closed loopback port. The node
