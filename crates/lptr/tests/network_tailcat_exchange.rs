@@ -1649,3 +1649,125 @@ fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
         );
     });
 }
+
+/// Two linked Points hold the token of each other, and a Tailcat Path is
+/// their only Path. B of this fixture is the Point with the new token,
+/// because B runs in its own process and can start again.
+///
+/// B stops, its key file goes, and B starts from its saved profile with
+/// new keys. Its node start dials A one time, over Tailcat, with the
+/// saved token of A. The Session of that dial sends the new offer of B.
+/// A holds the new token within 60 s. A runs no walk and no command
+/// before that. The ping of A to B then passes.
+///
+/// Falsification: let the node start dial no Point. B then opens no
+/// Session, and the wait for the new token goes RED.
+#[test]
+fn lan_tailcat_a_new_token_reaches_the_peer_over_the_tunnel() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        // The listener gives A the values of the handshake, so the node
+        // of A accepts the dial of B. B knows no address of the listener.
+        two.a.listen().await;
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        let (b_profile, b_net) = (two.b_profile(), profile_id(&two.b_profile()));
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+
+        // The Local Path goes away, and the open Session closes.
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the stop of B"
+        );
+
+        // Step 1: the token of B that A holds, and the token of A that B
+        // holds.
+        let old = load_peer(&two.a_profile(), &two.b_id).expect("A holds a token of B");
+        let saved = load_peer(&b_profile, &two.a.device_id()).expect("B holds a token of A");
+
+        // Step 2: B starts with new keys, so its token is new.
+        two.b.stop_and_collect();
+        std::fs::remove_file(b_profile.join("keys.json")).expect("the key file of B goes");
+        let walks = two.a.daemon().dial_count();
+        two.b = start_b(&relay, two.b_dir.path(), false);
+
+        // Step 3: A holds the new token of B, and B marks the new offer.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || load_peer(&two.a_profile(), &two.b_id)
+                .is_some_and(|file| **file.peer_token() != **old.peer_token()))
+            .await,
+            "A holds the new token of B within 60 s"
+        );
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            wait_until(EXCHANGE_WAIT, || load_peer(&b_profile, &two.a.device_id())
+                .and_then(|file| file.confirmed_offer().map(str::to_string))
+                == load_peer(&two.a_profile(), &two.b_id).map(|file| offer_mark(
+                    file.peer_token(),
+                    file.peer_client_key()
+                )))
+            .await,
+            "B marks the new offer that A holds"
+        );
+        let b_file = load_peer(&b_profile, &two.a.device_id()).expect("the peer file of B");
+        // The assertion prints no token.
+        assert!(
+            **b_file.peer_token() == **saved.peer_token(),
+            "B dialed with the saved token of A"
+        );
+        assert_eq!(two.a.daemon().dial_count(), walks, "A ran no walk");
+
+        // B dialed A one time, over Tailcat, and no other network helped.
+        let b_line = format!(
+            "session dialed (peer {}, network {b_net})",
+            two.a.short_id()
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(&b_line) >= 1).await,
+            "B logs its dial over Tailcat"
+        );
+        let b_dials = two.b_lines_with("session dialed");
+        assert_eq!(
+            (b_dials, two.b_lines_with(&b_line)),
+            (1, 1),
+            "one dial of B"
+        );
+        let b_lines = two.b.captured_stderr();
+        let candidates = b_lines
+            .iter()
+            .filter(|line| line.contains("dial candidate"));
+        assert_eq!(
+            (
+                candidates.count(),
+                tailcat_candidates(&b_lines, &b_net).len()
+            ),
+            (1, 1),
+            "the one candidate of B is the Tailcat candidate"
+        );
+
+        // Step 4: the ping of A to the new B passes.
+        let pinged = lptr(two.a.dir(), &["point", "ping", &two.b_id.full()]).await;
+        assert!(
+            pinged.status.success(),
+            "the ping of A: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+    });
+}

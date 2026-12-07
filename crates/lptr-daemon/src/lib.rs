@@ -4158,8 +4158,9 @@ impl Daemon {
     ///
     /// The install of the stack set the slot of the node. The node takes
     /// the saved peer entries first. The own offer is new then, so each
-    /// linked Point with an open Session gets an exchange. A profile that
-    /// ended before the task runs gives no entry to its node.
+    /// linked Point with an open Session gets an exchange. Each other
+    /// linked Point with no mark of the offer gets one dial. A profile
+    /// that ended before the task runs gives no entry to its node.
     #[cfg(feature = "net-tailcat")]
     fn take_tailcat_node(self: &Arc<Self>) {
         let paths = Arc::clone(&self.tailcat_paths);
