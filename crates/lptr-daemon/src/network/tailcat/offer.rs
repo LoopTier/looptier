@@ -1794,6 +1794,8 @@ impl TailcatPaths {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "net-tailcat")]
+    use super::ProfileLife;
     use super::{HOLD_REACHED, PathHold, PathStop};
 
     /// The text of the panic of one release of `hold`, or nothing.
@@ -1835,5 +1837,38 @@ mod tests {
             .store(HOLD_REACHED, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(release_text(&released), None, "a release in time passes");
         assert_eq!(released.look(std::time::Instant::now()), Some(false));
+    }
+
+    /// The end of a profile life waits for a step that holds the life. The
+    /// step sees the live profile for its whole time, and the life is over
+    /// after the end.
+    ///
+    /// Falsification: let `ProfileLife::end` take the lock with `try_lock`.
+    /// The end then returns at once and leaves the life on, and the test
+    /// goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn the_end_of_a_life_waits_for_a_running_step() {
+        let life = ProfileLife::new();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let step = {
+            let life = std::sync::Arc::clone(&life);
+            std::thread::spawn(move || {
+                let guard = life.hold().expect("the life holds");
+                held_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(guard);
+            })
+        };
+        held_rx.recv().unwrap();
+        let clock = std::time::Instant::now();
+        life.end();
+        let waited = clock.elapsed();
+        step.join().unwrap();
+        assert!(life.hold().is_none(), "the life is over after the end");
+        assert!(
+            waited >= std::time::Duration::from_millis(200),
+            "the end waits for the step: {waited:?}"
+        );
     }
 }

@@ -17,7 +17,7 @@ use common::log_sink::LogSink;
 use common::seeded::{Markers, write_trust};
 use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay};
-use common::{ServiceProcess, detail_field, lptr_cmd, profile_id_of, write_identity};
+use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::tailcat::{PathStop, PeerFile, load_peer, offer_mark};
 use lptr_daemon::{StreamEvent, StreamHandle};
@@ -355,10 +355,19 @@ fn start_b(relay: &TestRelay, dir: &Path, older: bool) -> ServiceProcess {
 }
 
 /// The Tailcat profile folder of one data folder.
+///
+/// The call reads the folder `net` on the disk and runs no command. A
+/// held task can then hold the Service, and the call still answers. Each
+/// Service of these tests holds one profile, so `net` holds one folder.
 fn profile_dir(data_dir: &Path) -> PathBuf {
-    data_dir
-        .join("net")
-        .join(profile_id_of(data_dir, "tailcat"))
+    let folders: Vec<PathBuf> = std::fs::read_dir(data_dir.join("net"))
+        .expect("the net folder must exist")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(folders.len(), 1, "one profile folder: {folders:?}");
+    folders.into_iter().next().expect("one profile folder")
 }
 
 /// Run one `lptr` command against a data folder, off the runtime.
@@ -577,6 +586,7 @@ fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
         let two = Services::start(&relay, false);
         add_tailcat(two.a.dir()).await;
         two.open_session().await;
+        let profile = two.a_profile();
         let hold = two
             .a
             .daemon()
@@ -588,7 +598,6 @@ fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
             wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
             "the exchange of B with A reaches the save of A"
         );
-        let profile = two.a_profile();
         let clock = Instant::now();
         remove_a(&two).await;
         assert!(!profile.exists(), "the removal deletes the folder");

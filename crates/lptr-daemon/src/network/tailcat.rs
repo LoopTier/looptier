@@ -1996,6 +1996,133 @@ mod tests {
         ));
     }
 
+    /// A is the Target of an exchange that B opens with its first token.
+    /// The save of A stops. B comes back with a new token and opens a new
+    /// exchange. A saves the new token as the Target. The older save of A
+    /// then goes on. A refuses it and sends no answer, so the old opener of
+    /// B saves nothing. One more exchange then leaves both ends with the
+    /// current token of each other.
+    ///
+    /// Falsification: drop the order check of `PathOffers::take_offer`. The
+    /// older save then writes the first token of B over the new one, and
+    /// the test goes RED.
+    #[test]
+    fn a_target_refuses_an_older_save_after_the_peer_came_back() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the target order test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the target order test");
+        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_first = side(&node_token(own_node()), b_dir.path());
+        let b_token = node_token(own_node());
+        let (b_again, b_new) = (PathOffers::new(), side(&b_token, b_dir.path()));
+        let hold = a_offers.hold_for_test(super::PathStop::Save);
+        let (older, newer) = std::thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&b_offers, &b_first, &b_id),
+                    (&a_offers, &a_own, &a_id),
+                    Duration::ZERO,
+                )
+            });
+            let clock = std::time::Instant::now();
+            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hold.is_reached(), "the Target save of A stops");
+            let newer = exchange_in_real_time(
+                (&b_again, &b_new, &b_id),
+                (&a_offers, &a_own, &a_id),
+                Duration::ZERO,
+            );
+            hold.release();
+            (older.join().unwrap(), newer)
+        });
+        let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert!(
+            **a_file.peer_token() == b_token,
+            "A holds the new token of B"
+        );
+        assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        assert_eq!(older.1, ExchangeEnd::Older, "A refuses its older save");
+        assert_eq!(
+            older.0,
+            ExchangeEnd::Nothing,
+            "the old opener gets no answer"
+        );
+
+        let ends = exchange_with(
+            (&a_offers, &a_own, &a_id),
+            (&b_again, &b_new, &b_id),
+            Fault::None,
+        );
+        assert!(
+            matches!(ends.0, ExchangeEnd::Saved | ExchangeEnd::Kept),
+            "{ends:?}"
+        );
+        let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        assert!(
+            **a_file.peer_token() == b_token,
+            "A holds the current token of B"
+        );
+        assert!(
+            **b_file.peer_token() == *a_own.token,
+            "B holds the current token of A"
+        );
+        assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+        assert!(b_again.confirmed(&b_new, &a_id), "B holds the mark");
+    }
+
+    /// The end of a node and the start of a new node each end the life of
+    /// the old node. The profile folder and its peer folder stay, so only
+    /// the life refuses the save.
+    ///
+    /// Falsification: let `TailcatPaths::clear_node` or `set_node` skip the
+    /// end of the life. The save then lands, and the test goes RED.
+    #[test]
+    fn lan_tailcat_the_end_of_a_node_ends_its_life() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(peers_dir(tmp.path())).unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let paths = Arc::new(TailcatPaths::new(store));
+        let (stack, node) = start_closed_node();
+        let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+            .unwrap()
+            .as_str()
+            .to_string();
+        let save = |own: &OwnSide| {
+            let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(paths.offers().answer(&mut stream, Some(own), &peer()))
+        };
+        paths.set_node("cat", tmp.path(), &stack);
+        let first = paths.own_side().expect("the node runs");
+        paths.set_node("cat", tmp.path(), &stack);
+        assert_eq!(
+            save(&first),
+            ExchangeEnd::WriteFailed,
+            "a new node ends the old life"
+        );
+        assert!(load_peer(tmp.path(), &peer()).is_none());
+        let second = paths.own_side().expect("the node runs");
+        paths.clear_node("cat");
+        assert_eq!(
+            save(&second),
+            ExchangeEnd::WriteFailed,
+            "the end of the node ends its life"
+        );
+        assert!(load_peer(tmp.path(), &peer()).is_none(), "no file");
+        assert!(peers_dir(tmp.path()).is_dir(), "the peer folder stays");
+    }
+
     /// An older save of the Target sends no answer and closes the stream.
     /// The opener then saves nothing and holds no mark.
     ///
