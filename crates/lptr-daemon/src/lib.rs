@@ -13061,4 +13061,20 @@ mod tests {
         assert!(kept.is_empty(), "a network with no candidate keeps none");
         assert_eq!(others.len(), 3, "every walk network is another network");
     }
+
+    /// The gate admits a path stream only from a Point with a record in
+    /// the trust store. A Point with no record gets `no_link`.
+    ///
+    /// Falsification: let `StreamGate::admit_path` admit a Point with no
+    /// record. The answer is then `AdmitPath`, and the test goes RED.
+    #[test]
+    fn a_point_with_no_record_gets_no_path_stream() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
+        let stranger = DeviceId::from_spki(b"a point with no record");
+        assert_eq!(
+            daemon.stream_gate().admit_path(&stranger),
+            GateAnswer::Refuse(lptr_ipc::ERR_NO_LINK)
+        );
+    }
 }

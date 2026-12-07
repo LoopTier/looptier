@@ -39,6 +39,9 @@ const NO_OFFER_LINE: &str = "answered with no offer of this network";
 /// The debug line of A when B closes the path stream with no answer.
 const NO_ANSWER_LINE: &str = "the peer gave no answer";
 
+/// The debug line of the gate of B for each path stream that it admits.
+const GATE_LINE: &str = "the path stream goes to the path exchange";
+
 /// The text of the warning of B about the blocked discovery daemon.
 const BLOCKED_DISCOVERY: &str = "the DNS-SD daemon is not available";
 
@@ -328,6 +331,21 @@ async fn add_tailcat_on(dir: &Path, relay: &str) {
     );
 }
 
+/// The values of each `name` field of a JSON value.
+fn peer_names(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, value)| match (key.as_str(), value) {
+                ("name", serde_json::Value::String(name)) => vec![name.clone()],
+                _ => peer_names(value),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items.iter().flat_map(peer_names).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The mode bits of one path.
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -388,6 +406,21 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
             **b_file.peer_token(),
             "each side holds the token of the other, not its own"
         );
+        // The node of A takes B in its peer list after the save.
+        let clock = Instant::now();
+        let mut names = Vec::new();
+        while clock.elapsed() < Duration::from_secs(10) {
+            let output = lptr(two.a.dir(), &["network", "peers", NETWORK, "--json"]).await;
+            assert!(output.status.success(), "the peer list of A");
+            let value: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("the peer list is JSON");
+            names = peer_names(&value);
+            if !names.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(names, ["b"], "the node of A lists B");
 
         let capture = two.b.stop_and_collect();
         let b_log = String::from_utf8_lossy(&capture.stderr).into_owned();
@@ -601,6 +634,18 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
         // The child of the start still runs, so B kept its process ID.
         // A runs in the test process.
         assert!(two.b.is_alive(), "B did not restart");
+
+        // B confirmed the offer of A. A new start of the node of A keeps
+        // the token, so it opens no new exchange.
+        let streams = two.b_lines_with(GATE_LINE);
+        let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
+        assert!(output.status.success(), "the reconnect must pass");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            two.b_lines_with(GATE_LINE),
+            streams,
+            "a confirmed offer opens no exchange"
+        );
     });
 }
 

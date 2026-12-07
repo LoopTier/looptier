@@ -2080,6 +2080,49 @@ mod tests {
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file");
     }
 
+    /// The mark of an offer is the SHA-256 digest of the token, a line
+    /// break, and the public client key. A fixed pair gives a fixed mark.
+    ///
+    /// Falsification: leave the token or the client key out of
+    /// `offer_mark`. The digest then changes, and the test goes RED.
+    #[test]
+    fn the_offer_mark_has_a_fixed_value() {
+        let key = format!("nodekey:{}", "00".repeat(32));
+        assert_eq!(
+            offer_mark("tcAAAA", &key),
+            "5c936d59f54f934aaf7f26cf6b8592426ab1c91ab5f64bbb91ec698ed2a4769b"
+        );
+    }
+
+    /// A refused offer leaves the saved file of the peer as it was: the
+    /// same bytes, so also the same mark.
+    ///
+    /// Falsification: let a refused offer write the mark of the own offer
+    /// into the old file. The bytes then change, and the test goes RED.
+    #[test]
+    fn a_refused_offer_leaves_the_saved_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let offers = PathOffers::new();
+        let token = node_token(own_node());
+        let (end, _, _) = answer_with(
+            &offers,
+            &own_side(tmp.path()),
+            vec![offer_body("tailcat", &token)],
+        );
+        assert_eq!(end, ExchangeEnd::Saved);
+        let path = peer_path(tmp.path(), &peer());
+        let bytes = std::fs::read(&path).unwrap();
+        let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
+        let own = own_side(tmp.path());
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &refused)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file stays");
+        assert!(
+            !offers.confirmed(&own, &peer()),
+            "the new own offer has no mark"
+        );
+    }
+
     /// An offer with the network value `other` gets `path_none`, and the
     /// Target saves nothing. A Target with no Tailcat profile answers
     /// `path_none` to a Tailcat offer.
