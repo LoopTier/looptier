@@ -3607,9 +3607,8 @@ mod tests {
     /// The test has five linked Points. The first has no peer file. The
     /// second has a file and no mark. The third has the mark of another
     /// offer. The fourth has the mark of the current offer. The fifth has
-    /// an open Session. The first three get
-    /// one dial each. The Point that confirmed the offer and the Point
-    /// with the open Session get none.
+    /// an open Session. The first three get one dial each. The Point that
+    /// confirmed the offer and the Point with the open Session get none.
     ///
     /// Falsification: drop the check of the mark in
     /// `PathOffers::dial_points`. The Point that confirmed the offer then

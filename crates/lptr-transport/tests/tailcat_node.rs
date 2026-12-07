@@ -4788,8 +4788,9 @@ fn lan_tailcat_a_dial_of_an_entry_uses_the_own_key_of_that_entry() {
             .unwrap_or_else(|e| panic!("the dial of {name} must reach the server: {e}"));
         let (peer, accepted_key) =
             join_within(accepting, ACCEPT_WAIT, "the accept thread").expect("the accept");
-        assert_eq!(
-            &accepted_key, public,
+        // The assertion prints no key.
+        assert!(
+            accepted_key == *public,
             "the dial of {name} uses the own client key of {name}"
         );
         close_fd(peer);
