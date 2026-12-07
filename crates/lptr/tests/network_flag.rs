@@ -345,3 +345,271 @@ fn wait_marker(client: &mut PtyClient, tag: &str) {
         client.screen_text()
     );
 }
+
+/// The cases of `--network` with a Tailcat network.
+///
+/// Each case starts the test relay server of the test process. Each
+/// Tailcat profile runs its node inside the test process. No case
+/// reaches a public relay server.
+#[cfg(feature = "net-tailcat")]
+mod tailcat {
+    use super::{DIALED, Fixture, LogSink};
+    use crate::common::services::Output;
+    use crate::common::tailcat::{OWN_RELAY_HOST, TestRelay};
+    use lptr_transport::tailcat::{set_test_map_url, set_test_relay_region};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// The name of the Tailcat network of each Service.
+    const NETWORK: &str = "cat";
+
+    /// The bound of the exchange of the tokens and of the peer lists.
+    const EXCHANGE_WAIT: Duration = Duration::from_secs(60);
+
+    /// The log line of each candidate of a walk.
+    const CANDIDATE: &str = "dial candidate";
+
+    /// Run one async case body on a runtime of its own, with the test
+    /// relay server.
+    fn run_case<Fut: std::future::Future<Output = ()>>(body: impl FnOnce() -> Fut) {
+        let relay = TestRelay::start();
+        set_test_relay_region(relay.region());
+        set_test_map_url(relay.map_url());
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("the runtime must build")
+            .block_on(body());
+        drop(relay);
+    }
+
+    /// The arguments that add the Tailcat network.
+    fn add_args() -> [&'static str; 7] {
+        [
+            "network",
+            "add",
+            "tailcat",
+            "--name",
+            NETWORK,
+            "--relay",
+            OWN_RELAY_HOST,
+        ]
+    }
+
+    /// Assert that a command passed.
+    fn passed(what: &str, output: &Output) {
+        assert_eq!(output.code, 0, "{what}: {}", output.stderr);
+    }
+
+    /// The Tailcat profile folder of a data folder.
+    fn profile_dir(data_dir: &Path) -> PathBuf {
+        let folders: Vec<PathBuf> = std::fs::read_dir(data_dir.join("net"))
+            .expect("the net folder must exist")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert_eq!(folders.len(), 1, "one profile folder: {folders:?}");
+        folders.into_iter().next().expect("one profile folder")
+    }
+
+    /// The profile ID of a profile folder: the name of the folder.
+    fn profile_id(dir: &Path) -> String {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .expect("the folder has a name")
+            .to_string()
+    }
+
+    /// Whether a JSON value holds a `name` field anywhere.
+    fn names_a_peer(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map
+                .iter()
+                .any(|(key, value)| (key == "name" && value.is_string()) || names_a_peer(value)),
+            serde_json::Value::Array(items) => items.iter().any(names_a_peer),
+            _ => false,
+        }
+    }
+
+    /// Wait until both Services hold the peer file of the other, and the
+    /// node of each lists a peer. The answer is false at the bound.
+    async fn tokens_in_use(fixture: &Fixture) -> bool {
+        let deadline = Instant::now() + EXCHANGE_WAIT;
+        let (controller, target) = (&fixture.controllers[0], &fixture.target);
+        loop {
+            let files = lptr_daemon::network::tailcat::load_peer(
+                &profile_dir(controller.dir()),
+                &target.device_id(),
+            )
+            .is_some()
+                && lptr_daemon::network::tailcat::load_peer(
+                    &profile_dir(target.dir()),
+                    &controller.device_id(),
+                )
+                .is_some();
+            if files {
+                let lists = [
+                    fixture
+                        .controller_run(0, &["network", "peers", NETWORK, "--json"])
+                        .await,
+                    fixture
+                        .target_run(&["network", "peers", NETWORK, "--json"])
+                        .await,
+                ];
+                if lists.iter().all(|list| {
+                    list.code == 0
+                        && serde_json::from_slice::<serde_json::Value>(&list.stdout)
+                            .is_ok_and(|value| names_a_peer(&value))
+                }) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// The dial lines of the Controller toward the Target.
+    fn dials_of_target(log: &LogSink, fixture: &Fixture) -> Vec<String> {
+        let needle = format!("{DIALED} (peer {}, ", fixture.target.short_id());
+        log.lines_with(&needle)
+    }
+
+    /// The candidate lines of the Controller toward the Target.
+    fn candidates_of_target(log: &LogSink, fixture: &Fixture) -> Vec<String> {
+        let needle = format!("{CANDIDATE} (peer {}, ", fixture.target.short_id());
+        log.lines_with(&needle)
+    }
+
+    /// `--network` of the Tailcat network keeps its candidate only.
+    ///
+    /// Both Services hold a Local Path and the token of the other. A
+    /// ping over Local opens a Session. `point ping --network cat`
+    /// passes. Its walk tries one candidate: the Tailcat one. Its dial
+    /// line names the Tailcat profile, and the new Session runs on it.
+    ///
+    /// `point ping` has no JSON form. The test reads the network of the
+    /// Path from the dial line and from the Session.
+    ///
+    /// Falsification: let `filter_candidates` keep a candidate of
+    /// another network. The Local candidate then comes first, the dial
+    /// goes over Local, and the network assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_tailcat_network_keeps_the_tailcat_candidate_only() {
+        run_case(|| async {
+            let log = LogSink::install_with("info,lptr_daemon=debug");
+            let fixture = Fixture::start(1).await;
+            let prefix = fixture.target_prefix();
+            passed(
+                "the ping over Local",
+                &fixture.controller_run(0, &["point", "ping", &prefix]).await,
+            );
+            passed(
+                "the add of the Controller",
+                &fixture.controller_run(0, &add_args()).await,
+            );
+            passed(
+                "the add of the Target",
+                &fixture.target_run(&add_args()).await,
+            );
+            assert!(tokens_in_use(&fixture).await, "both nodes use the tokens");
+            let network = profile_id(&profile_dir(fixture.controllers[0].dir()));
+            let (dials, candidates) = (
+                dials_of_target(&log, &fixture),
+                candidates_of_target(&log, &fixture),
+            );
+            assert_eq!(dials.len(), 1, "one dial over Local: {dials:?}");
+            assert!(dials[0].contains("network local)"), "{dials:?}");
+
+            let pinged = fixture
+                .controller_run(0, &["point", "ping", "--network", NETWORK, &prefix])
+                .await;
+            passed("the ping on the Tailcat network", &pinged);
+            let dials = dials_of_target(&log, &fixture);
+            assert_eq!(dials.len(), 2, "one new dial: {dials:?}");
+            assert!(
+                dials[1].contains(&format!("network {network})")),
+                "the dial names the Tailcat profile: {dials:?}"
+            );
+            let walk = candidates_of_target(&log, &fixture).split_off(candidates.len());
+            assert_eq!(walk.len(), 1, "one candidate: {walk:?}");
+            assert!(
+                walk[0].contains("source tailcat,")
+                    && walk[0].contains(&format!("network {network})")),
+                "the Tailcat candidate: {walk:?}"
+            );
+            let target = fixture.target.device_id();
+            let table = fixture.controllers[0]
+                .daemon()
+                .sessions()
+                .lock()
+                .expect("the session table lock");
+            let session = table.get(&target).expect("the Session of the ping");
+            assert_eq!(session.connected_profile(), Some(network.as_str()));
+        });
+    }
+
+    /// `--network` of a Tailcat network with no token fails with no
+    /// path.
+    ///
+    /// Only the Controller has a Tailcat profile, so it holds no token
+    /// of the Target. The Target is reachable over Local.
+    /// `point ping --network cat` exits 1 with the no-path message. The
+    /// log of the Controller holds no dial and no Local candidate. No
+    /// Session opens.
+    ///
+    /// Falsification: let a named walk with no candidate fall back to
+    /// every candidate in `dial_session_on`. The ping then passes over
+    /// Local, and the exit assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_tailcat_network_with_no_token_fails_with_no_path() {
+        run_case(|| async {
+            let log = LogSink::install_with("info,lptr_daemon=debug");
+            let fixture = Fixture::start(1).await;
+            let prefix = fixture.target_prefix();
+            passed(
+                "the add of the Controller",
+                &fixture.controller_run(0, &add_args()).await,
+            );
+
+            let pinged = fixture
+                .controller_run(0, &["point", "ping", "--network", NETWORK, &prefix])
+                .await;
+            assert_eq!(pinged.code, 1, "no path: {}", pinged.stderr);
+            assert!(
+                pinged
+                    .stderr
+                    .contains(&format!("no path to the Point on the network {NETWORK}")),
+                "the message names the network: {}",
+                pinged.stderr
+            );
+            assert!(
+                pinged.stderr.contains("Networks with a path: local"),
+                "the message lists local: {}",
+                pinged.stderr
+            );
+            let dials = dials_of_target(&log, &fixture);
+            assert_eq!(dials, Vec::<String>::new(), "no dial");
+            let local: Vec<String> = candidates_of_target(&log, &fixture)
+                .into_iter()
+                .filter(|line| line.contains("source local,"))
+                .collect();
+            assert_eq!(local, Vec::<String>::new(), "no Local candidate");
+            let target = fixture.target.device_id();
+            assert!(
+                fixture.controllers[0]
+                    .daemon()
+                    .sessions()
+                    .lock()
+                    .expect("the session table lock")
+                    .get(&target)
+                    .is_none(),
+                "no Session at the Controller"
+            );
+        });
+    }
+}
