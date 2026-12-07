@@ -19,6 +19,7 @@ use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay};
 use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
 use lptr::i18n::Catalog;
+use lptr_daemon::network::hints::HintStore;
 use lptr_daemon::network::tailcat::{PathStop, PeerFile, load_peer, offer_mark};
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
@@ -1361,5 +1362,165 @@ fn lan_tailcat_a_broken_path_message_leaves_the_session_open() {
             .await,
             "the log of B names each fault"
         );
+    });
+}
+
+/// Wait until the node of the Service of `dir` lists a peer. The answer
+/// is false at the bound.
+async fn node_lists_a_peer(dir: &Path) -> bool {
+    let deadline = Instant::now() + EXCHANGE_WAIT;
+    loop {
+        let output = lptr(dir, &["network", "peers", NETWORK, "--json"]).await;
+        if output.status.success()
+            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .is_ok_and(|value| !peer_names(&value).is_empty())
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// End the open linked Session of A with B. No new Session opens.
+fn close_session(two: &Services) {
+    let request = two
+        .a
+        .daemon()
+        .session_request(&two.b_id)
+        .expect("the admission lock")
+        .expect("an open Session");
+    two.a
+        .daemon()
+        .invalidate_session(&request)
+        .expect("the Session ends");
+}
+
+/// The profile ID of a Tailcat profile folder: the name of the folder.
+fn profile_id(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .expect("the folder has a name")
+        .to_string()
+}
+
+/// The lines of `lines` that name a dial candidate of the Tailcat
+/// source on the network `network`.
+fn tailcat_candidates<'a>(lines: &'a [String], network: &str) -> Vec<&'a String> {
+    let network = format!("network {network})");
+    lines
+        .iter()
+        .filter(|line| {
+            line.contains("dial candidate")
+                && line.contains("source tailcat,")
+                && line.contains(&network)
+        })
+        .collect()
+}
+
+/// Two linked Points hold the token of each other. The Local Path of A
+/// to B goes away, and the open Session closes. B never had a Local
+/// Path to A. A `point ping` of B and then of A passes over the Tailcat
+/// Path. The Session closes again before the ping of A, so each Service
+/// dials once. Each dial line names the Tailcat profile of the dialer,
+/// and each dial tries the Tailcat candidate. The new Session of A is a
+/// linked Session with B that A dialed over its Tailcat profile. No
+/// `paths.json` holds a route of the peer.
+///
+/// `point ping` has no JSON form. The test reads the network of the Path
+/// from the dial line and from the Session of A.
+///
+/// Falsification: let `walk_plan` give no Tailcat candidate. B then has
+/// no candidate, and the ping of B goes RED.
+#[test]
+fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        // The listener gives A the values of the handshake, so the node
+        // of A accepts the dial of B. B knows no address of the listener.
+        two.a.listen().await;
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B lists A"
+        );
+        let (a_net, b_net) = (profile_id(&two.a_profile()), profile_id(&two.b_profile()));
+        let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+
+        // The Local Path goes away, and the open Session closes.
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        close_session(&two);
+
+        let pinged = lptr(two.b_dir.path(), &["point", "ping", &a_full]).await;
+        assert!(
+            pinged.status.success(),
+            "the ping of B: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        let b_dials = two.b_lines_with("session dialed");
+        let b_tailcat = two.b_lines_with(&format!(
+            "session dialed (peer {}, network {b_net})",
+            two.a.short_id()
+        ));
+        assert_eq!((b_dials, b_tailcat), (1, 1), "B dialed once, over Tailcat");
+        assert_eq!(
+            tailcat_candidates(&two.b.captured_stderr(), &b_net).len(),
+            1,
+            "B tried the Tailcat candidate"
+        );
+
+        close_session(&two);
+        let pinged = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
+        assert!(
+            pinged.status.success(),
+            "the ping of A: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        let a_dials = two.log.lines_with("session dialed");
+        assert_eq!(a_dials.len(), 2, "the first dial and the ping: {a_dials:?}");
+        assert!(
+            a_dials[1].contains(&format!("(peer {}, network {a_net})", two.b_id.short())),
+            "A dialed over Tailcat: {a_dials:?}"
+        );
+        assert_eq!(
+            tailcat_candidates(&two.log.lines_with("dial candidate"), &a_net).len(),
+            1,
+            "A tried the Tailcat candidate once"
+        );
+        {
+            let table = two
+                .a
+                .daemon()
+                .sessions()
+                .lock()
+                .expect("the session table lock must hold");
+            let session = table.get(&two.b_id).expect("the Session of the ping");
+            assert_eq!(session.mode(), lptr_secure::SessionMode::Linked);
+            assert_eq!(session.peer(), &two.b_id, "the handshake proved B");
+            assert!(session.is_initiator(), "A dialed the Session");
+            assert_eq!(session.connected_profile(), Some(a_net.as_str()));
+        }
+
+        for (dir, peer) in [(two.a.dir(), &b_full), (two.b_dir.path(), &a_full)] {
+            let hints = HintStore::load(dir);
+            let routes = hints.hints_for_device(peer);
+            assert!(routes.is_empty(), "no route in paths.json: {routes:?}");
+        }
     });
 }

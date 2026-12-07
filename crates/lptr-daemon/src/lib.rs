@@ -3417,6 +3417,11 @@ impl Daemon {
         address: &str,
         port: u16,
     ) -> Result<(), std::io::Error> {
+        // A Tailcat Path comes from the saved token of the peer. The
+        // profile keeps no route.
+        if self.is_type(profile_id, &network::NetworkType::Tailcat) {
+            return Ok(());
+        }
         let Some((data_dir, added)) = self.network_registry().lock().ok().map(|reg| {
             let data_dir = reg.data_dir().to_path_buf();
             let added = reg
@@ -8705,16 +8710,28 @@ enum Candidate {
     /// The node can be another Point. The walk runs the handshake of
     /// such a candidate itself and goes on when the key does not match.
     PeerList(String, String, u16),
+    /// The node of a linked peer on a Tailcat profile, from the saved
+    /// token of the peer. The fields are the profile ID, the tunnel
+    /// address of the node, and the port.
+    ///
+    /// The candidate takes the place of a route hint of the profile in
+    /// the walk order. Its attempt has the bound [`TAILCAT_ATTEMPT`].
+    Tailcat(String, String, u16),
 }
+
+/// The bound of one attempt of a Tailcat candidate: the dial of the node
+/// and the handshake. At the bound the walk goes on with its other
+/// candidates.
+const TAILCAT_ATTEMPT: Duration = Duration::from_secs(15);
 
 impl Candidate {
     /// The network of the candidate.
     fn network(&self) -> PathNetwork {
         match self {
             Self::Local(..) => PathNetwork::Local,
-            Self::Overlay(profile, ..) | Self::PeerList(profile, ..) => {
-                PathNetwork::Profile(profile.clone())
-            }
+            Self::Overlay(profile, ..)
+            | Self::PeerList(profile, ..)
+            | Self::Tailcat(profile, ..) => PathNetwork::Profile(profile.clone()),
         }
     }
 
@@ -8724,6 +8741,7 @@ impl Candidate {
             Self::Local(..) => "local",
             Self::Overlay(..) => "hint",
             Self::PeerList(..) => "peer_list",
+            Self::Tailcat(..) => "tailcat",
         }
     }
 }
@@ -8736,6 +8754,10 @@ struct PeerListProfile {
     added_utc: u64,
     /// The enabled flag of the profile.
     enabled: bool,
+    /// True for a profile of the Tailcat type. Such a profile gives a
+    /// candidate from the saved token of the peer, not from its peer
+    /// list.
+    tailcat: bool,
     /// The stack of the profile.
     stack: Arc<dyn lptr_transport::stack::NetworkStack>,
 }
@@ -8764,6 +8786,36 @@ fn peer_list_candidates(profile_id: &str, addresses: Vec<String>) -> Vec<Candida
                 address,
                 lptr_transport::DEFAULT_PORT,
             )
+        })
+        .collect()
+}
+
+/// The Tailcat candidates of `peer`, each with the add time of its
+/// profile.
+///
+/// An enabled Tailcat profile with a saved token of the peer gives one
+/// candidate: the node of the token. A profile with the flag off, or
+/// with no saved token, gives none. `data_dir` is the data folder of the
+/// Service.
+fn tailcat_candidates(
+    profiles: &[PeerListProfile],
+    data_dir: &std::path::Path,
+    peer: &DeviceId,
+) -> Vec<(u64, Candidate)> {
+    profiles
+        .iter()
+        .filter(|profile| profile.enabled && profile.tailcat)
+        .filter_map(|profile| {
+            let dir = data_dir.join("net").join(&profile.profile_id);
+            let address = network::tailcat::peer_address(&dir, peer)?;
+            Some((
+                profile.added_utc,
+                Candidate::Tailcat(
+                    profile.profile_id.clone(),
+                    address,
+                    lptr_transport::DEFAULT_PORT,
+                ),
+            ))
         })
         .collect()
 }
@@ -8870,15 +8922,20 @@ impl Daemon {
             .unwrap_or_default();
         let mut profiles = Vec::with_capacity(stacks.len());
         for (profile_id, stack) in stacks {
-            let (enabled, added_utc) = self
+            let (enabled, added_utc, tailcat) = self
                 .network_registry()
                 .lock()
                 .ok()
                 .and_then(|reg| {
-                    reg.file_profile(&profile_id)
-                        .map(|fp| (fp.enabled, fp.added_utc))
+                    reg.file_profile(&profile_id).map(|fp| {
+                        (
+                            fp.enabled,
+                            fp.added_utc,
+                            fp.profile_type == network::NetworkType::Tailcat,
+                        )
+                    })
                 })
-                .unwrap_or((false, 0));
+                .unwrap_or((false, 0, false));
             if !enabled {
                 continue;
             }
@@ -8886,6 +8943,7 @@ impl Daemon {
                 profile_id,
                 added_utc,
                 enabled,
+                tailcat,
                 stack,
             });
         }
@@ -9295,11 +9353,17 @@ impl Daemon {
 /// The candidates of the dial walk of one peer.
 ///
 /// The Local addresses of the discovery cache come first. The route
-/// hints follow, the later-added profile first. The peer lists of the
-/// running profiles without a hint of the peer come last. Their reads
-/// start here, each bounded by `deadline`, and run beside the walk.
+/// hints and the Tailcat candidates follow, the later-added profile
+/// first. A Tailcat profile gives no hint: its candidate takes the place
+/// of the hint. The peer lists of the other running profiles without a
+/// hint of the peer come last. Their reads start here, each bounded by
+/// `deadline`, and run beside the walk.
 fn walk_plan(daemon: &Daemon, peer_id: &DeviceId, deadline: std::time::Instant) -> WalkPlan {
     let mut candidates: Vec<Candidate> = Vec::new();
+    let (tailcat, others): (Vec<PeerListProfile>, Vec<PeerListProfile>) = daemon
+        .peer_list_profiles()
+        .into_iter()
+        .partition(|profile| profile.tailcat);
 
     // Local candidates from the discovery cache.
     if let Ok(cache) = daemon.discovery_cache().lock()
@@ -9311,24 +9375,35 @@ fn walk_plan(daemon: &Daemon, peer_id: &DeviceId, deadline: std::time::Instant) 
         }
     }
 
-    // Overlay candidates from the hint store.
+    // Overlay candidates from the hint store, and the Tailcat candidates
+    // from the saved tokens. A hint of a Tailcat profile stays out.
     let mut hinted: Vec<String> = Vec::new();
+    let mut placed: Vec<(u64, Candidate)> = Vec::new();
     if let Ok(reg) = daemon.network_registry().lock() {
         let hint_store = network::hints::HintStore::load(reg.data_dir());
         for (profile_id, hint) in hint_store.hints_for_device(&peer_id.full()) {
+            let is_tailcat = reg
+                .file_profile(profile_id)
+                .is_some_and(|fp| fp.profile_type == network::NetworkType::Tailcat);
+            if is_tailcat {
+                continue;
+            }
             hinted.push(profile_id.to_string());
-            candidates.push(Candidate::Overlay(
-                profile_id.to_string(),
-                hint.address.clone(),
-                hint.port,
+            placed.push((
+                hint.profile_added_utc,
+                Candidate::Overlay(profile_id.to_string(), hint.address.clone(), hint.port),
             ));
         }
+        placed.extend(tailcat_candidates(&tailcat, reg.data_dir(), peer_id));
     }
+    // The sort is stable: the hints of one profile keep their order.
+    placed.sort_by_key(|(added, _)| std::cmp::Reverse(*added));
+    candidates.extend(placed.into_iter().map(|(_, candidate)| candidate));
 
     // The peer lists of the profiles without a hint of the peer. A late
     // join of both Points gives no hint, so the walk asks the nodes.
     let hinted: Vec<&str> = hinted.iter().map(String::as_str).collect();
-    let profiles = peer_list_order(daemon.peer_list_profiles(), &hinted);
+    let profiles = peer_list_order(others, &hinted);
     WalkPlan {
         fixed: candidates,
         reads: start_peer_list_reads(profiles, deadline),
@@ -9436,6 +9511,29 @@ pub async fn dial_session_on(
                         && let Ok(conn) = stack.dial(&addr, port).await
                     {
                         return Some((WalkHit::Raw(conn), Some(profile_id), Some((addr, port))));
+                    }
+                }
+                Candidate::Tailcat(profile_id, addr, port) => {
+                    let Some(stack) = daemon.stack_of(&profile_id) else {
+                        continue;
+                    };
+                    // The node makes the tunnel client of the peer from
+                    // the saved token and the own client key. The bound
+                    // covers the dial and the handshake.
+                    let attempt = async {
+                        let conn = stack.dial(&addr, port).await.ok()?;
+                        lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
+                            .await
+                            .ok()
+                    };
+                    if let Ok(Some((tls, outcome))) =
+                        tokio::time::timeout(TAILCAT_ATTEMPT, attempt).await
+                    {
+                        return Some((
+                            WalkHit::Secured(tls, outcome),
+                            Some(profile_id),
+                            Some((addr, port)),
+                        ));
                     }
                 }
                 Candidate::PeerList(profile_id, addr, port) => {
@@ -10273,6 +10371,7 @@ mod tests {
             profile_id: id.to_string(),
             added_utc,
             enabled,
+            tailcat: false,
             stack: Arc::new(IdleStack),
         };
         let order: Vec<String> = peer_list_order(

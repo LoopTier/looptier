@@ -31,7 +31,7 @@ pub(crate) use offer::StreamSession;
 pub use offer::{
     CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
     RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer,
-    offer_mark, peer_path, peers_dir, saved_peers, token_form,
+    offer_mark, peer_address, peer_path, peers_dir, saved_peers, token_form,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use offer::{HOLD_BOUND, PathHold, PathStop};

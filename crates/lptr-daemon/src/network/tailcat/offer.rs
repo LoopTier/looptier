@@ -545,6 +545,28 @@ mod library {
     pub(super) fn new_client_key() -> Option<Zeroizing<String>> {
         None
     }
+
+    /// The tunnel address of the node of a token.
+    #[cfg(feature = "net-tailcat")]
+    pub(super) fn address(token: &str) -> Option<String> {
+        lptr_transport::tailcat::token_address(token).ok()
+    }
+
+    /// A build without the Tailcat type reads no token.
+    #[cfg(not(feature = "net-tailcat"))]
+    pub(super) fn address(_token: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The tunnel address of the node of `peer`, from the saved token of the
+/// peer in the profile folder `dir`.
+///
+/// No peer file, or a token that the library does not read, gives
+/// `None`. A dial of the address goes to the node of the peer.
+pub fn peer_address(dir: &Path, peer: &DeviceId) -> Option<String> {
+    let file = load_peer(dir, peer)?;
+    library::address(file.peer_token())
 }
 
 // ---------------------------------------------------------------------------

@@ -732,6 +732,18 @@ pub struct TokenFacts {
 /// token. The call therefore gives this text in its place.
 pub const TOKEN_NOT_VALID: &str = "the token is not valid";
 
+/// Read the tunnel address of the node that a token names.
+///
+/// A dial of the node gives this address. The address is no secret. The
+/// error text is [`TOKEN_NOT_VALID`] and holds no part of the token.
+pub fn token_address(token: &str) -> Result<String, TransportError> {
+    let info = token_info(token).map_err(|_| io_error("the token", TOKEN_NOT_VALID))?;
+    if info.address.is_empty() {
+        return Err(io_error("the token", TOKEN_NOT_VALID));
+    }
+    Ok(info.address)
+}
+
 /// Read the values of a token that the Service checks.
 ///
 /// The library reads the token. Core keeps the token as an opaque text.
