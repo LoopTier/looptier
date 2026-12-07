@@ -91,6 +91,102 @@ pub fn holder_pids(data_dir: &Path) -> Vec<i32> {
 }
 
 #[allow(dead_code)]
+/// Return the process IDs of the holders of one data directory that run
+/// the `lptr` binary under test.
+///
+/// A process counts only on two conditions. Its executable is the `lptr`
+/// binary under test. Its argument list is exactly a holder form with the
+/// directory: `--data-dir <dir> holder`, or that form with the resume
+/// arguments `run --resume-fd <n> --keeper-pid <pid>`. A wrapper whose
+/// arguments hold the same text therefore never counts.
+pub fn own_holder_pids(data_dir: &Path) -> Vec<i32> {
+    let binary = assert_cmd::cargo::cargo_bin("lptr");
+    let binary = std::fs::canonicalize(&binary).unwrap_or(binary);
+    holder_pids(data_dir)
+        .into_iter()
+        .filter(|pid| runs_holder_form(*pid, &binary, data_dir))
+        .collect()
+}
+
+/// Whether the process `pid` runs `binary` with exactly a holder form of
+/// `data_dir`. The process table of the kernel gives both values.
+#[cfg(target_os = "linux")]
+fn runs_holder_form(pid: i32, binary: &Path, data_dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    if std::fs::read_link(process.join("exe")).ok().as_deref() != Some(binary) {
+        return false;
+    }
+    let Ok(line) = std::fs::read(process.join("cmdline")) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = line
+        .strip_suffix(b"\0")
+        .unwrap_or(&line)
+        .split(|byte| *byte == 0)
+        .collect();
+    let dir = data_dir.as_os_str().as_bytes();
+    match args.as_slice() {
+        [_, flag, folder, holder] => {
+            *flag == b"--data-dir" && *folder == dir && *holder == b"holder"
+        }
+        [_, flag, folder, holder, run, resume, _, keeper, _] => {
+            *flag == b"--data-dir"
+                && *folder == dir
+                && *holder == b"holder"
+                && *run == b"run"
+                && *resume == b"--resume-fd"
+                && *keeper == b"--keeper-pid"
+        }
+        _ => false,
+    }
+}
+
+/// Whether the process `pid` runs `binary` with exactly a holder form of
+/// `data_dir`. A host without the process folder of Linux compares the
+/// whole argument text of the process table.
+#[cfg(not(target_os = "linux"))]
+fn runs_holder_form(pid: i32, binary: &Path, data_dir: &Path) -> bool {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim_end();
+    let form = format!(
+        "{} --data-dir {} holder",
+        binary.display(),
+        data_dir.display()
+    );
+    text == form
+        || text
+            .strip_prefix(&format!("{form} run --resume-fd "))
+            .and_then(|rest| rest.split_once(" --keeper-pid "))
+            .is_some_and(|(fd, keeper)| fd.parse::<i32>().is_ok() && keeper.parse::<i32>().is_ok())
+}
+
+#[allow(dead_code)]
+/// End each holder of one data directory that [`own_holder_pids`] finds:
+/// SIGTERM, then SIGKILL after five seconds. No other process gets a
+/// signal.
+pub fn end_own_holders(data_dir: &Path) {
+    for pid in own_holder_pids(data_dir) {
+        send_signal(pid, libc::SIGTERM);
+    }
+    if wait_until(Duration::from_secs(5), || {
+        own_holder_pids(data_dir).is_empty()
+    }) {
+        return;
+    }
+    for pid in own_holder_pids(data_dir) {
+        send_signal(pid, libc::SIGKILL);
+    }
+    wait_until(Duration::from_secs(5), || {
+        own_holder_pids(data_dir).is_empty()
+    });
+}
+
+#[allow(dead_code)]
 /// Return the process IDs of the children of one process.
 pub fn children_of(pid: i32) -> Vec<i32> {
     let output = Command::new("ps")

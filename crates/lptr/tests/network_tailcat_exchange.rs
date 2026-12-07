@@ -117,25 +117,64 @@ struct Services {
 ///
 /// A `terminal exec` on a Point starts a session holder. The holder
 /// outlives the Service of the test. The drop ends each holder of the
-/// folders, and then checks that no process of the folders is left.
+/// folders, and then checks that no holder of the folders is left. A
+/// holder is a process of the `lptr` binary with the exact holder
+/// arguments, so no other process gets a signal.
 struct NoHolderLeft(Vec<PathBuf>);
 
 impl Drop for NoHolderLeft {
     fn drop(&mut self) {
         for dir in &self.0 {
-            drop(common::holders::HolderGuard {
-                data_dir: dir.clone(),
-            });
+            common::holders::end_own_holders(dir);
         }
         let left: Vec<i32> = self
             .0
             .iter()
-            .flat_map(|dir| common::holders::holder_pids(dir))
+            .flat_map(|dir| common::holders::own_holder_pids(dir))
             .collect();
         if !std::thread::panicking() {
             assert!(left.is_empty(), "no holder of the test is left: {left:?}");
         }
     }
+}
+
+/// A wrapper process whose arguments end with the holder text of a data
+/// folder stays alive after the cleanup of that folder. The cleanup ends
+/// only a process of the `lptr` binary with the exact holder arguments.
+///
+/// Falsification: let the cleanup select its holders by the end of the
+/// command text. It then ends the wrapper, and the test goes RED.
+#[test]
+fn the_holder_cleanup_leaves_a_wrapper_with_the_holder_text_alive() {
+    let dir = tempfile::TempDir::new().expect("the data folder must exist");
+    let binary = assert_cmd::cargo::cargo_bin("lptr");
+    // The wrapper leads a process group of its own, so the test ends its
+    // child too.
+    let mut wrapper = std::process::Command::new("sh");
+    std::os::unix::process::CommandExt::process_group(&mut wrapper, 0);
+    let mut wrapper = wrapper
+        .arg("-c")
+        .arg("sleep 30; :")
+        .arg(&binary)
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("holder")
+        .spawn()
+        .expect("the wrapper must start");
+    let pid = i32::try_from(wrapper.id()).expect("the process ID fits");
+    let seen = common::holders::wait_until(Duration::from_secs(5), || {
+        common::holders::holder_pids(dir.path()).contains(&pid)
+    });
+    let cleanup = std::panic::catch_unwind(|| drop(NoHolderLeft(vec![dir.path().to_path_buf()])));
+    let alive = common::holders::alive(pid);
+    common::holders::send_signal(-pid, libc::SIGKILL);
+    let _ = wrapper.wait();
+    assert!(
+        seen,
+        "the command text of the wrapper ends with the holder text"
+    );
+    assert!(cleanup.is_ok(), "the cleanup finds no holder of the folder");
+    assert!(alive, "the wrapper stays alive");
 }
 
 impl Services {
