@@ -30,8 +30,8 @@ type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
 /// The source of the numbers of the path messages of one Service.
 ///
-/// One lock covers each step: the read of the saved value, the save of a
-/// new start value, and the count.
+/// One lock covers each step. The steps are the read of the saved value,
+/// the save of a new start value, and the count.
 pub struct PathNumbers {
     /// The file of the start value.
     file: PathBuf,
@@ -86,8 +86,8 @@ impl PathNumbers {
 
     /// The next number, or `None` after a stop.
     ///
-    /// A failed save of a start value, or a number over 64 bits, stops
-    /// the source for the rest of the Service run. The stop logs one
+    /// A failed save of a start value stops the source for the rest of
+    /// the Service run. A number over 64 bits does the same. The stop logs one
     /// line. The line holds no number and no value of a secret.
     pub(crate) fn take(&self) -> Option<u64> {
         let mut state = self.state.lock().ok()?;

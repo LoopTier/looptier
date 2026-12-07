@@ -556,8 +556,8 @@ mod library {
 /// A compose, a save, and the call of the peer list hold the life while
 /// they run. The end of the profile waits for such a step. A later step
 /// finds the life ended and does nothing. So no step writes below the
-/// folder of a profile after its end, and no message of an old node
-/// takes a number after the end of its life.
+/// folder of a profile after its end. No message of an old node takes a
+/// number after the end of its life.
 #[derive(Debug)]
 pub(crate) struct ProfileLife(Mutex<bool>);
 
@@ -871,8 +871,8 @@ pub(crate) enum ExchangeEnd {
     /// The exchange wrote no value, and the node keeps its peer list.
     Kept,
     /// The number of the offer was not higher than the highest number of
-    /// the peer, and the peer file holds other values or no file. The
-    /// exchange took no value.
+    /// the peer. The peer file holds other values, or there is no file.
+    /// The exchange took no value.
     Stale,
     /// The Session of the stream closed before the save. The exchange
     /// took no value.
@@ -914,8 +914,9 @@ struct PeerBook {
 
 /// The offer state of the Service.
 ///
-/// The state holds the own client key and the cause of each peer, the
-/// highest number of each peer, and the source of the own numbers.
+/// The state holds the own client key and the cause of each peer. It
+/// also holds the highest number of each peer and the source of the own
+/// numbers.
 ///
 /// The order of the locks of the path exchange is: the life of a
 /// profile, then the book, then the number source, then `causes`. The
@@ -925,10 +926,10 @@ struct PeerBook {
 pub struct PathOffers {
     /// The own client keys and the records of the peers.
     ///
-    /// One lock covers each step that reads or writes a peer file: the
-    /// compose of a message and the save of an offer. So two exchanges
-    /// with one peer send one client key, and the check of a number, its
-    /// record, and the write of the file are one step.
+    /// One lock covers each step that reads or writes a peer file. The
+    /// steps are the compose of a message and the save of an offer. So
+    /// two exchanges with one peer send one client key. The check of a
+    /// number, its record, and the write of the file are one step.
     book: Mutex<PeerBook>,
     /// The cause of each peer whose last offer failed a check. A cause
     /// enters the map only while the life of its profile holds. The end of
@@ -1102,7 +1103,7 @@ impl PathOffers {
     ///
     /// An answer with an offer tells that the Target holds the sent offer.
     /// The opener then takes the values of the answer by the rules of the
-    /// save, and it sets the mark of the sent offer. A far end that
+    /// save. It also sets the mark of the sent offer. A far end that
     /// answers `path_none` or closes the stream with no answer leaves
     /// nothing saved and no mark.
     pub(crate) async fn open<S: PathStream>(
@@ -1170,11 +1171,11 @@ impl PathOffers {
     ///
     /// The Target reads one message and answers with one message. It
     /// saves a valid offer of the peer first, by the rules of the save.
-    /// It answers with its own offer only when its peer file then holds
-    /// the values of the offer and its life is live. It composes that
-    /// answer after the save. Each other offer of the network gets
-    /// `path_none`: a number that is not higher with other values, a
-    /// closed Session, and a failed check. A failed save sends no answer
+    /// Its peer file can then hold the values of the offer. Only then, and
+    /// only with a live life, does it answer with its own offer. It
+    /// composes that answer after the save. Each other offer of the
+    /// network gets `path_none`. The cases are a number that is not higher
+    /// with other values, a closed Session, and a failed check. A failed save sends no answer
     /// and closes the stream. A Target sets no mark. The answer is
     /// `path_none` when the Target has no Tailcat profile or the offer
     /// names another network.
@@ -1328,13 +1329,13 @@ impl PathOffers {
     }
 
     /// The save of one offer. The caller holds the life of the profile
-    /// and the lock of the book, so the checks, the write, and the record
+    /// and the lock of the book. So the checks, the write, and the record
     /// are one step.
     ///
-    /// The values of the offer are taken only when the check passed, the
-    /// Session is open, and the number is higher than the record. Equal
-    /// values move the record, and the file is then written only for a new
-    /// mark or for a repair of its modes. An opener sets its mark in the
+    /// The save takes the values of the offer on three conditions. The
+    /// check passed, the Session is open, and the number is higher than
+    /// the record. Equal values move the record. The file is then written
+    /// only for a new mark or for a repair of its modes. An opener sets its mark in the
     /// file in each case, when a file exists.
     #[allow(clippy::too_many_arguments)]
     fn save(
@@ -1609,11 +1610,11 @@ impl TailcatPaths {
     /// the saved peer entries to the node ([`Self::apply_peers`]). It also
     /// opens an exchange with each linked Point that has an open Session.
     ///
-    /// The call ends the life of an old node first, and it clears the
-    /// client keys and the causes of that life. Only then does the new
-    /// node enter the slot. So only one life is live at a time, and a
-    /// message of the new node always takes a higher number than each
-    /// message of the old node.
+    /// The call ends the life of an old node first. It clears the client
+    /// keys and the causes of that life. Only then does the new node enter
+    /// the slot. So only one life is live at a time. A message of the new
+    /// node always takes a higher number than each message of the old
+    /// node.
     #[cfg(feature = "net-tailcat")]
     pub fn set_node(
         &self,

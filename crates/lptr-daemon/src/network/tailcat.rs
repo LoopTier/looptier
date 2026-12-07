@@ -2170,8 +2170,8 @@ mod tests {
     /// The end of a node and the start of a new node each end the life of
     /// the old node. The profile folder and its peer folder stay, so only
     /// the life refuses the save. The start of a new node also clears the
-    /// own client keys and the causes of the old life: the new life sends
-    /// a new key after the loss of the peer file.
+    /// own client keys and the causes of the old life. So the new life
+    /// sends a new key after the loss of the peer file.
     ///
     /// Falsification: let `TailcatPaths::set_node` put the new node in the
     /// slot before the end of the old life. The old life then stays live,
@@ -2415,7 +2415,7 @@ mod tests {
 
     /// A call of the peer list holds the life of the old node. A new node
     /// then starts. The new node stays out of the slot until the old life
-    /// ends, so no exchange sees it while the old life still runs. After
+    /// ends. So no exchange sees it while the old life still runs. After
     /// the release, the slot holds the new node.
     ///
     /// Falsification: let `TailcatPaths::set_node` put the new node in the
@@ -2460,7 +2460,7 @@ mod tests {
 
     /// The peer file holds the same token and the same client key, and a
     /// mark of an earlier opener exchange. A second offer with the same
-    /// values and a higher number writes no file: the file keeps its
+    /// values and a higher number writes no file. The file keeps its
     /// inode, its bytes, and its mark. The answer stays the own offer with
     /// a higher number. A missing file is not equal, and a new token is
     /// not equal: each one is saved.
@@ -2525,9 +2525,9 @@ mod tests {
     }
 
     /// The peer file holds the same offer, but one mode is wrong. Each
-    /// fault runs alone: the file with mode 0644, the file with the user
-    /// bit 04600, the folder with mode 0755, and the folder with the group
-    /// bit 02700. The same offer with a higher number then writes the file
+    /// fault runs alone. The faults are the file with mode 0644 and the
+    /// file with the user bit 04600. They are also the folder with mode
+    /// 0755 and the folder with the group bit 02700. The same offer with a higher number then writes the file
     /// again, and both modes are private again. The repaired file is kept.
     ///
     /// Falsification: let `private_modes` compare the low nine bits only.
@@ -2586,7 +2586,7 @@ mod tests {
     /// The memory keeps the key after a save, and a deleted peer file
     /// selects no other key. Another profile makes its own key for the
     /// same peer. The end of the first profile clears its keys and its
-    /// causes: a new life of it makes a new key.
+    /// causes. A new life of it then makes a new key.
     ///
     /// Falsification: let a save remove the key from the memory. The save
     /// after the delete of the file then makes a new key, and the test
@@ -3094,8 +3094,8 @@ mod tests {
     /// the other end and a true mark.
     ///
     /// Falsification: drop the check of the Session in `PathOffers::save`.
-    /// A then answers with its offer, B sets a mark for an offer that A
-    /// holds, and the count of the marks goes RED.
+    /// A then answers with its offer, and B sets a mark. The count of the
+    /// marks then goes RED.
     #[test]
     fn a_target_save_after_the_session_closed_leaves_no_false_mark() {
         let a_dir = tempfile::TempDir::new().unwrap();
@@ -3250,8 +3250,8 @@ mod tests {
     /// The save of B of an old offer of A with a high number stops. A loses
     /// its number file, its Session closes, and its Service starts again
     /// with a new token and lower numbers. A new exchange gives B the new
-    /// token. The held save then goes on: its Session is closed, so it
-    /// changes nothing, and the mark of A stays true.
+    /// token. The held save then goes on. Its Session is closed, so it
+    /// changes nothing. The mark of A stays true.
     ///
     /// Falsification: drop the check of the Session in `PathOffers::save`.
     /// The held save then writes the old token of A over the new one, and

@@ -1814,9 +1814,9 @@ impl StreamGate {
 
     /// Give one admitted path stream to the path exchange.
     ///
-    /// A gate without the path exchange closes the stream. The weak
-    /// command sender `session` of the Session of the stream lets the
-    /// save check that the Session is still open.
+    /// A gate without the path exchange closes the stream. `session` is
+    /// the weak command sender of the Session of the stream. With it, the
+    /// save checks that the Session is still open.
     fn serve_path(
         &self,
         handle: StreamHandle,
