@@ -1549,3 +1549,103 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
         }
     });
 }
+
+/// Two linked Services hold a Local Path and no open Session. B holds a
+/// Tailcat profile. A adds its Tailcat network, and no other command
+/// runs. The node start of A dials B one time, over Local. The Session of
+/// that dial opens the exchange, so both peer files exist within 60 s. A,
+/// the opener, holds its mark, and B holds the offer of A.
+///
+/// The count of the Session requests of A is the count of its dial
+/// walks. Each dial that passes writes one dial line.
+///
+/// The repeat runs with the Local Path gone. A removes and adds its
+/// network, so its offer is new again. Its one walk then fails, and no
+/// other walk and no dial follow.
+///
+/// Falsification: let the node start dial no Point. A then opens no
+/// Session, no peer file comes, and the wait for the files goes RED.
+#[test]
+fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        add_tailcat(two.b_dir.path()).await;
+        assert_eq!(two.session_id(), None, "no open Session before the add");
+        let walks = two.a.daemon().dial_count();
+
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || load_peer(&two.a_profile(), &two.b_id)
+                .is_some_and(|file| file.confirmed_offer().is_some()))
+            .await,
+            "A, the opener, holds its mark within 60 s"
+        );
+        let (a_file, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert_holds_offer_of(&b_file, &a_file, "B");
+        assert_mark_is_true(&a_file, &b_file, "A");
+
+        let dialed = format!("session dialed (peer {}, ", two.b_id.short());
+        let dials = two.log.lines_with(&dialed);
+        assert_eq!(dials.len(), 1, "one dial of A: {dials:?}");
+        assert!(dials[0].contains("network local)"), "over Local: {dials:?}");
+        assert_eq!(two.a.daemon().dial_count(), walks + 1, "one dial walk of A");
+        {
+            let table = two
+                .a
+                .daemon()
+                .sessions()
+                .lock()
+                .expect("the session table lock must hold");
+            let session = table.get(&two.b_id).expect("the Session of the dial");
+            assert_eq!(session.mode(), lptr_secure::SessionMode::Linked);
+            assert!(session.is_initiator(), "A dialed the Session");
+        }
+
+        // The repeat: the Local Path goes away, and the Session closes at
+        // both ends. A removes and adds its network, so its offer is new.
+        // A holds no token of B then, so the walk of A has no candidate.
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the repeat"
+        );
+        remove_a(&two).await;
+        let walks = two.a.daemon().dial_count();
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.a.daemon().dial_count() > walks).await,
+            "the new offer starts one dial walk of A"
+        );
+        // The case reads the dial records after 2 minutes. A walk with no
+        // candidate fails at once, and a retry on a short timer comes
+        // within 3 s. So the test reads one fixed window of 3 s. The unit
+        // test of a failed dial reads one hour on a paused clock.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            two.a.daemon().dial_count(),
+            walks + 1,
+            "one dial walk of A, and no other"
+        );
+        let dials = two.log.lines_with(&dialed);
+        assert_eq!(dials.len(), 1, "the failed walk gives no dial: {dials:?}");
+        assert_eq!(
+            two.session_id(),
+            None,
+            "A waits for the next linked Session"
+        );
+    });
+}

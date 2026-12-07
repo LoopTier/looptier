@@ -1089,6 +1089,25 @@ impl PathOffers {
         file.confirmed_offer.as_deref() == Some(offer_mark(&token, &public).as_str())
     }
 
+    /// The linked Points of `linked` that get one dial for the own offer.
+    ///
+    /// A Point in `open` has an open linked Session. It gets its exchange
+    /// on that Session, so it gets no dial. A Point that confirmed the
+    /// current own offer gets no dial either. A Point with no peer file,
+    /// with no mark, or with the mark of another offer gets one dial.
+    #[cfg(feature = "net-tailcat")]
+    pub(crate) fn dial_points(
+        &self,
+        own: &OwnSide,
+        linked: impl IntoIterator<Item = DeviceId>,
+        open: &[DeviceId],
+    ) -> Vec<DeviceId> {
+        linked
+            .into_iter()
+            .filter(|peer| !open.contains(peer) && !self.confirmed(own, peer))
+            .collect()
+    }
+
     /// Compose one own offer for `peer`, with its mark.
     ///
     /// The step holds the life of the profile. It reads the token, selects
@@ -1732,6 +1751,34 @@ impl TailcatPaths {
         }
         #[cfg(not(feature = "net-tailcat"))]
         None
+    }
+
+    /// The linked Points that get one dial for the own offer now.
+    ///
+    /// A Service with no running node dials no Point. Otherwise the
+    /// Points are the records of the trust store that
+    /// [`PathOffers::dial_points`] keeps. `open` holds the Points with an
+    /// open linked Session.
+    pub(crate) fn dials_due(&self, open: &[DeviceId]) -> Vec<DeviceId> {
+        #[cfg(feature = "net-tailcat")]
+        {
+            let Some(own) = self.own_side() else {
+                return Vec::new();
+            };
+            let linked: Vec<DeviceId> = match self.trust_store.lock() {
+                Ok(store) => store
+                    .peers()
+                    .map(|record| record.device_id.clone())
+                    .collect(),
+                Err(_) => return Vec::new(),
+            };
+            self.offers.dial_points(&own, linked, open)
+        }
+        #[cfg(not(feature = "net-tailcat"))]
+        {
+            let _ = open;
+            Vec::new()
+        }
     }
 
     /// Whether this end opens an exchange with `peer` now.

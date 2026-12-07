@@ -557,10 +557,12 @@ mod tailcat {
     /// path.
     ///
     /// Only the Controller has a Tailcat profile, so it holds no token
-    /// of the Target. The Target is reachable over Local.
+    /// of the Target. The Target is reachable over Local. The node start
+    /// of the Controller dials the Target one time over Local, for the
+    /// new offer. The ping comes after that dial.
     /// `point ping --network cat` exits 1 with the no-path message. The
-    /// log of the Controller holds no dial and no Local candidate. No
-    /// Session opens.
+    /// ping adds no dial and no Local candidate to the log of the
+    /// Controller. It closes the Local Session, and no Session opens.
     ///
     /// Falsification: let a named walk with no candidate fall back to
     /// every candidate in `dial_session_on`. The ping then passes over
@@ -575,6 +577,18 @@ mod tailcat {
                 "the add of the Controller",
                 &fixture.controller_run(0, &add_args()).await,
             );
+            let ready = Instant::now() + EXCHANGE_WAIT;
+            while dials_of_target(&log, &fixture).is_empty() && Instant::now() < ready {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let offer_dials = dials_of_target(&log, &fixture);
+            assert_eq!(
+                offer_dials.len(),
+                1,
+                "the dial of the offer: {offer_dials:?}"
+            );
+            assert!(offer_dials[0].contains("network local)"), "{offer_dials:?}");
+            let before = candidates_of_target(&log, &fixture).len();
 
             let pinged = fixture
                 .controller_run(0, &["point", "ping", "--network", NETWORK, &prefix])
@@ -593,8 +607,9 @@ mod tailcat {
                 pinged.stderr
             );
             let dials = dials_of_target(&log, &fixture);
-            assert_eq!(dials, Vec::<String>::new(), "no dial");
+            assert_eq!(dials, offer_dials, "the ping adds no dial");
             let local: Vec<String> = candidates_of_target(&log, &fixture)
+                .split_off(before)
                 .into_iter()
                 .filter(|line| line.contains("source local,"))
                 .collect();

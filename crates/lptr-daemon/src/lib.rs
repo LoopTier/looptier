@@ -2830,14 +2830,45 @@ impl Daemon {
 
     /// Open a path exchange with each linked Point that has an open
     /// Session. The own offer changed, or a node started.
+    ///
+    /// Each other linked Point that did not confirm the own offer gets
+    /// one dial in a background task. The call does not wait for a dial.
     pub fn offer_path_to_open_sessions(self: &Arc<Self>) {
         let peers: Vec<DeviceId> = self
             .session_channels
             .lock()
             .map(|channels| channels.keys().cloned().collect())
             .unwrap_or_default();
-        for peer in peers {
-            self.offer_path(&peer);
+        for peer in &peers {
+            self.offer_path(peer);
+        }
+        self.dial_for_offer(&peers);
+    }
+
+    /// Dial each linked Point that gets one dial for the own offer.
+    ///
+    /// `open` holds the Points with an open linked Session. Each dial
+    /// runs in its own task, through the dial walk with no network named.
+    /// It takes the dial gate of the Point, as the dial of a command does.
+    /// A dial that passes starts a linked Session, and the start of that
+    /// Session opens the exchange. A dial that fails does nothing more:
+    /// no retry, no timer, and no state. The stop of the Service waits a
+    /// short time for each task, and then it ends the task.
+    fn dial_for_offer(self: &Arc<Self>, open: &[DeviceId]) {
+        for peer in self.tailcat_paths.dials_due(open) {
+            self.spawn_offer_dial(peer);
+        }
+    }
+
+    /// Start the task of one dial of [`Self::dial_for_offer`].
+    fn spawn_offer_dial(self: &Arc<Self>, peer: DeviceId) {
+        let daemon = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let _ = router::dial_under_gate(&daemon, &peer, None, DIAL_GATE_WAIT).await;
+        });
+        match self.overlay_state.lock() {
+            Ok(mut os) if !os.shutting_down => os.tasks.push(task),
+            _ => task.abort(),
         }
     }
 
@@ -3217,8 +3248,9 @@ impl Daemon {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The count of the Session requests of the commands so far. Each
-    /// take or dial of a Session of a Point counts. Test use only.
+    /// The count of the Session requests so far, of the commands and of
+    /// the dial for a new offer. Each take or dial of a Session of a Point
+    /// counts. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     pub fn dial_count(&self) -> u64 {
         self.dial_count.load(std::sync::atomic::Ordering::SeqCst)
@@ -10248,6 +10280,60 @@ mod tests {
         assert!(
             !dropped.load(std::sync::atomic::Ordering::SeqCst),
             "no later drop reaches the busy node"
+        );
+    }
+
+    /// A dial for the own offer that fails does nothing more.
+    ///
+    /// The Point is linked and has no path, so its one walk fails. The
+    /// task then ends. One hour later the count of the walks is still
+    /// one, and the Service holds no other task. The Point has no
+    /// Session.
+    ///
+    /// Falsification: let the dial task dial a second time after a walk
+    /// that fails. The count of the walks is then two, and the test goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_dial_for_the_offer_runs_no_second_dial() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let key = lptr_identity::SpkiDer::from(vec![43u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key,
+                display_name: "no path".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .unwrap();
+        daemon.spawn_offer_dial(peer.clone());
+        let ended = || {
+            let os = daemon.overlay_state.lock().unwrap();
+            os.tasks.len() == 1 && os.tasks.iter().all(|task| task.is_finished())
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !ended() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ended(), "the task ends after its walk");
+        assert_eq!(daemon.dial_count(), 1, "one walk");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(daemon.dial_count(), 1, "no second walk after one hour");
+        assert_eq!(
+            daemon.overlay_state.lock().unwrap().tasks.len(),
+            1,
+            "no new task"
+        );
+        assert!(
+            daemon.session_request(&peer).unwrap().is_none(),
+            "no Session"
         );
     }
 
