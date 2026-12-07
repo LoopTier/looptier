@@ -230,8 +230,9 @@ fn read_bytes(dir: &Path) -> Result<Zeroizing<Vec<u8>>, std::io::Error> {
 /// The keys of the bytes of a key file.
 ///
 /// The write of this build makes no file that is longer than the write
-/// buffer. Its file holds no backslash, starts with `{`, and is UTF-8. A file without these marks is damaged and gives `None`. The
-/// check reads the bytes alone, before the decode. The decode of such a
+/// buffer. Its file holds no backslash, starts with `{`, and is UTF-8.
+/// A file without these marks is damaged and gives `None`. The check
+/// reads the bytes alone, before the decode. The decode of such a
 /// file could copy a key into a plain buffer or into its error text.
 ///
 /// A text that does not parse, an incomplete file, and a value that is

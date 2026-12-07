@@ -1357,8 +1357,8 @@ impl TailcatPaths {
     ///
     /// Each peer needs a record in the trust store. The call blocks for
     /// the calls of the node. Two calls run one after the other, and each
-    /// one reads the saved peers inside its own step. The answer is false when no node runs or
-    /// the node refused the list.
+    /// one reads the saved peers inside its own step. The answer is false
+    /// when no node runs or the node refused the list.
     pub fn apply_peers(&self) -> bool {
         #[cfg(feature = "net-tailcat")]
         {
