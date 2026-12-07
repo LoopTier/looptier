@@ -2086,7 +2086,7 @@ mod tests {
     /// before it takes the life of the profile. The older list then lands
     /// last, and the test goes RED.
     #[test]
-    fn the_newest_peer_list_wins() {
+    fn lan_tailcat_the_newest_peer_list_wins() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store_dir = tempfile::TempDir::new().unwrap();
         let store = Arc::new(std::sync::Mutex::new(
