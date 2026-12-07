@@ -279,6 +279,24 @@ impl Services {
         }
     }
 
+    /// Wait until the peer file of B holds a mark. Give both peer files
+    /// then, or nothing at the bound. B opens an exchange after the start
+    /// of its node, so B, the opener, sets its mark.
+    async fn b_marked(&self, bound: Duration) -> Option<(PeerFile, PeerFile)> {
+        let deadline = Instant::now() + bound;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let files = self.both_files(left).await?;
+            if files.1.confirmed_offer().is_some() {
+                return Some(files);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     /// The count of the open data streams on the Session of A with B.
     fn a_streams(&self) -> usize {
         let table = self
@@ -446,17 +464,22 @@ fn assert_holds_offer_of(file: &PeerFile, other: &PeerFile, side: &str) {
         Some(mark.as_str()),
         "{side} holds the token and the client key of the other side"
     );
-    assert!(
-        file.confirmed_offer().is_some(),
-        "{side} holds a confirmed mark"
-    );
+}
+
+/// Assert that the mark of `other`, if any, is true: `file` then holds
+/// the token and the client key that `other` sent. Only an opener sets a
+/// mark, so an end that was only the Target holds none.
+fn assert_mark_is_true(file: &PeerFile, other: &PeerFile, side: &str) {
+    if other.confirmed_offer().is_some() {
+        assert_holds_offer_of(file, other, side);
+    }
 }
 
 /// Two linked Points each add a Tailcat network. Each Service then
 /// holds the peer file of the other within 60 s. Each file has mode
-/// 0600 and a confirmed mark. The token and the client key in each file
-/// are the values that the other side sent. No log line holds a token
-/// or a client key.
+/// 0600. B opens an exchange after the start of its node, so it holds a
+/// mark. Each mark names the values that the other side holds. No log
+/// line holds a token or a client key.
 ///
 /// Falsification: let `Daemon::offer_path` return at once. No Service
 /// then opens a path stream, and the wait for the files goes RED.
@@ -470,7 +493,7 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
         let clock = Instant::now();
         add_tailcat(two.b_dir.path()).await;
         let (a_file, b_file) = two
-            .both_files(EXCHANGE_WAIT.saturating_sub(clock.elapsed()))
+            .b_marked(EXCHANGE_WAIT.saturating_sub(clock.elapsed()))
             .await
             .expect("both peer files exist within 60 s");
         assert!(clock.elapsed() <= EXCHANGE_WAIT, "{:?}", clock.elapsed());
@@ -478,7 +501,7 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
         assert_eq!(mode_of(&two.a_file()), 0o600, "the peer file of A");
         assert_eq!(mode_of(&two.b_file()), 0o600, "the peer file of B");
         assert_holds_offer_of(&a_file, &b_file, "A");
-        assert_holds_offer_of(&b_file, &a_file, "B");
+        assert_mark_is_true(&b_file, &a_file, "B");
         assert_ne!(
             **a_file.peer_token(),
             **b_file.peer_token(),
@@ -531,11 +554,11 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
         add_tailcat_on(two.a.dir(), "public").await;
         add_tailcat_on(two.b_dir.path(), "public").await;
         let (a_file, b_file) = two
-            .both_files(EXCHANGE_WAIT)
+            .b_marked(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
         assert_holds_offer_of(&a_file, &b_file, "A");
-        assert_holds_offer_of(&b_file, &a_file, "B");
+        assert_mark_is_true(&b_file, &a_file, "B");
         let regions = [two.a_profile(), two.b_profile()]
             .map(|dir| lptr_daemon::network::tailcat::read_region(&dir));
         assert!(
@@ -815,10 +838,15 @@ fn lan_tailcat_a_new_token_during_an_exchange_reaches_the_peer() {
 }
 
 /// The exchange runs on the Session that was open before the adds. The
-/// Session keeps its ID, and B keeps running.
+/// Session keeps its ID, and B keeps running. A adds its network first
+/// and gets `path_none`. B then opens, so A is only the Target and holds
+/// no mark. At its next trigger, a new start of its node, A opens one
+/// exchange. That exchange writes only the mark of A, and no further
+/// exchange follows.
 ///
-/// Falsification: let the path stream of A open on a new Session. The
-/// Session ID then changes, and the test goes RED.
+/// Falsification: let the save of a Target write the mark of its own
+/// offer. A then holds its mark, opens no exchange at its new node, and
+/// the count of the streams goes RED.
 #[test]
 fn lan_tailcat_the_exchange_runs_on_an_open_session() {
     run_case(|relay| async move {
@@ -826,34 +854,69 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
         let session = two.open_session().await;
 
         add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || !two
+                .log
+                .lines_with(NO_OFFER_LINE)
+                .is_empty())
+            .await,
+            "A reads the path_none answer of B"
+        );
         add_tailcat(two.b_dir.path()).await;
-        two.both_files(EXCHANGE_WAIT)
+        let (a_file, b_file) = two
+            .b_marked(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
+        assert_eq!(a_file.confirmed_offer(), None, "A was only the Target");
+        assert_holds_offer_of(&a_file, &b_file, "A");
 
         assert_eq!(
             two.session_id(),
-            Some(session),
+            Some(session.clone()),
             "the exchange keeps the Session of the start"
         );
         // The child of the start still runs, so B kept its process ID.
         // A runs in the test process.
         assert!(two.b.is_alive(), "B did not restart");
 
-        // B confirmed the offer of A. A new start of the node of A keeps
-        // the token, so it opens no new exchange.
+        // A new start of the node of A keeps the token. A holds no mark,
+        // so it opens one exchange. B already holds the values of A.
         let streams = two.b_lines_with(GATE_LINE);
+        let b_bytes = std::fs::read(two.b_file()).expect("the file of B");
         let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
         assert!(output.status.success(), "the reconnect must pass");
-        // The wait proves that nothing happens. No state marks the end of
-        // the trigger that finds the confirmed offer. So no poll can end
-        // the wait early.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || load_peer(&two.a_profile(), &two.b_id)
+                .is_some_and(|file| file.confirmed_offer().is_some()))
+            .await,
+            "A holds its mark after one exchange"
+        );
+        let a_after = load_peer(&two.a_profile(), &two.b_id).expect("the file of A");
+        assert_eq!(
+            **a_after.peer_token(),
+            **a_file.peer_token(),
+            "A writes only its mark"
+        );
+        assert_eq!(a_after.peer_client_key(), a_file.peer_client_key());
+        assert_eq!(**a_after.own_client_key(), **a_file.own_client_key());
+        let b_after = load_peer(&two.b_profile(), &two.a.device_id()).expect("the file of B");
+        assert_holds_offer_of(&b_after, &a_after, "B");
+        assert_eq!(
+            std::fs::read(two.b_file()).expect("the file of B"),
+            b_bytes,
+            "B writes nothing"
+        );
+        assert_eq!(two.b_lines_with(GATE_LINE), streams + 1, "one exchange");
+        // The wait proves that nothing more happens. No state marks the
+        // end of a trigger that finds the confirmed offer. So no poll can
+        // end the wait early.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
             two.b_lines_with(GATE_LINE),
-            streams,
-            "a confirmed offer opens no exchange"
+            streams + 1,
+            "no further exchange follows"
         );
+        assert_eq!(two.session_id(), Some(session), "the Session stays");
     });
 }
 
@@ -943,11 +1006,11 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
         assert!(two.b.is_alive(), "B starts with the broken file");
         two.open_session().await;
 
-        let (_, b_file) = two
-            .both_files(EXCHANGE_WAIT)
+        let (a_file, b_file) = two
+            .b_marked(EXCHANGE_WAIT)
             .await
             .expect("B writes a good peer file again within 60 s");
-        assert!(b_file.confirmed_offer().is_some());
+        assert_holds_offer_of(&a_file, &b_file, "A");
         assert_eq!(mode_of(&b_path), 0o600);
         assert!(
             two.b
