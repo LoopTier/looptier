@@ -535,6 +535,7 @@ pub(crate) struct ProfileLife(Mutex<bool>);
 
 impl ProfileLife {
     /// The life of a node that runs.
+    #[cfg(feature = "net-tailcat")]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(true)))
     }
@@ -547,6 +548,7 @@ impl ProfileLife {
     }
 
     /// End the profile. The call waits for a step that holds the life.
+    #[cfg(feature = "net-tailcat")]
     pub(crate) fn end(&self) {
         if let Ok(mut live) = self.0.lock() {
             *live = false;
@@ -748,7 +750,7 @@ impl PathOffers {
     }
 
     /// Wait at `stop` when a test armed it (test hook).
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(all(feature = "net-tailcat", any(test, feature = "test-util")))]
     pub(crate) fn wait_at(&self, stop: PathStop) {
         self.holds.wait_at(stop);
     }

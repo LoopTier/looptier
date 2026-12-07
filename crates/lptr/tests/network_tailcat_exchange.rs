@@ -471,10 +471,10 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
 
 /// Watch the profile folder of A for 2 s after a removal. Give the first
 /// thing that came back: the folder, or the slot of the node.
-async fn watch_removed(two: &Services) -> Option<String> {
+async fn watch_removed(two: &Services, profile: &Path) -> Option<String> {
     let clock = Instant::now();
     while clock.elapsed() < Duration::from_secs(2) {
-        if two.a_profile().exists() {
+        if profile.exists() {
             return Some("the profile folder".to_string());
         }
         if let Some(id) = two.a.daemon().tailcat_paths().node_profile_for_test() {
@@ -519,10 +519,15 @@ fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
             wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
             "the exchange of B with A reaches the save of A"
         );
+        let profile = two.a_profile();
         remove_a(&two).await;
-        assert!(!two.a_profile().exists(), "the removal deletes the folder");
+        assert!(!profile.exists(), "the removal deletes the folder");
         hold.release();
-        assert_eq!(watch_removed(&two).await, None, "nothing comes back");
+        assert_eq!(
+            watch_removed(&two, &profile).await,
+            None,
+            "nothing comes back"
+        );
     });
 }
 
@@ -547,9 +552,14 @@ fn lan_tailcat_a_held_install_leaves_no_node_after_the_removal() {
             wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
             "the install task of A reaches its stop"
         );
+        let profile = two.a_profile();
         remove_a(&two).await;
         hold.release();
-        assert_eq!(watch_removed(&two).await, None, "nothing comes back");
+        assert_eq!(
+            watch_removed(&two, &profile).await,
+            None,
+            "nothing comes back"
+        );
     });
 }
 

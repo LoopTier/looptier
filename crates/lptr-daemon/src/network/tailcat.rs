@@ -1973,7 +1973,6 @@ mod tests {
     /// last, and the test goes RED.
     #[test]
     fn the_newest_peer_list_wins() {
-        use lptr_transport::stack::NetworkStack;
         let tmp = tempfile::TempDir::new().unwrap();
         let store_dir = tempfile::TempDir::new().unwrap();
         let store = Arc::new(std::sync::Mutex::new(
