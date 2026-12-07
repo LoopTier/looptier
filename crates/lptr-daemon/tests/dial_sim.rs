@@ -626,12 +626,23 @@ fn node(address: &str) -> OverlayPeer {
 /// Write enabled EasyTier profiles with fixed add times into the
 /// registry file, before the daemon starts.
 fn write_profiles(data_dir: &std::path::Path, profiles: &[(&str, u64)]) {
+    let typed: Vec<(&str, &str, u64)> = profiles
+        .iter()
+        .map(|(id, added_utc)| (*id, "easytier", *added_utc))
+        .collect();
+    write_typed_profiles(data_dir, &typed);
+}
+
+/// Write enabled profiles with fixed types and add times into the
+/// registry file, before the daemon starts. Each entry is the ID, the
+/// type name, and the add time.
+fn write_typed_profiles(data_dir: &std::path::Path, profiles: &[(&str, &str, u64)]) {
     let profiles: Vec<serde_json::Value> = profiles
         .iter()
-        .map(|(id, added_utc)| {
+        .map(|(id, kind, added_utc)| {
             serde_json::json!({
                 "id": id,
-                "type": "easytier",
+                "type": kind,
                 "display_name": format!("net-{id}"),
                 "origin": "configured",
                 "enabled": true,
@@ -859,5 +870,79 @@ async fn a_silent_listener_ends_the_handshake_at_the_budget() {
         late.dial_count.load(Ordering::SeqCst),
         2,
         "each dial reaches the hint"
+    );
+}
+
+/// Save a peer file of `peer` in the Tailcat profile `profile_id` of the
+/// data folder `data_dir`.
+#[cfg(feature = "net-tailcat")]
+fn save_tailcat_peer(data_dir: &std::path::Path, profile_id: &str, peer: &DeviceId) {
+    let token = lptr_transport::tailcat::test_token(1, &serde_json::json!([]))
+        .expect("the library makes the token");
+    let (own_key, _) = lptr_transport::tailcat::new_keys().expect("the library makes a key");
+    let file =
+        lptr_daemon::network::tailcat::peer_path(&data_dir.join("net").join(profile_id), peer);
+    std::fs::create_dir_all(file.parent().expect("a peer file has a folder")).unwrap();
+    let text = serde_json::json!({
+        "v": 1,
+        "peer_token": token.as_str(),
+        "peer_client_key": lptr_daemon::network::tailcat::client_key_text(&[9u8; 32]),
+        "own_client_key": own_key.as_str(),
+    });
+    std::fs::write(&file, text.to_string()).unwrap();
+}
+
+/// One Tailcat attempt ends at 15 s, and the walk goes on.
+///
+/// The Tailcat profile holds the token of the peer, and its node never
+/// answers within 60 s. An older EasyTier profile holds a hint of the
+/// peer. The walk budget is the default. The walk dials the node once,
+/// gives it up at 15 s, and then dials the hint. The hint fails, so the
+/// dial ends with no address at 15 s.
+///
+/// The clock of the test runtime is paused. No candidate does real
+/// input or output.
+///
+/// Falsification: let the Tailcat attempt in `dial_session_on` run with
+/// no bound. The walk then ends at the budget, the hint gets no dial,
+/// and the error assertion goes RED.
+#[cfg(feature = "net-tailcat")]
+#[tokio::test(start_paused = true)]
+async fn a_tailcat_attempt_ends_at_its_bound_and_the_walk_goes_on() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cat, hinted) = ("tailcat-00112233445566e1", "easytier-00112233445566e2");
+    write_typed_profiles(
+        tmp.path(),
+        &[(hinted, "easytier", 100), (cat, "tailcat", 200)],
+    );
+    let (daemon, _peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    save_tailcat_peer(tmp.path(), cat, &id_b);
+    let node = Arc::new(SlowStack::new(std::time::Duration::from_secs(60)));
+    assert!(daemon.insert_test_stack(cat.to_string(), Arc::clone(&node) as _));
+    let after = Arc::new(DeadStack::new());
+    assert!(daemon.insert_test_stack(hinted.to_string(), Arc::clone(&after) as _));
+    let mut hints = lptr_daemon::network::hints::HintStore::load(tmp.path());
+    hints.put(&id_b.full(), hinted, "10.99.0.2", 47100, 1000, 100);
+    hints.save().unwrap();
+
+    let start = tokio::time::Instant::now();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(result, Err(lptr_daemon::DialError::NoAddress)),
+        "the walk tries every candidate: {:?}",
+        result.err()
+    );
+    assert_eq!(node.dials(), 1, "the walk dials the Tailcat node once");
+    assert_eq!(after.dials(), 1, "the walk goes on with the hint");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(15)
+            && elapsed < std::time::Duration::from_secs(16),
+        "the attempt ends at 15 s, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < daemon.dial_walk_deadline(),
+        "the bound stands inside the walk budget"
     );
 }

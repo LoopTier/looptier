@@ -10418,6 +10418,229 @@ mod tests {
         candidates
     }
 
+    /// Save a peer file of `peer` in the Tailcat profile `profile_id` of
+    /// the data folder `data_dir`. The answer is the tunnel address of
+    /// the token in the file.
+    #[cfg(feature = "net-tailcat")]
+    fn save_tailcat_peer(data_dir: &std::path::Path, profile_id: &str, peer: &DeviceId) -> String {
+        let token = lptr_transport::tailcat::test_token(1, &serde_json::json!([]))
+            .expect("the library makes the token");
+        let (own_key, _) = lptr_transport::tailcat::new_keys().expect("the library makes a key");
+        let file = network::tailcat::peer_path(&data_dir.join("net").join(profile_id), peer);
+        std::fs::create_dir_all(file.parent().expect("a peer file has a folder")).unwrap();
+        let text = serde_json::json!({
+            "v": 1,
+            "peer_token": token.as_str(),
+            "peer_client_key": network::tailcat::client_key_text(&[9u8; 32]),
+            "own_client_key": own_key.as_str(),
+        });
+        std::fs::write(&file, text.to_string()).unwrap();
+        lptr_transport::tailcat::token_address(&token).expect("the token names a node")
+    }
+
+    /// Write enabled profiles with fixed types and add times into the
+    /// registry file, before the daemon starts. Each entry is the ID,
+    /// the type name, and the add time.
+    #[cfg(feature = "net-tailcat")]
+    fn write_typed_profiles(data_dir: &std::path::Path, profiles: &[(&str, &str, u64)]) {
+        let profiles: Vec<serde_json::Value> = profiles
+            .iter()
+            .map(|(id, kind, added_utc)| {
+                serde_json::json!({
+                    "id": id,
+                    "type": kind,
+                    "display_name": format!("net-{id}"),
+                    "origin": "configured",
+                    "enabled": true,
+                    "added_utc": added_utc,
+                })
+            })
+            .collect();
+        let file = serde_json::json!({ "v": 1, "profiles": profiles });
+        std::fs::write(data_dir.join("networks.json"), file.to_string()).unwrap();
+    }
+
+    /// A Tailcat candidate needs an enabled Tailcat profile and a saved
+    /// token of the peer.
+    ///
+    /// Four profiles hold a peer file or not. Only the enabled Tailcat
+    /// profile with the peer file gives a candidate: the node of the
+    /// token, at the service port. A peer with no file gets none.
+    ///
+    /// Falsification: drop the check of the flag in
+    /// `tailcat_candidates`. The profile with the flag off then gives a
+    /// candidate, and the first assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn a_tailcat_candidate_needs_an_enabled_profile_and_a_saved_token() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let profile = |id: &str, enabled: bool, tailcat: bool| PeerListProfile {
+            profile_id: id.to_string(),
+            added_utc: 100,
+            enabled,
+            tailcat,
+            stack: Arc::new(IdleStack),
+        };
+        let address = save_tailcat_peer(tmp.path(), "tailcat-on", &peer);
+        save_tailcat_peer(tmp.path(), "tailcat-off", &peer);
+        save_tailcat_peer(tmp.path(), "easytier-on", &peer);
+        let profiles = [
+            profile("tailcat-on", true, true),
+            profile("tailcat-off", false, true),
+            profile("tailcat-empty", true, true),
+            profile("easytier-on", true, false),
+        ];
+        assert_eq!(
+            tailcat_candidates(&profiles, tmp.path(), &peer),
+            vec![(
+                100,
+                Candidate::Tailcat(
+                    "tailcat-on".to_string(),
+                    address,
+                    lptr_transport::DEFAULT_PORT
+                )
+            )],
+            "only the enabled profile with the token"
+        );
+        let other = DeviceId::from_spki(&[8u8; 16]);
+        assert_eq!(
+            tailcat_candidates(&profiles, tmp.path(), &other),
+            Vec::new(),
+            "no saved token of the peer gives no candidate"
+        );
+    }
+
+    /// The Tailcat candidate takes the place of a hint of its profile.
+    ///
+    /// Three running profiles were added in the order old, Tailcat, new.
+    /// The two others hold a hint of the peer. The Tailcat profile holds
+    /// an old hint and the token of the peer. The walk holds the hint of
+    /// new, the Tailcat candidate, and the hint of old, in this order.
+    /// The old hint of the Tailcat profile stays out. With the flag of
+    /// the Tailcat profile off, its candidate goes. `--network` of the
+    /// Tailcat profile keeps its candidate only.
+    ///
+    /// Falsification: give the Tailcat candidates the add time 0 in
+    /// `tailcat_candidates`. The candidate then comes last, and the
+    /// order assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn the_tailcat_candidate_takes_the_place_of_a_hint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (old, cat, new) = (
+            "easytier-00112233445566c1",
+            "tailcat-00112233445566c2",
+            "easytier-00112233445566c3",
+        );
+        write_typed_profiles(
+            tmp.path(),
+            &[
+                (old, "easytier", 100),
+                (cat, "tailcat", 200),
+                (new, "easytier", 300),
+            ],
+        );
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let address = save_tailcat_peer(tmp.path(), cat, &peer);
+        let mut hints = network::hints::HintStore::load(tmp.path());
+        for (id, hinted, added) in [
+            (old, "198.51.100.1", 100),
+            (cat, "198.51.100.2", 200),
+            (new, "198.51.100.3", 300),
+        ] {
+            hints.put(&peer.full(), id, hinted, 7001, 1000, added);
+            assert!(daemon.insert_test_stack(id.to_string(), Arc::new(IdleStack)));
+        }
+        hints.save().unwrap();
+
+        let walk = all_candidates(walk_plan(&daemon, &peer, far_deadline())).await;
+        let tailcat = Candidate::Tailcat(cat.to_string(), address, lptr_transport::DEFAULT_PORT);
+        let hint =
+            |id: &str, address: &str| Candidate::Overlay(id.to_string(), address.to_string(), 7001);
+        assert_eq!(
+            walk,
+            vec![
+                hint(new, "198.51.100.3"),
+                tailcat.clone(),
+                hint(old, "198.51.100.1"),
+            ],
+            "the later-added profile first; no hint of the Tailcat profile"
+        );
+        let (kept, others) = filter_candidates(walk, Some(&PathNetwork::Profile(cat.to_string())));
+        assert_eq!(
+            kept,
+            vec![tailcat],
+            "--network keeps the Tailcat candidate only"
+        );
+        assert_eq!(
+            others,
+            vec![
+                PathNetwork::Profile(new.to_string()),
+                PathNetwork::Profile(old.to_string())
+            ]
+        );
+
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .set_enabled(cat, false)
+            .unwrap();
+        let walk = all_candidates(walk_plan(&daemon, &peer, far_deadline())).await;
+        assert_eq!(
+            walk,
+            vec![hint(new, "198.51.100.3"), hint(old, "198.51.100.1")],
+            "a profile with the flag off gives no candidate"
+        );
+    }
+
+    /// A Tailcat profile writes no route to `paths.json`.
+    ///
+    /// The record of a route on a Tailcat profile leaves the store
+    /// empty. The same record on an EasyTier profile writes the route.
+    ///
+    /// Falsification: drop the type check in `record_overlay_peer`. The
+    /// Tailcat route then lands, and the first assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_tailcat_profile_writes_no_route() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (cat, other) = ("tailcat-00112233445566d2", "easytier-00112233445566d3");
+        write_typed_profiles(
+            tmp.path(),
+            &[(cat, "tailcat", 100), (other, "easytier", 200)],
+        );
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let routes = || {
+            network::hints::HintStore::load(tmp.path())
+                .hints_for_device(&peer.full())
+                .into_iter()
+                .map(|(id, _)| id.to_string())
+                .collect::<Vec<String>>()
+        };
+        daemon
+            .record_overlay_peer(cat, &peer, "198.51.100.2", 7001)
+            .await
+            .unwrap();
+        assert_eq!(
+            routes(),
+            Vec::<String>::new(),
+            "no route of the Tailcat profile"
+        );
+        daemon
+            .record_overlay_peer(other, &peer, "198.51.100.3", 7001)
+            .await
+            .unwrap();
+        assert_eq!(
+            routes(),
+            vec![other.to_string()],
+            "the EasyTier route lands"
+        );
+    }
+
     /// A stop during the join of the rejoin waits for the join, and it
     /// then closes the new stack.
     ///
