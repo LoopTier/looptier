@@ -1316,7 +1316,8 @@ impl TailcatPaths {
     /// Give the saved peer entries to the node.
     ///
     /// Each peer needs a record in the trust store. The call blocks for
-    /// the calls of the node. The answer is false when no node runs or
+    /// the calls of the node. Two calls run one after the other, and each
+    /// one reads the saved peers inside its own step. The answer is false when no node runs or
     /// the node refused the list.
     pub fn apply_peers(&self) -> bool {
         #[cfg(feature = "net-tailcat")]
@@ -1333,6 +1334,13 @@ impl TailcatPaths {
                 return false;
             };
             let Some(node) = stack.as_tailcat() else {
+                return false;
+            };
+            // The read of the saved peers and the call of the node run as
+            // one step under the life of the profile. A second call waits,
+            // so an older list never lands after a newer one. The node
+            // takes the list only while the profile lives.
+            let Some(_live) = life.hold() else {
                 return false;
             };
             let names: HashMap<DeviceId, String> = match self.trust_store.lock() {
@@ -1360,10 +1368,6 @@ impl TailcatPaths {
                 .collect();
             #[cfg(any(test, feature = "test-util"))]
             self.offers.wait_at(PathStop::PeerList);
-            // The node takes the list only while the profile lives.
-            let Some(_live) = life.hold() else {
-                return false;
-            };
             match node.set_peers(entries) {
                 Ok(()) => true,
                 Err(e) => {

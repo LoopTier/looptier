@@ -479,6 +479,7 @@ mod tests {
     use super::offer::{ExchangeEnd, OwnSide, PathStream, ProfileLife};
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// The mode bits of a path.
     #[cfg(unix)]
@@ -1928,6 +1929,117 @@ mod tests {
             a_file.peer_client_key(),
             "A holds the key of B"
         );
+    }
+
+    /// Start a node on a relay region of a closed loopback port. The node
+    /// reaches no relay server and no other host.
+    fn start_closed_node() -> (
+        Arc<dyn lptr_transport::stack::NetworkStack>,
+        serde_json::Value,
+    ) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .map(|address| address.port())
+            .unwrap();
+        let node = serde_json::json!({
+            "Name": "1",
+            "RegionID": 900,
+            "HostName": "127.0.0.1",
+            "IPv4": "127.0.0.1",
+            "DERPPort": port,
+            "STUNPort": -1,
+        });
+        let region = serde_json::json!({ "RegionID": 900, "RegionCode": "own", "Nodes": [node] });
+        let (node_key, psk) = lptr_transport::tailcat::new_keys().unwrap();
+        let (check_key, _) = lptr_transport::tailcat::new_keys().unwrap();
+        let config = lptr_transport::tailcat::TailcatConfig {
+            node_key,
+            psk,
+            check_key,
+            relay: lptr_transport::tailcat::TailcatRelay::Region(region.to_string()),
+        };
+        let stack = lptr_transport::tailcat::TailcatNode::start(&config).unwrap();
+        (Arc::new(stack), node)
+    }
+
+    /// Two calls of the peer list run at one time. The first one stops
+    /// after its read of the saved peers, with one peer. A second peer is
+    /// then saved, and its call of the peer list runs. The first call
+    /// goes on. The node then holds both peers.
+    ///
+    /// Falsification: let `TailcatPaths::apply_peers` read the saved peers
+    /// before it takes the life of the profile. The older list then lands
+    /// last, and the test goes RED.
+    #[test]
+    fn the_newest_peer_list_wins() {
+        use lptr_transport::stack::NetworkStack;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let record = |name: &str, seed: u8| {
+            let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
+            let id = lptr_identity::DeviceId::from_spki(key.as_bytes());
+            store
+                .lock()
+                .unwrap()
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: id.clone(),
+                    public_key_spki: key,
+                    display_name: name.to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: None,
+                    control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+                })
+                .unwrap();
+            id
+        };
+        let first = record("first", 41);
+        let second = record("second", 42);
+        let paths = Arc::new(TailcatPaths::new(Arc::clone(&store)));
+        let (stack, node) = start_closed_node();
+        paths.set_node("cat", tmp.path(), &stack);
+        let own = paths.own_side().expect("the node runs");
+        let save = |peer: &lptr_identity::DeviceId| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+                .unwrap()
+                .as_str()
+                .to_string();
+            let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
+            runtime.block_on(paths.offers().answer(&mut stream, Some(&own), peer))
+        };
+        assert_eq!(save(&first), ExchangeEnd::Saved);
+        assert!(paths.apply_peers(), "the node takes the first list");
+        let hold = paths.offers().hold_for_test(super::PathStop::PeerList);
+        std::thread::scope(|scope| {
+            let older = scope.spawn(|| paths.apply_peers());
+            let clock = std::time::Instant::now();
+            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hold.is_reached(), "the first call stops");
+            let newer = scope.spawn(|| (save(&second), paths.apply_peers()));
+            let clock = std::time::Instant::now();
+            while !newer.is_finished() && clock.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hold.release();
+            assert!(older.join().unwrap(), "the older call ends");
+            assert_eq!(newer.join().unwrap(), (ExchangeEnd::Saved, true));
+        });
+        let mut names: Vec<String> = stack
+            .peers_sync()
+            .into_iter()
+            .map(|peer| peer.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
     /// An offer with the network value `other` gets `path_none`, and the
