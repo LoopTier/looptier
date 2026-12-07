@@ -633,7 +633,7 @@ pub const HOLD_BOUND: Duration = Duration::from_secs(30);
 ///
 /// The first step that reaches the stop waits there until the release,
 /// or until [`HOLD_BOUND`] passes. The hold records an end by the bound.
-/// A release after that end fails the test: the step then went on with
+/// A release after that end fails the test. The step then went on with
 /// no release, so the test did not hold the order that it names.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug)]
@@ -679,9 +679,9 @@ impl PathHold {
     ///
     /// # Panics
     ///
-    /// The call fails the test when no step reached the stop, or when
-    /// the bound ended the wait before this call. The text names the
-    /// stop.
+    /// The call fails the test when no step reached the stop. It also
+    /// fails the test when the bound ended the wait before this call. The
+    /// text names the stop.
     #[track_caller]
     pub fn release(&self) {
         self.end_with(HOLD_RELEASED);
@@ -716,7 +716,7 @@ impl PathHold {
     }
 
     /// One look at the hold. The answer is `Some(fault)` when the wait
-    /// ends: by the release, by a release with a fault, or by the bound.
+    /// ends. The release, a release with a fault, and the bound end it.
     /// An end by the bound is recorded.
     fn look(&self, deadline: std::time::Instant) -> Option<bool> {
         use std::sync::atomic::Ordering;
@@ -882,8 +882,7 @@ struct Offer<'a> {
 ///
 /// The order of the locks of the path exchange is: the life of a
 /// profile, then `own_keys`, then `causes`. The life also holds the order
-/// of the exchanges of the profile, so that order takes no lock of its
-/// own. The start of an exchange takes the life for its place only, and
+/// of the exchanges of the profile. That order takes no lock of its own. The start of an exchange takes the life for its place only, and
 /// it holds no other lock then. The node slot and the map of open
 /// exchanges of [`TailcatPaths`] are short locks. No step takes another
 /// lock while it holds one of them. No step holds one of them while it
@@ -1632,8 +1631,8 @@ impl TailcatPaths {
     ///
     /// The exchange runs on the open Session of the Point in `sessions`,
     /// in its own task. It dials nothing. Each end of the exchange reads
-    /// the wanted mark of [`Self::begin_offer`]: a saved, kept, refused, or
-    /// failed exchange, and an exchange whose Session is gone. When the
+    /// the wanted mark of [`Self::begin_offer`]. The ends are a save, a
+    /// kept file, a refusal, a failed open, and a lost Session. When the
     /// mark is set, the end opens one more exchange on the Session that
     /// is open then. An `Older` end asks for one more exchange too. An
     /// offer that the peer refused and a `path_none` answer set nothing,

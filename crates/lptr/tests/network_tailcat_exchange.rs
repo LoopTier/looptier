@@ -119,7 +119,7 @@ struct Services {
 /// outlives the Service of the test. The drop ends each holder of the
 /// folders, and then checks that no holder of the folders is left. A
 /// holder is a process of the `lptr` binary with the exact holder
-/// arguments, so no other process gets a signal.
+/// arguments. No other process gets a signal.
 struct NoHolderLeft(Vec<PathBuf>);
 
 impl Drop for NoHolderLeft {
@@ -138,8 +138,8 @@ impl Drop for NoHolderLeft {
     }
 }
 
-/// A wrapper process whose arguments end with the holder text of a data
-/// folder stays alive after the cleanup of that folder. The cleanup ends
+/// The arguments of a wrapper process end with the holder text of a data
+/// folder. The wrapper stays alive after the cleanup of that folder. The cleanup ends
 /// only a process of the `lptr` binary with the exact holder arguments.
 ///
 /// Falsification: let the cleanup select its holders by the end of the
@@ -651,8 +651,8 @@ async fn give_a_new_token(two: &Services) {
     );
 }
 
-/// Wait until B holds a token of A other than `old`, and A holds the mark
-/// of the offer that B holds. Give both answers.
+/// Wait until B holds a token of A other than `old`. Then wait until A
+/// holds the mark of the offer that B holds. Give both answers.
 async fn b_holds_a_new_token(two: &Services, old: &PeerFile) -> (bool, bool) {
     let changed = wait_until(EXCHANGE_WAIT, || {
         load_peer(&two.b_profile(), &two.a.device_id())
@@ -836,9 +836,9 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
         let streams = two.b_lines_with(GATE_LINE);
         let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
         assert!(output.status.success(), "the reconnect must pass");
-        // The wait proves that nothing happens: no state marks the end of
-        // the trigger that finds the confirmed offer, so no poll can end
-        // it early.
+        // The wait proves that nothing happens. No state marks the end of
+        // the trigger that finds the confirmed offer. So no poll can end
+        // the wait early.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
             two.b_lines_with(GATE_LINE),
@@ -874,8 +874,8 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
             "A reads the path_none answer of B"
         );
         // The own offer of A did not change, so the end of the exchange
-        // opens no second exchange. The wait proves that nothing happens:
-        // no state marks the end of the exchange, so no poll can end it
+        // opens no second exchange. The wait proves that nothing happens.
+        // No state marks the end of the exchange, so no poll can end it
         // early.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
