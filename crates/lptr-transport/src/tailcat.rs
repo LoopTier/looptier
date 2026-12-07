@@ -373,6 +373,52 @@ impl PeerEntry {
     }
 }
 
+/// The peer entry that one dial takes.
+enum DialTarget {
+    /// The first entry with this tunnel address.
+    Address(String),
+    /// The entry with this token and this own client key. Two entries
+    /// can hold one token, but each one has its own client key.
+    Entry {
+        token: Zeroizing<String>,
+        own_client_key: Zeroizing<String>,
+    },
+}
+
+impl DialTarget {
+    /// Give whether the dial takes the entry `peer`.
+    fn takes(&self, peer: &PeerEntry) -> bool {
+        match self {
+            Self::Address(addr) => peer.address == *addr,
+            Self::Entry {
+                token,
+                own_client_key,
+            } => *peer.token == **token && *peer.own_client_key == **own_client_key,
+        }
+    }
+
+    /// The error of a dial that finds no entry. The text holds no token
+    /// and no key.
+    fn missing(&self) -> TransportError {
+        match self {
+            Self::Address(addr) => io_error("dial", format!("no peer has the address {addr}")),
+            Self::Entry { .. } => io_error("dial", "no peer entry has the token and the key"),
+        }
+    }
+
+    /// The error of a dial whose entry left or changed before its end.
+    /// The text holds no token and no key.
+    fn removed(&self) -> TransportError {
+        match self {
+            Self::Address(addr) => io_error(
+                "dial",
+                format!("the peer {addr} was removed during the dial"),
+            ),
+            Self::Entry { .. } => io_error("dial", "the peer entry was removed during the dial"),
+        }
+    }
+}
+
 /// The path of one tunnel, as the watch thread read it last.
 #[derive(Debug, Clone, PartialEq)]
 struct PathRow {
@@ -1257,6 +1303,123 @@ impl TailcatNode {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Dial the peer entry with the token `token` and the own client key
+    /// `own_client_key`.
+    ///
+    /// Two entries can hold one token, so they have one tunnel address.
+    /// Each entry has its own client key. The dial of one Point therefore
+    /// names its entry by the token and the own client key of that Point.
+    ///
+    /// The first dial of an entry makes its tunnel client. The client
+    /// uses the saved token and the own client key of the entry. Each later dial
+    /// uses the same client. Many dials to one entry can run at one
+    /// time. A dial gives up after [`DIAL_BOUND`]. A dial whose entry
+    /// left or changed before its end gives an error, and it keeps no
+    /// connection.
+    ///
+    /// A failed dial on a client that passed a dial before gives that
+    /// client up. The next dial of the entry makes a new one. The far
+    /// server can restart with the same keys. It then has no record of
+    /// the client, and the client does not register again. A thread of
+    /// the node closes the given-up client, and the close also ends
+    /// each open connection of it. The failed dial gives its error at
+    /// once, inside its bound. The close of the node waits for the
+    /// close of each given-up client.
+    pub fn dial_entry(
+        &self,
+        token: &str,
+        own_client_key: &str,
+        port: u16,
+    ) -> BoxFut<'_, ConnResult> {
+        let target = DialTarget::Entry {
+            token: Zeroizing::new(token.to_string()),
+            own_client_key: Zeroizing::new(own_client_key.to_string()),
+        };
+        self.dial_target(target, port)
+    }
+
+    /// Dial the peer entry that `target` takes. See
+    /// [`TailcatNode::dial_entry`].
+    fn dial_target(&self, target: DialTarget, port: u16) -> BoxFut<'_, ConnResult> {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            let dialed = tokio::task::spawn_blocking(move || {
+                let client = {
+                    let mut inner = lock(&shared.inner);
+                    if inner.closed {
+                        return Err(closed_error("dial"));
+                    }
+                    let peer = inner
+                        .peers
+                        .iter_mut()
+                        .find(|p| target.takes(p))
+                        .ok_or_else(|| target.missing())?;
+                    match peer.client {
+                        Some(handle) => handle,
+                        None => {
+                            let handle =
+                                new_client(&peer.token, &peer.own_client_key, shared.server)?;
+                            peer.client = Some(handle);
+                            handle
+                        }
+                    }
+                };
+                // The owner of the descriptor closes it when the caller
+                // dropped the dial before its end.
+                let dialed = client_dial(client, port);
+                let (owned, unstarted) = {
+                    let mut inner = lock(&shared.inner);
+                    if inner.closed {
+                        // The close of the node ran beside the dial.
+                        return Err(closed_error("dial"));
+                    }
+                    let (owned, broken) = match inner
+                        .peers
+                        .iter_mut()
+                        .find(|p| target.takes(p) && p.client == Some(client))
+                    {
+                        None => (false, false),
+                        Some(peer) if dialed.is_ok() => {
+                            peer.passed = true;
+                            (true, false)
+                        }
+                        Some(peer) if peer.passed => {
+                            // The entry gives up its client. The next
+                            // dial makes a new one.
+                            peer.client = None;
+                            peer.passed = false;
+                            (true, true)
+                        }
+                        Some(_) => (true, false),
+                    };
+                    let unstarted = broken && !give_up_client(&shared, &mut inner, client);
+                    (owned, unstarted)
+                };
+                if unstarted {
+                    // No thread took the close. The node still lists
+                    // the client, so its close waits for this one.
+                    close_given_up(&shared, client);
+                }
+                if !owned {
+                    // A removal or a change of the entry ran beside the
+                    // dial. The entry no longer owns this client. Its
+                    // new owner closes it. That owner is the thread of a
+                    // given-up client or the close of the node. A close
+                    // here could run beside that close, and the node
+                    // close could then miss it. A failed dial keeps
+                    // its own error. A dial that passed drops its
+                    // connection.
+                    drop(dialed?);
+                    return Err(target.removed());
+                }
+                dialed
+            })
+            .await
+            .map_err(|e| io_error("dial join", e.to_string()))?;
+            Ok(Box::new(stream_of(dialed?)?) as Box<dyn Connection>)
+        })
+    }
+
     /// Give an allow list to the server: the check key and the client
     /// keys `allowed`.
     fn allow_list(&self, allowed: &BTreeSet<String>) -> Result<(), TransportError> {
@@ -1913,107 +2076,13 @@ impl NetworkStack for TailcatNode {
         self.shared.closed.load(Ordering::Acquire)
     }
 
-    /// Dial the peer entry with the tunnel address `addr`.
+    /// Dial the first peer entry with the tunnel address `addr`.
     ///
-    /// The first dial of an entry makes its tunnel client. The client
-    /// uses the saved token and the own client key of the entry. Each later dial
-    /// uses the same client. Many dials to one entry can run at one
-    /// time. A dial gives up after [`DIAL_BOUND`]. A dial whose entry
-    /// left or changed before its end gives an error, and it keeps no
-    /// connection.
-    ///
-    /// A failed dial on a client that passed a dial before gives that
-    /// client up. The next dial of the entry makes a new one. The far
-    /// server can restart with the same keys. It then has no record of
-    /// the client, and the client does not register again. A thread of
-    /// the node closes the given-up client, and the close also ends
-    /// each open connection of it. The failed dial gives its error at
-    /// once, inside its bound. The close of the node waits for the
-    /// close of each given-up client.
+    /// Two entries can hold one token, and then they have one address.
+    /// The dial of one Point therefore uses [`TailcatNode::dial_entry`].
+    /// Each other rule of that call holds for this one.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
-        let addr = addr.to_string();
-        let shared = Arc::clone(&self.shared);
-        Box::pin(async move {
-            let dialed = tokio::task::spawn_blocking(move || {
-                let client = {
-                    let mut inner = lock(&shared.inner);
-                    if inner.closed {
-                        return Err(closed_error("dial"));
-                    }
-                    let peer = inner
-                        .peers
-                        .iter_mut()
-                        .find(|p| p.address == addr)
-                        .ok_or_else(|| {
-                            io_error("dial", format!("no peer has the address {addr}"))
-                        })?;
-                    match peer.client {
-                        Some(handle) => handle,
-                        None => {
-                            let handle =
-                                new_client(&peer.token, &peer.own_client_key, shared.server)?;
-                            peer.client = Some(handle);
-                            handle
-                        }
-                    }
-                };
-                // The owner of the descriptor closes it when the caller
-                // dropped the dial before its end.
-                let dialed = client_dial(client, port);
-                let (owned, unstarted) = {
-                    let mut inner = lock(&shared.inner);
-                    if inner.closed {
-                        // The close of the node ran beside the dial.
-                        return Err(closed_error("dial"));
-                    }
-                    let (owned, broken) = match inner
-                        .peers
-                        .iter_mut()
-                        .find(|p| p.address == addr && p.client == Some(client))
-                    {
-                        None => (false, false),
-                        Some(peer) if dialed.is_ok() => {
-                            peer.passed = true;
-                            (true, false)
-                        }
-                        Some(peer) if peer.passed => {
-                            // The entry gives up its client. The next
-                            // dial makes a new one.
-                            peer.client = None;
-                            peer.passed = false;
-                            (true, true)
-                        }
-                        Some(_) => (true, false),
-                    };
-                    let unstarted = broken && !give_up_client(&shared, &mut inner, client);
-                    (owned, unstarted)
-                };
-                if unstarted {
-                    // No thread took the close. The node still lists
-                    // the client, so its close waits for this one.
-                    close_given_up(&shared, client);
-                }
-                if !owned {
-                    // A removal or a change of the entry ran beside the
-                    // dial. The entry no longer owns this client. Its
-                    // new owner closes it. That owner is the thread of a
-                    // given-up client or the close of the node. A close
-                    // here could run beside that close, and the node
-                    // close could then miss it. A failed dial keeps
-                    // its own error. A dial that passed drops its
-                    // connection.
-                    drop(dialed?);
-                    return Err(io_error(
-                        "dial",
-                        format!("the peer {addr} was removed during the dial"),
-                    ));
-                }
-                dialed
-            })
-            .await
-            .map_err(|e| io_error("dial join", e.to_string()))?;
-            Ok(Box::new(stream_of(dialed?)?) as Box<dyn Connection>)
-        })
+        self.dial_target(DialTarget::Address(addr.to_string()), port)
     }
 
     /// Take one connection of the accept thread.

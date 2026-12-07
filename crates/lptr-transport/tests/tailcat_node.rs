@@ -4742,6 +4742,63 @@ const FAILED_DIAL_LIMIT: Duration = DIAL_BOUND.saturating_add(Duration::from_sec
 /// call. The close must not end inside it.
 const HELD_CLOSE: Duration = Duration::from_secs(1);
 
+/// A dial of one entry uses the own client key of that entry.
+///
+/// Two entries of the node hold one token, so they have one tunnel
+/// address. A linked Point can offer the token of another Point, so
+/// this state can occur. Each entry has its own client key, and the
+/// server admits both keys. The entry `c` comes first in the list. A
+/// dial of each entry must reach the server with the own client key of
+/// that entry. The accept of the server names the key.
+///
+/// Falsification: let the dial take the first entry with the token
+/// alone. The dial of `b` then reaches the server with the key of `c`,
+/// and the key assertion goes RED.
+#[test]
+fn lan_tailcat_a_dial_of_an_entry_uses_the_own_key_of_that_entry() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let node = start_node(&region);
+    let (b_key, _) = new_keys();
+    let (c_key, _) = new_keys();
+    let b_public = key_public(&b_key).expect("the public key");
+    let c_public = key_public(&c_key).expect("the public key");
+    allow_keys(server, &[&b_public, &c_public]);
+    let entry = |name: &str, own_client_key: &str| {
+        let (their_key, _) = new_keys();
+        TailcatPeer {
+            name: name.to_owned(),
+            token: token.clone().into(),
+            client_key: key_public(&their_key).expect("the public key"),
+            own_client_key: own_client_key.to_owned().into(),
+        }
+    };
+    node.set_peers(vec![entry("c", &c_key), entry("b", &b_key)])
+        .expect("the peers of the node must set");
+
+    for (name, own_key, public) in [("b", &b_key, &b_public), ("c", &c_key, &c_public)] {
+        let accepting = std::thread::spawn(move || accept_tunnel(server));
+        let dialed = rt
+            .block_on(async {
+                tokio::time::timeout(ACCEPT_WAIT, node.dial_entry(&token, own_key, OTHER_PORT))
+                    .await
+            })
+            .unwrap_or_else(|_| panic!("the dial of {name} must end inside its bound"))
+            .unwrap_or_else(|e| panic!("the dial of {name} must reach the server: {e}"));
+        let (peer, accepted_key) =
+            join_within(accepting, ACCEPT_WAIT, "the accept thread").expect("the accept");
+        assert_eq!(
+            &accepted_key, public,
+            "the dial of {name} uses the own client key of {name}"
+        );
+        close_fd(peer);
+        drop(dialed);
+    }
+    rt.block_on(node.close());
+    assert_eq!(server_close(server), 0, "the server must close");
+}
+
 /// Start two linked nodes, and wait for the first relay check of each.
 ///
 /// The first relay check of a node makes and closes its own client.

@@ -8820,6 +8820,33 @@ fn tailcat_candidates(
         .collect()
 }
 
+/// Dial the node of the Tailcat candidate of `peer` through `stack`.
+///
+/// Two linked Points can hold one token, so one tunnel address can name
+/// two entries of the node. The node therefore takes the entry of
+/// `peer`: the saved token and the own client key of its peer file in
+/// the profile folder `dir`. A stack of another type dials the address
+/// `addr`. A failed dial gives `None`.
+async fn dial_tailcat(
+    stack: &dyn lptr_transport::stack::NetworkStack,
+    dir: Option<&std::path::Path>,
+    peer: &DeviceId,
+    addr: &str,
+    port: u16,
+) -> Option<Box<dyn lptr_transport::Connection>> {
+    #[cfg(feature = "net-tailcat")]
+    if let Some(node) = stack.as_tailcat() {
+        let file = network::tailcat::load_peer(dir?, peer)?;
+        return node
+            .dial_entry(file.peer_token(), file.own_client_key(), port)
+            .await
+            .ok();
+    }
+    #[cfg(not(feature = "net-tailcat"))]
+    let _ = (dir, peer);
+    stack.dial(addr, port).await.ok()
+}
+
 /// The peer-list read of one profile.
 ///
 /// The read runs on a blocking thread beside the walk. Its result is
@@ -9517,11 +9544,17 @@ pub async fn dial_session_on(
                     let Some(stack) = daemon.stack_of(&profile_id) else {
                         continue;
                     };
+                    let dir = daemon
+                        .network_registry()
+                        .lock()
+                        .ok()
+                        .map(|reg| reg.data_dir().join("net").join(&profile_id));
                     // The node makes the tunnel client of the peer from
                     // the saved token and the own client key. The bound
                     // covers the dial and the handshake.
                     let attempt = async {
-                        let conn = stack.dial(&addr, port).await.ok()?;
+                        let conn =
+                            dial_tailcat(&*stack, dir.as_deref(), peer_id, &addr, port).await?;
                         lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
                             .await
                             .ok()
