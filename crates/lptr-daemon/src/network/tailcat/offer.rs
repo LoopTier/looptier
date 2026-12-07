@@ -1313,6 +1313,22 @@ impl TailcatPaths {
         ))
     }
 
+    /// Whether this end opens one more exchange with `peer` after an
+    /// exchange that it opened with the token `sent`.
+    ///
+    /// The own offer can change while the exchange runs. A trigger in that
+    /// time opens nothing, because the exchange runs. So the end of the
+    /// exchange checks one time. It opens one more exchange when the peer
+    /// did not confirm the current offer and the current token differs
+    /// from `sent`. An offer that the peer refused keeps its token, so it
+    /// starts no loop.
+    pub(crate) fn offer_changed(&self, peer: &DeviceId, sent: &str) -> bool {
+        let Some(now) = self.own_side() else {
+            return false;
+        };
+        *now.token != *sent && !self.offers.confirmed(&now, peer)
+    }
+
     /// Give the saved peer entries to the node.
     ///
     /// Each peer needs a record in the trust store. The call blocks for

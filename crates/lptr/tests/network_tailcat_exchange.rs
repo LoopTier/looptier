@@ -520,6 +520,62 @@ fn lan_tailcat_a_held_install_leaves_no_node_after_the_removal() {
     });
 }
 
+/// A holds its exchange with B before its save. A then gets a new token:
+/// its key file goes, and `network reconnect` starts its node again. The
+/// release ends the held exchange. A then opens one more exchange on the
+/// same Session, and B holds the new token of A.
+///
+/// Falsification: let the end of an exchange of A skip the check of the
+/// own offer. B then keeps the old token, and the test goes RED.
+#[test]
+fn lan_tailcat_a_new_token_during_an_exchange_reaches_the_peer() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        let session = two.open_session().await;
+        add_tailcat(two.b_dir.path()).await;
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Save);
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the exchange of A reaches its save"
+        );
+        let old = load_peer(&two.b_profile(), &two.a.device_id())
+            .expect("B saved the first token of A before its answer");
+        std::fs::remove_file(two.a_profile().join("keys.json")).expect("the key file of A goes");
+        let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
+        assert!(
+            output.status.success(),
+            "the reconnect must pass: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        hold.release();
+        let changed = wait_until(EXCHANGE_WAIT, || {
+            load_peer(&two.b_profile(), &two.a.device_id())
+                .is_some_and(|file| **file.peer_token() != **old.peer_token())
+        })
+        .await;
+        assert!(changed, "B holds the new token of A");
+        let marked = wait_until(EXCHANGE_WAIT, || {
+            let (Some(a_file), Some(b_file)) = (
+                load_peer(&two.a_profile(), &two.b_id),
+                load_peer(&two.b_profile(), &two.a.device_id()),
+            ) else {
+                return false;
+            };
+            a_file.confirmed_offer()
+                == Some(offer_mark(b_file.peer_token(), b_file.peer_client_key()).as_str())
+        })
+        .await;
+        assert!(marked, "A holds the mark of the offer that B holds");
+        assert_eq!(two.session_id(), Some(session), "no new Session");
+    });
+}
+
 /// The exchange runs on the Session that was open before the adds. The
 /// Session keeps its ID, and B keeps running.
 ///

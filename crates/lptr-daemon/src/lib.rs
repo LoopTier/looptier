@@ -2812,7 +2812,9 @@ impl Daemon {
     /// confirm the current own offer. The exchange runs on the open
     /// linked Session of the Point. It dials nothing. A Point with no
     /// open Session gets no exchange here. The exchange never blocks the
-    /// caller, and it never closes a Session.
+    /// caller, and it never closes a Session. When the own token changed
+    /// during the exchange, its end opens one more exchange on the same
+    /// Session.
     pub fn offer_path(self: &Arc<Self>, peer: &DeviceId) {
         let Some((mark, own)) = self.tailcat_paths.begin_offer(peer) else {
             return;
@@ -2827,9 +2829,20 @@ impl Daemon {
         };
         let paths = Arc::clone(&self.tailcat_paths);
         let peer = peer.clone();
+        let daemon = Arc::clone(self);
         tokio::spawn(async move {
             match open_path_stream(&sender).await {
-                Ok(handle) => paths.open_stream(handle, peer, own, mark).await,
+                Ok(handle) => {
+                    let sent = own.token.clone();
+                    Arc::clone(&paths)
+                        .open_stream(handle, peer.clone(), own, mark)
+                        .await;
+                    // A change of the own offer during the exchange opened
+                    // nothing. The end checks it one time.
+                    if paths.offer_changed(&peer, &sent) {
+                        daemon.offer_path(&peer);
+                    }
+                }
                 Err(end) => {
                     tracing::debug!("no path exchange with {}: {}", peer.short(), end.as_str());
                 }
