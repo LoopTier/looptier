@@ -10464,8 +10464,9 @@ mod tests {
     /// token of the peer.
     ///
     /// Four profiles hold a peer file or not. Only the enabled Tailcat
-    /// profile with the peer file gives a candidate: the node of the
-    /// token, at the service port. A peer with no file gets none.
+    /// profile with the peer file gives a candidate. The candidate is the
+    /// node of the token, at the service port. A peer with no file gets
+    /// none.
     ///
     /// Falsification: drop the check of the flag in
     /// `tailcat_candidates`. The profile with the flag off then gives a

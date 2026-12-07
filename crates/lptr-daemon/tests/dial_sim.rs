@@ -956,7 +956,7 @@ async fn a_tailcat_attempt_ends_at_its_bound_and_the_walk_goes_on() {
 /// ends with no address.
 ///
 /// Falsification: let the Tailcat attempt in `dial_session_on` take the
-/// raw connection and leave the handshake to the step after the walk.
+/// raw connection. The handshake then runs in the step after the walk.
 /// The dial then gives the handshake error, and the error assertion goes
 /// RED.
 #[cfg(feature = "net-tailcat")]
