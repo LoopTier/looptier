@@ -3336,7 +3336,7 @@ mod tests {
 
     /// A Target task of A stops before its save, before the compose and
     /// the number of its answer. B then starts a new node with a new token
-    /// in the same Service, and its newer exchange gives A that token. The
+    /// in the same Service. Its newer exchange gives A that token. The
     /// held task then goes on. Its request has the lower number and other
     /// values, so A saves nothing and answers `path_none`.
     ///
@@ -3395,7 +3395,7 @@ mod tests {
 
     /// The end of a node by `clear_node` clears the own client keys and
     /// the causes of its life. A later node of the profile then holds no
-    /// cause, and it sends a new key after the loss of the peer file.
+    /// cause. It sends a new key after the loss of the peer file.
     ///
     /// Falsification: let `TailcatPaths::clear_node` skip the clear of
     /// the keys and the causes. The cause then stays, and the test goes
