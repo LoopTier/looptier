@@ -2252,17 +2252,15 @@ mod tests {
         let cached = sent_client_key(&stream);
         let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
-        assert_eq!(
-            sent_client_key(&stream),
-            cached,
+        assert!(
+            sent_client_key(&stream) == cached,
             "one profile keeps its key"
         );
 
         let other = own_side(other_dir.path());
         let (_, stream, _) = answer_with(&offers, &other, vec![offer_body("tailcat", &refused)]);
-        assert_ne!(
-            sent_client_key(&stream),
-            cached,
+        assert!(
+            sent_client_key(&stream) != cached,
             "another profile gets its own key"
         );
 
@@ -2271,7 +2269,10 @@ mod tests {
         assert_eq!(offers.cause_of(&peer()), None, "the end clears the causes");
         let again = own_side(first_dir.path());
         let (_, stream, _) = answer_with(&offers, &again, vec![offer_body("tailcat", &refused)]);
-        assert_ne!(sent_client_key(&stream), cached, "the end clears the keys");
+        assert!(
+            sent_client_key(&stream) != cached,
+            "the end clears the keys"
+        );
     }
 
     /// The mark of an offer is the SHA-256 digest of the token, a line
