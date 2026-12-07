@@ -946,3 +946,57 @@ async fn a_tailcat_attempt_ends_at_its_bound_and_the_walk_goes_on() {
         "the bound stands inside the walk budget"
     );
 }
+
+/// A Tailcat node with another Device behind it gives no Session.
+///
+/// The Tailcat profile holds the token of peer B. The node admits the
+/// own tunnel key, so the dial of the node passes. The far end of the
+/// tunnel is Point C, with another Device ID. The handshake pins the key
+/// of B, so it fails. No Session starts with B or with C, and the walk
+/// ends with no address.
+///
+/// Falsification: let the Tailcat attempt in `dial_session_on` take the
+/// raw connection and leave the handshake to the step after the walk.
+/// The dial then gives the handshake error, and the error assertion goes
+/// RED.
+#[cfg(feature = "net-tailcat")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tailcat_node_of_another_device_gives_no_session() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cat = "tailcat-00112233445566e3";
+    write_typed_profiles(tmp.path(), &[(cat, "tailcat", 100)]);
+    let (daemon, _peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    save_tailcat_peer(tmp.path(), cat, &id_b);
+    let local_key = daemon.identity().public_key().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Arc::new(LoopbackStack::new(listener.local_addr().unwrap().port()));
+    assert!(daemon.insert_test_stack(cat.to_string(), Arc::clone(&node) as _));
+    let other = Party::new();
+    let id_c = other.device_id();
+    assert_ne!(id_c, id_b, "C has another Device ID");
+    let far_end = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // C knows the key of the daemon, so only the pin of the dialer
+        // can end the handshake.
+        accept_as(stream, &other, vec![local_key], true)
+            .await
+            .map(|_| ())
+    });
+
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let far_end = tokio::time::timeout(std::time::Duration::from_secs(10), far_end)
+        .await
+        .expect("the far end ends")
+        .expect("the far end task runs");
+
+    assert!(
+        matches!(result, Err(lptr_daemon::DialError::NoAddress)),
+        "the walk gives up the node: {:?}",
+        result.err()
+    );
+    assert_eq!(node.dials(), 1, "the walk dials the node once");
+    assert!(far_end.is_err(), "the handshake fails at the far end");
+    let sessions = daemon.sessions().lock().unwrap();
+    assert!(sessions.get(&id_b).is_none(), "no Session with B");
+    assert!(sessions.get(&id_c).is_none(), "no Session with C");
+}
