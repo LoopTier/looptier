@@ -924,6 +924,126 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
     });
 }
 
+/// End the linked Session of A with B, and open a new one from A. No
+/// node starts, and no offer changes. A dialed both Sessions, so B
+/// replaces its old Session at once. Give the ID of the new Session.
+async fn new_session(two: &Services) -> String {
+    let old = two.session_id().expect("an open Session");
+    let request = two
+        .a
+        .daemon()
+        .session_request(&two.b_id)
+        .expect("the admission lock")
+        .expect("the open Session");
+    two.a
+        .daemon()
+        .invalidate_session(&request)
+        .expect("the Session ends");
+    let new = two.open_session().await;
+    assert_ne!(new, old, "a new Session");
+    new
+}
+
+/// B adds its network first and gets `path_none`. A then opens the
+/// exchange, so B is only the Target: B holds the values of A and no
+/// mark. A new linked Session starts with no node start and no change of
+/// an offer. B then opens exactly one exchange, and B holds its mark. The
+/// token and the client keys of both peer files stay. One more linked
+/// Session opens no exchange.
+///
+/// The gate of A writes one line for each path stream that B opens. The
+/// count of those lines is the count of the exchanges of B.
+///
+/// Falsification: let the start of a linked Session open no path
+/// exchange. B then holds no mark after the new Session, and the test
+/// goes RED.
+#[test]
+fn lan_tailcat_a_new_session_gives_the_mark_to_an_end_that_was_only_the_target() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        two.open_session().await;
+
+        add_tailcat(two.b_dir.path()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(NO_OFFER_LINE) > 0).await,
+            "B reads the path_none answer of A"
+        );
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || load_peer(&two.a_profile(), &two.b_id)
+                .is_some_and(|file| file.confirmed_offer().is_some()))
+            .await,
+            "A, the opener, holds its mark"
+        );
+        let (a_file, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert_holds_offer_of(&b_file, &a_file, "B");
+        assert_eq!(b_file.confirmed_offer(), None, "B was only the Target");
+        let a_bytes = std::fs::read(two.a_file()).expect("the file of A");
+
+        // The streams of B to A, and the streams of A to B.
+        let b_opens = || two.log.lines_with(GATE_LINE).len();
+        let a_opens = || two.b_lines_with(GATE_LINE);
+        let (b_before, a_before) = (b_opens(), a_opens());
+        let b_marked = || {
+            load_peer(&two.b_profile(), &two.a.device_id())
+                .is_some_and(|file| file.confirmed_offer().is_some())
+        };
+        new_session(&two).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, b_marked).await,
+            "B holds its mark after the new Session"
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || b_opens() > b_before).await,
+            "the gate of A admits the stream of B"
+        );
+        assert_eq!(b_opens(), b_before + 1, "B opens one exchange");
+        assert_eq!(a_opens(), a_before, "A holds its mark and opens none");
+        let (a_after, b_after) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files");
+        assert_holds_offer_of(&a_after, &b_after, "A");
+        assert_holds_offer_of(&b_after, &a_after, "B");
+        for (side, before, after) in [("A", &a_file, &a_after), ("B", &b_file, &b_after)] {
+            assert_eq!(
+                **after.peer_token(),
+                **before.peer_token(),
+                "{side} keeps the token of the peer"
+            );
+            assert_eq!(
+                after.peer_client_key(),
+                before.peer_client_key(),
+                "{side} keeps the client key of the peer"
+            );
+            assert_eq!(
+                **after.own_client_key(),
+                **before.own_client_key(),
+                "{side} keeps its own client key"
+            );
+        }
+        assert_eq!(
+            std::fs::read(two.a_file()).expect("the file of A"),
+            a_bytes,
+            "A writes nothing"
+        );
+
+        new_session(&two).await;
+        // The wait proves that nothing more happens. A trigger that finds
+        // the confirmed offer leaves no state, so no poll can end the
+        // wait early.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            (b_opens(), a_opens()),
+            (b_before + 1, a_before),
+            "no further exchange follows"
+        );
+    });
+}
+
 /// Only A has a Tailcat network. B answers `path_none`, and A reads it
 /// within the wait. A saves nothing. No log holds a warning or an error.
 /// The profile of A reads `joined` with no cause, and the Session stays.
