@@ -23,8 +23,10 @@ use std::path::Path;
 #[cfg(feature = "net-tailcat")]
 use std::time::Duration;
 
+mod number;
 mod offer;
 
+pub use number::{NUMBER_FILE, PathNumbers};
 pub(crate) use offer::SessionSenders;
 pub use offer::{
     CAUSE_RELAY_DIFFERS, EXCHANGE_BOUND, OfferFault, PEERS_DIR, PathOffers, PeerFile, RelayNode,
