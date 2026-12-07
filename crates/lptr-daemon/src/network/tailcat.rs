@@ -2042,6 +2042,44 @@ mod tests {
         assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
+    /// The peer file already holds the same token, the same client key,
+    /// and the same mark. A second exchange with the same offer then
+    /// writes no file: the file keeps its inode and its bytes. The answer
+    /// stays the own offer.
+    ///
+    /// Falsification: let `PathOffers::take_offer` write an equal file.
+    /// The rename then gives the file a new inode, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn an_equal_offer_writes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = node_token(own_node());
+        let (end, first, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let path = peer_path(tmp.path(), &peer());
+        let (inode, bytes) = (
+            std::fs::metadata(&path).unwrap().ino(),
+            std::fs::read(&path).unwrap(),
+        );
+        let (end, second, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Kept, "the save writes nothing");
+        assert_eq!(second.sent, first.sent, "the same answer");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "no new file"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the same bytes");
+
+        let other = node_token(own_node());
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &other)]);
+        assert_eq!(end, ExchangeEnd::Saved, "a new token is saved");
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file");
+    }
+
     /// An offer with the network value `other` gets `path_none`, and the
     /// Target saves nothing. A Target with no Tailcat profile answers
     /// `path_none` to a Tailcat offer.

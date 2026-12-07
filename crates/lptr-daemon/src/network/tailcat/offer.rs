@@ -108,6 +108,15 @@ impl PeerFile {
         self.confirmed_offer.as_deref()
     }
 
+    /// Whether both files hold the same values.
+    fn same_as(&self, other: &PeerFile) -> bool {
+        self.v == other.v
+            && *self.peer_token == *other.peer_token
+            && self.peer_client_key == other.peer_client_key
+            && *self.own_client_key == *other.own_client_key
+            && self.confirmed_offer == other.confirmed_offer
+    }
+
     /// Whether each field has the form that this build writes.
     fn is_valid(&self) -> bool {
         self.v == PEER_VERSION
@@ -664,6 +673,9 @@ pub(crate) struct OwnSide {
 pub(crate) enum ExchangeEnd {
     /// The peer file holds the offer of the peer and the confirmed mark.
     Saved,
+    /// The peer file already held the same offer and mark. The exchange
+    /// wrote no file, and the node keeps its peer list.
+    Kept,
     /// The exchange saved nothing, and nothing is wrong. The far end has
     /// no such network, or it does not know the stream.
     Nothing,
@@ -954,7 +966,7 @@ impl PathOffers {
         );
         stream.close().await;
         match end {
-            ExchangeEnd::Saved if second => {
+            ExchangeEnd::Saved | ExchangeEnd::Kept if second => {
                 tracing::debug!(
                     "the path stream of {} broke its order; the save stays",
                     peer.short()
@@ -1013,10 +1025,15 @@ impl PathOffers {
             return ExchangeEnd::WriteFailed;
         };
         // The write and the removal of the key from the map of the keys
-        // run under one lock.
+        // run under one lock. A file that holds the same values stays.
         let written = match self.own_keys.lock() {
             Ok(mut keys) => {
-                let written = write_peer(&own.dir, peer, &file);
+                let same = load_peer(&own.dir, peer).is_some_and(|old| old.same_as(&file));
+                let written = if same {
+                    Ok(false)
+                } else {
+                    write_peer(&own.dir, peer, &file).map(|()| true)
+                };
                 if written.is_ok() {
                     keys.remove(peer);
                 }
@@ -1024,18 +1041,25 @@ impl PathOffers {
             }
             Err(_) => Err(std::io::Error::other("the lock of the keys")),
         };
-        if let Err(e) = written {
-            tracing::debug!(
-                "the path offer of {} is not saved: the peer file: {}",
-                peer.short(),
-                e.kind()
-            );
-            return ExchangeEnd::WriteFailed;
-        }
+        let wrote = match written {
+            Ok(wrote) => wrote,
+            Err(e) => {
+                tracing::debug!(
+                    "the path offer of {} is not saved: the peer file: {}",
+                    peer.short(),
+                    e.kind()
+                );
+                return ExchangeEnd::WriteFailed;
+            }
+        };
         if let Ok(mut causes) = self.causes.lock() {
             causes.remove(peer);
         }
-        ExchangeEnd::Saved
+        if wrote {
+            ExchangeEnd::Saved
+        } else {
+            ExchangeEnd::Kept
+        }
     }
 }
 
@@ -1410,7 +1434,10 @@ impl TailcatPaths {
                     peer.short()
                 );
             }
-            ExchangeEnd::Nothing | ExchangeEnd::Refused(_) | ExchangeEnd::WriteFailed => {}
+            ExchangeEnd::Kept
+            | ExchangeEnd::Nothing
+            | ExchangeEnd::Refused(_)
+            | ExchangeEnd::WriteFailed => {}
         }
     }
 
