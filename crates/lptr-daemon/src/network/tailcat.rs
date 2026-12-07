@@ -2994,6 +2994,132 @@ mod tests {
         ));
     }
 
+    /// Run one exchange: `open` opens, and `answer` is the Target. The save
+    /// of the opener stops after the answer arrived. The Session of the
+    /// stream then closes. With `end_life`, the life of the opener ends
+    /// too. The save then goes on. Give both ends.
+    fn open_and_close_at_the_save(
+        open: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        answer: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        end_life: bool,
+    ) -> (ExchangeEnd, ExchangeEnd) {
+        let (stream_session, _sender, queue) = session();
+        let hold = open.0.hold_for_test(super::PathStop::Save);
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| exchange_on(open, answer, Duration::ZERO, &stream_session));
+            reach(&hold, "the save of the opener stops");
+            drop(queue);
+            if end_life {
+                open.1.life.end();
+            }
+            hold.release();
+            run.join().unwrap()
+        })
+    }
+
+    /// B opens, so A holds the values of B and no mark. B then gets a new
+    /// token. A opens an exchange, and the answer of B carries that token.
+    /// The Session of the stream closes before the save of A. A takes no
+    /// value of B: its file keeps the first token of B and both client
+    /// keys. A sets the mark of the offer that it sent, and the mark is
+    /// true.
+    ///
+    /// Falsification: let an opener on a closed Session set no mark. A then
+    /// holds no mark, and the test goes RED.
+    #[test]
+    fn an_opener_on_a_closed_session_sets_only_its_mark() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the closed opener test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the closed opener test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_old = side(&node_token(own_node()), b_dir.path());
+        let ends = exchange_with(
+            (&b_offers, &b_old, &b_id),
+            (&a_offers, &a_own, &a_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Saved)));
+        let before = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(before.confirmed_offer(), None, "A was only the Target");
+        // A new node of B: the old life ends in the same Service.
+        b_old.life.end();
+        b_offers.forget_profile(b_dir.path());
+        let b_new = side(&node_token(own_node()), b_dir.path());
+
+        let ends = open_and_close_at_the_save(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_new, &b_id),
+            false,
+        );
+        assert_eq!(ends, (ExchangeEnd::Closed, ExchangeEnd::Kept));
+        let after = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(
+            **after.peer_token(),
+            **before.peer_token(),
+            "A takes no token of B"
+        );
+        assert_ne!(**after.peer_token(), token_of(&b_new));
+        assert_eq!(after.peer_client_key(), before.peer_client_key());
+        assert_eq!(**after.own_client_key(), **before.own_client_key());
+        assert!(after.confirmed_offer().is_some(), "A writes its mark");
+        assert!(a_offers.confirmed(&a_own, &b_id), "A holds its mark");
+        assert!(mark_is_true(
+            (&a_offers, &a_own, &a_id),
+            (b_dir.path(), &b_id)
+        ));
+    }
+
+    /// An opener on a closed Session sets no mark in two cases. A holds no
+    /// peer file: A then writes no file. The life of A ends at the stop
+    /// before its save: A then keeps its file as it was.
+    ///
+    /// Falsification: let the mark of a closed Session write a new file
+    /// when none exists. The first case then finds a file, and the test
+    /// goes RED.
+    #[test]
+    fn an_opener_on_a_closed_session_with_no_file_or_an_ended_life_sets_no_mark() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the no mark test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the no mark test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let ends = open_and_close_at_the_save(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_own, &b_id),
+            false,
+        );
+        assert_eq!(ends, (ExchangeEnd::Closed, ExchangeEnd::Saved));
+        assert!(!peer_path(a_dir.path(), &b_id).exists(), "A writes no file");
+        assert!(!a_offers.confirmed(&a_own, &b_id), "A holds no mark");
+
+        // B opens, so A holds the values of B and no mark.
+        let ends = exchange_with(
+            (&b_offers, &b_own, &b_id),
+            (&a_offers, &a_own, &a_id),
+            Fault::None,
+        );
+        assert_eq!(ends, (ExchangeEnd::Saved, Some(ExchangeEnd::Saved)));
+        let a_path = peer_path(a_dir.path(), &b_id);
+        let bytes = std::fs::read(&a_path).unwrap();
+        let before = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(before.confirmed_offer(), None, "A was only the Target");
+        let ends = open_and_close_at_the_save(
+            (&a_offers, &a_own, &a_id),
+            (&b_offers, &b_own, &b_id),
+            true,
+        );
+        assert_eq!(ends, (ExchangeEnd::WriteFailed, ExchangeEnd::Kept));
+        assert_eq!(
+            std::fs::read(&a_path).unwrap(),
+            bytes,
+            "an ended life sets no mark"
+        );
+    }
+
     /// A opens one exchange, and B is only its Target. B then holds no
     /// mark. At the next linked Session, B opens one exchange. A already
     /// holds the values, so A writes nothing. B writes only its mark. Both
