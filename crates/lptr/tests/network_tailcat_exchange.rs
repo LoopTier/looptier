@@ -1651,8 +1651,8 @@ fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
 }
 
 /// Two linked Points hold the token of each other, and a Tailcat Path is
-/// their only Path. B of this fixture is the Point with the new token,
-/// because B runs in its own process and can start again.
+/// their only Path. B of this fixture is the Point with the new token.
+/// B runs in its own process, so it can start again.
 ///
 /// B stops, its key file goes, and B starts from its saved profile with
 /// new keys. Its node start dials A one time, over Tailcat, with the
