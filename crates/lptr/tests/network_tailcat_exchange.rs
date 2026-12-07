@@ -19,7 +19,7 @@ use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay};
 use common::{ServiceProcess, detail_field, lptr_cmd, profile_id_of, write_identity};
 use lptr::i18n::Catalog;
-use lptr_daemon::network::tailcat::{PeerFile, load_peer, offer_mark};
+use lptr_daemon::network::tailcat::{PathStop, PeerFile, load_peer, offer_mark};
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
@@ -433,6 +433,90 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
         );
         eprintln!("the regions of A and B: {regions:?}");
         assert!(relay.map_fetches() >= 2, "each Point read the map");
+    });
+}
+
+/// Watch the profile folder of A for 2 s after a removal. Give the first
+/// thing that came back: the folder, or the slot of the node.
+async fn watch_removed(two: &Services) -> Option<String> {
+    let clock = Instant::now();
+    while clock.elapsed() < Duration::from_secs(2) {
+        if two.a_profile().exists() {
+            return Some("the profile folder".to_string());
+        }
+        if let Some(id) = two.a.daemon().tailcat_paths().node_profile_for_test() {
+            return Some(format!("the node slot of {id}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+/// Remove the Tailcat network of A. The removal must pass.
+async fn remove_a(two: &Services) {
+    let output = lptr(two.a.dir(), &["network", "remove", NETWORK]).await;
+    assert!(
+        output.status.success(),
+        "the removal must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A Target exchange of A stops before its save. `network remove` of A
+/// ends, and the exchange then goes on. No folder and no file of the
+/// profile come back within 2 s, and the node slot stays empty.
+///
+/// Falsification: let `PathOffers::take_offer` skip the check of the life
+/// of the profile. The save then makes the folder again, and the test
+/// goes RED.
+#[test]
+fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        add_tailcat(two.a.dir()).await;
+        two.open_session().await;
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Save);
+        add_tailcat(two.b_dir.path()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the exchange of B with A reaches the save of A"
+        );
+        remove_a(&two).await;
+        assert!(!two.a_profile().exists(), "the removal deletes the folder");
+        hold.release();
+        assert_eq!(watch_removed(&two).await, None, "nothing comes back");
+    });
+}
+
+/// The install task of the node of A stops before its first step.
+/// `network remove` of A ends, and the task then goes on. The node slot
+/// stays empty, and no folder of the profile comes back within 2 s.
+///
+/// Falsification: let the install task set the node slot. The slot then
+/// holds the removed profile, and the test goes RED.
+#[test]
+fn lan_tailcat_a_held_install_leaves_no_node_after_the_removal() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Install);
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the install task of A reaches its stop"
+        );
+        remove_a(&two).await;
+        hold.release();
+        assert_eq!(watch_removed(&two).await, None, "nothing comes back");
     });
 }
 

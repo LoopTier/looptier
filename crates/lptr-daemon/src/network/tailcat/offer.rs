@@ -227,12 +227,16 @@ pub fn saved_peers(dir: &Path) -> Vec<(DeviceId, PeerFile)> {
 
 /// Write the peer file of `peer` in the profile folder `dir`.
 ///
-/// The call makes the peer folder with mode 0700 when it is missing. The
-/// file takes mode 0600 at its creation and lands by one rename. The
-/// error text names no secret.
+/// The call makes the peer folder with mode 0700 when it is missing. It
+/// never makes the profile folder: a profile whose folder is gone gets no
+/// file. The file takes mode 0600 at its creation and lands by one
+/// rename. The error text names no secret.
 fn write_peer(dir: &Path, peer: &DeviceId, file: &PeerFile) -> Result<(), std::io::Error> {
     let folder = peers_dir(dir);
-    std::fs::create_dir_all(&folder)?;
+    match std::fs::create_dir(&folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -511,6 +515,121 @@ mod library {
 // The exchange
 // ---------------------------------------------------------------------------
 
+/// The life of the node of one profile.
+///
+/// A save and the call of the peer list hold the life while they run.
+/// The end of the profile waits for such a step. A later step finds the
+/// life ended and does nothing. So no step writes below the folder of a
+/// profile after its end.
+#[derive(Debug)]
+pub(crate) struct ProfileLife(Mutex<bool>);
+
+impl ProfileLife {
+    /// The life of a node that runs.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(true)))
+    }
+
+    /// Keep the profile alive for one step. `None` means that the
+    /// profile ended.
+    fn hold(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
+        let live = self.0.lock().ok()?;
+        (*live).then_some(live)
+    }
+
+    /// End the profile. The call waits for a step that holds the life.
+    pub(crate) fn end(&self) {
+        if let Ok(mut live) = self.0.lock() {
+            *live = false;
+        }
+    }
+}
+
+/// The places where a test stops a step of the path exchange (test
+/// hook).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathStop {
+    /// Before the save of an offer that passed its checks.
+    Save,
+    /// In the lookup of the own client key, after the read of the peer
+    /// file.
+    KeyLookup,
+    /// In the call of the peer list, after the read of the saved peers.
+    PeerList,
+    /// In the install task of a node, before the call of the peer list.
+    Install,
+}
+
+/// The longest stop at a [`PathStop`] (test hook).
+#[cfg(any(test, feature = "test-util"))]
+pub const HOLD_BOUND: Duration = Duration::from_secs(30);
+
+/// One armed stop of the path exchange (test hook).
+///
+/// The first step that reaches the stop waits there until the release,
+/// or until [`HOLD_BOUND`] passes.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+pub struct PathHold {
+    reached: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl PathHold {
+    /// Whether a step waits at the stop, or waited there.
+    pub fn is_reached(&self) -> bool {
+        self.reached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let the step go on.
+    pub fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Mark the stop as reached, and block the thread until the release
+    /// or the bound.
+    fn wait(&self) {
+        use std::sync::atomic::Ordering;
+        self.reached.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + HOLD_BOUND;
+        while !self.released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// The armed stops of the path exchange (test hook).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+struct PathHolds(Mutex<Vec<(PathStop, Arc<PathHold>)>>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl PathHolds {
+    /// Arm one stop at `stop`.
+    fn arm(&self, stop: PathStop) -> Arc<PathHold> {
+        let hold = Arc::new(PathHold::default());
+        if let Ok(mut armed) = self.0.lock() {
+            armed.push((stop, Arc::clone(&hold)));
+        }
+        hold
+    }
+
+    /// Wait at `stop` when a test armed it. The first step there takes
+    /// the stop.
+    fn wait_at(&self, stop: PathStop) {
+        let hold = self.0.lock().ok().and_then(|mut armed| {
+            let at = armed.iter().position(|(armed, _)| *armed == stop)?;
+            Some(armed.remove(at).1)
+        });
+        if let Some(hold) = hold {
+            hold.wait();
+        }
+    }
+}
+
 /// The stream of one path exchange.
 ///
 /// The Service gives the stream of a Session. A unit test gives a fake
@@ -536,6 +655,8 @@ pub(crate) struct OwnSide {
     pub(crate) source: RelaySource,
     /// The state folder of the profile.
     pub(crate) dir: PathBuf,
+    /// The life of the node of the profile. A save needs it.
+    pub(crate) life: Arc<ProfileLife>,
 }
 
 /// How one exchange ended.
@@ -570,6 +691,9 @@ pub struct PathOffers {
     causes: Mutex<HashMap<DeviceId, &'static str>>,
     /// Serializes the writes of the peer files.
     writes: Mutex<()>,
+    /// The armed stops of the exchange (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    holds: PathHolds,
 }
 
 impl Default for PathOffers {
@@ -591,7 +715,24 @@ impl PathOffers {
             own_keys: Mutex::new(HashMap::new()),
             causes: Mutex::new(HashMap::new()),
             writes: Mutex::new(()),
+            #[cfg(any(test, feature = "test-util"))]
+            holds: PathHolds::default(),
         }
+    }
+
+    /// Stop the next step that reaches `stop` (test hook).
+    ///
+    /// The step waits until the release of the hold, or until
+    /// [`HOLD_BOUND`] passes. The wait blocks the thread of the step.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_for_test(&self, stop: PathStop) -> Arc<PathHold> {
+        self.holds.arm(stop)
+    }
+
+    /// Wait at `stop` when a test armed it (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn wait_at(&self, stop: PathStop) {
+        self.holds.wait_at(stop);
     }
 
     /// The cause of the peer whose last offer failed check two.
@@ -844,12 +985,23 @@ impl PathOffers {
             }
             return ExchangeEnd::Refused(fault);
         }
+        #[cfg(any(test, feature = "test-util"))]
+        self.holds.wait_at(PathStop::Save);
         let file = PeerFile {
             v: PEER_VERSION,
             peer_token: token.clone(),
             peer_client_key: client_key_text(client_key),
             own_client_key: own_key,
             confirmed_offer: Some(mark),
+        };
+        // The profile stays alive while the save runs. A profile that
+        // ended takes no file.
+        let Some(_live) = own.life.hold() else {
+            tracing::debug!(
+                "the path offer of {} is not saved: the profile ended",
+                peer.short()
+            );
+            return ExchangeEnd::WriteFailed;
         };
         let written = {
             let _order = self.writes.lock();
@@ -935,6 +1087,8 @@ struct NodeSlot {
     /// The relay nodes of the relay source of the node. The install
     /// reads them one time from the node.
     source: RelaySource,
+    /// The life of the node. The end of the slot ends it.
+    life: Arc<ProfileLife>,
     /// The stack of the node. The Service owns it: a closed profile
     /// leaves only this weak reference.
     stack: std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
@@ -1009,11 +1163,28 @@ impl TailcatPaths {
         &self.offers
     }
 
+    /// The ID of the profile whose node the slot holds (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn node_profile_for_test(&self) -> Option<String> {
+        #[cfg(feature = "net-tailcat")]
+        {
+            self.node
+                .lock()
+                .ok()
+                .and_then(|node| node.as_ref().map(|slot| slot.profile_id.clone()))
+        }
+        #[cfg(not(feature = "net-tailcat"))]
+        None
+    }
+
     /// Take the running node of a Tailcat profile.
     ///
-    /// The call gives the saved peer entries to the node at once. The
-    /// caller then opens an exchange with each linked Point that has an
-    /// open Session.
+    /// The call is short and calls no function of the node beyond the read
+    /// of its relay list. The Service calls it together with the install
+    /// of the stack, so a later end of the profile finds the slot. The
+    /// caller then gives the saved peer entries to the node
+    /// ([`Self::apply_peers`]). It also opens an exchange with each linked
+    /// Point that has an open Session.
     #[cfg(feature = "net-tailcat")]
     pub fn set_node(
         &self,
@@ -1038,26 +1209,41 @@ impl TailcatPaths {
                 )
             })
             .unwrap_or_default();
-        if let Ok(mut node) = self.node.lock() {
-            *node = Some(NodeSlot {
+        let old = self.node.lock().ok().and_then(|mut node| {
+            node.replace(NodeSlot {
                 profile_id: profile_id.to_string(),
                 dir: dir.to_path_buf(),
                 source,
+                life: ProfileLife::new(),
                 stack: Arc::downgrade(stack),
-            });
+            })
+        });
+        if let Some(old) = old {
+            old.life.end();
         }
-        self.apply_peers();
     }
 
     /// Forget the node of the profile `profile_id`.
+    ///
+    /// The call ends the life of the node. It waits for a save or a call
+    /// of the peer list that runs. After the call, no step of the
+    /// exchange writes below the folder of the profile.
     pub fn clear_node(&self, profile_id: &str) {
         #[cfg(feature = "net-tailcat")]
-        if let Ok(mut node) = self.node.lock()
-            && node
-                .as_ref()
-                .is_some_and(|slot| slot.profile_id == profile_id)
         {
-            *node = None;
+            let ended = self.node.lock().ok().and_then(|mut node| {
+                if node
+                    .as_ref()
+                    .is_some_and(|slot| slot.profile_id == profile_id)
+                {
+                    node.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(slot) = ended {
+                slot.life.end();
+            }
         }
         #[cfg(not(feature = "net-tailcat"))]
         let _ = profile_id;
@@ -1067,13 +1253,23 @@ impl TailcatPaths {
     pub(crate) fn own_side(&self) -> Option<OwnSide> {
         #[cfg(feature = "net-tailcat")]
         {
-            let (stack, dir, source) = {
+            let (stack, dir, source, life) = {
                 let node = self.node.lock().ok()?;
                 let slot = node.as_ref()?;
-                (slot.stack.upgrade()?, slot.dir.clone(), slot.source.clone())
+                (
+                    slot.stack.upgrade()?,
+                    slot.dir.clone(),
+                    slot.source.clone(),
+                    Arc::clone(&slot.life),
+                )
             };
             let token = stack.as_tailcat()?.token();
-            Some(OwnSide { token, source, dir })
+            Some(OwnSide {
+                token,
+                source,
+                dir,
+                life,
+            })
         }
         #[cfg(not(feature = "net-tailcat"))]
         None
@@ -1111,9 +1307,14 @@ impl TailcatPaths {
     pub fn apply_peers(&self) -> bool {
         #[cfg(feature = "net-tailcat")]
         {
-            let Some((stack, dir)) = self.node.lock().ok().and_then(|node| {
-                node.as_ref()
-                    .and_then(|slot| Some((slot.stack.upgrade()?, slot.dir.clone())))
+            let Some((stack, dir, life)) = self.node.lock().ok().and_then(|node| {
+                node.as_ref().and_then(|slot| {
+                    Some((
+                        slot.stack.upgrade()?,
+                        slot.dir.clone(),
+                        Arc::clone(&slot.life),
+                    ))
+                })
             }) else {
                 return false;
             };
@@ -1143,6 +1344,12 @@ impl TailcatPaths {
                     })
                 })
                 .collect();
+            #[cfg(any(test, feature = "test-util"))]
+            self.offers.wait_at(PathStop::PeerList);
+            // The node takes the list only while the profile lives.
+            let Some(_live) = life.hold() else {
+                return false;
+            };
             match node.set_peers(entries) {
                 Ok(()) => true,
                 Err(e) => {

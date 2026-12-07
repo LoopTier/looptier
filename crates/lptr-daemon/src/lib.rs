@@ -4079,11 +4079,25 @@ impl Daemon {
     /// overlay state, so no deadlock follows. The answer is false when
     /// the Service shuts down. The stack then stays out, and the caller
     /// closes it.
+    ///
+    /// The node of a Tailcat profile takes its slot in the path exchange
+    /// under the same guard. The close of the stack removes the stack
+    /// first and then ends the slot. So no later step brings the slot
+    /// back after the close.
     pub(crate) fn install_stack(
         self: &Arc<Self>,
         profile_id: &str,
         stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     ) -> bool {
+        #[cfg(feature = "net-tailcat")]
+        let tailcat_dir = match stack.as_tailcat() {
+            Some(_) => self
+                .network_registry()
+                .lock()
+                .ok()
+                .map(|registry| registry.data_dir().join("net").join(profile_id)),
+            None => None,
+        };
         let inserted = if let Ok(mut os) = self.overlay_state.lock() {
             if os.shutting_down {
                 false
@@ -4093,6 +4107,10 @@ impl Daemon {
                 if let Some(h) = handle {
                     os.tasks.push(h);
                 }
+                #[cfg(feature = "net-tailcat")]
+                if let Some(dir) = &tailcat_dir {
+                    self.tailcat_paths.set_node(profile_id, dir, stack);
+                }
                 true
             }
         } else {
@@ -4101,36 +4119,30 @@ impl Daemon {
         if inserted {
             self.follow_peers(profile_id, stack);
             #[cfg(feature = "net-tailcat")]
-            if stack.as_tailcat().is_some() {
-                self.take_tailcat_node(profile_id, stack);
+            if tailcat_dir.is_some() {
+                self.take_tailcat_node();
             }
         }
         inserted
     }
 
-    /// Give the started node of a Tailcat profile to the path exchange.
+    /// Give the saved peer entries to the node of the path exchange.
     ///
-    /// The node takes the saved peer entries first. The own offer is new
-    /// then, so each linked Point with an open Session gets an exchange.
+    /// The install of the stack set the slot of the node. The node takes
+    /// the saved peer entries first. The own offer is new then, so each
+    /// linked Point with an open Session gets an exchange. A profile that
+    /// ended before the task runs gives no entry to its node.
     #[cfg(feature = "net-tailcat")]
-    fn take_tailcat_node(
-        self: &Arc<Self>,
-        profile_id: &str,
-        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
-    ) {
-        let Ok(dir) = self
-            .network_registry()
-            .lock()
-            .map(|registry| registry.data_dir().join("net").join(profile_id))
-        else {
-            return;
-        };
+    fn take_tailcat_node(self: &Arc<Self>) {
         let paths = Arc::clone(&self.tailcat_paths);
-        let stack = Arc::clone(stack);
         let daemon = Arc::clone(self);
-        let id = profile_id.to_string();
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || paths.set_node(&id, &dir, &stack)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "test-util"))]
+                paths.offers().wait_at(network::tailcat::PathStop::Install);
+                paths.apply_peers()
+            })
+            .await;
             daemon.offer_path_to_open_sessions();
         });
     }

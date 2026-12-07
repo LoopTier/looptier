@@ -30,6 +30,8 @@ pub use offer::{
     RelaySource, TailcatPaths, check_offer, client_key_bytes, client_key_text, load_peer,
     offer_mark, peer_path, peers_dir, saved_peers, token_form,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub use offer::{HOLD_BOUND, PathHold, PathStop};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
@@ -474,7 +476,7 @@ where
 
 #[cfg(all(test, feature = "net-tailcat"))]
 mod tests {
-    use super::offer::{ExchangeEnd, OwnSide, PathStream};
+    use super::offer::{ExchangeEnd, OwnSide, PathStream, ProfileLife};
     use super::*;
     use std::path::PathBuf;
 
@@ -898,6 +900,7 @@ mod tests {
             token: Zeroizing::new(node_token(own_node())),
             source: own_source(),
             dir: dir.to_path_buf(),
+            life: ProfileLife::new(),
         }
     }
 
@@ -1234,6 +1237,7 @@ mod tests {
             token: Zeroizing::new(node_token(node_json(&first))),
             source: RelaySource::of_nodes(vec![first.clone(), second.clone()]),
             dir: tmp.path().to_path_buf(),
+            life: ProfileLife::new(),
         };
         let offers = PathOffers::new();
         let cases = [
@@ -1557,6 +1561,7 @@ mod tests {
             token: Zeroizing::new(node_token(own_node())),
             source: own_source(),
             dir: b_dir.path().to_path_buf(),
+            life: ProfileLife::new(),
         };
         let exchange = |a_own: &OwnSide, delay: Duration| {
             let (mut a_end, mut b_end) = link(delay);
@@ -1572,6 +1577,7 @@ mod tests {
             token: Zeroizing::new(node_token(own_node())),
             source: own_source(),
             dir: a_dir.path().to_path_buf(),
+            life: ProfileLife::new(),
         };
         let ((a_end, b_end), _) = exchange(&old, Duration::ZERO);
         assert_eq!((a_end, b_end), (ExchangeEnd::Saved, ExchangeEnd::Saved));
@@ -1617,6 +1623,7 @@ mod tests {
             token: Zeroizing::new(token.to_string()),
             source: own_source(),
             dir: dir.to_path_buf(),
+            life: ProfileLife::new(),
         }
     }
 
@@ -1794,6 +1801,44 @@ mod tests {
         let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
         assert_eq!(**a_file.peer_token(), b_token, "A holds the token of B");
         assert!(a_offers.confirmed(&a_own, &b_id), "A holds the mark");
+    }
+
+    /// A profile that ended takes no file. Its folder still exists, and
+    /// the offer passes each check. The Target saves nothing, sends no
+    /// answer, and closes the stream.
+    ///
+    /// Falsification: let `PathOffers::take_offer` skip the check of the
+    /// life of the profile. The file is then saved, and the test goes RED.
+    #[test]
+    fn a_profile_that_ended_takes_no_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        own.life.end();
+        let offers = PathOffers::new();
+        let token = node_token(own_node());
+        let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::WriteFailed);
+        assert!(stream.sent.is_empty(), "no answer");
+        assert!(stream.closed, "the stream closes");
+        assert!(!peers_dir(tmp.path()).exists(), "no peer folder");
+    }
+
+    /// A save makes the peer folder only. A profile folder that is gone
+    /// stays gone, and the Target sends no answer.
+    ///
+    /// Falsification: let `write_peer` make each missing folder. The
+    /// profile folder then comes back, and the test goes RED.
+    #[test]
+    fn a_save_never_makes_the_profile_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gone = tmp.path().join("gone");
+        let own = own_side(&gone);
+        let offers = PathOffers::new();
+        let token = node_token(own_node());
+        let (end, stream, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::WriteFailed);
+        assert!(stream.sent.is_empty(), "no answer");
+        assert!(!gone.exists(), "no profile folder");
     }
 
     /// An offer with the network value `other` gets `path_none`, and the
