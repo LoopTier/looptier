@@ -466,7 +466,7 @@ fn assert_holds_offer_of(file: &PeerFile, other: &PeerFile, side: &str) {
     );
 }
 
-/// Assert that the mark of `other`, if any, is true: `file` then holds
+/// Assert that the mark of `other`, if any, is true. `file` then holds
 /// the token and the client key that `other` sent. Only an opener sets a
 /// mark, so an end that was only the Target holds none.
 fn assert_mark_is_true(file: &PeerFile, other: &PeerFile, side: &str) {
