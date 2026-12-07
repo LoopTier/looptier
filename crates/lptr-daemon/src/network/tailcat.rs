@@ -2194,6 +2194,36 @@ mod tests {
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file");
     }
 
+    /// The peer file holds the same offer, but the file has mode 0644 and
+    /// its folder mode 0755. The same offer then writes the file again, and
+    /// both modes are private again.
+    ///
+    /// Falsification: let `PathOffers::take_offer` skip the compare of the
+    /// modes. The offer is then kept, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn an_equal_offer_repairs_the_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = PathOffers::new();
+        let token = node_token(own_node());
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let path = peer_path(tmp.path(), &peer());
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(&path, 0o644);
+        set(&peers_dir(tmp.path()), 0o755);
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved, "a wrong mode is no equal file");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&peers_dir(tmp.path())), 0o700);
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Kept, "the repaired file is kept");
+    }
+
     /// The client key of the own offer in one answer.
     fn sent_client_key(stream: &FakeStream) -> [u8; lptr_proto::PATH_CLIENT_KEY_BYTES] {
         match lptr_proto::decode_path_msg(&stream.sent[0]) {

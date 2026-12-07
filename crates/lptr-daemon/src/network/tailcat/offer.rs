@@ -234,6 +234,27 @@ pub fn saved_peers(dir: &Path) -> Vec<(DeviceId, PeerFile)> {
     peers
 }
 
+/// Whether the peer file of `peer` in the profile folder `dir` has mode
+/// 0600, and its folder mode 0700. A host without file modes answers
+/// true.
+fn private_modes(dir: &Path, peer: &DeviceId) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|meta| meta.permissions().mode() & 0o777)
+        };
+        mode(&peer_path(dir, peer)) == Some(0o600) && mode(&peers_dir(dir)) == Some(0o700)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, peer);
+        true
+    }
+}
+
 /// Write the peer file of `peer` in the profile folder `dir`.
 ///
 /// The call makes the peer folder with mode 0700 when it is missing. It
@@ -1261,10 +1282,12 @@ impl PathOffers {
             return ExchangeEnd::Older;
         }
         // The write and the removal of the key from the map of the keys
-        // run under one lock. A file that holds the same values stays.
+        // run under one lock. A file that holds the same values with the
+        // private modes stays.
         let written = match self.own_keys.lock() {
             Ok(mut keys) => {
-                let same = load_peer(&own.dir, peer).is_some_and(|old| old.same_as(&file));
+                let same = load_peer(&own.dir, peer).is_some_and(|old| old.same_as(&file))
+                    && private_modes(&own.dir, peer);
                 let written = if same {
                     Ok(false)
                 } else {
