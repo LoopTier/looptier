@@ -836,6 +836,9 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
         let streams = two.b_lines_with(GATE_LINE);
         let output = lptr(two.a.dir(), &["network", "reconnect", NETWORK]).await;
         assert!(output.status.success(), "the reconnect must pass");
+        // The wait proves that nothing happens: no state marks the end of
+        // the trigger that finds the confirmed offer, so no poll can end
+        // it early.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
             two.b_lines_with(GATE_LINE),
@@ -871,7 +874,9 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
             "A reads the path_none answer of B"
         );
         // The own offer of A did not change, so the end of the exchange
-        // opens no second exchange.
+        // opens no second exchange. The wait proves that nothing happens:
+        // no state marks the end of the exchange, so no poll can end it
+        // early.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
             two.log.lines_with(NO_OFFER_LINE).len(),
