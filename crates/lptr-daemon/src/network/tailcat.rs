@@ -807,7 +807,7 @@ mod tests {
 
     /// The relay source of a profile on the relay server of the user.
     fn own_source() -> RelaySource {
-        RelaySource::of_profile(OWN_HOST, &node_token(own_node()))
+        RelaySource::of_token(&node_token(own_node()))
     }
 
     /// What the far end of a fake stream does after its messages.
@@ -1168,7 +1168,7 @@ mod tests {
                 "{what}"
             );
         }
-        let unread = RelaySource::of_profile(OWN_HOST, "not a token");
+        let unread = RelaySource::of_token("not a token");
         assert_eq!(
             check_offer(&node_token(own_node()), &unread),
             Err(OfferFault::RelayDiffers),
@@ -1183,28 +1183,63 @@ mod tests {
         assert_eq!(**file.peer_token(), upper);
     }
 
-    /// The relay source is `public`. A token that names a region of the
-    /// public map and holds no relay node is saved. Two region numbers
-    /// both pass. A token with a relay node is refused with
-    /// `relay_differs`, and so are the region numbers 0 and -1.
+    /// The relay node of one region of the test relay map: the host
+    /// `host` with its own addresses and its certificate name.
+    fn map_node(host: &str, last: u8) -> RelayNode {
+        RelayNode {
+            host: host.to_string(),
+            ipv4: format!("192.0.2.{last}"),
+            ipv6: format!("2001:db8::{last}"),
+            port: 443,
+            cert_name: format!("{host}.cert"),
+        }
+    }
+
+    /// The JSON form of a relay node, as a token holds it.
+    fn node_json(node: &RelayNode) -> serde_json::Value {
+        serde_json::json!({
+            "HostName": node.host,
+            "IPv4": node.ipv4,
+            "IPv6": node.ipv6,
+            "DERPPort": node.port,
+            "CertName": node.cert_name,
+        })
+    }
+
+    /// The relay source is `public`, and the test relay map holds two
+    /// regions. A token of the other region passes and is saved. A token
+    /// with a node outside the map is refused with `relay_differs`. So
+    /// is a token with a host of the map and another address or another
+    /// certificate name, and a token with no relay node.
     ///
-    /// Falsification: let the public rule of `RelaySource::takes` take a
-    /// token with a relay node. That token is then saved, and the test
-    /// goes RED.
+    /// Falsification: let `RelaySource::takes` take a token whose nodes
+    /// are all outside the list. The token with a node outside the map is
+    /// then saved, and the test goes RED.
     #[test]
-    fn the_public_source_takes_a_region_number_and_refuses_a_relay_node() {
+    fn the_public_source_takes_a_node_of_the_relay_map() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let first = map_node("relay-a.example.net", 1);
+        let second = map_node("relay-b.example.net", 2);
         let own = OwnSide {
-            token: Zeroizing::new(region_token(1)),
-            source: RelaySource::of_profile(lptr_ipc::RELAY_PUBLIC, &node_token(own_node())),
+            token: Zeroizing::new(node_token(node_json(&first))),
+            source: RelaySource::of_nodes(vec![first.clone(), second.clone()]),
             dir: tmp.path().to_path_buf(),
         };
-        assert_eq!(own.source, RelaySource::Public, "no host of the own token");
         let offers = PathOffers::new();
         let cases = [
-            ("a relay node", node_token(own_node())),
-            ("the region number 0", region_token(0)),
-            ("the region number -1", region_token(-1)),
+            (
+                "a node outside the map",
+                node_token(node_json(&map_node("relay-c.example.net", 3))),
+            ),
+            (
+                "a host of the map with another IPv4 address",
+                node_token(with(node_json(&second), "IPv4", "198.51.100.7")),
+            ),
+            (
+                "a host of the map with another certificate name",
+                node_token(with(node_json(&second), "CertName", "relay-c.example.net")),
+            ),
+            ("no relay node", region_token(2)),
         ];
         for (what, token) in cases {
             assert_eq!(
@@ -1225,12 +1260,15 @@ mod tests {
                 "{what}"
             );
         }
+        assert_eq!(
+            check_offer(&region_token(1), &RelaySource::of_nodes(Vec::new())),
+            Err(OfferFault::RelayDiffers),
+            "an empty list takes no token"
+        );
 
-        let other_region = region_token(7);
-        assert_eq!(check_offer(&other_region, &own.source), Ok(()));
-        let token = region_token(2);
+        let token = node_token(node_json(&second));
         let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
-        assert_eq!(end, ExchangeEnd::Saved);
+        assert_eq!(end, ExchangeEnd::Saved, "a token of the other region");
         let file = load_peer(tmp.path(), &peer()).expect("the peer file");
         assert_eq!(**file.peer_token(), token);
         assert_eq!(offers.cause_of(&peer()), None, "the save clears the cause");

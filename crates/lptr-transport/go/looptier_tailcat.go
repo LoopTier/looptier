@@ -39,6 +39,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -149,6 +150,10 @@ type tailcatServer struct {
 	// secrets holds the key, the pre-shared key, and the token of the
 	// server. The log bridge drops a line that holds one of them.
 	secrets [][]byte
+	// relayMap is the relay map that the start fetched. A start with a
+	// region of the caller fetches no map, and the field stays nil. The
+	// map does not change while the server runs.
+	relayMap *tailcfg.DERPMap
 
 	mu    sync.Mutex
 	allow map[key.NodePublic]bool
@@ -617,6 +622,7 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 			writeCText(errOut, errLen, err.Error())
 			return tailcatMapFailed
 		}
+		ts.relayMap = dm
 		ci := &tailcat.ConnInfo{RegionID: tailcfg.DERPRegionID(regionID)}
 		if regionID == 0 {
 			ci.RegionID = -1
@@ -669,6 +675,55 @@ func TailcatServerToken(h C.int, out *C.char, outLen C.int, errOut *C.char, errL
 	}
 	defer s.gate.leave()
 	return textOut(out, outLen, string(s.srv.TailcatAddr()))
+}
+
+// tailcatServerRelays is the answer of TailcatServerRelays.
+type tailcatServerRelays struct {
+	Map    bool           `json:"map"`
+	Relays []tailcatRelay `json:"relays"`
+}
+
+// TailcatServerRelays gives each relay node of the relay map of a
+// server, as JSON.
+//
+// The map is the one that the start of the server fetched. The answer
+// holds each node of each region of the map, in the order of the region
+// numbers. Each node gives the fields of TailcatTokenInfo. A server that
+// started on a region of the caller has no map. Its answer has the flag
+// map false and no node.
+//
+// It returns 0 on success, EBADF for an unknown handle, and ERANGE
+// when the buffer is too short.
+//
+//export TailcatServerRelays
+func TailcatServerRelays(h C.int, out *C.char, outLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	s := enterServer(h)
+	if s == nil {
+		return C.EBADF
+	}
+	defer s.gate.leave()
+	answer := tailcatServerRelays{Relays: []tailcatRelay{}}
+	if s.relayMap != nil {
+		answer.Map = true
+		ids := make([]int, 0, len(s.relayMap.Regions))
+		for id := range s.relayMap.Regions {
+			ids = append(ids, int(id))
+		}
+		sort.Ints(ids)
+		for _, id := range ids {
+			r := s.relayMap.Regions[tailcfg.DERPRegionID(id)]
+			if r == nil {
+				continue
+			}
+			for _, n := range r.Nodes {
+				if n != nil {
+					answer.Relays = append(answer.Relays, relayOf(n))
+				}
+			}
+		}
+	}
+	return jsonOut(out, outLen, answer, errOut, errLen)
 }
 
 // TailcatServerAddr gives the tunnel address of a server.
@@ -1211,6 +1266,19 @@ type tailcatRelay struct {
 	CertName string `json:"cert_name"`
 }
 
+// relayOf gives the fields of one relay node. A relay port of zero
+// reads 443.
+func relayOf(n *tailcfg.DERPNode) tailcatRelay {
+	port := n.DERPPort
+	if port == 0 {
+		port = 443
+	}
+	return tailcatRelay{
+		Host: n.HostName, IPv4: n.IPv4, IPv6: n.IPv6, Port: port, STUNPort: n.STUNPort,
+		CertName: n.CertName,
+	}
+}
+
 // tailcatTokenInfo is the answer of TailcatTokenInfo.
 type tailcatTokenInfo struct {
 	NodeKey          string         `json:"node_key"`
@@ -1262,14 +1330,7 @@ func TailcatTokenInfo(token *C.char, out *C.char, outLen C.int, errOut *C.char, 
 			if n == nil {
 				continue
 			}
-			port := n.DERPPort
-			if port == 0 {
-				port = 443
-			}
-			info.Relays = append(info.Relays, tailcatRelay{
-				Host: n.HostName, IPv4: n.IPv4, IPv6: n.IPv6, Port: port, STUNPort: n.STUNPort,
-				CertName: n.CertName,
-			})
+			info.Relays = append(info.Relays, relayOf(n))
 			if n.InsecureForTests {
 				info.InsecureForTests = true
 			}

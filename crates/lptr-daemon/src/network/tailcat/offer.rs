@@ -307,19 +307,18 @@ fn is_mark(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The relay servers that the own profile takes in an offer.
+/// The relay nodes that the own profile takes in an offer.
 ///
-/// The own token is the reference, because the own node made it from
-/// the own relay source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelaySource {
-    /// The public relay map. A token passes when it names a region of
-    /// the map, a number above 0, and holds no relay node.
-    Public,
-    /// A relay server of the user. A token passes when it names no
-    /// region of the public map and holds one relay node or more. Each
-    /// node must equal a node of this list.
-    Own(Vec<RelayNode>),
+/// Each relay source gives one list. For a relay server of the user, the
+/// list holds the relay nodes of the own token. For the source `public`,
+/// it holds each relay node of the public relay map that the own tunnel
+/// server read at its start. A token passes on three conditions. It
+/// names no region of the public map by its number. It holds one relay
+/// node or more. Each node equals a node of the list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RelaySource {
+    /// The relay nodes of the source.
+    nodes: Vec<RelayNode>,
 }
 
 /// One relay node of a token: the fields that decide the relay server
@@ -353,37 +352,36 @@ impl RelayNode {
 }
 
 impl RelaySource {
-    /// The source of a profile: its relay value and its own token.
+    /// The source of the list `nodes`.
+    pub fn of_nodes(nodes: Vec<RelayNode>) -> Self {
+        Self { nodes }
+    }
+
+    /// The source of the relay nodes of the own token.
     ///
-    /// The value `public` gives the public relay map. Each other value
-    /// gives the relay nodes of the own token. A token that the library
-    /// does not read gives no node, and the check then refuses each
-    /// offer.
-    pub fn of_profile(relay: &str, own_token: &str) -> Self {
-        if relay == lptr_ipc::RELAY_PUBLIC {
-            RelaySource::Public
-        } else {
-            RelaySource::Own(
-                library::facts(own_token)
-                    .map(|facts| facts.relays)
-                    .unwrap_or_default(),
-            )
-        }
+    /// A token that the library does not read gives no node. The check
+    /// then refuses each offer.
+    pub fn of_token(own_token: &str) -> Self {
+        Self::of_nodes(
+            library::facts(own_token)
+                .map(|facts| facts.relays)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The relay nodes of the source.
+    pub fn nodes(&self) -> &[RelayNode] {
+        &self.nodes
     }
 
     /// Whether the relay of a token belongs to this source.
     fn takes(&self, facts: &library::Facts) -> bool {
-        match self {
-            RelaySource::Public => facts.region_id > 0 && facts.relays.is_empty(),
-            RelaySource::Own(nodes) => {
-                facts.region_id == 0
-                    && !facts.relays.is_empty()
-                    && facts
-                        .relays
-                        .iter()
-                        .all(|relay| nodes.iter().any(|node| node.same_server(relay)))
-            }
-        }
+        facts.region_id == 0
+            && !facts.relays.is_empty()
+            && facts
+                .relays
+                .iter()
+                .all(|relay| self.nodes.iter().any(|node| node.same_server(relay)))
     }
 }
 
@@ -923,8 +921,9 @@ struct NodeSlot {
     profile_id: String,
     /// The state folder of the profile.
     dir: PathBuf,
-    /// The relay value of the profile: `public` or a host name.
-    relay: String,
+    /// The relay nodes of the relay source of the node. The install
+    /// reads them one time from the node.
+    source: RelaySource,
     /// The stack of the node. The Service owns it: a closed profile
     /// leaves only this weak reference.
     stack: std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
@@ -1009,14 +1008,30 @@ impl TailcatPaths {
         &self,
         profile_id: &str,
         dir: &Path,
-        relay: &str,
         stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     ) {
+        let source = stack
+            .as_tailcat()
+            .map(|node| {
+                RelaySource::of_nodes(
+                    node.relay_nodes()
+                        .iter()
+                        .map(|relay| RelayNode {
+                            host: relay.host.clone(),
+                            ipv4: relay.ipv4.clone(),
+                            ipv6: relay.ipv6.clone(),
+                            port: relay.port,
+                            cert_name: relay.cert_name.clone(),
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         if let Ok(mut node) = self.node.lock() {
             *node = Some(NodeSlot {
                 profile_id: profile_id.to_string(),
                 dir: dir.to_path_buf(),
-                relay: relay.to_string(),
+                source,
                 stack: Arc::downgrade(stack),
             });
         }
@@ -1041,13 +1056,12 @@ impl TailcatPaths {
     pub(crate) fn own_side(&self) -> Option<OwnSide> {
         #[cfg(feature = "net-tailcat")]
         {
-            let (stack, dir, relay) = {
+            let (stack, dir, source) = {
                 let node = self.node.lock().ok()?;
                 let slot = node.as_ref()?;
-                (slot.stack.upgrade()?, slot.dir.clone(), slot.relay.clone())
+                (slot.stack.upgrade()?, slot.dir.clone(), slot.source.clone())
             };
             let token = stack.as_tailcat()?.token();
-            let source = RelaySource::of_profile(&relay, &token);
             Some(OwnSide { token, source, dir })
         }
         #[cfg(not(feature = "net-tailcat"))]

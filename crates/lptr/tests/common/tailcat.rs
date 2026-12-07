@@ -75,6 +75,21 @@ pub struct TestRelay {
 impl TestRelay {
     /// Start the test relay server and the server of its relay map.
     pub fn start() -> Self {
+        Self::start_with(false)
+    }
+
+    /// Start the test relay server and a relay map of two regions.
+    ///
+    /// The second region names the same server with another host name
+    /// and another region number. The certificate of the server names
+    /// `*.example.com`, so a tunnel through each region works.
+    pub fn start_two_regions() -> Self {
+        Self::start_with(true)
+    }
+
+    /// Start the test relay server and the server of its relay map, with
+    /// a second region when `two` is set.
+    fn start_with(two: bool) -> Self {
         let mut out = vec![0u8; TEXT_BUFFER];
         let mut err = vec![0u8; TEXT_BUFFER];
         // SAFETY: both buffers are writable and carry their true length.
@@ -95,7 +110,18 @@ impl TestRelay {
             .expect("the region names the relay port");
         let down = Arc::new(AtomicBool::new(false));
         let fetches = Arc::new(AtomicUsize::new(0));
-        let map_url = serve_relay_map(&value, Arc::clone(&down), Arc::clone(&fetches));
+        let mut regions = vec![value.clone()];
+        if two {
+            let mut other = value.clone();
+            let id = value["RegionID"].as_i64().unwrap_or_default() + 1;
+            other["RegionID"] = serde_json::json!(id);
+            other["RegionCode"] = serde_json::json!("other");
+            other["Nodes"][0]["RegionID"] = serde_json::json!(id);
+            other["Nodes"][0]["Name"] = serde_json::json!("other");
+            other["Nodes"][0]["HostName"] = serde_json::json!("relay-b.example.com");
+            regions.push(other);
+        }
+        let map_url = serve_relay_map(&regions, Arc::clone(&down), Arc::clone(&fetches));
         Self {
             region,
             port,
@@ -108,6 +134,11 @@ impl TestRelay {
     /// The JSON text of the relay region.
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    /// The address of the relay map.
+    pub fn map_url(&self) -> &str {
+        &self.map_url
     }
 
     /// A Service of the test build that uses this relay server.
@@ -160,19 +191,22 @@ impl TestRelay {
     }
 }
 
-/// Serve the relay map of one region on the loopback address. Give its
-/// address.
+/// Serve the relay map of the regions `regions` on the loopback address.
+/// Give its address.
 ///
 /// The thread answers each request with the map. While `down` is set, it
 /// closes each connection with no answer. Each connection adds one to
 /// `fetches`. The listener lives until the end of the test process.
 fn serve_relay_map(
-    region: &serde_json::Value,
+    regions: &[serde_json::Value],
     down: Arc<AtomicBool>,
     fetches: Arc<AtomicUsize>,
 ) -> String {
-    let id = region["RegionID"].to_string();
-    let body = serde_json::json!({ "Regions": { id: region } }).to_string();
+    let map: serde_json::Map<String, serde_json::Value> = regions
+        .iter()
+        .map(|region| (region["RegionID"].to_string(), region.clone()))
+        .collect();
+    let body = serde_json::json!({ "Regions": map }).to_string();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
     let port = socket
         .local_addr()

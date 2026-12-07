@@ -906,8 +906,20 @@ fn silent_listener_port() -> u16 {
 /// ends.
 fn serve_relay_map(region: &str) -> String {
     let region: serde_json::Value = serde_json::from_str(region).expect("the region is JSON");
-    let id = region["RegionID"].to_string();
-    let body = serde_json::json!({ "Regions": { id: region } }).to_string();
+    serve_relay_map_of(&[region])
+}
+
+/// Serve one relay map of the regions `regions` on the loopback
+/// address, and give its address.
+///
+/// The map holds each region under its number. The server answers each
+/// request with the map, and it lives until the process ends.
+fn serve_relay_map_of(regions: &[serde_json::Value]) -> String {
+    let map: serde_json::Map<String, serde_json::Value> = regions
+        .iter()
+        .map(|region| (region["RegionID"].to_string(), region.clone()))
+        .collect();
+    let body = serde_json::json!({ "Regions": map }).to_string();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
     let port = socket
         .local_addr()
@@ -3827,6 +3839,79 @@ fn lan_tailscale_tunnel_a_node_reads_the_map_of_the_test_variable() {
     drop(node);
     let failed = public(&closing_map_url()).expect_err("a failed map must fail the start");
     assert!(failed.to_string().contains("relay_map_failed"), "{failed}");
+}
+
+/// A node of the public relay source lists each relay node of the map
+/// that its start read. A node on a region of the caller lists the
+/// relay nodes of its own token.
+///
+/// The map holds two regions: the region of the test relay and one more
+/// region with another node. The node starts on the first region. Its
+/// list still holds the node of the second region, with the five fields
+/// of the map. A port of 0 reads 443.
+///
+/// Falsification: let `TailcatServerRelays` give the nodes of the region
+/// of the server only. The node of the second region is then missing,
+/// and the test goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_public_node_lists_each_relay_node_of_its_map() {
+    use lptr_transport::tailcat::{RelayNode, set_test_map_url, token_facts};
+    let region: serde_json::Value = serde_json::from_str(&start_test_relay()).expect("JSON");
+    let mut other = region.clone();
+    other["RegionID"] = serde_json::json!(TEST_REGION_ID + 1);
+    other["RegionCode"] = serde_json::json!("other");
+    other["Nodes"][0]["RegionID"] = serde_json::json!(TEST_REGION_ID + 1);
+    other["Nodes"][0]["HostName"] = serde_json::json!("relay-b.example.com");
+    other["Nodes"][0]["IPv4"] = serde_json::json!("192.0.2.20");
+    other["Nodes"][0]["IPv6"] = serde_json::json!("2001:db8::20");
+    other["Nodes"][0]["DERPPort"] = serde_json::json!(0);
+    other["Nodes"][0]["CertName"] = serde_json::json!("relay-b.example.com");
+    set_test_map_url(&serve_relay_map_of(&[region.clone(), other.clone()]));
+    let node = TailcatNode::start(&TailcatConfig {
+        relay: TailcatRelay::Public {
+            region_id: Some(TEST_REGION_ID as i32),
+        },
+        ..node_config(&region.to_string())
+    })
+    .unwrap_or_else(|e| panic!("a node must start on the served map: {e}"));
+    assert_eq!(i64::from(node.region_id()), TEST_REGION_ID);
+    let node_of = |region: &serde_json::Value, port: u16| RelayNode {
+        host: region["Nodes"][0]["HostName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        ipv4: region["Nodes"][0]["IPv4"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        ipv6: region["Nodes"][0]["IPv6"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        port,
+        cert_name: region["Nodes"][0]["CertName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let own_port = region["Nodes"][0]["DERPPort"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .expect("the region names its port");
+    assert_eq!(
+        node.relay_nodes(),
+        [node_of(&region, own_port), node_of(&other, 443)],
+        "the list holds each node of the map in the order of the regions"
+    );
+    drop(node);
+
+    let own = start_node(&region.to_string());
+    let facts = token_facts(&own.token()).expect("the own token reads");
+    assert!(
+        !facts.relays.is_empty(),
+        "the own token holds its relay node"
+    );
+    assert_eq!(own.relay_nodes(), facts.relays, "no map: the own token");
 }
 
 /// A failed relay check twice gives the state `error` with its cause.

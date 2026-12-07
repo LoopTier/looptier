@@ -85,6 +85,13 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatServerRelays(
+        server: c_int,
+        out: *mut c_char,
+        out_len: c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
     fn TailcatServerAllow(
         server: c_int,
         keys: *const c_char,
@@ -258,6 +265,26 @@ pub fn set_test_relay_region(region: &str) {
     }
 }
 
+/// The address of the relay map for the Service of this process.
+///
+/// A test sets it with [`set_test_map_url`]. Only a build with the test
+/// hooks holds it.
+#[cfg(looptier_test_hooks)]
+static TEST_MAP_URL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Give the address of a test relay map to the Service of this process.
+/// Test use only.
+///
+/// A child Service reads the address from [`MAP_URL_VAR`] in the
+/// environment of its command. A Service in the test process reads this
+/// value first. Only a build with the test hooks holds this call.
+#[cfg(looptier_test_hooks)]
+pub fn set_test_map_url(url: &str) {
+    if let Ok(mut slot) = TEST_MAP_URL.lock() {
+        *slot = Some(url.to_string());
+    }
+}
+
 /// The region of the test relay server: the value of
 /// [`set_test_relay_region`], else the value of [`RELAY_VAR`].
 #[cfg(looptier_test_hooks)]
@@ -389,6 +416,8 @@ struct Shared {
     check_key: Zeroizing<String>,
     check_public: String,
     relay_target: Option<(String, u16)>,
+    /// The relay nodes of the relay source of the server.
+    relays: Vec<RelayNode>,
     closed: AtomicBool,
     inner: Mutex<Inner>,
     /// Serializes the calls of `set_peers`.
@@ -658,6 +687,28 @@ fn token_info(token: &str) -> Result<TokenInfo, TransportError> {
     serde_json::from_str(&text).map_err(|e| io_error("the token", e.to_string()))
 }
 
+/// The relay nodes of the relay map of a server.
+#[derive(serde::Deserialize)]
+struct ServerRelays {
+    /// True when the start of the server fetched a relay map.
+    map: bool,
+    /// Each relay node of that map.
+    relays: Vec<RelayNode>,
+}
+
+/// Read the relay nodes of the relay map of a server, or `None` for a
+/// server with no map.
+fn server_relays(server: c_int) -> Result<Option<Vec<RelayNode>>, TransportError> {
+    // SAFETY: both buffers are writable and carry their true length.
+    let text = text_call(|out, len, err, err_len| unsafe {
+        TailcatServerRelays(server, out, len, err, err_len)
+    })
+    .map_err(|e| call_error("the relay map", e))?;
+    let answer: ServerRelays =
+        serde_json::from_str(&text).map_err(|e| io_error("the relay map", e.to_string()))?;
+    Ok(answer.map.then_some(answer.relays))
+}
+
 /// The values of a token that the Service checks.
 ///
 /// The values are public: no value of this type is a secret.
@@ -768,11 +819,13 @@ fn relay_target(info: &TokenInfo) -> Option<(String, u16)> {
 /// The address of the relay map for a start of the public source.
 ///
 /// A release build gives none, so the library takes its default map. A
-/// build with the test hooks reads the test variable.
+/// build with the test hooks reads the value of [`set_test_map_url`],
+/// else the test variable.
 fn map_url() -> Option<String> {
     #[cfg(looptier_test_hooks)]
     {
-        std::env::var(MAP_URL_VAR).ok()
+        let set = TEST_MAP_URL.lock().ok().and_then(|slot| slot.clone());
+        set.or_else(|| std::env::var(MAP_URL_VAR).ok())
     }
     #[cfg(not(looptier_test_hooks))]
     {
@@ -1023,9 +1076,16 @@ impl TailcatNode {
             })
             .map_err(|e| call_error("the tunnel address", e))?;
             let info = token_info(&token)?;
-            Ok::<_, TransportError>((token, address.to_string(), relay_target(&info)))
+            // The source `public` gives each node of the fetched map. A
+            // start on a region of the caller has no map: the source then
+            // gives the nodes of the own token.
+            let relays = match server_relays(server)? {
+                Some(relays) => relays,
+                None => info.relays.clone(),
+            };
+            Ok::<_, TransportError>((token, address.to_string(), relay_target(&info), relays))
         })();
-        let (token, address, relay_target) = match facts {
+        let (token, address, relay_target, relays) = match facts {
             Ok(facts) => facts,
             Err(e) => {
                 // SAFETY: the handle comes from the start above, and
@@ -1043,6 +1103,7 @@ impl TailcatNode {
                 check_key: config.check_key.clone(),
                 check_public,
                 relay_target,
+                relays,
                 closed: AtomicBool::new(false),
                 inner: Mutex::new(Inner {
                     closed: false,
@@ -1073,6 +1134,18 @@ impl TailcatNode {
     /// The tunnel address of the node.
     pub fn address(&self) -> &str {
         &self.shared.address
+    }
+
+    /// The relay nodes of the relay source of the server.
+    ///
+    /// The node reads the list one time, at its start. For the source
+    /// `public`, the list holds each relay node of the relay map that
+    /// the start fetched. A start on a region of the caller fetches no
+    /// map. The list then holds the relay nodes of the own token. The
+    /// check of a path offer reads this list and calls no library
+    /// function.
+    pub fn relay_nodes(&self) -> &[RelayNode] {
+        &self.shared.relays
     }
 
     /// The number of the relay region of the server. The Service saves

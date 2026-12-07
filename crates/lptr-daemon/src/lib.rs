@@ -4118,16 +4118,11 @@ impl Daemon {
         profile_id: &str,
         stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     ) {
-        let Ok((dir, relay)) = self.network_registry().lock().map(|registry| {
-            (
-                registry.data_dir().join("net").join(profile_id),
-                network::tailcat::relay_of(
-                    registry
-                        .file_profile(profile_id)
-                        .and_then(|profile| profile.params.as_ref()),
-                ),
-            )
-        }) else {
+        let Ok(dir) = self
+            .network_registry()
+            .lock()
+            .map(|registry| registry.data_dir().join("net").join(profile_id))
+        else {
             return;
         };
         let paths = Arc::clone(&self.tailcat_paths);
@@ -4135,8 +4130,7 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let id = profile_id.to_string();
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || paths.set_node(&id, &dir, &relay, &stack))
-                .await;
+            let _ = tokio::task::spawn_blocking(move || paths.set_node(&id, &dir, &stack)).await;
             daemon.offer_path_to_open_sessions();
         });
     }

@@ -23,7 +23,7 @@ use lptr_daemon::network::tailcat::{PeerFile, load_peer, offer_mark};
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
-use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, set_test_relay_region};
+use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, set_test_map_url, set_test_relay_region};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -60,8 +60,29 @@ where
     F: FnOnce(TestRelay) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let relay = TestRelay::start();
+    run_on(TestRelay::start(), body);
+}
+
+/// Run one async case body with a relay map of two regions.
+///
+/// The setters of the test build give the region and the address of the
+/// map to the Service of the test process.
+fn run_public_case<F, Fut>(body: F)
+where
+    F: FnOnce(TestRelay) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    run_on(TestRelay::start_two_regions(), body);
+}
+
+/// Run one async case body on a runtime of its own with `relay`.
+fn run_on<F, Fut>(relay: TestRelay, body: F)
+where
+    F: FnOnce(TestRelay) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     set_test_relay_region(relay.region());
+    set_test_map_url(relay.map_url());
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -287,16 +308,16 @@ async fn lptr(dir: &Path, args: &[&str]) -> std::process::Output {
 /// Add the Tailcat network on the relay server of the user. The add
 /// must pass.
 async fn add_tailcat(dir: &Path) {
+    add_tailcat_on(dir, OWN_RELAY_HOST).await;
+}
+
+/// Add the Tailcat network with the relay source `relay`. The add must
+/// pass.
+async fn add_tailcat_on(dir: &Path, relay: &str) {
     let output = lptr(
         dir,
         &[
-            "network",
-            "add",
-            "tailcat",
-            "--name",
-            NETWORK,
-            "--relay",
-            OWN_RELAY_HOST,
+            "network", "add", "tailcat", "--name", NETWORK, "--relay", relay,
         ],
     )
     .await;
@@ -379,6 +400,39 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
                 assert!(!b_log.contains(secret), "the log of B holds no secret");
             }
         }
+    });
+}
+
+/// Two Points with the relay source `public` hold the token of each
+/// other. The test relay map holds two regions of one server, so each
+/// Point can start on either region. Each Point reads the map one time
+/// at the start of its node.
+///
+/// Falsification: let check two of the source `public` take the nodes of
+/// the region of the own server only. A Point on the other region is then
+/// refused, and the wait for the files goes RED when the regions differ.
+#[test]
+fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
+    run_public_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        two.open_session().await;
+
+        add_tailcat_on(two.a.dir(), "public").await;
+        add_tailcat_on(two.b_dir.path(), "public").await;
+        let (a_file, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert_holds_offer_of(&a_file, &b_file, "A");
+        assert_holds_offer_of(&b_file, &a_file, "B");
+        let regions = [two.a_profile(), two.b_profile()]
+            .map(|dir| lptr_daemon::network::tailcat::read_region(&dir));
+        assert!(
+            regions.iter().all(Option::is_some),
+            "each Point saved its region"
+        );
+        eprintln!("the regions of A and B: {regions:?}");
+        assert!(relay.map_fetches() >= 2, "each Point read the map");
     });
 }
 
