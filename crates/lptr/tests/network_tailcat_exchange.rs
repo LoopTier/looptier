@@ -1457,6 +1457,9 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
         );
         let (a_net, b_net) = (profile_id(&two.a_profile()), profile_id(&two.b_profile()));
         let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+        // Each end writes this line after it removes its Session.
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
 
         // The Local Path goes away, and the open Session closes.
         two.a
@@ -1465,7 +1468,14 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
             .lock()
             .expect("the discovery cache lock")
             .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
         close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the ping of B"
+        );
 
         let pinged = lptr(two.b_dir.path(), &["point", "ping", &a_full]).await;
         assert!(
@@ -1473,11 +1483,19 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
             "the ping of B: {}",
             String::from_utf8_lossy(&pinged.stderr)
         );
-        let b_dials = two.b_lines_with("session dialed");
-        let b_tailcat = two.b_lines_with(&format!(
+        let b_tailcat_line = format!(
             "session dialed (peer {}, network {b_net})",
             two.a.short_id()
-        ));
+        );
+        // A reader thread fills the log of B, so the lines can come late.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(&b_tailcat_line) >= 1
+                && !tailcat_candidates(&two.b.captured_stderr(), &b_net).is_empty())
+            .await,
+            "B logs its dial and its Tailcat candidate"
+        );
+        let b_dials = two.b_lines_with("session dialed");
+        let b_tailcat = two.b_lines_with(&b_tailcat_line);
         assert_eq!((b_dials, b_tailcat), (1, 1), "B dialed once, over Tailcat");
         assert_eq!(
             tailcat_candidates(&two.b.captured_stderr(), &b_net).len(),
@@ -1485,7 +1503,14 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
             "B tried the Tailcat candidate"
         );
 
+        let (a_before, b_before) = (a_closed(), b_closed());
         close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the ping of A"
+        );
         let pinged = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
         assert!(
             pinged.status.success(),
