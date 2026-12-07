@@ -108,6 +108,34 @@ struct Services {
     a: Service,
     /// The log of A.
     log: LogSink,
+    /// The holders of both data folders. The field drops last, after
+    /// both Services.
+    _holders: NoHolderLeft,
+}
+
+/// The end of the session holders of the data folders of one test.
+///
+/// A `terminal exec` on a Point starts a session holder. The holder
+/// outlives the Service of the test. The drop ends each holder of the
+/// folders, and then checks that no process of the folders is left.
+struct NoHolderLeft(Vec<PathBuf>);
+
+impl Drop for NoHolderLeft {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            drop(common::holders::HolderGuard {
+                data_dir: dir.clone(),
+            });
+        }
+        let left: Vec<i32> = self
+            .0
+            .iter()
+            .flat_map(|dir| common::holders::holder_pids(dir))
+            .collect();
+        if !std::thread::panicking() {
+            assert!(left.is_empty(), "no holder of the test is left: {left:?}");
+        }
+    }
 }
 
 impl Services {
@@ -137,12 +165,14 @@ impl Services {
         let b = start_b(relay, b_dir.path(), older);
         a.seed_peer_process(b_dir.path(), "b", b.port);
         let b_id = a.seed_peer_record(b_dir.path(), "b");
+        let holders = NoHolderLeft(vec![b_dir.path().to_path_buf(), a.dir().to_path_buf()]);
         Self {
             b,
             b_dir,
             b_id,
             a,
             log,
+            _holders: holders,
         }
     }
 
