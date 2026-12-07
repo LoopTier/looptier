@@ -2607,9 +2607,14 @@ impl Daemon {
             }
         }
 
+        // The peer list of the node reads the trust store. A build
+        // without the Tailcat type has no node, so it keeps no store.
+        #[cfg(feature = "net-tailcat")]
         let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new(Arc::clone(
             &trust_store,
         )));
+        #[cfg(not(feature = "net-tailcat"))]
+        let tailcat_paths = Arc::new(network::tailcat::TailcatPaths::new());
         Ok(Self {
             identity,
             trust_store,

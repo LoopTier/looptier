@@ -942,9 +942,17 @@ pub struct TailcatPaths {
     #[cfg(feature = "net-tailcat")]
     node: Mutex<Option<NodeSlot>>,
     /// The trust store of the Service. A peer entry needs a record.
+    #[cfg(feature = "net-tailcat")]
     trust_store: Arc<Mutex<lptr_trust::store::TrustStore>>,
     /// The peers with an open exchange of this end.
     opening: Mutex<HashSet<DeviceId>>,
+}
+
+#[cfg(not(feature = "net-tailcat"))]
+impl Default for TailcatPaths {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for TailcatPaths {
@@ -970,11 +978,17 @@ impl Drop for OpeningMark {
 
 impl TailcatPaths {
     /// The path exchange of a Service with its trust store.
-    pub fn new(trust_store: Arc<Mutex<lptr_trust::store::TrustStore>>) -> Self {
+    ///
+    /// A build without the Tailcat type has no node and takes no trust
+    /// store.
+    pub fn new(
+        #[cfg(feature = "net-tailcat")] trust_store: Arc<Mutex<lptr_trust::store::TrustStore>>,
+    ) -> Self {
         Self {
             offers: PathOffers::new(),
             #[cfg(feature = "net-tailcat")]
             node: Mutex::new(None),
+            #[cfg(feature = "net-tailcat")]
             trust_store,
             opening: Mutex::new(HashSet::new()),
         }
