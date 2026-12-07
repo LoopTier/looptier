@@ -656,6 +656,9 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
 /// Falsification: let B close the stream with no answer in
 /// `PathOffers::answer` when it has no Tailcat profile. A then reads no
 /// answer, and the wait for its line goes RED.
+/// A second falsification: let the end of the exchange open one more
+/// exchange with an unchanged token. A then reads a second answer, and
+/// the count goes RED.
 #[test]
 fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
     run_case(|relay| async move {
@@ -670,6 +673,14 @@ fn lan_tailcat_a_peer_with_no_tailcat_network_answers_path_none() {
                 .is_empty())
             .await,
             "A reads the path_none answer of B"
+        );
+        // The own offer of A did not change, so the end of the exchange
+        // opens no second exchange.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            two.log.lines_with(NO_OFFER_LINE).len(),
+            1,
+            "one exchange only"
         );
 
         let peers = lptr_daemon::network::tailcat::peers_dir(&two.a_profile());
