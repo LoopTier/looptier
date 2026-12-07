@@ -2979,6 +2979,7 @@ mod tests {
     /// Falsification: let the save of a Target write the mark of its own
     /// offer. B then holds a mark after the first exchange, and the test
     /// goes RED.
+    #[cfg(unix)]
     #[test]
     fn an_end_that_was_only_the_target_opens_one_exchange_for_its_mark() {
         use std::os::unix::fs::MetadataExt;
