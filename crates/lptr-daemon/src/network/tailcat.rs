@@ -2194,6 +2194,56 @@ mod tests {
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file");
     }
 
+    /// The client key of the own offer in one answer.
+    fn sent_client_key(stream: &FakeStream) -> [u8; lptr_proto::PATH_CLIENT_KEY_BYTES] {
+        match lptr_proto::decode_path_msg(&stream.sent[0]) {
+            Ok(lptr_proto::PathMsg::Offer { client_key, .. }) => client_key,
+            other => panic!("the answer is an own offer: {other:?}"),
+        }
+    }
+
+    /// A refused offer leaves a client key of the profile in the cache.
+    /// Another profile then makes its own key for the same peer. The end of
+    /// the first profile clears its keys: a new life of it makes a new key
+    /// too.
+    ///
+    /// Falsification: let the cache of the client keys take the Device ID
+    /// alone as its key. The second profile then sends the key of the
+    /// first, and the test goes RED.
+    #[test]
+    fn a_cached_client_key_stays_with_its_profile() {
+        let first_dir = tempfile::TempDir::new().unwrap();
+        let other_dir = tempfile::TempDir::new().unwrap();
+        let offers = PathOffers::new();
+        let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
+        let first = own_side(first_dir.path());
+        let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        let cached = sent_client_key(&stream);
+        let (end, stream, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(
+            sent_client_key(&stream),
+            cached,
+            "one profile keeps its key"
+        );
+
+        let other = own_side(other_dir.path());
+        let (_, stream, _) = answer_with(&offers, &other, vec![offer_body("tailcat", &refused)]);
+        assert_ne!(
+            sent_client_key(&stream),
+            cached,
+            "another profile gets its own key"
+        );
+
+        first.life.end();
+        offers.forget_profile(first_dir.path());
+        assert_eq!(offers.cause_of(&peer()), None, "the end clears the causes");
+        let again = own_side(first_dir.path());
+        let (_, stream, _) = answer_with(&offers, &again, vec![offer_body("tailcat", &refused)]);
+        assert_ne!(sent_client_key(&stream), cached, "the end clears the keys");
+    }
+
     /// The mark of an offer is the SHA-256 digest of the token, a line
     /// break, and the public client key. Fixed inputs give a fixed mark.
     ///

@@ -868,7 +868,8 @@ struct Offer<'a> {
 /// lock while it holds one of them. No step holds one of them while it
 /// waits for the life of a profile.
 pub struct PathOffers {
-    /// The own client key of each peer before its file exists.
+    /// The own client key of each peer before its file exists, by the
+    /// folder of the profile and the peer.
     ///
     /// Two exchanges with one peer can run at one time, one from each
     /// end. Both send the same client key, so the far end keeps the key
@@ -876,8 +877,12 @@ pub struct PathOffers {
     /// file, then this map, then a new key). It also covers each write of
     /// a peer file with the removal of the key from this map. So each
     /// lookup sees either the key in this map or the saved file.
-    own_keys: Mutex<HashMap<DeviceId, Zeroizing<String>>>,
-    /// The cause of each peer whose last offer failed a check.
+    /// A key enters the map only while the life of its profile holds.
+    /// The end of the profile removes its keys.
+    own_keys: Mutex<HashMap<(PathBuf, DeviceId), Zeroizing<String>>>,
+    /// The cause of each peer whose last offer failed a check. A cause
+    /// enters the map only while the life of its profile holds. The end of
+    /// the profile clears the map: one profile runs a node at one time.
     causes: Mutex<HashMap<DeviceId, &'static str>>,
     /// The armed stops of the exchange (test hook).
     #[cfg(any(test, feature = "test-util"))]
@@ -953,30 +958,47 @@ impl PathOffers {
     /// no cause here.
     pub fn retain_peers(&self, kept: &dyn Fn(&DeviceId) -> bool) {
         if let Ok(mut keys) = self.own_keys.lock() {
-            keys.retain(|peer, _| kept(peer));
+            keys.retain(|(_, peer), _| kept(peer));
         }
         if let Ok(mut causes) = self.causes.lock() {
             causes.retain(|peer, _| kept(peer));
         }
     }
 
+    /// Forget the client keys and the causes of the profile with the
+    /// folder `dir`. The life of the profile ended before the call.
+    pub(crate) fn forget_profile(&self, dir: &Path) {
+        if let Ok(mut keys) = self.own_keys.lock() {
+            keys.retain(|(folder, _), _| folder != dir);
+        }
+        if let Ok(mut causes) = self.causes.lock() {
+            causes.clear();
+        }
+    }
+
     /// The private client key that the own side keeps for `peer`.
     ///
-    /// The saved key comes first, then the key of a running exchange.
-    /// Else the call makes a new key and keeps it for the next exchange.
-    /// The whole lookup runs under the lock of the keys.
-    fn own_client_key(&self, dir: &Path, peer: &DeviceId) -> Option<Zeroizing<String>> {
+    /// The saved key comes first, then the key of a running exchange of
+    /// the same profile. Else the call makes a new key and keeps it for
+    /// the next exchange. The whole lookup runs under the life of the
+    /// profile and the lock of the keys. A profile that ended keeps no
+    /// new key.
+    fn own_client_key(&self, own: &OwnSide, peer: &DeviceId) -> Option<Zeroizing<String>> {
+        let life = own.life.hold();
         let mut keys = self.own_keys.lock().ok()?;
-        if let Some(file) = load_peer(dir, peer) {
+        if let Some(file) = load_peer(&own.dir, peer) {
             return Some(file.own_client_key.clone());
         }
         #[cfg(any(test, feature = "test-util"))]
         self.holds.wait_at(PathStop::KeyLookup);
-        if let Some(key) = keys.get(peer) {
+        let slot = (own.dir.clone(), peer.clone());
+        if let Some(key) = keys.get(&slot) {
             return Some(key.clone());
         }
         let key = library::new_client_key()?;
-        keys.insert(peer.clone(), key.clone());
+        if life.is_some() {
+            keys.insert(slot, key.clone());
+        }
         Some(key)
     }
 
@@ -998,7 +1020,7 @@ impl PathOffers {
         own: &OwnSide,
         peer: &DeviceId,
     ) -> Option<(PathMsg, Zeroizing<String>, String)> {
-        let key = self.own_client_key(&own.dir, peer)?;
+        let key = self.own_client_key(own, peer)?;
         let public = library::public_key(&key)?;
         let bytes = client_key_bytes(&public)?;
         let mark = offer_mark(&own.token, &public);
@@ -1206,6 +1228,7 @@ impl PathOffers {
                 fault.cause()
             );
             if fault == OfferFault::RelayDiffers
+                && let Some(_life) = own.life.hold()
                 && let Ok(mut causes) = self.causes.lock()
             {
                 causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
@@ -1248,7 +1271,7 @@ impl PathOffers {
                     write_peer(&own.dir, peer, &file).map(|()| true)
                 };
                 if written.is_ok() {
-                    keys.remove(peer);
+                    keys.remove(&(own.dir.clone(), peer.clone()));
                     life.saved_place.insert(peer.clone(), place);
                 }
                 written
@@ -1519,6 +1542,7 @@ impl TailcatPaths {
             });
             if let Some(slot) = ended {
                 slot.life.end();
+                self.offers.forget_profile(&slot.dir);
             }
         }
         #[cfg(not(feature = "net-tailcat"))]
