@@ -1841,6 +1841,95 @@ mod tests {
         assert!(!gone.exists(), "no profile folder");
     }
 
+    /// Run one exchange on a runtime with the real clock. The close of the
+    /// opener waits for `delay`.
+    fn exchange_in_real_time(
+        open: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        answer: (&PathOffers, &OwnSide, &lptr_identity::DeviceId),
+        delay: Duration,
+    ) -> (ExchangeEnd, ExchangeEnd) {
+        let (mut a_end, mut b_end) = link(delay);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::join!(
+                    open.0.open(&mut a_end, open.1, answer.2),
+                    answer.0.answer(&mut b_end, Some(answer.1), open.2)
+                )
+            })
+    }
+
+    /// Two exchanges of A with one peer B run at one time, one from each
+    /// end. The lookup of the own client key of A in the exchange of A
+    /// stops after its read of the peer file. The exchange of B then
+    /// runs, and B saves last. Both peer files then hold one key pair
+    /// that fits: the own client key of each file is the client key of
+    /// the other file.
+    ///
+    /// Falsification: let `own_client_key` take the lock of the keys
+    /// after its read of the peer file. A then sends two keys, and the
+    /// test goes RED.
+    #[test]
+    fn two_exchanges_with_one_peer_keep_one_client_key() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the key test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the key test");
+        let (a_offers, b_offers) = (PathOffers::new(), PathOffers::new());
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_own = side(&node_token(own_node()), b_dir.path());
+        let hold = a_offers.hold_for_test(super::PathStop::KeyLookup);
+        std::thread::scope(|scope| {
+            let a_opens = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&a_offers, &a_own, &a_id),
+                    (&b_offers, &b_own, &b_id),
+                    Duration::ZERO,
+                )
+            });
+            let clock = std::time::Instant::now();
+            while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(hold.is_reached(), "the lookup of A stops");
+            let b_opens = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&b_offers, &b_own, &b_id),
+                    (&a_offers, &a_own, &a_id),
+                    Duration::from_secs(2),
+                )
+            });
+            // The save of A in the exchange of B comes first, when the
+            // lookup of A holds no lock. The bound covers the other case.
+            let clock = std::time::Instant::now();
+            while !peer_path(a_dir.path(), &b_id).exists()
+                && clock.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hold.release();
+            a_opens.join().unwrap();
+            b_opens.join().unwrap();
+        });
+        let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        let b_file = load_peer(b_dir.path(), &a_id).expect("the file of B");
+        let public = |file: &PeerFile| {
+            lptr_transport::tailcat::client_public_key(file.own_client_key()).unwrap()
+        };
+        assert_eq!(
+            public(&a_file),
+            b_file.peer_client_key(),
+            "B holds the key of A"
+        );
+        assert_eq!(
+            public(&b_file),
+            a_file.peer_client_key(),
+            "A holds the key of B"
+        );
+    }
+
     /// An offer with the network value `other` gets `path_none`, and the
     /// Target saves nothing. A Target with no Tailcat profile answers
     /// `path_none` to a Tailcat offer.

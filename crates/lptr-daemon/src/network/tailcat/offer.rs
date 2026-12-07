@@ -680,17 +680,24 @@ pub(crate) enum ExchangeEnd {
 ///
 /// The state holds the own client key and the cause of each peer. It
 /// also keeps the order of the file writes.
+///
+/// The order of the locks of the path exchange is: the life of a
+/// profile, then `own_keys`, then `causes`. The node slot and the set of
+/// open exchanges of [`TailcatPaths`] are short locks. No step takes
+/// another lock while it holds one of them, and no step holds one of
+/// them while it waits for the life of a profile.
 pub struct PathOffers {
     /// The own client key of each peer before its file exists.
     ///
     /// Two exchanges with one peer can run at one time, one from each
     /// end. Both send the same client key, so the far end keeps the key
-    /// that the near end saves.
+    /// that the near end saves. The lock covers the whole lookup (the
+    /// file, then this map, then a new key). It also covers each write of
+    /// a peer file with the removal of the key from this map. So each
+    /// lookup sees either the key in this map or the saved file.
     own_keys: Mutex<HashMap<DeviceId, Zeroizing<String>>>,
     /// The cause of each peer whose last offer failed a check.
     causes: Mutex<HashMap<DeviceId, &'static str>>,
-    /// Serializes the writes of the peer files.
-    writes: Mutex<()>,
     /// The armed stops of the exchange (test hook).
     #[cfg(any(test, feature = "test-util"))]
     holds: PathHolds,
@@ -714,7 +721,6 @@ impl PathOffers {
         Self {
             own_keys: Mutex::new(HashMap::new()),
             causes: Mutex::new(HashMap::new()),
-            writes: Mutex::new(()),
             #[cfg(any(test, feature = "test-util"))]
             holds: PathHolds::default(),
         }
@@ -760,11 +766,14 @@ impl PathOffers {
     ///
     /// The saved key comes first, then the key of a running exchange.
     /// Else the call makes a new key and keeps it for the next exchange.
+    /// The whole lookup runs under the lock of the keys.
     fn own_client_key(&self, dir: &Path, peer: &DeviceId) -> Option<Zeroizing<String>> {
+        let mut keys = self.own_keys.lock().ok()?;
         if let Some(file) = load_peer(dir, peer) {
             return Some(file.own_client_key.clone());
         }
-        let mut keys = self.own_keys.lock().ok()?;
+        #[cfg(any(test, feature = "test-util"))]
+        self.holds.wait_at(PathStop::KeyLookup);
         if let Some(key) = keys.get(peer) {
             return Some(key.clone());
         }
@@ -1003,9 +1012,17 @@ impl PathOffers {
             );
             return ExchangeEnd::WriteFailed;
         };
-        let written = {
-            let _order = self.writes.lock();
-            write_peer(&own.dir, peer, &file)
+        // The write and the removal of the key from the map of the keys
+        // run under one lock.
+        let written = match self.own_keys.lock() {
+            Ok(mut keys) => {
+                let written = write_peer(&own.dir, peer, &file);
+                if written.is_ok() {
+                    keys.remove(peer);
+                }
+                written
+            }
+            Err(_) => Err(std::io::Error::other("the lock of the keys")),
         };
         if let Err(e) = written {
             tracing::debug!(
@@ -1017,9 +1034,6 @@ impl PathOffers {
         }
         if let Ok(mut causes) = self.causes.lock() {
             causes.remove(peer);
-        }
-        if let Ok(mut keys) = self.own_keys.lock() {
-            keys.remove(peer);
         }
         ExchangeEnd::Saved
     }
