@@ -1896,6 +1896,14 @@ mod tests {
         assert!(stream.sent.is_empty(), "an ended life composes nothing");
         assert!(stream.closed, "the opener closes the stream");
         assert!(!tmp.path().join(NUMBER_FILE).exists(), "no number taken");
+        let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &refused)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(
+            offers.cause_of(&peer()),
+            None,
+            "an ended life sets no cause"
+        );
     }
 
     /// A save makes the peer folder only. A profile folder that is gone
@@ -2588,9 +2596,9 @@ mod tests {
     /// same peer. The end of the first profile clears its keys and its
     /// causes. A new life of it then makes a new key.
     ///
-    /// Falsification: let a save remove the key from the memory. The save
-    /// after the delete of the file then makes a new key, and the test
-    /// goes RED.
+    /// Falsification: let a save remove the key from the memory. The
+    /// opener after the delete of the file then makes a new key, and the
+    /// test goes RED.
     #[test]
     fn a_cached_client_key_stays_with_its_profile() {
         let first_dir = tempfile::TempDir::new().unwrap();
@@ -2618,6 +2626,21 @@ mod tests {
             Some(cached),
             "the file holds that key"
         );
+        // An opener composes before its save. The memory keeps the key
+        // after that save, also when the file goes.
+        let answer = FakeStream::new(vec![offer_body("tailcat", &token)]);
+        let (end, stream, _) = open_with(&offers, &first, answer);
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(
+            sent_client_key(&stream) == cached,
+            "the opener sends the key"
+        );
+        std::fs::remove_file(peer_path(first_dir.path(), &peer())).unwrap();
+        let (_, stream, _) = open_with(&offers, &first, FakeStream::new(vec![]));
+        assert!(
+            sent_client_key(&stream) == cached,
+            "the next opener keeps the key after the loss of the file"
+        );
         let (end, _, _) = answer_with(&offers, &first, vec![offer_body("tailcat", &refused)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
 
@@ -2631,7 +2654,7 @@ mod tests {
         first.life.end();
         offers.forget_profile(first_dir.path());
         assert_eq!(offers.cause_of(&peer()), None, "the end clears the causes");
-        std::fs::remove_file(peer_path(first_dir.path(), &peer())).unwrap();
+        assert!(!peer_path(first_dir.path(), &peer()).exists(), "no file");
         let again = own_side(first_dir.path());
         let (_, stream, _) = answer_with(&offers, &again, vec![offer_body("tailcat", &token)]);
         assert!(
@@ -3309,5 +3332,127 @@ mod tests {
             (&a_offers, &a_new, &a_id),
             (b_dir.path(), &b_id)
         ));
+    }
+
+    /// A Target task of A stops before its save, before the compose and
+    /// the number of its answer. B then starts a new node with a new token
+    /// in the same Service, and its newer exchange gives A that token. The
+    /// held task then goes on. Its request has the lower number and other
+    /// values, so A saves nothing and answers `path_none`.
+    ///
+    /// Falsification: let the number compare of `PathOffers::save` take a
+    /// lower number. The held task then saves the old token of B, and the
+    /// test goes RED.
+    #[test]
+    fn a_held_target_task_takes_nothing_from_an_older_request() {
+        let a_dir = tempfile::TempDir::new().unwrap();
+        let b_dir = tempfile::TempDir::new().unwrap();
+        let a_id = lptr_identity::DeviceId::from_spki(b"point a of the held task test");
+        let b_id = lptr_identity::DeviceId::from_spki(b"point b of the held task test");
+        let (a_offers, b_offers) = (offers_at(a_dir.path()), offers_at(b_dir.path()));
+        let a_own = side(&node_token(own_node()), a_dir.path());
+        let b_old = side(&node_token(own_node()), b_dir.path());
+        let b_token = node_token(own_node());
+        let b_new = side(&b_token, b_dir.path());
+        let hold = a_offers.hold_for_test(super::PathStop::Save);
+        let (older, newer) = std::thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                exchange_in_real_time(
+                    (&b_offers, &b_old, &b_id),
+                    (&a_offers, &a_own, &a_id),
+                    Duration::ZERO,
+                )
+            });
+            reach(&hold, "the Target task of A stops");
+            // A new node of B: the old life ends in the same Service.
+            b_old.life.end();
+            b_offers.forget_profile(b_dir.path());
+            let newer = exchange_in_real_time(
+                (&b_offers, &b_new, &b_id),
+                (&a_offers, &a_own, &a_id),
+                Duration::ZERO,
+            );
+            hold.release();
+            (older.join().unwrap(), newer)
+        });
+        assert_eq!(newer, (ExchangeEnd::Saved, ExchangeEnd::Saved));
+        assert_eq!(
+            older,
+            (ExchangeEnd::Nothing, ExchangeEnd::Stale),
+            "path_none"
+        );
+        let a_file = load_peer(a_dir.path(), &b_id).expect("the file of A");
+        assert_eq!(**a_file.peer_token(), b_token, "A keeps the new token of B");
+        assert!(
+            b_offers.confirmed(&b_new, &a_id),
+            "B holds the mark of its new offer"
+        );
+        assert!(mark_is_true(
+            (&b_offers, &b_new, &b_id),
+            (a_dir.path(), &a_id)
+        ));
+    }
+
+    /// The end of a node by `clear_node` clears the own client keys and
+    /// the causes of its life. A later node of the profile then holds no
+    /// cause, and it sends a new key after the loss of the peer file.
+    ///
+    /// Falsification: let `TailcatPaths::clear_node` skip the clear of
+    /// the keys and the causes. The cause then stays, and the test goes
+    /// RED.
+    #[test]
+    fn lan_tailcat_the_end_of_a_node_clears_its_keys_and_causes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let paths = Arc::new(TailcatPaths::new(store, store_dir.path()));
+        let (stack, node) = start_closed_node();
+        let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+            .unwrap()
+            .as_str()
+            .to_string();
+        paths.set_node("cat", tmp.path(), &stack);
+        let first = paths.own_side().expect("the node runs");
+        let (end, stream) = answer_on(
+            paths.offers(),
+            &first,
+            offer_body("tailcat", &token),
+            &live(),
+        );
+        assert_eq!(end, ExchangeEnd::Saved);
+        let first_key = sent_client_key(&stream);
+        std::fs::remove_file(peer_path(tmp.path(), &peer())).unwrap();
+        let refused = node_token(with(own_node(), "HostName", "relay.example.org"));
+        let (end, _) = answer_on(
+            paths.offers(),
+            &first,
+            offer_body("tailcat", &refused),
+            &live(),
+        );
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(paths.offers().cause_of(&peer()), Some(CAUSE_RELAY_DIFFERS));
+
+        paths.clear_node("cat");
+        assert_eq!(
+            paths.offers().cause_of(&peer()),
+            None,
+            "the end clears the causes"
+        );
+        paths.set_node("cat", tmp.path(), &stack);
+        let second = paths.own_side().expect("the node runs");
+        let (end, stream) = answer_on(
+            paths.offers(),
+            &second,
+            offer_body("tailcat", &token),
+            &live(),
+        );
+        assert_eq!(end, ExchangeEnd::Saved);
+        assert!(
+            sent_client_key(&stream) != first_key,
+            "the end clears the keys"
+        );
+        paths.clear_node("cat");
     }
 }

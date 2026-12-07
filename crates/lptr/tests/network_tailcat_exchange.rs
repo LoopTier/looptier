@@ -600,9 +600,13 @@ async fn remove_a(two: &Services) {
 /// ends, and the exchange then goes on. No folder and no file of the
 /// profile come back within 2 s, and the node slot stays empty.
 ///
-/// Falsification: let `PathOffers::take_offer` skip the check of the life
-/// of the profile. The save then makes the folder again, and the test
-/// goes RED.
+/// Falsification: let `write_peer` make each missing folder, and let
+/// `PathOffers::take_offer` skip the check of the life of the profile.
+/// The save then makes the folder again, and the test goes RED. The check
+/// of the life alone does not turn this test RED: `write_peer` never
+/// makes the profile folder, so it refuses the write too. The unit test
+/// `a_profile_that_ended_takes_no_file` catches a missing check of the
+/// life.
 #[test]
 fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
     run_case(|relay| async move {
