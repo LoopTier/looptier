@@ -3604,9 +3604,10 @@ mod tests {
 
     /// The linked Points that get one dial for the own offer.
     ///
-    /// Five linked Points: one with no peer file, one with a file and no
-    /// mark, one with the mark of another offer, one with the mark of the
-    /// current offer, and one with an open Session. The first three get
+    /// The test has five linked Points. The first has no peer file. The
+    /// second has a file and no mark. The third has the mark of another
+    /// offer. The fourth has the mark of the current offer. The fifth has
+    /// an open Session. The first three get
     /// one dial each. The Point that confirmed the offer and the Point
     /// with the open Session get none.
     ///

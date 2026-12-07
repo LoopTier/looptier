@@ -8856,8 +8856,8 @@ fn tailcat_candidates(
 ///
 /// Two linked Points can hold one token, so one tunnel address can name
 /// two entries of the node. The node therefore takes the entry of
-/// `peer`: the saved token and the own client key of its peer file in
-/// the profile folder `dir`. A stack of another type dials the address
+/// `peer` by two values of its peer file in the profile folder `dir`.
+/// These are the saved token and the own client key. A stack of another type dials the address
 /// `addr`. A failed dial gives `None`.
 async fn dial_tailcat(
     stack: &dyn lptr_transport::stack::NetworkStack,
