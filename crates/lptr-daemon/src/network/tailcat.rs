@@ -1867,7 +1867,7 @@ mod tests {
     /// Two exchanges of A with one peer B run at one time, one from each
     /// end. In the exchange of A, the lookup of the own client key stops
     /// after its read of the peer file. The exchange of B then runs, and
-    /// B saves last. Both peer files then hold one key pair that fits.
+    /// B saves last. The keys of both peer files then fit each other.
     /// The own client key of each file is the client key of the other
     /// file.
     ///
@@ -2082,7 +2082,7 @@ mod tests {
     }
 
     /// The mark of an offer is the SHA-256 digest of the token, a line
-    /// break, and the public client key. A fixed pair gives a fixed mark.
+    /// break, and the public client key. Fixed inputs give a fixed mark.
     ///
     /// Falsification: leave the token or the client key out of
     /// `offer_mark`. The digest then changes, and the test goes RED.
