@@ -3581,4 +3581,110 @@ mod tests {
         );
         paths.clear_node("cat");
     }
+
+    /// Write the peer file of `peer` in `dir` with a new own client key
+    /// and the mark `mark`. The mark takes the public key of the new own
+    /// client key and the token that `mark` gives.
+    fn save_marked(dir: &Path, peer: &lptr_identity::DeviceId, mark: Option<&str>) {
+        let (own_key, _) = lptr_transport::tailcat::new_keys().unwrap();
+        let public = lptr_transport::tailcat::client_public_key(&own_key).unwrap();
+        let mut text = serde_json::json!({
+            "v": 1,
+            "peer_token": node_token(own_node()),
+            "peer_client_key": client_key_text(&[9u8; 32]),
+            "own_client_key": own_key.as_str(),
+        });
+        if let Some(token) = mark {
+            text["confirmed_offer"] = offer_mark(token, &public).into();
+        }
+        let file = peer_path(dir, peer);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text.to_string()).unwrap();
+    }
+
+    /// The linked Points that get one dial for the own offer.
+    ///
+    /// Five linked Points: one with no peer file, one with a file and no
+    /// mark, one with the mark of another offer, one with the mark of the
+    /// current offer, and one with an open Session. The first three get
+    /// one dial each. The Point that confirmed the offer and the Point
+    /// with the open Session get none.
+    ///
+    /// Falsification: drop the check of the mark in
+    /// `PathOffers::dial_points`. The Point that confirmed the offer then
+    /// gets a dial, and the test goes RED.
+    #[test]
+    fn the_points_with_no_open_session_and_no_confirmed_offer_get_a_dial() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let point = |seed: u8| lptr_identity::DeviceId::from_spki(&[seed; 16]);
+        let (no_file, no_mark, other, confirmed, open) =
+            (point(1), point(2), point(3), point(4), point(5));
+        save_marked(tmp.path(), &no_mark, None);
+        save_marked(tmp.path(), &other, Some(&node_token(own_node())));
+        save_marked(tmp.path(), &confirmed, Some(&token_of(&own)));
+        assert!(offers.confirmed(&own, &confirmed), "the mark is current");
+        assert!(
+            !offers.confirmed(&own, &other),
+            "the mark is of another offer"
+        );
+        let linked = [&no_file, &no_mark, &other, &confirmed, &open].map(Clone::clone);
+        assert_eq!(
+            offers.dial_points(&own, linked, std::slice::from_ref(&open)),
+            vec![no_file, no_mark, other],
+            "the Points with no open Session that did not confirm the offer"
+        );
+    }
+
+    /// The Points of a dial come from the trust store, and only while a
+    /// node runs.
+    ///
+    /// The trust store holds two linked Points. With no node, no Point
+    /// gets a dial. With a node, the linked Point with no open Session
+    /// gets one. A Point with no record gets none, also with no Session.
+    ///
+    /// Falsification: let `TailcatPaths::dials_due` give the linked
+    /// Points with no node. The first assertion then goes RED.
+    #[test]
+    fn lan_tailcat_only_a_running_node_dials_the_linked_points() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let record = |seed: u8| {
+            let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
+            let id = lptr_identity::DeviceId::from_spki(key.as_bytes());
+            store
+                .lock()
+                .unwrap()
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: id.clone(),
+                    public_key_spki: key,
+                    display_name: format!("point {seed}"),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: None,
+                    control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+                })
+                .unwrap();
+            id
+        };
+        let (closed, open) = (record(51), record(52));
+        let paths = TailcatPaths::new(Arc::clone(&store), store_dir.path());
+        assert_eq!(
+            paths.dials_due(std::slice::from_ref(&open)),
+            Vec::new(),
+            "no node, no dial"
+        );
+        let (stack, _) = start_closed_node();
+        paths.set_node("cat", tmp.path(), &stack);
+        assert_eq!(
+            paths.dials_due(std::slice::from_ref(&open)),
+            vec![closed],
+            "the linked Point with no open Session"
+        );
+        paths.clear_node("cat");
+    }
 }
