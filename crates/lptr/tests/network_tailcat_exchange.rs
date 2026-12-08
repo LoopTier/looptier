@@ -1791,6 +1791,78 @@ fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
     });
 }
 
+/// Two linked Services hold a Local Path and no open Session. Only A
+/// adds a Tailcat network. Its node start dials B one time. The Session of
+/// that dial opens the exchange, and the exchange stops after the answer
+/// of the gate of B. The dial task of A ends while the exchange stops.
+/// The exchange then goes on, and B answers `path_none`. B admits one
+/// path stream only, and A reads one answer.
+///
+/// Falsification: let the dial task of the offer ask for the exchange
+/// after its dial. The exchange that stops keeps that call as wanted. A
+/// `path_none` answer sets no mark, so the end of the exchange opens a
+/// second one. The count of the path streams of B then goes RED.
+#[test]
+fn lan_tailcat_the_dial_for_a_new_offer_opens_no_exchange_of_its_own() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        assert_eq!(two.session_id(), None, "no open Session before the add");
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::Open);
+        let walks = two.a.daemon().dial_count();
+
+        add_tailcat(two.a.dir()).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || hold.is_reached()).await,
+            "the exchange of the Session of the dial holds the answer of the gate of B"
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.a.daemon().dial_count() > walks
+                && dial_gate_is_free(&two))
+            .await,
+            "the dial task of A ends while the exchange stops"
+        );
+        assert_eq!(two.a.daemon().dial_count(), walks + 1, "one dial walk of A");
+        hold.release();
+        assert!(
+            wait_until(EXCHANGE_WAIT, || !two
+                .log
+                .lines_with(NO_OFFER_LINE)
+                .is_empty())
+            .await,
+            "A reads the path_none answer of B"
+        );
+        // A reader thread fills the log of B, so its gate line can come late.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(GATE_LINE) >= 1).await,
+            "B admits the path stream of A"
+        );
+        // No state marks the end of an exchange that gives no mark. The
+        // bounded wait of 3 s therefore reads a second exchange.
+        let second = wait_until(Duration::from_secs(3), || {
+            two.b_lines_with(GATE_LINE) > 1 || two.log.lines_with(NO_OFFER_LINE).len() > 1
+        })
+        .await;
+        assert!(!second, "no second exchange follows");
+        assert_eq!(two.b_lines_with(GATE_LINE), 1, "B admits one path stream");
+        assert_eq!(
+            two.log.lines_with(NO_OFFER_LINE).len(),
+            1,
+            "A reads one answer"
+        );
+        assert!(two.session_id().is_some(), "the Session of the dial stays");
+        let peers = lptr_daemon::network::tailcat::peers_dir(&two.a_profile());
+        assert!(
+            std::fs::read_dir(&peers).map_or(true, |mut entries| entries.next().is_none()),
+            "A holds no peer file"
+        );
+    });
+}
+
 /// Two linked Points hold the token of each other, and a Tailcat Path is
 /// their only Path. B of this fixture is the Point with the new token.
 /// B runs in its own process, so it can start again.
