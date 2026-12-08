@@ -1722,6 +1722,12 @@ fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
         assert_mark_is_true(&a_file, &b_file, "A");
 
         let dialed = format!("session dialed (peer {}, ", two.b_id.short());
+        // The dial task writes its line after the admission. The exchange
+        // of the Session can save its mark before that line.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || !two.log.lines_with(&dialed).is_empty()).await,
+            "A logs its dial"
+        );
         let dials = two.log.lines_with(&dialed);
         assert_eq!(dials.len(), 1, "one dial of A: {dials:?}");
         assert!(dials[0].contains("network local)"), "over Local: {dials:?}");
