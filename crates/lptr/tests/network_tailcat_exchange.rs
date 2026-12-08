@@ -2155,6 +2155,27 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
     });
 }
 
+/// The count of the threads of this process that read or write the log
+/// of a tunnel server.
+///
+/// The log reader of a route and its sink thread carry these names. The
+/// kernel keeps the first 15 bytes of a thread name, so the call compares
+/// a prefix. The reader ends at the close of its route, and the sink ends
+/// after it wrote the last line of the reader. A count of zero therefore
+/// shows that each line of a closed route is in the log of the process.
+///
+/// The call reads the thread list of the kernel in `/proc/self/task`.
+fn tunnel_log_threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("the thread list of the process must read")
+        .flatten()
+        .filter(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.starts_with("tailcat-log"))
+        })
+        .count()
+}
+
 /// The texts to search for one secret value: the whole value and its
 /// last 24 characters. A part of the value then counts too.
 fn needles(value: &str) -> [String; 2] {
@@ -2174,6 +2195,8 @@ fn needles(value: &str) -> [String; 2] {
 /// `network list`, which has a text form only. No
 /// output, no log of A or B, and no `networks.json` holds a value or its
 /// end. B stops before the search, so the search reads its whole log.
+/// A removes its network before the search. The search of the log of A
+/// starts after the end of each log thread of the tunnel of A.
 /// The help of `network add tailcat` and `network set` names no token,
 /// on stdout and on stderr. No failure message prints a value.
 ///
@@ -2293,11 +2316,23 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
         }
 
         // B stops first, so its capture holds the whole log, also its
-        // last lines. The search reads the raw bytes of both streams.
+        // last lines. The search reads the raw bytes of both streams of B.
         let capture = two.b.stop_and_collect();
         assert!(
             capture.stdout_read_error.is_none() && capture.stderr_read_error.is_none(),
             "the capture of B is complete"
+        );
+        // A removes its network, so its node closes the log route of its
+        // tunnel server. The reader and the sink of the route then end.
+        // After that, no line of the tunnel can still reach the log of A.
+        assert!(
+            tunnel_log_threads() >= 2,
+            "the node of A runs the reader and the sink of its log route"
+        );
+        remove_a(&two).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || tunnel_log_threads() == 0).await,
+            "the log threads of the tunnel of A end"
         );
         let a_log = two.log.lines_with("").join("\n");
         let b_log = String::from_utf8_lossy(&capture.stderr);
