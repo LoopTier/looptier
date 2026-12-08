@@ -2090,4 +2090,100 @@ mod tests {
         assert!(!ended_while_held, "the step sees the live profile");
         assert!(life.hold().is_none(), "the life is over after the end");
     }
+
+    /// A path exchange with a linked Point is open and held: its stream
+    /// open waits for the reply of the Session. The dial task for the own
+    /// offer then runs to its end. It fails, as the Point has no Path.
+    /// The task keeps no trigger for one more exchange: before the
+    /// release, the open exchange still holds no wanted mark. After the
+    /// release, no second exchange opens.
+    ///
+    /// Falsification: let the dial task open an exchange before and after
+    /// its dial. The open exchange then keeps a wanted mark, and the test
+    /// goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lan_tailcat_the_dial_task_keeps_no_trigger_during_a_held_exchange() {
+        use std::time::Duration;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let node_dir = tempfile::TempDir::new().unwrap();
+        let daemon = std::sync::Arc::new(crate::Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let key = lptr_identity::SpkiDer::from(vec![44u8; 91]);
+        let peer = lptr_identity::DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key,
+                display_name: "held".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .unwrap();
+        let (stack, _) = crate::network::tailcat::tests::start_closed_node();
+        let paths = std::sync::Arc::clone(daemon.tailcat_paths());
+        paths.set_node("cat", node_dir.path(), &stack);
+        let (sender, mut session) = tokio::sync::mpsc::channel(4);
+        daemon
+            .session_channels
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), sender);
+
+        // The exchange opens its stream. The test keeps the reply, so the
+        // exchange stays open.
+        daemon.offer_path(&peer);
+        let reply = match tokio::time::timeout(Duration::from_secs(10), session.recv()).await {
+            Ok(Some(crate::SessionCmd::OpenStream { purpose, reply })) => {
+                assert_eq!(purpose, lptr_proto::PATH_STREAM_PURPOSE);
+                reply
+            }
+            _ => panic!("the exchange opens one path stream within 10 s"),
+        };
+        assert_eq!(
+            paths.opening.lock().unwrap().get(&peer),
+            Some(&false),
+            "one open exchange with no wanted mark"
+        );
+
+        // The dial task runs to its end while the exchange is held.
+        daemon.spawn_offer_dial(peer.clone());
+        let task = {
+            let mut overlay = daemon.overlay_state.lock().unwrap();
+            assert_eq!(overlay.tasks.len(), 1, "one dial task");
+            overlay.tasks.pop().unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the dial task ends within 60 s")
+            .expect("the dial task does not panic");
+        assert_eq!(daemon.dial_count(), 1, "one walk");
+        assert_eq!(
+            paths.opening.lock().unwrap().get(&peer),
+            Some(&false),
+            "the dial task keeps no trigger for one more exchange"
+        );
+
+        // The release ends the exchange, and no second exchange opens.
+        drop(reply);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while paths.opening.lock().unwrap().contains_key(&peer)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !paths.opening.lock().unwrap().contains_key(&peer),
+            "the exchange ends after the release"
+        );
+        assert!(
+            session.try_recv().is_err(),
+            "no second exchange opens a stream"
+        );
+        paths.clear_node("cat");
+    }
 }

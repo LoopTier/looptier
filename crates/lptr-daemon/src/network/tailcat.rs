@@ -2309,7 +2309,7 @@ mod tests {
 
     /// Start a node on a relay region of a closed loopback port. The node
     /// reaches no relay server and no other host.
-    fn start_closed_node() -> (
+    pub(super) fn start_closed_node() -> (
         Arc<dyn lptr_transport::stack::NetworkStack>,
         serde_json::Value,
     ) {
