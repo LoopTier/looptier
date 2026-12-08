@@ -5090,6 +5090,57 @@ mod tests {
         assert!(!tmp.path().join("net").exists(), "no state folder");
     }
 
+    /// The discover list of a Tailcat network holds only the linked
+    /// Points with a saved token.
+    ///
+    /// Two Points are linked. The Tailcat profile holds the token of the
+    /// first one only. The list holds the first Point with the tunnel
+    /// address of its token, and not the second Point.
+    ///
+    /// Falsification: let `tailcat_discover` list each linked Point. The
+    /// second Point then shows with no address, and the list goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn the_tailcat_discover_list_holds_only_points_with_a_token() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let cat = "tailcat-0011223344556677";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                cat.to_string(),
+                crate::network::NetworkType::Tailcat,
+                "cat".to_string(),
+                Some(serde_json::json!({ "relay": "public" })),
+            )
+            .unwrap();
+        let with_token = lptr_identity::SpkiDer::from(vec![31u8; 91]);
+        let without_token = lptr_identity::SpkiDer::from(vec![32u8; 91]);
+        record_point(&daemon, &with_token);
+        record_point(&daemon, &without_token);
+        let listed = DeviceId::from_spki(with_token.as_bytes());
+        let address = crate::tests::save_tailcat_peer(tmp.path(), cat, &listed);
+
+        let params = encode_body(&lptr_ipc::DiscoverParams {
+            network: "cat".to_string(),
+        })
+        .expect("the params encode");
+        let result: lptr_ipc::DiscoverResult =
+            reply_body(route(&daemon, CMD_DISCOVER, &params).await);
+        let rows: Vec<(String, Vec<String>)> = result
+            .points
+            .into_iter()
+            .map(|point| (point.device_id, point.addrs))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(listed.full(), vec![address])],
+            "only the Point with a saved token"
+        );
+    }
+
     /// A second Tailcat profile is refused with `network_type_exists`,
     /// before any write. The registry file keeps its bytes.
     ///

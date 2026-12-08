@@ -10542,7 +10542,11 @@ mod tests {
     /// the data folder `data_dir`. The answer is the tunnel address of
     /// the token in the file.
     #[cfg(feature = "net-tailcat")]
-    fn save_tailcat_peer(data_dir: &std::path::Path, profile_id: &str, peer: &DeviceId) -> String {
+    pub(crate) fn save_tailcat_peer(
+        data_dir: &std::path::Path,
+        profile_id: &str,
+        peer: &DeviceId,
+    ) -> String {
         let token = lptr_transport::tailcat::test_token(1, &serde_json::json!([]))
             .expect("the library makes the token");
         let (own_key, _) = lptr_transport::tailcat::new_keys().expect("the library makes a key");
@@ -10714,6 +10718,77 @@ mod tests {
             walk,
             vec![hint(new, "198.51.100.3"), hint(old, "198.51.100.1")],
             "a profile with the flag off gives no candidate"
+        );
+    }
+
+    /// A Local candidate comes before the Tailcat candidate.
+    ///
+    /// The discovery cache holds a Local entry of the peer, and the
+    /// Tailcat profile holds the token of the peer. The walk holds the
+    /// Local candidate first and the Tailcat candidate second.
+    ///
+    /// Falsification: put the placed candidates before the Local ones in
+    /// `walk_plan`. The Tailcat candidate then comes first, and the order
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_local_candidate_comes_before_the_tailcat_candidate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cat = "tailcat-00112233445566c2";
+        write_typed_profiles(tmp.path(), &[(cat, "tailcat", 200)]);
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let address = save_tailcat_peer(tmp.path(), cat, &peer);
+        assert!(daemon.insert_test_stack(cat.to_string(), Arc::new(IdleStack)));
+        let local: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        daemon
+            .discovery_cache()
+            .lock()
+            .unwrap()
+            .insert(lptr_transport::DiscoveredPoint {
+                device_id: peer.clone(),
+                addrs: vec![local],
+                port: 7002,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+
+        let walk = all_candidates(walk_plan(&daemon, &peer, far_deadline())).await;
+        assert_eq!(
+            walk,
+            vec![
+                Candidate::Local(local, 7002),
+                Candidate::Tailcat(cat.to_string(), address, lptr_transport::DEFAULT_PORT),
+            ],
+            "the Local candidate first, then the Tailcat candidate"
+        );
+    }
+
+    /// A named network of another type drops the Tailcat candidate.
+    ///
+    /// The walk holds a Local, a hint, and a Tailcat candidate. The name
+    /// of the hint profile keeps the hint only. The network of the
+    /// Tailcat candidate goes to the list of the other networks.
+    ///
+    /// Falsification: let `filter_candidates` keep each Tailcat candidate.
+    /// The kept list then holds it, and the first assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn a_named_network_of_another_type_drops_the_tailcat_candidate() {
+        let (et, cat) = ("easytier-00112233445566c1", "tailcat-00112233445566c2");
+        let local: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let hint = Candidate::Overlay(et.to_string(), "198.51.100.1".to_string(), 7001);
+        let tailcat = Candidate::Tailcat(
+            cat.to_string(),
+            "100.64.0.9".to_string(),
+            lptr_transport::DEFAULT_PORT,
+        );
+        let walk = vec![Candidate::Local(local, 7002), hint.clone(), tailcat];
+        let (kept, others) = filter_candidates(walk, Some(&PathNetwork::Profile(et.to_string())));
+        assert_eq!(kept, vec![hint], "the named profile keeps its hint only");
+        assert!(
+            others.contains(&PathNetwork::Profile(cat.to_string())),
+            "the Tailcat network is one of the other networks: {others:?}"
         );
     }
 
