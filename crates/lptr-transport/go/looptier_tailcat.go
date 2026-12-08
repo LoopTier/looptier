@@ -155,7 +155,9 @@ type tailcatServer struct {
 	// map does not change while the server runs.
 	relayMap *tailcfg.DERPMap
 
-	mu    sync.Mutex
+	mu sync.Mutex
+	// allow holds the public client keys of the peers. The scrub list
+	// of the log bridge holds each key while the list holds it.
 	allow map[key.NodePublic]bool
 	// conns holds the record ids of the connections that the accept
 	// gave, by the key of the client. A drop of the client closes them.
@@ -748,6 +750,12 @@ func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLe
 // decides the admission of a client that is not connected. A client
 // that is connected stays: TailcatServerDrop ends it.
 //
+// The call adds each key of the new list to the scrub list of the log
+// bridge before the new list takes effect. It then removes each key of
+// the old list. The scrub list counts the owners of a key, so a key in
+// both lists stays. The close of the server removes the keys of the
+// last list.
+//
 // It returns 0 on success, EBADF for an unknown handle, and -1 for a
 // list that is not valid. A list that is not valid changes nothing.
 //
@@ -776,10 +784,23 @@ func TailcatServerAllow(h C.int, keys *C.char, errOut *C.char, errLen C.int) (rc
 		}
 		allow[k] = true
 	}
+	addLogSecrets(allowSecrets(allow)...)
 	s.mu.Lock()
+	old := s.allow
 	s.allow = allow
 	s.mu.Unlock()
+	removeLogSecrets(allowSecrets(old)...)
 	return 0
+}
+
+// allowSecrets gives the raw bytes of each key of an allow list.
+func allowSecrets(allow map[key.NodePublic]bool) [][]byte {
+	secrets := make([][]byte, 0, len(allow))
+	for k := range allow {
+		raw := k.Raw32()
+		secrets = append(secrets, raw[:])
+	}
+	return secrets
 }
 
 // TailcatServerDrop ends the tunnel of one client of a server.
@@ -995,8 +1016,9 @@ func TailcatServerStatus(h C.int, out *C.char, outLen C.int, errOut *C.char, err
 // The close marks the handle first. Each later call of the handle then
 // returns EBADF. The close then ends the listener and the engine, so a
 // blocked accept of the server returns an error. It waits for each
-// call of the handle that still runs. It closes the log route, and it
-// removes the secrets of the server from the scrub last. A client that
+// call of the handle that still runs. It closes the log route. Last, it
+// removes the secrets of the server and the keys of its allow list from
+// the scrub list. A client that
 // names the server for its log keeps no route.
 //
 // It returns 0, or EBADF for an unknown handle and for a handle that
@@ -1021,6 +1043,11 @@ func TailcatServerClose(h C.int) (rc C.int) {
 	tailcatTable.mu.Lock()
 	delete(tailcatTable.servers, h)
 	tailcatTable.mu.Unlock()
+	s.mu.Lock()
+	allow := s.allow
+	s.allow = map[key.NodePublic]bool{}
+	s.mu.Unlock()
+	removeLogSecrets(allowSecrets(allow)...)
 	removeLogSecrets(s.secrets...)
 	return 0
 }
@@ -1039,9 +1066,10 @@ func TailcatServerClose(h C.int) (rc C.int) {
 // The server knows one tunnel for each client key. Therefore the
 // caller keeps one client for each key and each token.
 //
-// The call adds the token, its pre-shared key, and the client key to
-// the scrub list of the log bridge. The close of the client removes
-// them.
+// The call adds the token, its pre-shared key, the client key, and its
+// public key to the scrub list of the log bridge. The close of the
+// client removes them. The network map of the client holds the public
+// key, and the client logs that map.
 //
 // The caller owns each text and each buffer. The call copies the token
 // and the key, and it keeps no pointer of the caller. The caller
@@ -1071,7 +1099,8 @@ func TailcatClientNew(token, nodeKey *C.char, logServer C.int, clientOut *C.int,
 		return failTailcat(errOut, errLen, fmt.Errorf("looptier: the token: %w", err))
 	}
 	raw := k.Raw32()
-	secrets := [][]byte{raw[:], []byte(addr)}
+	pub := k.Public().Raw32()
+	secrets := [][]byte{raw[:], pub[:], []byte(addr)}
 	if !info.PresharedKey.IsZero() {
 		secrets = append(secrets, info.PresharedKey[:])
 	}

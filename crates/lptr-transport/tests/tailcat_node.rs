@@ -2710,6 +2710,67 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
     );
 }
 
+/// The scrub list holds the client key of each peer while the allow
+/// list of a server holds it. The key leaves the scrub list with the
+/// peer. The close of the server removes the keys that stay. A client
+/// adds its own public key, and its close removes it.
+///
+/// The test reads the scrub list through a log line in the form of the
+/// library: a line that names a client by its key text.
+#[test]
+fn lan_tailscale_tunnel_the_scrub_list_holds_the_client_keys_of_the_peers() {
+    let region = start_test_relay();
+    let server = server_start(&region);
+    let token = server_token(server).unwrap_or_else(|(rc, _)| panic!("the token: code {rc}"));
+    let (first, _) = new_keys();
+    let (second, _) = new_keys();
+    let first_pub = key_public(&first).expect("the public key of the first peer");
+    let second_pub = key_public(&second).expect("the public key of the second peer");
+    let line_of = |key: &str| format!("got meow from {key}");
+    let hex_line = |key: &str| format!("a line with {} inside", key_hex(key, "nodekey:"));
+    // The messages name the key by its role, never by its value.
+    assert!(
+        !scrub_drops(&line_of(&first_pub)) && !scrub_drops(&line_of(&second_pub)),
+        "no allow list holds a peer key yet"
+    );
+    allow_keys(server, &[&first_pub, &second_pub]);
+    assert!(
+        scrub_drops(&line_of(&first_pub)) && scrub_drops(&hex_line(&first_pub)),
+        "the allow list adds the key of the first peer"
+    );
+    assert!(
+        scrub_drops(&line_of(&second_pub)),
+        "the allow list adds the key of the second peer"
+    );
+    allow_keys(server, &[&second_pub]);
+    assert!(
+        !scrub_drops(&line_of(&first_pub)) && !scrub_drops(&hex_line(&first_pub)),
+        "the key of the first peer leaves with the peer"
+    );
+    assert!(
+        scrub_drops(&line_of(&second_pub)),
+        "the key of the second peer stays"
+    );
+    assert_eq!(server_close(server), 0);
+    assert!(
+        !scrub_drops(&line_of(&second_pub)),
+        "the close of the server removes the keys that stay"
+    );
+
+    let (own, _) = new_keys();
+    let own_pub = key_public(&own).expect("the own public key");
+    let client = new_client(&token, Some(&own), 0).expect("a client of the token");
+    assert!(
+        scrub_drops(&line_of(&own_pub)),
+        "a client adds its own public key"
+    );
+    assert_eq!(client_close(client), 0);
+    assert!(
+        !scrub_drops(&line_of(&own_pub)),
+        "the close of the client removes its own public key"
+    );
+}
+
 /// No log line holds a key, with the debug variable of the address
 /// lines set.
 ///

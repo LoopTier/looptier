@@ -1902,7 +1902,8 @@ fn needles(value: &str) -> [String; 2] {
 }
 
 /// Two linked Points exchange their tokens, and both Services log at the
-/// level `trace`. The test reads both tokens and the four client keys
+/// level `trace`. The Local Path then goes away, and A pings B over the
+/// tunnel. The test reads both tokens and the four client keys
 /// from the peer files. Each Service runs `network show`, `network
 /// peers`, `point paths`, and `status` with `--json`. It also runs
 /// `network list`, which has a text form only. No
@@ -1918,6 +1919,9 @@ fn needles(value: &str) -> [String; 2] {
 fn lan_tailcat_no_log_and_no_output_holds_a_token() {
     run_case(|relay| async move {
         let mut two = Services::start_with_log(&relay, false, "trace");
+        // The listener gives A the values of the handshake, as in the
+        // other tests of the tunnel.
+        two.a.listen().await;
         two.open_session().await;
         add_tailcat(two.a.dir()).await;
         add_tailcat(two.b_dir.path()).await;
@@ -1933,6 +1937,35 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
             node_lists_a_peer(two.b_dir.path()).await,
             "the node of B lists A"
         );
+        {
+            // The Local Path goes away, and A pings B over the tunnel.
+            // The client of A and the server of B then log the keys of
+            // the tunnel at the level `trace`.
+            let a_closed = || two.log.lines_with("linked session closed").len();
+            let b_closed = || two.b_lines_with("linked session closed");
+            two.a
+                .daemon()
+                .discovery_cache()
+                .lock()
+                .expect("the discovery cache lock")
+                .remove(&two.b_id);
+            let (a_before, b_before) = (a_closed(), b_closed());
+            close_session(&two);
+            assert!(
+                wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                    && b_closed() > b_before)
+                .await,
+                "both ends remove the Session before the ping"
+            );
+            let pinged = lptr(two.a.dir(), &["point", "ping", &two.b_id.full()]).await;
+            assert_eq!(pinged.status.code(), Some(0), "the ping of A passes");
+            let a_net = profile_id(&two.a_profile());
+            assert_eq!(
+                a_session_profile(&two).as_deref(),
+                Some(a_net.as_str()),
+                "the ping uses the Tailcat Path"
+            );
+        }
         let mut secrets = Vec::new();
         for file in [&a_file, &b_file] {
             secrets.extend(needles(file.peer_token().as_str()));
