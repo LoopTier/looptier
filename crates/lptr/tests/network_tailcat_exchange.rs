@@ -2548,14 +2548,19 @@ fn lan_tailcat_the_dial_for_a_new_offer_opens_no_exchange_of_its_own() {
 /// points at a listener of the test, which never answers. Only A adds a
 /// Tailcat network, and its node start dials B for the new offer. That
 /// dial connects to the listener and waits in its handshake. It holds
-/// the dial gate of B. The entry then points at B again, and a ping of
-/// A to B starts. The ping waits at the gate and does not dial. The
-/// test closes the held connection, so the dial for the offer fails and
-/// frees the gate. The ping then dials B and passes.
+/// the dial gate of B. The entry then points at B again. The test sends
+/// a ping of A to B to the router of A, and it polls that call itself.
+/// The call stays pending until it waits at the gate, and it does not
+/// dial. The test closes the held connection, so the dial for the offer
+/// fails and frees the gate. The ping then dials B and passes.
+///
+/// A caller that waits at the gate holds one more reference to the gate.
+/// The test reads that count, so it knows when the ping reached the gate.
 ///
 /// Falsification: let the dial for the offer run outside the dial gate.
 /// The gate of B is then free during the held handshake, and the check
-/// of the hold goes RED.
+/// of the hold goes RED. Let the ping take no dial gate. The ping then
+/// dials B and ends during the hold, and the pending check goes RED.
 #[test]
 fn lan_tailcat_a_ping_waits_at_the_gate_while_the_dial_for_an_offer_holds_it() {
     run_case(|relay| async move {
@@ -2597,13 +2602,40 @@ fn lan_tailcat_a_ping_waits_at_the_gate_while_the_dial_for_an_offer_holds_it() {
         );
 
         point_at(two.b.port);
-        let dir = two.a.dir().to_path_buf();
-        let b_full = two.b_id.full();
-        let ping = tokio::spawn(async move { lptr(&dir, &["point", "ping", &b_full]).await });
-        // The ping cannot end while the gate holds it. A ping beside the
-        // gate dials B at once and ends within this bound.
-        let ended = wait_until(Duration::from_secs(3), || ping.is_finished()).await;
-        assert!(!ended, "the ping waits while the dial for the offer runs");
+        let gate = two.a.daemon().dial_gate(&two.b_id);
+        let holders = std::sync::Arc::strong_count(&gate);
+        let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+            point: two.b_id.full(),
+            network: None,
+        })
+        .expect("the params of the ping encode");
+        let mut ping = std::pin::pin!(lptr_daemon::router::route(
+            two.a.daemon(),
+            lptr_ipc::CMD_PING,
+            &params
+        ));
+        // The test polls the ping until it waits at the gate. The ping must
+        // stay pending for each poll. A ping beside the gate dials B and
+        // ends within a few seconds.
+        let deadline = Instant::now() + EXCHANGE_WAIT;
+        while std::sync::Arc::strong_count(&gate) == holders && Instant::now() < deadline {
+            let polled = tokio::time::timeout(Duration::from_millis(100), ping.as_mut()).await;
+            assert!(
+                polled.is_err(),
+                "the ping is pending while the dial for the offer holds the gate"
+            );
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&gate),
+            holders + 1,
+            "the ping waits at the dial gate of B"
+        );
+        drop(gate);
+        let polled = tokio::time::timeout(Duration::ZERO, ping.as_mut()).await;
+        assert!(
+            polled.is_err(),
+            "the ping is pending at the gate before the release"
+        );
         assert_eq!(
             two.a.daemon().dial_count(),
             walks + 1,
@@ -2612,12 +2644,16 @@ fn lan_tailcat_a_ping_waits_at_the_gate_while_the_dial_for_an_offer_holds_it() {
         assert_eq!(two.session_id(), None, "no Session opens during the hold");
 
         drop(held);
-        let pinged = ping.await.expect("the ping task ends");
-        assert_eq!(
-            pinged.status.code(),
-            Some(0),
-            "the ping of A passes after the dial for the offer: {}",
-            String::from_utf8_lossy(&pinged.stderr)
+        let reply = tokio::time::timeout(COMMAND_BOUND, ping)
+            .await
+            .expect("the ping ends within 60 s after the release");
+        let lptr_ipc::ServerMsg::Final { ok, error, .. } = reply else {
+            panic!("the ping gives a final reply");
+        };
+        assert!(
+            ok,
+            "the ping of A passes after the dial for the offer: {:?}",
+            error.map(|error| error.code)
         );
         assert_eq!(
             two.a.daemon().dial_count(),
