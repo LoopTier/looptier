@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -229,7 +230,16 @@ func removeLogSecrets(secrets ...[]byte) {
 	}
 }
 
-// holdsLogSecret reports whether the text holds a secret of the set.
+// nodeKeyText matches the text form of a public node key: the prefix
+// "nodekey:" and 64 hex digits.
+//
+// The tunnel library writes a node key in this form, such as in the line
+// of a rejected client. The scrub drops each such line, also for a key
+// that no allow list holds now.
+var nodeKeyText = regexp.MustCompile(`nodekey:[0-9a-fA-F]{64}`)
+
+// holdsLogSecret reports whether the text holds a secret of the set, or
+// a node key in its text form.
 //
 // The function reads each text form of each secret. It also reads the
 // content of each quoted text of the line, because a %q verb writes
@@ -247,6 +257,9 @@ func removeLogSecrets(secrets ...[]byte) {
 // The library writes none of these forms today. A new log line of the
 // library that holds a secret in such a form passes the scrub.
 func holdsLogSecret(text string) bool {
+	if nodeKeyText.MatchString(text) {
+		return true
+	}
 	logSecrets.mu.Lock()
 	defer logSecrets.mu.Unlock()
 	if len(logSecrets.m) == 0 {

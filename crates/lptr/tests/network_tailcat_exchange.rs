@@ -2200,6 +2200,12 @@ fn needles(value: &str) -> [String; 2] {
 /// The help of `network add tailcat` and `network set` names no token,
 /// on stdout and on stderr. No failure message prints a value.
 ///
+/// A then removes B, and the next apply of its peer list takes the
+/// client key of B from the allow list of A. B still holds the token of
+/// A, so its ping knocks at the server of A, which refuses B. The line
+/// of the refusal names the client key of B. The ping of B fails, and
+/// then the search of the logs runs.
+///
 /// Falsification: let the save of a peer file log the token of the peer
 /// at the level `trace`. The log of a Service then holds the token, and
 /// the test goes RED.
@@ -2313,6 +2319,43 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
             text.push_str(&String::from_utf8_lossy(&help.stderr).to_lowercase());
             assert!(!text.is_empty(), "{args:?} prints its help");
             assert!(!text.contains("token"), "{args:?} names no token");
+        }
+
+        {
+            // A removes B. The next apply of the peer list takes the
+            // client key of B from the allow list of A. B still holds the
+            // token of A, so its ping knocks at the server of A.
+            let b_closed = || two.b_lines_with("linked session closed");
+            let b_before = b_closed();
+            let removed = lptr(two.a.dir(), &["point", "remove", &two.b_id.full()]).await;
+            assert_eq!(
+                removed.status.code(),
+                Some(0),
+                "the removal of B on A passes"
+            );
+            assert!(
+                wait_until(EXCHANGE_WAIT, || b_closed() > b_before).await,
+                "B removes its Session with A"
+            );
+            let paths = std::sync::Arc::clone(two.a.daemon().tailcat_paths());
+            let applied = tokio::task::spawn_blocking(move || paths.apply_peers())
+                .await
+                .expect("the peer list task ends");
+            assert!(applied, "the node of A takes the peer list without B");
+            let b_net = profile_id(&two.b_profile());
+            let b_tries = || tailcat_candidates(&two.b.captured_stderr(), &b_net).len();
+            let tried = b_tries();
+            let a_full = two.a.device_id().full();
+            let pinged = lptr(two.b_dir.path(), &["point", "ping", &a_full]).await;
+            assert_ne!(
+                pinged.status.code(),
+                Some(0),
+                "the ping of B fails: A removed B"
+            );
+            assert!(
+                wait_until(EXCHANGE_WAIT, || b_tries() > tried).await,
+                "the ping of B tries the Tailcat candidate of A"
+            );
         }
 
         // B stops first, so its capture holds the whole log, also its

@@ -751,10 +751,12 @@ func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLe
 // that is connected stays: TailcatServerDrop ends it.
 //
 // The call adds each key of the new list to the scrub list of the log
-// bridge. It does this before the new list takes effect. It then removes
-// each key of the old list. The scrub list counts the owners of a key, so
-// a key in both lists stays. The close of the server removes the keys of
-// the last list.
+// bridge, and it removes each key of the old list. The scrub list counts
+// the owners of a key, so a key in both lists stays. The close of the
+// server removes the keys of the last list. The scrub drops each line
+// with a node key in its text form, with or without a list. The order of
+// the add and the remove therefore does not decide the protection of
+// that form. The list covers the other forms of a key.
 //
 // It returns 0 on success, EBADF for an unknown handle, and -1 for a
 // list that is not valid. A list that is not valid changes nothing.

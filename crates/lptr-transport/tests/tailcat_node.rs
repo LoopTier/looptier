@@ -2713,60 +2713,102 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
 /// The scrub list holds the client key of each peer while the allow
 /// list of a server holds it. The key leaves the scrub list with the
 /// peer. The close of the server removes the keys that stay. A client
-/// adds its own public key, and its close removes it.
+/// adds its own public key, and its close removes it. The test reads the
+/// list through a line with the hex form and a line with the base64 form
+/// of a key.
 ///
-/// The test reads the scrub list through a log line of the library.
-/// That line names a client by its key text.
+/// The scrub also drops each line that names a node key in its text
+/// form, as the library does in the line of a rejected client. It drops
+/// that line for a key that no list holds, such as the key of a removed
+/// peer or the own key of a server.
 #[test]
 fn lan_tailscale_tunnel_the_scrub_list_holds_the_client_keys_of_the_peers() {
     let region = start_test_relay();
-    let server = server_start(&region);
+    let (server_key, _) = new_keys();
+    let server = try_server_start(&StartArgs {
+        key: Some(&server_key),
+        region: Some(&region),
+        ..StartArgs::default()
+    })
+    .map(|(handle, _)| handle)
+    .unwrap_or_else(|(rc, _)| panic!("the server must start: code {rc}"));
     let token = server_token(server).unwrap_or_else(|(rc, _)| panic!("the token: code {rc}"));
     let (first, _) = new_keys();
     let (second, _) = new_keys();
     let first_pub = key_public(&first).expect("the public key of the first peer");
     let second_pub = key_public(&second).expect("the public key of the second peer");
-    let line_of = |key: &str| format!("got meow from {key}");
+    let server_pub = key_public(&server_key).expect("the own public key of the server");
+    let text_line = |key: &str| format!("got meow from {key}");
     let hex_line = |key: &str| format!("a line with {} inside", key_hex(key, "nodekey:"));
+    let base64_line = |key: &str| {
+        let bytes = key_bytes(key, "nodekey:");
+        format!("a line with {} inside", base64_of(&bytes, BASE64_STD))
+    };
+    // The list of a key: both forms that only the list covers.
+    let listed = |key: &str| (scrub_drops(&hex_line(key)), scrub_drops(&base64_line(key)));
     // The messages name the key by its role, never by its value.
-    assert!(
-        !scrub_drops(&line_of(&first_pub)) && !scrub_drops(&line_of(&second_pub)),
+    assert_eq!(
+        (listed(&first_pub), listed(&second_pub)),
+        ((false, false), (false, false)),
         "no allow list holds a peer key yet"
     );
-    allow_keys(server, &[&first_pub, &second_pub]);
     assert!(
-        scrub_drops(&line_of(&first_pub)) && scrub_drops(&hex_line(&first_pub)),
-        "the allow list adds the key of the first peer"
+        scrub_drops(&text_line(&first_pub)),
+        "the text form of a key that no list holds is dropped"
     );
     assert!(
-        scrub_drops(&line_of(&second_pub)),
+        scrub_drops(&format!("netmap: self {server_pub}")),
+        "a line with the own public key of the server is dropped"
+    );
+    allow_keys(server, &[&first_pub, &second_pub]);
+    assert_eq!(
+        listed(&first_pub),
+        (true, true),
+        "the allow list adds the key of the first peer"
+    );
+    assert_eq!(
+        listed(&second_pub),
+        (true, true),
         "the allow list adds the key of the second peer"
     );
     allow_keys(server, &[&second_pub]);
-    assert!(
-        !scrub_drops(&line_of(&first_pub)) && !scrub_drops(&hex_line(&first_pub)),
-        "the key of the first peer leaves with the peer"
+    assert_eq!(
+        listed(&first_pub),
+        (false, false),
+        "the key of the first peer leaves the list with the peer"
     );
     assert!(
-        scrub_drops(&line_of(&second_pub)),
+        scrub_drops(&text_line(&first_pub)),
+        "a line with the text form of the key of the removed peer is dropped"
+    );
+    assert_eq!(
+        listed(&second_pub),
+        (true, true),
         "the key of the second peer stays"
     );
     assert_eq!(server_close(server), 0);
-    assert!(
-        !scrub_drops(&line_of(&second_pub)),
+    assert_eq!(
+        listed(&second_pub),
+        (false, false),
         "the close of the server removes the keys that stay"
+    );
+    assert!(
+        scrub_drops(&text_line(&second_pub)),
+        "a line with the text form of a key is dropped after the close"
     );
 
     let (own, _) = new_keys();
     let own_pub = key_public(&own).expect("the own public key");
     let client = new_client(&token, Some(&own), 0).expect("a client of the token");
-    assert!(
-        scrub_drops(&line_of(&own_pub)),
+    assert_eq!(
+        listed(&own_pub),
+        (true, true),
         "a client adds its own public key"
     );
     assert_eq!(client_close(client), 0);
-    assert!(
-        !scrub_drops(&line_of(&own_pub)),
+    assert_eq!(
+        listed(&own_pub),
+        (false, false),
         "the close of the client removes its own public key"
     );
 }
