@@ -3092,7 +3092,8 @@ async fn relayed(relay: &TestRelay) -> (Services, ForceRelay) {
 /// session over the Tailcat Path works. After 10 s, the row of each
 /// Service reads `relay` with the code of the test relay region. A, the
 /// dialer, names the region of its token. B, the server end, reads the
-/// region from the empty current address of its client.
+/// region from the empty current address of its client. The row of B
+/// has no latency, so it is the row of the server end.
 ///
 /// Falsification: let the path read give `direct` for a relayed tunnel.
 /// The relay check goes RED. Build the knob as a call with no effect.
@@ -3109,12 +3110,22 @@ fn lan_tailcat_a_forced_relay_reads_relay_and_carries_a_session() {
             assert_eq!(row["path"], "relay", "{side}: {row}");
             assert_eq!(row["relay"], code.as_str(), "{side}: {row}");
         }
+        // Only a tunnel in has no latency, so the row of B is that of
+        // its server end.
+        let b_row = only_row(two.b_dir.path()).await;
+        assert!(b_row["latency_ms"].is_null(), "the server end: {b_row}");
+        let a_address = own_tunnel_address(two.a.dir()).await;
         let b_address = own_tunnel_address(two.b_dir.path()).await;
-        assert_eq!(
-            table_tail(two.a.dir(), "b", &b_address).await[..3],
-            ["online".to_string(), "relay".to_string(), code.to_string()],
-            "the PATH cell of A reads the region"
-        );
+        for (dir, name, address) in [
+            (two.a.dir(), "b", b_address.as_str()),
+            (two.b_dir.path(), SEEDED_NAME, a_address.as_str()),
+        ] {
+            assert_eq!(
+                table_tail(dir, name, address).await[..3],
+                ["online".to_string(), "relay".to_string(), code.to_string()],
+                "the PATH cell of {name} reads the region"
+            );
+        }
     });
 }
 
