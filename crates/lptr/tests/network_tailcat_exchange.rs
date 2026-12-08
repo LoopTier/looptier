@@ -1532,6 +1532,15 @@ fn close_session(two: &Services) {
         .expect("the Session ends");
 }
 
+/// Whether no task of A holds the dial gate of B.
+///
+/// A dial walk counts in `dial_count` after the take of the gate. The
+/// task of the walk holds the gate to the end of the walk. A free gate
+/// after a higher count therefore marks the end of that walk.
+fn dial_gate_is_free(two: &Services) -> bool {
+    two.a.daemon().dial_gate(&two.b_id).try_lock().is_ok()
+}
+
 /// The profile ID of a Tailcat profile folder: the name of the folder.
 fn profile_id(dir: &Path) -> String {
     dir.file_name()
@@ -1769,6 +1778,13 @@ fn lan_tailcat_a_new_offer_dials_the_peer_one_time() {
         assert!(
             wait_until(EXCHANGE_WAIT, || two.a.daemon().dial_count() > walks).await,
             "the new offer starts one dial walk of A"
+        );
+        // The walk counts after the take of the dial gate of B. The task
+        // holds that gate until its walk ends. A free gate therefore marks
+        // the end of the failed walk.
+        assert!(
+            wait_until(EXCHANGE_WAIT, || dial_gate_is_free(&two)).await,
+            "the failed walk of A ends"
         );
         // The case reads the dial records after 2 minutes. A walk with no
         // candidate fails at once, and a retry on a short timer comes
