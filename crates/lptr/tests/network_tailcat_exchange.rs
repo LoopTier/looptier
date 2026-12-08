@@ -667,10 +667,11 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
 /// The text table holds the same row.
 ///
 /// Each node runs and lists the other Point. `control request --network
-/// cat` of B and `grant add --network cat` of A each exit 1. The message
-/// names the other networks as the place of a link. Neither command
-/// dials, and the Session stays. A network name that no profile has gets
-/// the unknown-network error, not the refusal.
+/// cat` of B and `grant add --network cat` of A each name the tunnel
+/// address of the other Point, so the node resolves the peer. Each
+/// command exits 1. The message names the other networks as the place of
+/// a link. Neither command dials, and the Session stays. A network name
+/// that no profile has gets the unknown-network error, not the refusal.
 ///
 /// Then the Local Path goes away, and the Session closes. `grant add` of
 /// A with no `--network` passes over the Tailcat Path. Each Service then
@@ -743,6 +744,7 @@ fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
             "the node of B lists A"
         );
         let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+        let a_address = own_tunnel_address(two.a.dir()).await;
         let refusal = "the network cat is a Tailcat network, and a link does not run over it. \
                        Link the Points over Local, Tailscale, or EasyTier.";
         let (a_walks, b_dials) = (
@@ -754,11 +756,17 @@ fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
         for (dir, args) in [
             (
                 two.b_dir.path(),
-                ["control", "request", a_full.as_str(), "--network", NETWORK],
+                [
+                    "control",
+                    "request",
+                    a_address.as_str(),
+                    "--network",
+                    NETWORK,
+                ],
             ),
             (
                 two.a.dir(),
-                ["grant", "add", b_full.as_str(), "--network", NETWORK],
+                ["grant", "add", b_address.as_str(), "--network", NETWORK],
             ),
         ] {
             let output = lptr(dir, &args).await;
@@ -771,7 +779,7 @@ fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
         }
         let output = lptr(
             two.b_dir.path(),
-            &["control", "request", &a_full, "--network", "nosuch"],
+            &["control", "request", &a_address, "--network", "nosuch"],
         )
         .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
