@@ -2807,6 +2807,115 @@ mod tests {
         assert!(!is_none_answer(&stream), "the own offer");
     }
 
+    /// An offer with the saved token and a new client key is saved. The
+    /// peer file then holds the new client key.
+    ///
+    /// Falsification: let `PeerFile::holds` compare the token only. The
+    /// offer then reads as equal, the file keeps the old key, and the test
+    /// goes RED.
+    #[test]
+    fn the_same_token_with_a_new_client_key_is_saved() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let token = node_token(own_node());
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let new_key = [7u8; lptr_proto::PATH_CLIENT_KEY_BYTES];
+        let body = lptr_proto::encode_path_msg(&lptr_proto::PathMsg::Offer {
+            network: "tailcat".to_string(),
+            token: Zeroizing::new(token.clone()),
+            client_key: new_key,
+            number: NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        })
+        .unwrap()
+        .to_vec();
+        let (end, stream, _) = answer_with(&offers, &own, vec![body]);
+        assert_eq!(end, ExchangeEnd::Saved, "a new client key is no equal file");
+        assert!(!is_none_answer(&stream), "the own offer");
+        let file = load_peer(tmp.path(), &peer()).expect("the file");
+        assert_eq!(**file.peer_token(), token, "the same token");
+        assert_eq!(
+            file.peer_client_key(),
+            client_key_text(&new_key),
+            "the new client key"
+        );
+    }
+
+    /// The peer file holds the values of an offer. The own profile then
+    /// names another relay server. The same offer with a higher number
+    /// fails check two, and it gets `path_none`. The file stays.
+    ///
+    /// Falsification: let an offer that fails its check get the own offer
+    /// when the file holds its values. The answer is then the own offer,
+    /// and the test goes RED.
+    #[test]
+    fn a_failed_check_with_an_equal_peer_file_gets_path_none() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let token = node_token(own_node());
+        let (end, _, _) = answer_with(&offers, &own, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let path = peer_path(tmp.path(), &peer());
+        let bytes = std::fs::read(&path).unwrap();
+        let other = RelaySource::of_token(&node_token(with(
+            own_node(),
+            "HostName",
+            "relay.example.org",
+        )));
+        let moved = side_with(&token_of(&own), other, tmp.path());
+        let (end, stream, _) = answer_with(&offers, &moved, vec![offer_body("tailcat", &token)]);
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(is_none_answer(&stream), "a failed check gets path_none");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file stays");
+    }
+
+    /// An offer with the saved values and a higher number moves the
+    /// record, and it writes nothing. An offer with other values and a
+    /// number between the two then is not higher than the record. It gets
+    /// `path_none`, and the file keeps the first values.
+    ///
+    /// Falsification: let an offer with equal values leave the record. The
+    /// offer with other values is then higher than the old record, it is
+    /// saved, and the test goes RED.
+    #[test]
+    fn equal_values_with_a_higher_number_move_the_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let (first, other) = (node_token(own_node()), node_token(own_node()));
+        let (end, _, _) = answer_with(&offers, &own, vec![numbered_body("tailcat", &first, 20)]);
+        assert_eq!(end, ExchangeEnd::Saved);
+        let (end, _, _) = answer_with(&offers, &own, vec![numbered_body("tailcat", &first, 30)]);
+        assert_eq!(end, ExchangeEnd::Kept, "equal values write nothing");
+        let (end, stream, _) =
+            answer_with(&offers, &own, vec![numbered_body("tailcat", &other, 25)]);
+        assert_eq!(end, ExchangeEnd::Stale, "25 is not higher than 30");
+        assert!(is_none_answer(&stream), "path_none");
+        let file = load_peer(tmp.path(), &peer()).expect("the file");
+        assert_eq!(**file.peer_token(), first, "the first values stay");
+    }
+
+    /// A Session with no command sender reads as closed. An offer on it
+    /// gets `path_none`, and the Target writes no file.
+    ///
+    /// Falsification: let a Session with no sender read as open. The offer
+    /// is then saved, and the test goes RED.
+    #[test]
+    fn a_session_with_no_sender_reads_as_closed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let own = own_side(tmp.path());
+        let offers = offers_at(tmp.path());
+        let token = node_token(own_node());
+        for session in [StreamSession::default(), StreamSession::of_weak(None)] {
+            let (end, stream) = answer_on(&offers, &own, offer_body("tailcat", &token), &session);
+            assert_eq!(end, ExchangeEnd::Closed);
+            assert!(is_none_answer(&stream), "path_none");
+            assert!(!peer_path(tmp.path(), &peer()).exists(), "no file");
+        }
+    }
+
     /// Run the Target side of one exchange on the Session `session`, in a
     /// thread of the test. Give the end and the stream.
     fn answer_on(

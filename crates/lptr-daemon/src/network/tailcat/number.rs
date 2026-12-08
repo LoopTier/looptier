@@ -254,6 +254,29 @@ mod tests {
         assert_eq!(saved(dir.path()), 5002, "the new start value is saved");
     }
 
+    /// A full counter after a deleted number file gives a start value
+    /// above the current one, also when the clock stays. The numbers go up.
+    ///
+    /// Falsification: let `new_start` ignore the current start value. The
+    /// new start value is then the clock again, and the test goes RED.
+    #[test]
+    fn a_full_counter_after_a_deleted_file_starts_above_the_current_value() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let now = Arc::new(AtomicU64::new(1000));
+        let numbers = source(dir.path(), &now);
+        let first = numbers.take().expect("a number");
+        assert_eq!(first, 1000 * COUNTER_SIZE, "no file: the clock");
+        std::fs::remove_file(dir.path().join(NUMBER_FILE)).unwrap();
+        if let Ok(mut state) = numbers.state.lock() {
+            state.counter = COUNTER_SIZE - 1;
+        }
+        let last = numbers.take().expect("a number");
+        let next = numbers.take().expect("a number");
+        assert_eq!(next, 1001 * COUNTER_SIZE, "above the current start value");
+        assert!(next > last, "the numbers go up");
+        assert_eq!(saved(dir.path()), 1001, "the new start value is saved");
+    }
+
     /// A start value that the source cannot save stops the source. A
     /// later call gives no number, also when the save could pass then. A
     /// number over 64 bits stops the source too. The stop writes one line

@@ -530,7 +530,9 @@ async fn assert_one_tailcat_row(dir: &Path, peer: &str, profile: &str, address: 
 ///
 /// Falsification: let `Daemon::offer_path` return at once. No Service
 /// then opens a path stream, and the wait for the files goes RED. Let
-/// `PathsModel::read` give no Tailcat row. The row count goes RED.
+/// `PathsModel::read` give no Tailcat row. The row count goes RED. Let
+/// the Service keep its number file in another folder. The check of the
+/// data folder then goes RED.
 #[test]
 fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
     run_case(|relay| async move {
@@ -557,6 +559,12 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
 
         assert_eq!(mode_of(&two.a_file()), 0o600, "the peer file of A");
         assert_eq!(mode_of(&two.b_file()), 0o600, "the peer file of B");
+        // Each Service keeps the start value of its numbers in its data
+        // folder.
+        for dir in [two.a.dir(), two.b_dir.path()] {
+            let number = dir.join(lptr_daemon::network::tailcat::NUMBER_FILE);
+            assert_eq!(mode_of(&number), 0o600, "the number file of a Service");
+        }
         assert_holds_offer_of(&a_file, &b_file, "A");
         assert_mark_is_true(&b_file, &a_file, "B");
         assert_ne!(
