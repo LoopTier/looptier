@@ -911,8 +911,8 @@ async fn remove_a(two: &Services) {
 fn lan_tailcat_a_held_save_writes_nothing_after_the_removal() {
     run_case(|relay| async move {
         let two = Services::start(&relay, false);
-        add_tailcat(two.a.dir()).await;
         two.open_session().await;
+        add_tailcat(two.a.dir()).await;
         let profile = two.a_profile();
         let hold = two
             .a
