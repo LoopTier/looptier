@@ -2201,7 +2201,7 @@ fn needles(value: &str) -> [String; 2] {
 /// on stdout and on stderr. No failure message prints a value.
 ///
 /// A then removes B. The next apply of the peer list of A takes the
-/// client key of B from the allow list of A. B still holds the token of
+/// client key of B from its allow list. B still holds the token of
 /// A, so its ping knocks at the server of A, which refuses B. The line
 /// of the refusal names the client key of B. The ping of B fails, and
 /// then the search of the logs runs.

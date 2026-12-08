@@ -2714,8 +2714,8 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
 /// list of a server holds it. The key leaves the scrub list with the
 /// peer. The close of the server removes the keys that stay. A client
 /// adds its own public key, and its close removes it. The test reads the
-/// list through two lines: one with the hex form of a key, and one with
-/// its base64 form.
+/// list through two lines. One holds the hex form of a key. The other
+/// holds its base64 form.
 ///
 /// The scrub also drops each line that names a node key in its text
 /// form. The library writes this form in the line of a rejected client.
