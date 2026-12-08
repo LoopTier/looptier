@@ -368,9 +368,10 @@ pub trait NetworkStack: Send + Sync {
     /// carries a copy of the route table at its read. A state that a
     /// later rebuild replaced before that read gives no notice. The
     /// first report holds the current peers. A thread of the stack calls
-    /// the sink once per report, in order, until the node closes. The
-    /// stack never reads its node for an update, and never at an
-    /// interval.
+    /// the sink once per report, in order, until the node closes. A
+    /// Tailscale or an EasyTier stack never reads its node for an
+    /// update, and never at an interval. The Tailcat library gives no
+    /// path event, so a Tailcat node reports after each path read.
     ///
     /// The default answers false: the node reports no peer change. A
     /// caller then reads the peers with [`NetworkStack::peers_sync`].

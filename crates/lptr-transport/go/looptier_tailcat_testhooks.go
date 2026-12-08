@@ -35,6 +35,7 @@ import (
 
 	"github.com/tailscale/tailcat"
 	"tailscale.com/derp/derpserver"
+	"tailscale.com/envknob"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -667,4 +668,29 @@ func TailcatTestKeptConns(h C.int, pub *C.char) C.int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return C.int(len(s.conns[k]))
+}
+
+// The debug variable of the magic socket that turns off each direct
+// path. The socket reads it at each path ping, so a change acts on a
+// live tunnel.
+const neverDirectVar = "TS_DEBUG_NEVER_DIRECT_UDP"
+
+// TailcatTestForceRelay holds each tunnel of the process on the relay
+// server while on is not 0. A value of 0 lifts the hold.
+//
+// The hold drops each path ping that does not pass the relay server.
+// No direct path then forms, and a direct path ends at its next check.
+// One end with the hold is enough: the other end gets no answer on a
+// direct path. The hold also acts on a Tailscale node of the process.
+//
+// A test of a relayed tunnel sets the hold before its dial. A test of a
+// move to a direct path lifts it later.
+//
+//export TailcatTestForceRelay
+func TailcatTestForceRelay(on C.int) {
+	value := ""
+	if on != 0 {
+		value = "true"
+	}
+	envknob.Setenv(neverDirectVar, value)
 }

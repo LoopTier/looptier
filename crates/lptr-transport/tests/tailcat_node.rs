@@ -22,9 +22,9 @@ use std::os::raw::{c_char, c_int};
 use std::time::{Duration, Instant};
 
 use lptr_transport::DEFAULT_PORT;
-use lptr_transport::stack::{NetworkStack, OverlayAccept, StackState};
+use lptr_transport::stack::{NetworkStack, OverlayAccept, PathKind, StackState};
 use lptr_transport::tailcat::{
-    DIAL_BOUND, MAP_URL_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
+    DIAL_BOUND, MAP_URL_VAR, PATH_INTERVAL, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
 };
 use lptr_transport::tailscale::{TailscaleNode, server_closes};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -3910,6 +3910,141 @@ fn lan_tailscale_tunnel_a_node_reads_its_paths_and_its_relay_state() {
         assert!(
             wait_until(PEER_WAIT, || online(&b, true)),
             "b must list a as online with a latency: {:?}",
+            b.peers_sync()
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// The wait for a path change: two path reads and the bound of a read,
+/// with some margin.
+const PATH_CHANGE_WAIT: Duration = Duration::from_secs(20);
+
+/// The code of the relay region of the test relay server.
+fn region_code(region: &str) -> String {
+    let region: serde_json::Value = serde_json::from_str(region).expect("the region is JSON");
+    region["RegionCode"]
+        .as_str()
+        .expect("the region has a code")
+        .to_owned()
+}
+
+/// The one peer of `node`, as the node lists it now.
+fn only_peer(node: &TailcatNode) -> lptr_transport::stack::OverlayPeer {
+    let peers = node.peers_sync();
+    assert_eq!(peers.len(), 1, "one peer: {peers:?}");
+    peers.into_iter().next().expect("one peer")
+}
+
+/// Give whether the one peer of `node` is online on the path `path`
+/// with the relay `relay`.
+fn on_path(node: &TailcatNode, path: PathKind, relay: Option<&str>) -> bool {
+    let peer = only_peer(node);
+    peer.presence == "online" && peer.path == Some(path) && peer.relay.as_deref() == relay
+}
+
+/// A held tunnel reads the relay region at each end. A lifted hold
+/// gives a direct path at the next reads. A gone tunnel leaves the list.
+///
+/// The test knob holds the tunnel on the test relay server. B dials A.
+/// Each end then reads `relay` with the code of the test region within
+/// two reads. Two more reads keep that path. The lift of the hold gives
+/// `direct` with no relay at each end, so the read runs again. B has
+/// the latency of its tunnel out. The close of A then ends the tunnel.
+/// B lists A as `unknown` with no path within two reads.
+///
+/// Falsification: let `read_client_path` give `direct` for a relayed
+/// path. The relay wait of B then goes RED. Let the watch thread read
+/// the paths only once. The direct wait goes RED. Let `read_paths` keep
+/// the row of a failed read. The last wait goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_held_tunnel_reads_the_relay_and_a_lifted_one_reads_direct() {
+    let region = start_test_relay();
+    let code = region_code(&region);
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    lptr_transport::tailcat::set_test_force_relay(true);
+    rt.block_on(async {
+        let (_dialed, _accepted) = connect(&a, &b).await;
+        for (node, name) in [(&b, "b"), (&a, "a")] {
+            assert!(
+                wait_until(PATH_CHANGE_WAIT, || on_path(
+                    node,
+                    PathKind::Relay,
+                    Some(&code)
+                )),
+                "{name} must read the relay region: {:?}",
+                node.peers_sync()
+            );
+        }
+        std::thread::sleep(PATH_INTERVAL * 2);
+        assert!(
+            on_path(&b, PathKind::Relay, Some(&code)) && on_path(&a, PathKind::Relay, Some(&code)),
+            "the hold keeps the relay: {:?} {:?}",
+            b.peers_sync(),
+            a.peers_sync()
+        );
+        lptr_transport::tailcat::set_test_force_relay(false);
+        for (node, name) in [(&b, "b"), (&a, "a")] {
+            assert!(
+                wait_until(PATH_CHANGE_WAIT, || on_path(node, PathKind::Direct, None)),
+                "{name} must read a direct path after the lift: {:?}",
+                node.peers_sync()
+            );
+        }
+        assert!(only_peer(&b).latency_ms.is_some(), "b has the latency");
+        a.close().await;
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || {
+                let peer = only_peer(&b);
+                peer.presence == "unknown" && peer.path.is_none()
+            }),
+            "the gone tunnel must leave the list: {:?}",
+            b.peers_sync()
+        );
+        b.close().await;
+    });
+}
+
+/// With a tunnel in each direction, the row is that of the tunnel of
+/// the last connection.
+///
+/// B dials A, then A dials B. Each node then has a tunnel in each
+/// direction. Only a tunnel out has the latency. A dialed last, so its
+/// row has the latency, and the row of B has none. B dials A again. The
+/// rows then change sides.
+///
+/// Falsification: let `overlay_peers` take the tunnel of the other
+/// direction. The first wait then goes RED.
+#[test]
+fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_last_connection() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let _first = connect(&a, &b).await;
+        let _second = connect(&b, &a).await;
+        let out_row = |node: &TailcatNode| only_peer(node).latency_ms.is_some();
+        let in_row = |node: &TailcatNode| {
+            let peer = only_peer(node);
+            peer.presence == "online" && peer.path.is_some() && peer.latency_ms.is_none()
+        };
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || out_row(&a) && in_row(&b)),
+            "a dialed last: {:?} {:?}",
+            a.peers_sync(),
+            b.peers_sync()
+        );
+        let _third = connect(&a, &b).await;
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || out_row(&b) && in_row(&a)),
+            "b dialed last: {:?} {:?}",
+            a.peers_sync(),
             b.peers_sync()
         );
         a.close().await;

@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::stack::{
-    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayAccept, OverlayPeer, PathKind,
-    StackState,
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayAccept, OverlayPeer, PathKind, PeerSink,
+    PeerUpdate, StackState,
 };
 use crate::tailscale::key_buffer;
 use crate::{Connection, DEFAULT_PORT, TransportError};
@@ -175,6 +175,20 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatTestForceRelay(on: c_int);
+}
+
+/// Hold each tunnel of the process on the relay server, or lift the
+/// hold. Test use only.
+///
+/// The hold drops each path ping that does not pass the relay server,
+/// so no direct path forms. One end with the hold is enough. The hold
+/// acts on each node of the process, also on a live tunnel. Only a build
+/// with the test hooks holds this call.
+#[cfg(looptier_test_hooks)]
+pub fn set_test_force_relay(on: bool) {
+    // SAFETY: the export takes one integer and keeps nothing.
+    unsafe { TailcatTestForceRelay(c_int::from(on)) };
 }
 
 /// The size of each text buffer of a call. A token has at most a few
@@ -361,6 +375,21 @@ struct PeerEntry {
     client: Option<c_int>,
     /// True after a dial on `client` passed.
     passed: bool,
+    /// True when the token holds the relay nodes of the own server. The
+    /// far server then uses the relay region of this node.
+    own_relay: bool,
+    /// The direction of the last connection with the entry: a passed
+    /// dial or an accept. That connection carries the active Session.
+    carrier: Option<Side>,
+}
+
+/// The direction of a tunnel of one peer entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// A tunnel out: the client of this node dialed the far server.
+    Out,
+    /// A tunnel in: the client of the far node dialed this server.
+    In,
 }
 
 impl PeerEntry {
@@ -464,6 +493,9 @@ struct Shared {
     relay_target: Option<(String, u16)>,
     /// The relay nodes of the relay source of the server.
     relays: Vec<RelayNode>,
+    /// The code of the relay region of a server on a region of the
+    /// caller. A server of the public map has `None`.
+    region_code: Option<String>,
     closed: AtomicBool,
     inner: Mutex<Inner>,
     /// Serializes the calls of `set_peers`.
@@ -482,6 +514,8 @@ struct Shared {
     /// Wakes the close of the node after the close of a given-up
     /// client.
     given_up_closed: Condvar,
+    /// The receiver of the peer reports. The close takes it.
+    sink: Mutex<Option<PeerSink>>,
 }
 
 /// The descriptor of one connection that this side owns.
@@ -1162,6 +1196,7 @@ impl TailcatNode {
                 check_public,
                 relay_target,
                 relays,
+                region_code: region_code_of(&config.relay),
                 closed: AtomicBool::new(false),
                 inner: Mutex::new(Inner {
                     closed: false,
@@ -1180,6 +1215,7 @@ impl TailcatNode {
                 accepted: Mutex::new(None),
                 accept_ready: tokio::sync::Notify::new(),
                 given_up_closed: Condvar::new(),
+                sink: Mutex::new(None),
             }),
         })
     }
@@ -1243,6 +1279,8 @@ impl TailcatNode {
                 own_client_key: entry.own_client_key,
                 client: None,
                 passed: false,
+                own_relay: info.region_id == 0 && info.relays == self.shared.relays,
+                carrier: None,
             });
         }
         let allowed: BTreeSet<String> = peers.iter().map(|p| p.client_key.clone()).collect();
@@ -1255,6 +1293,15 @@ impl TailcatNode {
             let mut inner = lock(&self.shared.inner);
             if inner.closed {
                 return Err(closed_error("set the peers"));
+            }
+            // An entry with the same address and the same client key
+            // keeps the direction of its last connection.
+            for new in &mut peers {
+                new.carrier = inner
+                    .peers
+                    .iter()
+                    .find(|old| old.address == new.address && old.client_key == new.client_key)
+                    .and_then(|old| old.carrier);
             }
             let removed: Vec<String> = inner.allowed.difference(&allowed).cloned().collect();
             inner.owed_drops.extend(removed);
@@ -1381,6 +1428,7 @@ impl TailcatNode {
                         None => (false, false),
                         Some(peer) if dialed.is_ok() => {
                             peer.passed = true;
+                            peer.carrier = Some(Side::Out);
                             (true, false)
                         }
                         Some(peer) if peer.passed => {
@@ -1738,6 +1786,7 @@ fn watch(shared: &Shared, stopped: &std::sync::mpsc::Receiver<()>) {
             end = end.min(next_check);
         }
         next_client = read_paths(shared, end, next_client);
+        report(shared);
         match stopped.recv_timeout(end.saturating_duration_since(Instant::now())) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => break,
@@ -1869,6 +1918,86 @@ struct ClientPath {
     endpoint: String,
     relay: String,
     latency_ms: f64,
+}
+
+/// Give one overlay peer for each entry of the node.
+///
+/// The address is the tunnel address of the entry. The presence is
+/// `online` while a tunnel to or from the entry is up, else `unknown`.
+/// With a tunnel in each direction, the row is that of the direction of
+/// the last connection: that connection carries the active Session.
+/// Without such a connection, the tunnel out comes first. A tunnel out
+/// gives the path, the relay, and the latency. A tunnel in gives the
+/// path and the relay.
+///
+/// The client numbers the region of a token by its place in the token,
+/// so it names no region. A relayed tunnel out on the relay nodes of the
+/// own server therefore takes the code of the own region.
+fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
+    inner
+        .peers
+        .iter()
+        .map(|peer| {
+            let out = inner
+                .out_paths
+                .get(&peer.address)
+                .map(|row| (row, Side::Out));
+            let tunnel_in = inner
+                .in_paths
+                .get(&peer.client_key)
+                .map(|row| (row, Side::In));
+            let row = match peer.carrier {
+                Some(Side::In) => tunnel_in.or(out),
+                _ => out.or(tunnel_in),
+            };
+            let relay = row.and_then(|(row, side)| match (&shared.region_code, side) {
+                (Some(code), Side::Out) if peer.own_relay && row.path == PathKind::Relay => {
+                    Some(code.clone())
+                }
+                _ => row.relay.clone(),
+            });
+            OverlayPeer {
+                name: peer.name.clone(),
+                address: peer.address.clone(),
+                presence: if row.is_some() { "online" } else { "unknown" }.to_string(),
+                path: row.map(|(row, _)| row.path),
+                relay,
+                latency_ms: row.and_then(|(row, _)| row.latency_ms),
+            }
+        })
+        .collect()
+}
+
+/// The state and the peers of the node, or `None` after the close.
+fn peer_update(shared: &Shared) -> Option<PeerUpdate> {
+    let inner = lock(&shared.inner);
+    if inner.closed {
+        return None;
+    }
+    Some(PeerUpdate {
+        state: inner.state.clone(),
+        peers: overlay_peers(shared, &inner),
+    })
+}
+
+/// Give the sink of the node one report of its state and its peers.
+///
+/// The sink lock keeps the reports in order. The close takes the sink
+/// under the same lock, so no report follows the close.
+fn report(shared: &Shared) {
+    let slot = lock(&shared.sink);
+    if let (Some(sink), Some(update)) = (slot.as_ref(), peer_update(shared)) {
+        sink.send(update);
+    }
+}
+
+/// The code of the relay region of a source of the caller.
+fn region_code_of(relay: &TailcatRelay) -> Option<String> {
+    let TailcatRelay::Region(text) = relay else {
+        return None;
+    };
+    let region: serde_json::Value = serde_json::from_str(text).ok()?;
+    region["RegionCode"].as_str().map(str::to_string)
 }
 
 /// Read the path of each tunnel in and of the tunnels out, until `end`.
@@ -2011,6 +2140,8 @@ fn close_all(shared: &Shared) {
             .collect()
     };
     drop(lock(&shared.stop).take());
+    // A report that runs now ends first. No report comes after this.
+    drop(lock(&shared.sink).take());
     // SAFETY: the handle comes from the start of the node. A second
     // close answers EBADF.
     unsafe { TailcatServerClose(shared.server) };
@@ -2046,30 +2177,26 @@ impl NetworkStack for TailcatNode {
 
     /// Give one overlay peer for each entry.
     ///
-    /// The address is the tunnel address of the entry. The presence is
-    /// `online` while a tunnel to or from the entry is up. A tunnel out
-    /// gives the path, the relay, and the latency. A tunnel in gives
-    /// the path and the relay.
+    /// The presence is `online` while a tunnel to or from the entry is
+    /// up. With a tunnel in each direction, the row is that of the last
+    /// connection, which carries the active Session.
     fn peers_sync(&self) -> Vec<OverlayPeer> {
-        let inner = lock(&self.shared.inner);
-        inner
-            .peers
-            .iter()
-            .map(|peer| {
-                let row = inner
-                    .out_paths
-                    .get(&peer.address)
-                    .or_else(|| inner.in_paths.get(&peer.client_key));
-                OverlayPeer {
-                    name: peer.name.clone(),
-                    address: peer.address.clone(),
-                    presence: if row.is_some() { "online" } else { "unknown" }.to_string(),
-                    path: row.map(|r| r.path),
-                    relay: row.and_then(|r| r.relay.clone()),
-                    latency_ms: row.and_then(|r| r.latency_ms),
-                }
-            })
-            .collect()
+        overlay_peers(&self.shared, &lock(&self.shared.inner))
+    }
+
+    /// Keep the sink, and give it the current peers at once.
+    ///
+    /// The library gives no path event. The watch thread therefore gives
+    /// one report after each path read, every [`PATH_INTERVAL`]. A closed
+    /// node keeps no sink and answers false.
+    fn watch_peers(&self, sink: PeerSink) -> bool {
+        let mut slot = lock(&self.shared.sink);
+        let Some(update) = peer_update(&self.shared) else {
+            return false;
+        };
+        sink.send(update);
+        *slot = Some(sink);
+        true
     }
 
     fn is_closed(&self) -> bool {
@@ -2116,9 +2243,12 @@ impl NetworkStack for TailcatNode {
             };
             let peer_address = lock(&shared.inner)
                 .peers
-                .iter()
+                .iter_mut()
                 .find(|p| p.client_key == key)
-                .map(|p| p.address.clone());
+                .map(|p| {
+                    p.carrier = Some(Side::In);
+                    p.address.clone()
+                });
             Ok(OverlayAccept {
                 conn: Box::new(stream_of(fd)?) as Box<dyn Connection>,
                 peer_address,
