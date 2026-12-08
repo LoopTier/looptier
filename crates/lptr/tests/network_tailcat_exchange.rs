@@ -197,6 +197,18 @@ impl Services {
     /// Start A and B as [`Services::start`] does, with the log filter
     /// `filter` for both Services.
     fn start_with_log(relay: &TestRelay, older: bool, filter: &str) -> Self {
+        Self::start_on(relay, older, filter, Some(1_789_000_000))
+    }
+
+    /// Start A and B as [`Services::start`] does, but the record of A in
+    /// B holds no control link. Only A controls the other Point.
+    fn start_one_way(relay: &TestRelay) -> Self {
+        Self::start_on(relay, false, LOG_FILTER, None)
+    }
+
+    /// Start A and B. `b_link` is the control link time of the record of
+    /// A in B, or nothing for a record with no control link.
+    fn start_on(relay: &TestRelay, older: bool, filter: &str, b_link: Option<u64>) -> Self {
         let log = LogSink::install_with(filter);
         let mut a = Service::start();
         a.serve_ipc();
@@ -208,7 +220,7 @@ impl Services {
                 a.dir(),
                 Markers {
                     grant: Some(1_789_000_000),
-                    link: Some(1_789_000_000),
+                    link: b_link,
                 },
             )],
         );
@@ -647,19 +659,34 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
 /// The discover list of a Tailcat network holds each linked Point with
 /// a saved token, with its LINK column.
 ///
-/// A and B exchange their tokens over a linked Session. A third Service
-/// C adds a Tailcat network too, and holds no link with A. The folder of
-/// A also holds a peer file of C. `point discover --network cat` of A
-/// lists B only: its Device ID, its tunnel address, the service port,
-/// and the LINK value `control`. The text table holds the same row.
+/// A and B exchange their tokens over a linked Session. A controls B,
+/// and B does not control A. A third Service C adds a Tailcat network
+/// too, and holds no link with A. The folder of A also holds a peer file
+/// of C. `point discover --network cat` of A lists B only: its Device ID,
+/// its tunnel address, the service port, and the LINK value `control`.
+/// The text table holds the same row.
+///
+/// Each node runs and lists the other Point. `control request --network
+/// cat` of B and `grant add --network cat` of A each exit 1. The message
+/// names the other networks as the place of a link. Neither command
+/// dials, and the Session stays. A network name that no profile has gets
+/// the unknown-network error, not the refusal.
+///
+/// Then the Local Path goes away, and the Session closes. `grant add` of
+/// A with no `--network` passes over the Tailcat Path. Each Service then
+/// holds both link directions.
 ///
 /// Falsification: drop the link filter of `tailcat_discover` in
 /// `lptr-daemon/src/router.rs`. C then shows in the list, and the count
-/// goes RED.
+/// goes RED. Let the refusal of `control request` come after the resolve
+/// of the peer: the request of B then runs, and its exit code goes RED.
 #[test]
 fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
     run_case(|relay| async move {
-        let two = Services::start(&relay, false);
+        let mut two = Services::start_one_way(&relay);
+        // The listener gives A the values of the handshake, so the node
+        // of A accepts a dial of B.
+        two.a.listen().await;
         two.open_session().await;
         let c_dir = tempfile::TempDir::new().expect("the data folder of C");
         write_identity(c_dir.path());
@@ -705,7 +732,133 @@ fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
         assert!(lines[1].contains(&b_address), "{text}");
         assert!(lines[1].trim_end().ends_with("control"), "{text}");
         assert!(!text.contains(&c_id.short()), "no row of C: {text}");
+
+        // A link command over the live Tailcat network fails.
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B lists A"
+        );
+        let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+        let refusal = "the network cat is a Tailcat network, and a link does not run over it. \
+                       Link the Points over Local, Tailscale, or EasyTier.";
+        let (a_walks, b_dials) = (
+            two.a.daemon().dial_count(),
+            two.b_lines_with("session dialed"),
+        );
+        let session = two.session_id();
+        assert!(session.is_some(), "the Session of A with B is open");
+        for (dir, args) in [
+            (
+                two.b_dir.path(),
+                ["control", "request", a_full.as_str(), "--network", NETWORK],
+            ),
+            (
+                two.a.dir(),
+                ["grant", "add", b_full.as_str(), "--network", NETWORK],
+            ),
+        ] {
+            let output = lptr(dir, &args).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains(refusal),
+                "{args:?} names the other networks: {stderr}"
+            );
+        }
+        let output = lptr(
+            two.b_dir.path(),
+            &["control", "request", &a_full, "--network", "nosuch"],
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "the unknown name: {stderr}");
+        assert!(
+            stderr.contains("unknown network \"nosuch\"") && !stderr.contains(refusal),
+            "an unknown name gets the unknown-network error: {stderr}"
+        );
+        assert_eq!(two.a.daemon().dial_count(), a_walks, "A dialed nothing");
+        assert_eq!(
+            two.b_lines_with("session dialed"),
+            b_dials,
+            "B dialed nothing"
+        );
+        assert_eq!(two.session_id(), session, "the Session stays");
+
+        // A link command with no network passes over the Tailcat Path.
+        assert_eq!(
+            link_directions(two.b_dir.path(), &a_full),
+            (true, false),
+            "B holds the grant of A and no link to A"
+        );
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the grant"
+        );
+        let output = lptr(two.a.dir(), &["grant", "add", &b_full]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the grant of A: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            a_session_profile(&two),
+            Some(profile_id(&two.a_profile())),
+            "the Session of the grant runs over the Tailcat profile of A"
+        );
+        {
+            let store = two
+                .a
+                .daemon()
+                .trust_store()
+                .lock()
+                .expect("the trust store lock");
+            let record = store.get(&two.b_id).expect("the record of B in A");
+            assert!(
+                record.control_link.is_some() && record.control_grant.is_some(),
+                "A holds both link directions with B"
+            );
+        }
+        assert!(
+            wait_until(EXCHANGE_WAIT, || link_directions(two.b_dir.path(), &a_full)
+                == (true, true))
+            .await,
+            "B holds both link directions with A"
+        );
     });
+}
+
+/// The link directions of the record of `peer` in the trust file of the
+/// data folder `dir`: whether the record holds a control grant, and
+/// whether it holds a control link.
+fn link_directions(dir: &Path, peer: &str) -> (bool, bool) {
+    let text = std::fs::read_to_string(dir.join("trust.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    value["peers"]
+        .as_array()
+        .and_then(|peers| peers.iter().find(|record| record["device_id"] == peer))
+        .map_or((false, false), |record| {
+            (
+                !record["control_grant"].is_null(),
+                !record["control_link"].is_null(),
+            )
+        })
 }
 
 /// Watch the profile folder of A for 2 s after a removal. Give the first
