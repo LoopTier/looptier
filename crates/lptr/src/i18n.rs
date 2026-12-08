@@ -1302,6 +1302,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// list is empty after that pass.
 pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-network-type-exists",
+    "error-network-type-unsupported",
     "usage-network-relay",
     "msg-network-add-tailcat-help",
     "msg-network-add-relay-help",

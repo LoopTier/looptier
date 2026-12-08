@@ -628,3 +628,132 @@ mod tailcat {
         });
     }
 }
+
+/// The name of the Tailcat profile with no stack in these cases.
+const CAT: &str = "cat";
+
+/// Add a Tailcat profile with no stack to the Controller.
+fn add_tailcat_profile(fixture: &Fixture) {
+    fixture.controllers[0]
+        .daemon()
+        .network_registry()
+        .lock()
+        .expect("the registry lock")
+        .add(
+            "cat-id".to_string(),
+            NetworkType::Tailcat,
+            CAT.to_string(),
+            None,
+        )
+        .expect("the profile must be added");
+}
+
+/// Send one request to the Service of `dir` over its socket, and give
+/// the error of its final reply. A final reply with no error gives
+/// `None`.
+fn raw_request(dir: &std::path::Path, cmd: &str, params: Vec<u8>) -> Option<lptr_ipc::IpcError> {
+    use std::io::{Read, Write};
+    let request = lptr_ipc::encode_frame(&lptr_ipc::ClientMsg::Request {
+        v: lptr_ipc::PROTOCOL_VERSION,
+        cmd: cmd.to_string(),
+        params,
+    })
+    .expect("the request encodes");
+    let mut socket = std::os::unix::net::UnixStream::connect(dir.join("lptr.sock"))
+        .expect("the socket of the Service must accept");
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .expect("the read bound");
+    socket.write_all(&request).expect("the request goes out");
+    socket
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the write side closes");
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).expect("the reply comes");
+    let mut offset = 0;
+    while offset < reply.len() {
+        let (message, used) = lptr_ipc::decode_frame::<lptr_ipc::ServerMsg>(&reply[offset..])
+            .expect("each frame decodes");
+        offset += used;
+        if let lptr_ipc::ServerMsg::Final { error, .. } = message {
+            return error;
+        }
+    }
+    panic!("the Service must send a final reply");
+}
+
+/// A link command over a Tailcat network fails before any dial.
+///
+/// The Controller holds a Tailcat profile `cat` with no stack.
+/// `control request --network cat` and `grant add --network cat` each
+/// exit 1. The message names the network and the other networks as the
+/// place of a link. Each request over the socket gets the code
+/// `network_type_unsupported`. No Session opens at either end.
+///
+/// Falsification: let `refuse_tailcat_link` give `Ok(())`. The resolve
+/// then finds no stack and answers `unknown_network`. The code
+/// assertion and the message assertion go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_link_command_refuses_a_tailcat_network() {
+    let fixture = Fixture::start(1).await;
+    add_tailcat_profile(&fixture);
+    let prefix = fixture.target_prefix();
+    let refusal = "the network cat is a Tailcat network, and a link does not run over it. \
+                   Link the Points over Local, Tailscale, or EasyTier.";
+
+    for command in ["control request", "grant add"] {
+        let mut arguments: Vec<&str> = command.split(' ').collect();
+        arguments.extend([prefix.as_str(), "--network", CAT]);
+        let output = fixture.controller_run(0, &arguments).await;
+        assert_eq!(output.code, 1, "{command}: {}", output.stderr);
+        assert!(
+            output.stderr.contains(refusal),
+            "{command} names the other networks: {}",
+            output.stderr
+        );
+    }
+
+    let dir = fixture.controllers[0].dir();
+    let control = lptr_ipc::encode_body(&lptr_ipc::ControlRequestParams {
+        point: prefix.clone(),
+        network: Some(CAT.to_string()),
+        peer: Some(prefix.clone()),
+    })
+    .expect("the params encode");
+    let grant = lptr_ipc::encode_body(&lptr_ipc::GrantAddParams {
+        point: prefix.clone(),
+        network: Some(CAT.to_string()),
+        peer: Some(prefix.clone()),
+    })
+    .expect("the params encode");
+    for (cmd, params) in [
+        (lptr_ipc::CMD_CONTROL_REQUEST, control),
+        (lptr_ipc::CMD_GRANT_ADD, grant),
+    ] {
+        let dir = dir.to_path_buf();
+        let error = tokio::task::spawn_blocking(move || raw_request(&dir, cmd, params))
+            .await
+            .expect("the request task ends")
+            .unwrap_or_else(|| panic!("{cmd} must fail"));
+        assert_eq!(error.code, lptr_ipc::ERR_NETWORK_TYPE_UNSUPPORTED, "{cmd}");
+        assert_eq!(
+            error.args.get("name").map(String::as_str),
+            Some(CAT),
+            "{cmd}"
+        );
+    }
+
+    assert_eq!(session_of(&fixture), None, "no Session at the Controller");
+    let controller = fixture.controllers[0].device_id();
+    assert!(
+        fixture
+            .target
+            .daemon()
+            .sessions()
+            .lock()
+            .expect("the session table lock")
+            .get(&controller)
+            .is_none(),
+        "no Session at the Target"
+    );
+}

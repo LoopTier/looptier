@@ -4717,6 +4717,31 @@ struct OverlayCandidate {
     address: String,
 }
 
+/// Refuse a link command over a Tailcat network.
+///
+/// A Tailcat network carries no link. Two Points link over Local,
+/// Tailscale, or EasyTier first. The refusal comes before any resolve
+/// and before any dial. A name that the registry does not know passes
+/// here, and its resolve gives the unknown-network error.
+fn refuse_tailcat_link(daemon: &Daemon, network: &str) -> Result<(), IpcError> {
+    let tailcat = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| router::internal_ipc_error("lock poisoned"))?
+        .find_by_name(network)
+        .is_some_and(|profile| profile.network_type == crate::network::NetworkType::Tailcat);
+    if !tailcat {
+        return Ok(());
+    }
+    let mut args = BTreeMap::new();
+    args.insert("name".to_string(), network.to_string());
+    Err(IpcError::with_args(
+        ERR_NETWORK_TYPE_UNSUPPORTED,
+        "error-network-type-unsupported",
+        args,
+    ))
+}
+
 /// Resolve the overlay candidate of `--network <name> <peer>`.
 ///
 /// The link request and the grant offer share this function, so one
@@ -4881,6 +4906,10 @@ async fn handle_control_request_flow(
     // When a network is specified, dial through the overlay stack
     // instead of DNS-SD browse + direct TCP.
     if let Some(ref net_name) = pp.network {
+        if let Err(error) = refuse_tailcat_link(daemon, net_name) {
+            timed_write_msg(writer, &ServerMsg::err(error)).await?;
+            return Ok(());
+        }
         let wanted = pp.peer.as_deref();
         let resolved = resolve_overlay_candidate(daemon, net_name, wanted, &pp.point).await;
         let candidate = match resolved {
@@ -5461,9 +5490,12 @@ async fn handle_grant_add_flow(
     // The overlay form of the command resolves a candidate of one
     // profile. The local form resolves a Point of the local network.
     let resolved = match gp.network.as_deref() {
-        Some(name) => {
-            resolve_grant_overlay_route(daemon, name, gp.peer.as_deref(), &gp.point).await
-        }
+        Some(name) => match refuse_tailcat_link(daemon, name) {
+            Ok(()) => {
+                resolve_grant_overlay_route(daemon, name, gp.peer.as_deref(), &gp.point).await
+            }
+            Err(error) => Err(error),
+        },
         None => router::resolve_grant_target(daemon, &gp.point).map(GrantRoute::Local),
     };
     let route = match resolved {

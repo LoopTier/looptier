@@ -998,6 +998,9 @@ pub const ERR_JOIN_FAILED: &str = "join_failed";
 /// Error code: the Point already holds a profile of a type that allows
 /// one profile only.
 pub const ERR_NETWORK_TYPE_EXISTS: &str = "network_type_exists";
+/// Error code: a link command names a network of a type that carries
+/// no link, such as a Tailcat network.
+pub const ERR_NETWORK_TYPE_UNSUPPORTED: &str = "network_type_unsupported";
 /// Error code: the command needs a network profile with its enabled
 /// flag, and the profile is stopped.
 pub const ERR_NETWORK_STOPPED: &str = "network_stopped";
