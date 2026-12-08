@@ -96,6 +96,13 @@ pub struct PeerFile {
 }
 
 impl PeerFile {
+    /// The tunnel address of the node of the peer, from its saved token.
+    ///
+    /// A token that the library does not read gives `None`.
+    pub fn tunnel_address(&self) -> Option<String> {
+        library::address(&self.peer_token)
+    }
+
     /// The connection token of the peer. It is a secret.
     pub fn peer_token(&self) -> &Zeroizing<String> {
         &self.peer_token
@@ -565,8 +572,7 @@ mod library {
 /// No peer file, or a token that the library does not read, gives
 /// `None`. A dial of the address goes to the node of the peer.
 pub fn peer_address(dir: &Path, peer: &DeviceId) -> Option<String> {
-    let file = load_peer(dir, peer)?;
-    library::address(file.peer_token())
+    load_peer(dir, peer)?.tunnel_address()
 }
 
 // ---------------------------------------------------------------------------

@@ -476,14 +476,66 @@ fn assert_mark_is_true(file: &PeerFile, other: &PeerFile, side: &str) {
     }
 }
 
+/// The rows of `point paths --json` of the Service of `dir` for `peer`
+/// on the profile `profile`. The command must pass.
+async fn profile_rows(dir: &Path, peer: &str, profile: &str) -> Vec<serde_json::Value> {
+    let output = lptr(dir, &["point", "paths", peer, "--json"]).await;
+    assert!(
+        output.status.success(),
+        "the path list: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the path list is JSON");
+    value["paths"]
+        .as_array()
+        .expect("the path list holds an array")
+        .iter()
+        .filter(|row| row["network"] == profile)
+        .cloned()
+        .collect()
+}
+
+/// The tunnel address of the own node of the Service of `dir`, as
+/// `network show --json` prints it.
+async fn own_tunnel_address(dir: &Path) -> String {
+    let output = lptr(dir, &["network", "show", NETWORK, "--json"]).await;
+    assert!(output.status.success(), "the network show must pass");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the show is JSON");
+    value["address"]
+        .as_str()
+        .expect("the show holds the tunnel address")
+        .to_string()
+}
+
+/// Assert that `point paths` of the Service of `dir` holds one row of
+/// the profile `profile` for `peer`. The address of the row is
+/// `address`, and its port is the service port.
+async fn assert_one_tailcat_row(dir: &Path, peer: &str, profile: &str, address: &str) {
+    let rows = profile_rows(dir, peer, profile).await;
+    assert_eq!(rows.len(), 1, "one row of the Tailcat network: {rows:?}");
+    assert_eq!(
+        rows[0]["address"], address,
+        "the tunnel address of the peer"
+    );
+    assert_eq!(rows[0]["port"], lptr_transport::DEFAULT_PORT);
+}
+
 /// Two linked Points each add a Tailcat network. Each Service then
 /// holds the peer file of the other within 60 s. Each file has mode
 /// 0600. B opens an exchange after the start of its node, so it holds a
 /// mark. Each mark names the values that the other side holds. No log
 /// line holds a token or a client key.
 ///
+/// `point paths` of A has no row of the Tailcat network while A holds
+/// no token of B. After the exchange, `point paths` of each Service
+/// holds one row of its Tailcat network. The address of that row is
+/// the tunnel address that the other Service shows for its own node.
+///
 /// Falsification: let `Daemon::offer_path` return at once. No Service
-/// then opens a path stream, and the wait for the files goes RED.
+/// then opens a path stream, and the wait for the files goes RED. Let
+/// `PathsModel::read` give no Tailcat row. The row count goes RED.
 #[test]
 fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
     run_case(|relay| async move {
@@ -491,6 +543,15 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
         two.open_session().await;
 
         add_tailcat(two.a.dir()).await;
+        let a_net = profile_id(&two.a_profile());
+        let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+        // B holds no Tailcat network yet, so A holds no token of B.
+        assert!(
+            load_peer(&two.a_profile(), &two.b_id).is_none(),
+            "A holds no token of B"
+        );
+        let rows = profile_rows(two.a.dir(), &b_full, &a_net).await;
+        assert!(rows.is_empty(), "no row with no token: {rows:?}");
         let clock = Instant::now();
         add_tailcat(two.b_dir.path()).await;
         let (a_file, b_file) = two
@@ -523,6 +584,15 @@ fn lan_tailcat_two_linked_points_hold_the_token_of_each_other() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         assert_eq!(names, ["b"], "the node of A lists B");
+
+        // The row of each Service names the tunnel address of the other.
+        let b_net = profile_id(&two.b_profile());
+        let (a_address, b_address) = (
+            own_tunnel_address(two.a.dir()).await,
+            own_tunnel_address(two.b_dir.path()).await,
+        );
+        assert_one_tailcat_row(two.a.dir(), &b_full, &a_net, &b_address).await;
+        assert_one_tailcat_row(two.b_dir.path(), &a_full, &b_net, &a_address).await;
 
         let capture = two.b.stop_and_collect();
         let b_log = String::from_utf8_lossy(&capture.stderr).into_owned();
@@ -568,6 +638,70 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
         );
         eprintln!("the regions of A and B: {regions:?}");
         assert!(relay.map_fetches() >= 2, "each Point read the map");
+    });
+}
+
+/// The discover list of a Tailcat network holds each linked Point with
+/// a saved token, with its LINK column.
+///
+/// A and B exchange their tokens over a linked Session. A third Service
+/// C adds a Tailcat network too, and holds no link with A. The folder of
+/// A also holds a peer file of C. `point discover --network cat` of A
+/// lists B only: its Device ID, its tunnel address, the service port,
+/// and the LINK value `control`. The text table holds the same row.
+///
+/// Falsification: drop the link filter of `tailcat_discover` in
+/// `lptr-daemon/src/router.rs`. C then shows in the list, and the count
+/// goes RED.
+#[test]
+fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        two.open_session().await;
+        let c_dir = tempfile::TempDir::new().expect("the data folder of C");
+        write_identity(c_dir.path());
+        let _c = relay.service(c_dir.path()).start();
+        add_tailcat(c_dir.path()).await;
+
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        // A peer file of C, with no link of A with C.
+        let (c_full, _) = common::seeded::identity_id(c_dir.path());
+        let c_id = DeviceId::parse(&c_full).expect("the Device ID of C");
+        std::fs::copy(
+            two.a_file(),
+            lptr_daemon::network::tailcat::peer_path(&two.a_profile(), &c_id),
+        )
+        .expect("the peer file of C");
+
+        let b_address = own_tunnel_address(two.b_dir.path()).await;
+        let output = lptr(
+            two.a.dir(),
+            &["point", "discover", "--network", NETWORK, "--json"],
+        )
+        .await;
+        assert!(output.status.success(), "the discover must pass");
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("the list is JSON");
+        let points = value["points"].as_array().expect("the list of Points");
+        assert_eq!(points.len(), 1, "B only, and not C: {points:?}");
+        assert_eq!(points[0]["device_id"], two.b_id.full());
+        assert_eq!(points[0]["addrs"], serde_json::json!([b_address]));
+        assert_eq!(points[0]["port"], lptr_transport::DEFAULT_PORT);
+        assert_eq!(points[0]["link"], "control", "the LINK value of B");
+
+        let output = lptr(two.a.dir(), &["point", "discover", "--network", NETWORK]).await;
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "the header and one row: {text}");
+        assert!(lines[0].trim_end().ends_with("LINK"), "{text}");
+        assert!(lines[1].starts_with(&two.b_id.short()), "{text}");
+        assert!(lines[1].contains(&b_address), "{text}");
+        assert!(lines[1].trim_end().ends_with("control"), "{text}");
+        assert!(!text.contains(&c_id.short()), "no row of C: {text}");
     });
 }
 

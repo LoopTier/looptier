@@ -188,6 +188,9 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 ));
             }
         };
+        if profile.network_type == crate::network::NetworkType::Tailcat {
+            return tailcat_discover(daemon, &profile.id).await;
+        }
         // Get the peers from the stack. The _sync call blocks, so run
         // it on a blocking thread.
         let stack_clone = daemon
@@ -428,6 +431,43 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     }
 }
 
+/// The discover list of a Tailcat profile.
+///
+/// The list holds each linked Point with a saved token in the folder of
+/// the profile, with its LINK column. The address is the tunnel address
+/// in the token. A Point with no link stays out, also with a saved
+/// token. A Tailcat network gives no first contact.
+async fn tailcat_discover(daemon: &Daemon, profile_id: &str) -> ServerMsg {
+    let dir = match daemon.network_registry().lock() {
+        Ok(registry) => registry.data_dir().join("net").join(profile_id),
+        Err(_) => return internal_error("lock poisoned"),
+    };
+    let directions = daemon.link_directions();
+    let saved = tokio::task::spawn_blocking(move || crate::network::tailcat::saved_peers(&dir))
+        .await
+        .unwrap_or_default();
+    let points: Vec<DiscoveredPointInfo> = saved
+        .into_iter()
+        .filter_map(|(id, file)| {
+            let full = id.full();
+            let link = directions.get(&full).copied()?;
+            let address = file.tunnel_address()?;
+            Some(DiscoveredPointInfo {
+                device_id: full,
+                short_id: id.short(),
+                addrs: vec![address],
+                port: lptr_transport::DEFAULT_PORT,
+                target_capable: true,
+                link,
+            })
+        })
+        .collect();
+    match encode_result(&DiscoverResult { points }) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
 /// Handle the `paths` command.
 ///
 /// Resolves the target, dials if no live session exists, then returns
@@ -550,6 +590,9 @@ pub(crate) struct PathsModel {
     pub(crate) draining: Option<crate::watch::SessionPath>,
     /// The route hints of the peer, in the order of the hint store.
     pub(crate) hints: Vec<crate::watch::HintRow>,
+    /// One row for each Tailcat network that holds a saved token of the
+    /// peer. The address is the tunnel address of the peer in the token.
+    pub(crate) tailcat: Vec<crate::watch::HintRow>,
 }
 
 impl PathsModel {
@@ -575,14 +618,19 @@ impl PathsModel {
             model.local = cache.get(peer).map(Self::local_of);
             marks.record(hub, Source::Discovery);
         }
-        let data_dir = daemon
-            .network_registry()
-            .lock()
-            .ok()
-            .map(|registry| registry.data_dir().to_path_buf());
-        if let Some(dir) = data_dir {
+        let registry = daemon.network_registry().lock().ok().map(|registry| {
+            let tailcat: Vec<String> = registry
+                .profiles()
+                .iter()
+                .filter(|profile| profile.network_type == crate::network::NetworkType::Tailcat)
+                .map(|profile| profile.id.clone())
+                .collect();
+            (registry.data_dir().to_path_buf(), tailcat)
+        });
+        if let Some((dir, tailcat)) = registry {
             let guard = daemon.route_write().lock().await;
             let device = peer.full();
+            let tailcat_dir = dir.clone();
             let loaded = tokio::task::spawn_blocking(move || {
                 let hints = crate::network::hints::HintStore::load(&dir);
                 crate::watch::hint_rows(&hints, &device)
@@ -593,6 +641,11 @@ impl PathsModel {
                 marks.record(hub, Source::Hints);
             }
             drop(guard);
+            let peer = peer.clone();
+            let rows =
+                tokio::task::spawn_blocking(move || tailcat_rows(&tailcat_dir, &tailcat, &peer))
+                    .await;
+            model.tailcat = rows.unwrap_or_default();
         }
         model
     }
@@ -643,11 +696,27 @@ impl PathsModel {
             });
         }
 
+        // One row for each Tailcat network with a saved token of the peer.
+        for row in &self.tailcat {
+            paths.push(PathInfo {
+                network: row.profile.clone(),
+                address: row.address.clone(),
+                port: row.port,
+                latency_us: None,
+                active: session_profile.flatten() == Some(row.profile.as_str()),
+                draining: false,
+            });
+        }
+
         // A Session can take an overlay profile with no hint, for
         // example an inbound Session. The Session metadata then gives
         // the row, so the path is visible.
         if let Some(Some(active_pid)) = session_profile {
-            let already_listed = self.hints.iter().any(|hint| hint.profile == active_pid);
+            let already_listed = self
+                .hints
+                .iter()
+                .chain(&self.tailcat)
+                .any(|hint| hint.profile == active_pid);
             if !already_listed {
                 let (address, port) = self
                     .active
@@ -675,6 +744,30 @@ impl PathsModel {
         }
         paths
     }
+}
+
+/// The Tailcat rows of one peer.
+///
+/// `profiles` holds the IDs of the Tailcat profiles. A profile gives one
+/// row when its folder holds a saved token of the peer. The address of
+/// the row is the tunnel address in that token. A profile with no token
+/// of the peer gives no row.
+fn tailcat_rows(
+    data_dir: &std::path::Path,
+    profiles: &[String],
+    peer: &DeviceId,
+) -> Vec<crate::watch::HintRow> {
+    profiles
+        .iter()
+        .filter_map(|profile| {
+            let dir = data_dir.join("net").join(profile);
+            crate::network::tailcat::peer_address(&dir, peer).map(|address| crate::watch::HintRow {
+                profile: profile.clone(),
+                address,
+                port: lptr_transport::DEFAULT_PORT,
+            })
+        })
+        .collect()
 }
 
 /// Mark the row of a draining Session in the paths of a peer.
@@ -10418,5 +10511,34 @@ mod tests {
             "a dial past the deadline is a failed connection: {answer:?}"
         );
         assert_eq!(started.elapsed(), crate::NAMED_DIAL_DEADLINE);
+    }
+
+    /// A Tailcat row of the paths model gives one row of its profile. An
+    /// active Session over that profile marks the row active and adds no
+    /// second row.
+    ///
+    /// Falsification: drop the Tailcat profiles from `already_listed`
+    /// in `PathsModel::rows`. A second row of the profile then comes,
+    /// and the count goes RED.
+    #[test]
+    fn a_tailcat_row_is_the_row_of_its_active_session() {
+        let model = PathsModel {
+            active: Some(crate::watch::SessionPath {
+                profile: Some("cat-id".to_string()),
+                addr: Some(("100.64.0.9".to_string(), lptr_transport::DEFAULT_PORT)),
+            }),
+            tailcat: vec![crate::watch::HintRow {
+                profile: "cat-id".to_string(),
+                address: "100.64.0.9".to_string(),
+                port: lptr_transport::DEFAULT_PORT,
+            }],
+            ..PathsModel::default()
+        };
+        let rows = model.rows(None);
+        assert_eq!(rows.len(), 1, "one row of the profile: {rows:?}");
+        assert_eq!(rows[0].network, "cat-id");
+        assert_eq!(rows[0].address, "100.64.0.9");
+        assert_eq!(rows[0].port, lptr_transport::DEFAULT_PORT);
+        assert!(rows[0].active, "the Session took the Tailcat profile");
     }
 }
