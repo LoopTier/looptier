@@ -751,10 +751,10 @@ func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLe
 // that is connected stays: TailcatServerDrop ends it.
 //
 // The call adds each key of the new list to the scrub list of the log
-// bridge before the new list takes effect. It then removes each key of
-// the old list. The scrub list counts the owners of a key, so a key in
-// both lists stays. The close of the server removes the keys of the
-// last list.
+// bridge. It does this before the new list takes effect. It then removes
+// each key of the old list. The scrub list counts the owners of a key, so
+// a key in both lists stays. The close of the server removes the keys of
+// the last list.
 //
 // It returns 0 on success, EBADF for an unknown handle, and -1 for a
 // list that is not valid. A list that is not valid changes nothing.
@@ -1066,10 +1066,10 @@ func TailcatServerClose(h C.int) (rc C.int) {
 // The server knows one tunnel for each client key. Therefore the
 // caller keeps one client for each key and each token.
 //
-// The call adds the token, its pre-shared key, the client key, and its
-// public key to the scrub list of the log bridge. The close of the
-// client removes them. The network map of the client holds the public
-// key, and the client logs that map.
+// The call adds the token and its pre-shared key to the scrub list of
+// the log bridge. It also adds the client key and its public key. The
+// close of the client removes them. The network map of the client holds
+// the public key, and the client logs that map.
 //
 // The caller owns each text and each buffer. The call copies the token
 // and the key, and it keeps no pointer of the caller. The caller

@@ -2091,7 +2091,7 @@ mod tests {
         assert!(life.hold().is_none(), "the life is over after the end");
     }
 
-    /// A path exchange with a linked Point is open and held: its stream
+    /// A path exchange with a linked Point is open and held. Its stream
     /// open waits for the reply of the Session. The dial task for the own
     /// offer then runs to its end. It fails, as the Point has no Path.
     /// The task keeps no trigger for one more exchange: before the

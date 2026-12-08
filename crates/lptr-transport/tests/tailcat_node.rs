@@ -2715,8 +2715,8 @@ fn lan_tailscale_tunnel_the_scrub_list_counts_owners_and_forms() {
 /// peer. The close of the server removes the keys that stay. A client
 /// adds its own public key, and its close removes it.
 ///
-/// The test reads the scrub list through a log line in the form of the
-/// library: a line that names a client by its key text.
+/// The test reads the scrub list through a log line of the library.
+/// That line names a client by its key text.
 #[test]
 fn lan_tailscale_tunnel_the_scrub_list_holds_the_client_keys_of_the_peers() {
     let region = start_test_relay();

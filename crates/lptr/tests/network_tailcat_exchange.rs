@@ -207,7 +207,7 @@ impl Services {
     }
 
     /// Start A and B. `b_link` is the control link time of the record of
-    /// A in B, or nothing for a record with no control link.
+    /// A in B. `None` gives a record with no control link.
     fn start_on(relay: &TestRelay, older: bool, filter: &str, b_link: Option<u64>) -> Self {
         let log = LogSink::install_with(filter);
         let mut a = Service::start();
@@ -668,7 +668,7 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
 ///
 /// Each node runs and lists the other Point. `control request --network
 /// cat` of B and `grant add --network cat` of A each name the tunnel
-/// address of the other Point, so the node resolves the peer. Each
+/// address of the other Point. The node therefore resolves the peer. Each
 /// command exits 1. The message names the other networks as the place of
 /// a link. Neither command dials, and the Session stays. A network name
 /// that no profile has gets the unknown-network error, not the refusal.
@@ -680,7 +680,7 @@ fn lan_tailcat_two_points_of_the_public_source_hold_the_token_of_each_other() {
 /// Falsification: drop the link filter of `tailcat_discover` in
 /// `lptr-daemon/src/router.rs`. C then shows in the list, and the count
 /// goes RED. Let the refusal of `control request` come after the resolve
-/// of the peer: the request of B then runs, and its exit code goes RED.
+/// of the peer. The request of B then runs, and its exit code goes RED.
 #[test]
 fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
     run_case(|relay| async move {
@@ -852,9 +852,10 @@ fn lan_tailcat_a_tailcat_network_lists_linked_points_with_a_token() {
     });
 }
 
-/// The link directions of the record of `peer` in the trust file of the
-/// data folder `dir`: whether the record holds a control grant, and
-/// whether it holds a control link.
+/// Read the link directions of the record of `peer` in the trust file
+/// of the data folder `dir`. The first value tells whether the record
+/// holds a control grant. The second value tells whether the record
+/// holds a control link.
 fn link_directions(dir: &Path, peer: &str) -> (bool, bool) {
     let text = std::fs::read_to_string(dir.join("trust.json")).unwrap_or_default();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
@@ -1859,14 +1860,14 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
 
 /// Two entries of the node of A hold the token of B, so they have one
 /// tunnel address. The entry of a third linked Point C comes first in
-/// the peer list, and it holds its own client key. The server of B
+/// the peer list. That entry holds its own client key. The server of B
 /// admits only the key of the entry of B. The Local Path of A to B goes
 /// away, and the open Session closes. A `point ping` of A passes over
-/// the Tailcat Path: the dial takes the entry of B by its token and its
+/// the Tailcat Path. The dial takes the entry of B by its token and its
 /// own client key.
 ///
 /// Falsification: let the dial of a Point take the first entry with the
-/// tunnel address. The dial of B then uses the client key of C, the
+/// tunnel address. The dial of B then uses the client key of C. The
 /// server of B refuses it, and the ping goes RED.
 #[test]
 fn lan_tailcat_a_ping_takes_the_entry_of_the_point_when_two_entries_share_an_address() {
@@ -2031,8 +2032,8 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
             "both ends remove the Session before the command"
         );
         let dials_before = two.log.lines_with("session dialed").len();
-        // The shell of B starts in a folder of the data folder of B, not
-        // in the home folder of the user.
+        // The shell of B starts in a folder of the data folder of B. It
+        // does not start in the home folder of the user.
         let work = two.b_dir.path().join("work");
         std::fs::create_dir(&work).expect("the work folder of B must exist");
         let work = work.display().to_string();
