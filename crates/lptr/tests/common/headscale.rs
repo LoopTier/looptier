@@ -536,11 +536,17 @@ pub fn joined_address(dir: &std::path::Path, name: &str, bound: Duration) -> Str
 impl LinkedNodes {
     /// Start both Services, join both to the fixture, and link them.
     pub fn start() -> Self {
+        Self::start_with(linked_service)
+    }
+
+    /// Start both Services with `service`, join both to the fixture, and
+    /// link them. `service` starts the Service of one data directory.
+    pub fn start_with(service: impl Fn(&std::path::Path) -> super::ServiceProcess) -> Self {
         let fixture = HeadscaleFixture::start();
         let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
         let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
-        let controller_service = linked_service(controller_dir.path());
-        let target_service = linked_service(target_dir.path());
+        let controller_service = service(controller_dir.path());
+        let target_service = service(target_dir.path());
         join_one(
             controller_dir.path(),
             "t",

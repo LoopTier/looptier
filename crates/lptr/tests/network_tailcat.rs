@@ -1036,3 +1036,102 @@ fn lan_tailcat_three_types_run_in_one_service() {
         "the stop of the Tailscale profile changes no other profile"
     );
 }
+
+/// Run `point ping <point> --network <name>` on the Service of `dir`.
+fn ping_on(dir: &Path, point: &str, name: &str) -> std::process::Output {
+    lptr_cmd(dir)
+        .env("LC_ALL", "C")
+        .args(["point", "ping", point, "--network", name])
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the ping must run")
+}
+
+/// One Service holds a Tailscale profile and a Tailcat profile. A ping
+/// over each profile passes.
+///
+/// Two Services join the headscale fixture and link over it. Each then
+/// adds a Tailcat network on the test relay server. The ping over the
+/// Tailscale profile opens a Session, and the Session carries the token
+/// exchange. The ping over the Tailcat profile then dials the tunnel of
+/// the peer. No profile reaches a public control plane or a public
+/// relay server.
+///
+/// Falsification: let `tailcat_candidates` in `lptr-daemon/src/lib.rs`
+/// give no candidate. The ping over the Tailcat profile then finds no
+/// path, and its exit assertion goes RED.
+#[test]
+fn lan_tailcat_a_tailscale_profile_and_a_tailcat_profile_carry_a_ping_each() {
+    let relay = TestRelay::start();
+    let linked = common::headscale::LinkedNodes::start_with(|dir| relay.service(dir).start());
+    let controller = linked.controller();
+    let target = linked.target();
+    let controller_cat = add_joined(controller, "cat", Some(OWN_RELAY_HOST));
+    let target_cat = add_joined(target, "cat", Some(OWN_RELAY_HOST));
+
+    let pinged = ping_on(controller, &linked.target_short, "t");
+    let (stdout, stderr) = texts(&pinged);
+    assert!(
+        stdout.contains("reply") && !stdout.contains("timeout"),
+        "each probe has a reply: {stdout}"
+    );
+    assert_eq!(
+        pinged.status.code(),
+        Some(0),
+        "the ping over Tailscale: {stderr}"
+    );
+
+    let id_of = |dir: &Path| {
+        lptr_identity::DeviceId::parse(&common::link::self_device_id(dir))
+            .expect("the Device ID must parse")
+    };
+    let (controller_id, target_id) = (id_of(controller), id_of(target));
+    let controller_file = lptr_daemon::network::tailcat::peer_path(
+        &state_folder(controller, &controller_cat),
+        &target_id,
+    );
+    let target_file = lptr_daemon::network::tailcat::peer_path(
+        &state_folder(target, &target_cat),
+        &controller_id,
+    );
+    assert!(
+        poll(Duration::from_secs(60), || controller_file.exists()
+            && target_file.exists()),
+        "both Services hold the token of the other within 60 s"
+    );
+
+    let pinged = ping_on(controller, &linked.target_short, "cat");
+    let (stdout, stderr) = texts(&pinged);
+    assert_eq!(
+        pinged.status.code(),
+        Some(0),
+        "the ping over Tailcat: {stderr}"
+    );
+    assert!(
+        stdout.contains("reply") && !stdout.contains("timeout"),
+        "each probe has a reply: {stdout}"
+    );
+    // The ping leaves its Session open. The active path names the
+    // Tailcat profile and the tunnel address of the Target.
+    let paths = lptr_cmd(controller)
+        .env("LC_ALL", "C")
+        .args(["point", "paths", &linked.target_short, "--json"])
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the path list must run");
+    let paths: serde_json::Value =
+        serde_json::from_slice(&paths.stdout).expect("the path list is JSON");
+    let active: Vec<&serde_json::Value> = paths["paths"]
+        .as_array()
+        .expect("the rows")
+        .iter()
+        .filter(|row| row["active"] == true)
+        .collect();
+    assert_eq!(active.len(), 1, "one active path: {paths}");
+    assert_eq!(active[0]["network"], controller_cat.as_str(), "{paths}");
+    assert_eq!(
+        active[0]["address"],
+        show_json(target, "cat")["address"],
+        "the tunnel address of the Target: {paths}"
+    );
+}
