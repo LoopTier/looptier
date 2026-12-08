@@ -2834,10 +2834,9 @@ mod tests {
         assert_eq!(end, ExchangeEnd::Saved, "a new client key is no equal file");
         assert!(!is_none_answer(&stream), "the own offer");
         let file = load_peer(tmp.path(), &peer()).expect("the file");
-        assert_eq!(**file.peer_token(), token, "the same token");
-        assert_eq!(
-            file.peer_client_key(),
-            client_key_text(&new_key),
+        assert!(**file.peer_token() == token, "the same token");
+        assert!(
+            file.peer_client_key() == client_key_text(&new_key),
             "the new client key"
         );
     }
@@ -2868,7 +2867,7 @@ mod tests {
         let (end, stream, _) = answer_with(&offers, &moved, vec![offer_body("tailcat", &token)]);
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
         assert!(is_none_answer(&stream), "a failed check gets path_none");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file stays");
+        assert!(std::fs::read(&path).unwrap() == bytes, "the file stays");
     }
 
     /// An offer with the saved values and a higher number moves the
@@ -2894,7 +2893,7 @@ mod tests {
         assert_eq!(end, ExchangeEnd::Stale, "25 is not higher than 30");
         assert!(is_none_answer(&stream), "path_none");
         let file = load_peer(tmp.path(), &peer()).expect("the file");
-        assert_eq!(**file.peer_token(), first, "the first values stay");
+        assert!(**file.peer_token() == first, "the first values stay");
     }
 
     /// A Session with no command sender reads as closed. An offer on it

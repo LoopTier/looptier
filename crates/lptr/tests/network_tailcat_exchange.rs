@@ -1767,12 +1767,25 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
             "both ends remove the Session before the command"
         );
         let dials_before = two.log.lines_with("session dialed").len();
+        // The shell of B starts in a folder of the data folder of B, not
+        // in the home folder of the user.
+        let work = two.b_dir.path().join("work");
+        std::fs::create_dir(&work).expect("the work folder of B must exist");
+        let work = work.display().to_string();
 
         // One command. The shell of B computes the word, so only a run of
         // the command on B prints it.
         let exec = lptr(
             two.a.dir(),
-            &["terminal", "exec", &prefix, "--", "echo tunnel-$((6*7))"],
+            &[
+                "terminal",
+                "exec",
+                &prefix,
+                "--cwd",
+                &work,
+                "--",
+                "echo tunnel-$((6*7))",
+            ],
         )
         .await;
         assert_eq!(
@@ -1794,7 +1807,8 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
             let mut shell = PtyClient::spawn(
                 &dir,
                 &[
-                    "terminal", "new", &target, "--name", "tunnel", "--shell", "/bin/sh",
+                    "terminal", "new", &target, "--name", "tunnel", "--cwd", &work, "--shell",
+                    "/bin/sh",
                 ],
                 &[],
                 80,
@@ -1893,8 +1907,9 @@ fn needles(value: &str) -> [String; 2] {
 /// peers`, `point paths`, and `status` with `--json`. It also runs
 /// `network list`, which has a text form only. No
 /// output, no log of A or B, and no `networks.json` holds a value or its
-/// end. The help of `network add tailcat` and `network set` names no
-/// token.
+/// end. B stops before the search, so the search reads its whole log.
+/// The help of `network add tailcat` and `network set` names no token,
+/// on stdout and on stderr. No failure message prints a value.
 ///
 /// Falsification: let the save of a peer file log the token of the peer
 /// at the level `trace`. The log of a Service then holds the token, and
@@ -1902,7 +1917,7 @@ fn needles(value: &str) -> [String; 2] {
 #[test]
 fn lan_tailcat_no_log_and_no_output_holds_a_token() {
     run_case(|relay| async move {
-        let two = Services::start_with_log(&relay, false, "trace");
+        let mut two = Services::start_with_log(&relay, false, "trace");
         two.open_session().await;
         add_tailcat(two.a.dir()).await;
         add_tailcat(two.b_dir.path()).await;
@@ -1948,12 +1963,9 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
             ];
             for args in commands {
                 let output = lptr(dir, args).await;
-                assert_eq!(
-                    output.status.code(),
-                    Some(0),
-                    "{args:?} passes: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
+                // The message names the command and its status only. An
+                // error text can hold a secret value.
+                assert_eq!(output.status.code(), Some(0), "{args:?} passes");
                 for stream in [&output.stdout, &output.stderr] {
                     let text = String::from_utf8_lossy(stream);
                     assert!(
@@ -1970,36 +1982,47 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
             );
         }
 
-        let a_trace = two.log.lines_with(" TRACE ").len();
-        let b_trace = two
-            .b
-            .captured_stderr()
-            .iter()
-            .filter(|line| line.contains(" TRACE "))
-            .count();
-        assert!(a_trace > 0 && b_trace > 0, "both logs hold trace lines");
-        let a_hits = secrets
-            .iter()
-            .filter(|value| !two.log.lines_with(value).is_empty())
-            .count();
-        assert_eq!(a_hits, 0, "the log of A holds no secret value");
-        let b_log = two.b.captured_stderr().join("\n");
-        assert_eq!(
-            holds_a_secret(&b_log).len(),
-            0,
-            "the log of B holds no secret value"
-        );
-
         for args in [
             &["network", "add", "tailcat", "--help"][..],
             &["network", "set", "--help"][..],
         ] {
             let help = lptr(two.a.dir(), args).await;
             assert_eq!(help.status.code(), Some(0), "{args:?} passes");
-            let text = String::from_utf8_lossy(&help.stdout).to_lowercase();
+            let mut text = String::from_utf8_lossy(&help.stdout).to_lowercase();
+            text.push_str(&String::from_utf8_lossy(&help.stderr).to_lowercase());
             assert!(!text.is_empty(), "{args:?} prints its help");
-            assert!(!text.contains("token"), "{args:?} names no token: {text}");
+            assert!(!text.contains("token"), "{args:?} names no token");
         }
+
+        // B stops first, so its capture holds the whole log, also its
+        // last lines. The search reads the raw bytes of both streams.
+        let capture = two.b.stop_and_collect();
+        assert!(
+            capture.stdout_read_error.is_none() && capture.stderr_read_error.is_none(),
+            "the capture of B is complete"
+        );
+        let a_log = two.log.lines_with("").join("\n");
+        let b_log = String::from_utf8_lossy(&capture.stderr);
+        assert!(a_log.contains(" TRACE "), "the log of A holds trace lines");
+        assert!(b_log.contains(" TRACE "), "the log of B holds trace lines");
+        let holds_bytes = |bytes: &[u8], value: &str| {
+            bytes
+                .windows(value.len())
+                .any(|window| window == value.as_bytes())
+        };
+        // The messages give counts only, never a value.
+        let a_hits = secrets
+            .iter()
+            .filter(|value| holds_bytes(a_log.as_bytes(), value))
+            .count();
+        assert_eq!(a_hits, 0, "the log of A holds no secret value");
+        let b_hits = secrets
+            .iter()
+            .filter(|value| {
+                holds_bytes(&capture.stderr, value) || holds_bytes(&capture.stdout, value)
+            })
+            .count();
+        assert_eq!(b_hits, 0, "the log of B holds no secret value");
     });
 }
 
