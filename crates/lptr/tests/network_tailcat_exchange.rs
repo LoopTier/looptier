@@ -2498,6 +2498,93 @@ fn lan_tailcat_the_dial_for_a_new_offer_opens_no_exchange_of_its_own() {
     });
 }
 
+/// Two linked Services hold no open Session. The Local entry of B in A
+/// points at a listener of the test, which never answers. Only A adds a
+/// Tailcat network, and its node start dials B for the new offer. That
+/// dial connects to the listener and waits in its handshake. It holds
+/// the dial gate of B. The entry then points at B again, and a ping of
+/// A to B starts. The ping waits at the gate and does not dial. The
+/// test closes the held connection, so the dial for the offer fails and
+/// frees the gate. The ping then dials B and passes.
+///
+/// Falsification: let the dial for the offer run outside the dial gate.
+/// The gate of B is then free during the held handshake, and the check
+/// of the hold goes RED.
+#[test]
+fn lan_tailcat_a_ping_waits_at_the_gate_while_the_dial_for_an_offer_holds_it() {
+    run_case(|relay| async move {
+        let two = Services::start(&relay, false);
+        assert_eq!(two.session_id(), None, "no open Session before the add");
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("the listener of the test binds");
+        let held_port = listener
+            .local_addr()
+            .expect("the listener has an address")
+            .port();
+        let point_at = |port: u16| {
+            let mut cache = two
+                .a
+                .daemon()
+                .discovery_cache()
+                .lock()
+                .expect("the discovery cache lock");
+            let mut point = cache
+                .get(&two.b_id)
+                .expect("A holds a Local entry of B")
+                .clone();
+            point.port = port;
+            cache.insert(point);
+        };
+        point_at(held_port);
+        let walks = two.a.daemon().dial_count();
+
+        add_tailcat(two.a.dir()).await;
+        let (held, _) = tokio::time::timeout(EXCHANGE_WAIT, listener.accept())
+            .await
+            .expect("the dial for the offer reaches the listener within 60 s")
+            .expect("the listener takes the connection");
+        assert_eq!(two.a.daemon().dial_count(), walks + 1, "one dial walk of A");
+        assert!(
+            !dial_gate_is_free(&two),
+            "the dial for the offer holds the dial gate of B"
+        );
+
+        point_at(two.b.port);
+        let dir = two.a.dir().to_path_buf();
+        let b_full = two.b_id.full();
+        let ping = tokio::spawn(async move { lptr(&dir, &["point", "ping", &b_full]).await });
+        // The ping cannot end while the gate holds it. A ping beside the
+        // gate dials B at once and ends within this bound.
+        let ended = wait_until(Duration::from_secs(3), || ping.is_finished()).await;
+        assert!(!ended, "the ping waits while the dial for the offer runs");
+        assert_eq!(
+            two.a.daemon().dial_count(),
+            walks + 1,
+            "the ping does not dial while the gate holds it"
+        );
+        assert_eq!(two.session_id(), None, "no Session opens during the hold");
+
+        drop(held);
+        let pinged = ping.await.expect("the ping task ends");
+        assert_eq!(
+            pinged.status.code(),
+            Some(0),
+            "the ping of A passes after the dial for the offer: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        assert_eq!(
+            two.a.daemon().dial_count(),
+            walks + 2,
+            "the ping dials after the dial for the offer"
+        );
+        assert!(
+            two.session_id().is_some(),
+            "the Session of the ping is open"
+        );
+    });
+}
+
 /// Two linked Points hold the token of each other, and a Tailcat Path is
 /// their only Path. B of this fixture is the Point with the new token.
 /// B runs in its own process, so it can start again.
