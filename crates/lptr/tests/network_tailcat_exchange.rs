@@ -1696,6 +1696,107 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
     });
 }
 
+/// Two entries of the node of A hold the token of B, so they have one
+/// tunnel address. The entry of a third linked Point C comes first in
+/// the peer list, and it holds its own client key. The server of B
+/// admits only the key of the entry of B. The Local Path of A to B goes
+/// away, and the open Session closes. A `point ping` of A passes over
+/// the Tailcat Path: the dial takes the entry of B by its token and its
+/// own client key.
+///
+/// Falsification: let the dial of a Point take the first entry with the
+/// tunnel address. The dial of B then uses the client key of C, the
+/// server of B refuses it, and the ping goes RED.
+#[test]
+fn lan_tailcat_a_ping_takes_the_entry_of_the_point_when_two_entries_share_an_address() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        two.a.listen().await;
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        let (a_file, _) = two
+            .b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        let (a_net, b_full) = (profile_id(&two.a_profile()), two.b_id.full());
+
+        // C is a linked Point of A whose Device ID sorts before that of
+        // B. The peer list of the node then holds the entry of C first.
+        let c_dir = (0..64)
+            .map(|_| {
+                let dir = tempfile::TempDir::new().expect("the data folder of C must exist");
+                write_identity(dir.path());
+                dir
+            })
+            .find(|dir| common::seeded::identity_id(dir.path()).0 < b_full)
+            .expect("one of 64 new Device IDs sorts before that of B");
+        let c_id = two.a.seed_peer_record(c_dir.path(), "c");
+        let mut c_file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(two.a_file()).expect("the peer file of A for B"))
+                .expect("the peer file is JSON");
+        let (c_key, _) = lptr_transport::tailcat::new_keys().expect("a new client key");
+        c_file["own_client_key"] = serde_json::Value::String(c_key.to_string());
+        c_file
+            .as_object_mut()
+            .expect("the peer file is an object")
+            .remove("confirmed_offer");
+        let c_path = lptr_daemon::network::tailcat::peer_path(&two.a_profile(), &c_id);
+        std::fs::write(
+            &c_path,
+            serde_json::to_vec(&c_file).expect("the peer file of C serializes"),
+        )
+        .expect("the peer file of C is written");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&c_path, std::fs::Permissions::from_mode(0o600))
+            .expect("the peer file of C takes mode 0600");
+        let c_loaded = load_peer(&two.a_profile(), &c_id).expect("the peer file of C parses");
+        assert!(
+            c_loaded.tunnel_address().is_some()
+                && c_loaded.tunnel_address() == a_file.tunnel_address(),
+            "the entries of B and C have one tunnel address"
+        );
+        assert!(
+            c_loaded.own_client_key() != a_file.own_client_key(),
+            "the entries of B and C have two client keys"
+        );
+        let paths = std::sync::Arc::clone(two.a.daemon().tailcat_paths());
+        let applied = tokio::task::spawn_blocking(move || paths.apply_peers())
+            .await
+            .expect("the peer list task ends");
+        assert!(applied, "the node of A takes the entries of B and C");
+
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the ping of A"
+        );
+
+        let pinged = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
+        assert_eq!(pinged.status.code(), Some(0), "the ping of A passes");
+        assert_eq!(
+            a_session_profile(&two),
+            Some(a_net),
+            "A dialed B over its Tailcat profile"
+        );
+    });
+}
+
 /// The profile of the Session of A with B, or nothing.
 fn a_session_profile(two: &Services) -> Option<String> {
     let table = two
