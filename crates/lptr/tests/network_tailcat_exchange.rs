@@ -1710,10 +1710,10 @@ fn sha256_of(path: &Path) -> Vec<u8> {
 /// Two linked Points hold the token of each other. The Local Path of A
 /// to B goes away, and the open Session closes. A then runs one command
 /// on B and types one line in a terminal session on B. A also copies a
-/// file of 1 MiB to B and back. Each step gives the result of a Local Path. The
-/// copy back has the SHA-256 value of the file of A. Each dial of A after
-/// the close names the Tailcat profile of A, and the Session of A uses
-/// that profile.
+/// file of 1 MiB to B and back. Each step gives the result of a Local
+/// Path. The copy back has the SHA-256 value of the file of A. Each dial
+/// of A after the close names the Tailcat profile of A. The Session of A
+/// uses that profile.
 ///
 /// Falsification: let `walk_plan` give no Tailcat candidate. A then has
 /// no Path to B, and the command of A goes RED.
@@ -1869,7 +1869,7 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
 }
 
 /// The texts to search for one secret value: the whole value and its
-/// last 24 characters, so a part of the value counts too.
+/// last 24 characters. A part of the value then counts too.
 fn needles(value: &str) -> [String; 2] {
     let tail = value
         .char_indices()
