@@ -2160,7 +2160,7 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
 ///
 /// The log reader of a route and its sink thread carry these names. The
 /// kernel keeps the first 15 bytes of a thread name, so the call compares
-/// a prefix. The reader ends at the close of its route, and the sink ends
+/// a prefix. The reader ends at the close of its route. The sink ends
 /// after it wrote the last line of the reader. A count of zero therefore
 /// shows that each line of a closed route is in the log of the process.
 ///
@@ -2200,7 +2200,7 @@ fn needles(value: &str) -> [String; 2] {
 /// The help of `network add tailcat` and `network set` names no token,
 /// on stdout and on stderr. No failure message prints a value.
 ///
-/// A then removes B, and the next apply of its peer list takes the
+/// A then removes B. The next apply of the peer list of A takes the
 /// client key of B from the allow list of A. B still holds the token of
 /// A, so its ping knocks at the server of A, which refuses B. The line
 /// of the refusal names the client key of B. The ping of B fails, and
