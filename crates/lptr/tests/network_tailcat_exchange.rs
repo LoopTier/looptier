@@ -3118,9 +3118,10 @@ fn lan_tailcat_a_forced_relay_reads_relay_and_carries_a_session() {
     });
 }
 
-/// The watch of `network peers` on A prints one `updated` row with the
-/// `direct` path within 10 s of the lift of the knob. In the next 15 s,
-/// only the latency of the tunnel changes, and the watch prints no row.
+/// A runs the watch of `network peers`, and the test lifts the knob.
+/// Within 10 s, the watch prints one `updated` row with the `direct`
+/// path. In the next 15 s, only the latency of the tunnel changes, and
+/// the watch prints no row.
 ///
 /// Falsification: let the watch view count the latency as a change.
 /// The 15 s check goes RED. Let the node send no report after a path
