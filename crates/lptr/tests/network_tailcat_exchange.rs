@@ -15,7 +15,7 @@ mod common;
 
 use common::log_sink::LogSink;
 use common::pty::{PTY_BOUND, PtyClient};
-use common::seeded::{Markers, write_trust};
+use common::seeded::{Markers, SEEDED_NAME, write_trust};
 use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay, peer_names};
 use common::threads::named_threads;
@@ -26,7 +26,9 @@ use lptr_daemon::network::tailcat::{PathStop, PeerFile, load_peer, offer_mark};
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
-use lptr_transport::tailcat::{NO_PATH_PURPOSE_VAR, set_test_map_url, set_test_relay_region};
+use lptr_transport::tailcat::{
+    NO_PATH_PURPOSE_VAR, set_test_force_relay, set_test_map_url, set_test_relay_region,
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -2826,5 +2828,350 @@ fn lan_tailcat_a_new_token_reaches_the_peer_over_the_tunnel() {
             "the ping of A: {}",
             String::from_utf8_lossy(&pinged.stderr)
         );
+    });
+}
+
+/// The wait for a row change of `network peers`: two path reads of 5 s.
+const ROW_WAIT: Duration = Duration::from_secs(10);
+
+/// The JSON rows of `network peers cat --json` on the Service of `dir`.
+async fn peer_rows(dir: &Path) -> Vec<serde_json::Value> {
+    let output = lptr(dir, &["network", "peers", NETWORK, "--json"]).await;
+    assert!(
+        output.status.success(),
+        "the peers command must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the peers output is JSON");
+    value["peers"].as_array().cloned().unwrap_or_default()
+}
+
+/// The one JSON row of the Service of `dir`.
+async fn only_row(dir: &Path) -> serde_json::Value {
+    let rows = peer_rows(dir).await;
+    assert_eq!(rows.len(), 1, "one row: {rows:?}");
+    rows[0].clone()
+}
+
+/// The cells of the table row of `address` after the ADDRESS cell, on
+/// the Service of `dir`. The first cells of the row are `name` and
+/// `address`.
+async fn table_tail(dir: &Path, name: &str, address: &str) -> Vec<String> {
+    let output = lptr(dir, &["network", "peers", NETWORK]).await;
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "the peers table: {text}");
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines
+        .iter()
+        .find(|line| line.starts_with("NAME"))
+        .unwrap_or_else(|| panic!("the header row: {text}"));
+    let heads: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(
+        heads,
+        ["NAME", "ADDRESS", "PRESENCE", "PATH", "LATENCY"],
+        "{text}"
+    );
+    let row = lines
+        .iter()
+        .find(|line| line.contains(address))
+        .unwrap_or_else(|| panic!("the row of {address}: {text}"));
+    let (head, tail) = row
+        .split_once(address)
+        .unwrap_or_else(|| panic!("the address cell: {text}"));
+    assert_eq!(head.trim(), name, "the NAME cell: {text}");
+    tail.split_whitespace().map(str::to_string).collect()
+}
+
+/// Whether the one row of the Service of `dir` reads `presence` and
+/// `path`, and the relay `relay`.
+async fn row_reads(dir: &Path, presence: &str, path: &str, relay: Option<&str>) -> bool {
+    let rows = peer_rows(dir).await;
+    rows.len() == 1
+        && rows[0]["presence"] == presence
+        && rows[0]["path"] == path
+        && rows[0]["relay"].as_str() == relay
+}
+
+/// Wait until the one row of the Service of `dir` reads `presence`,
+/// `path`, and `relay`. Give whether it did inside `bound`.
+async fn wait_row(
+    dir: &Path,
+    bound: Duration,
+    presence: &str,
+    path: &str,
+    relay: Option<&str>,
+) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        if row_reads(dir, presence, path, relay).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Two linked Services after an exchange, with the Local Path as the
+/// Path of the open Session. Each node lists the other Point.
+async fn exchanged(relay: &TestRelay) -> Services {
+    let mut two = Services::start(relay, false);
+    // The listener gives A the values of the handshake, so the node of A
+    // accepts the dial of B.
+    two.a.listen().await;
+    two.open_session().await;
+    add_tailcat(two.a.dir()).await;
+    add_tailcat(two.b_dir.path()).await;
+    two.b_marked(EXCHANGE_WAIT)
+        .await
+        .expect("both peer files exist within 60 s");
+    assert!(
+        node_lists_a_peer(two.a.dir()).await,
+        "the node of A lists B"
+    );
+    assert!(
+        node_lists_a_peer(two.b_dir.path()).await,
+        "the node of B lists A"
+    );
+    two
+}
+
+/// Each Service lists the other Point with its name and its tunnel
+/// address. With no tunnel up, PRESENCE reads `unknown` and PATH reads
+/// `-`. The JSON row has `path`, `relay`, and `latency_ms`, each null. A
+/// `point ping` of A over the Tailcat network dials the tunnel. Within
+/// 10 s, each Service then reads `online` and `direct`.
+///
+/// Falsification: let `overlay_peers` give `online` with no tunnel. The
+/// first PRESENCE check goes RED. Let the path read of the node run only
+/// once. The wait for `online` goes RED.
+#[test]
+fn lan_tailcat_peers_lists_each_linked_point_and_a_ping_reads_direct() {
+    run_case(|relay| async move {
+        let two = exchanged(&relay).await;
+        let a_address = own_tunnel_address(two.a.dir()).await;
+        let b_address = own_tunnel_address(two.b_dir.path()).await;
+        let ends = [
+            (two.a.dir(), "b", b_address.as_str()),
+            (two.b_dir.path(), SEEDED_NAME, a_address.as_str()),
+        ];
+        for (dir, name, address) in ends {
+            let row = only_row(dir).await;
+            assert_eq!(row["name"], name, "{row}");
+            assert_eq!(row["address"], address, "{row}");
+            assert_eq!(row["presence"], "unknown", "no tunnel is up: {row}");
+            for field in ["path", "relay", "latency_ms"] {
+                assert!(
+                    row.get(field).is_some_and(serde_json::Value::is_null),
+                    "the row has a null {field}: {row}"
+                );
+            }
+            assert_eq!(
+                table_tail(dir, name, address).await,
+                ["unknown", "-", "-"],
+                "the PRESENCE, PATH, and LATENCY cells"
+            );
+        }
+
+        let pinged = lptr(
+            two.a.dir(),
+            &["point", "ping", "--network", NETWORK, &two.b_id.full()],
+        )
+        .await;
+        assert!(
+            pinged.status.success(),
+            "the ping of A: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        let pinged_at = Instant::now();
+        for (dir, name, address) in ends {
+            let left = ROW_WAIT.saturating_sub(pinged_at.elapsed());
+            assert!(
+                wait_row(dir, left, "online", "direct", None).await,
+                "{name} reads online and direct within 10 s: {:?}",
+                peer_rows(dir).await
+            );
+            assert_eq!(
+                table_tail(dir, name, address).await[..2],
+                ["online".to_string(), "direct".to_string()],
+                "the PRESENCE and PATH cells"
+            );
+        }
+    });
+}
+
+/// The test knob holds each tunnel of the test process on the relay
+/// server. The drop lifts the knob.
+struct ForceRelay;
+
+impl ForceRelay {
+    /// Hold each tunnel of the test process on the relay server.
+    fn on() -> Self {
+        set_test_force_relay(true);
+        Self
+    }
+}
+
+impl Drop for ForceRelay {
+    fn drop(&mut self) {
+        set_test_force_relay(false);
+    }
+}
+
+/// The code of the region of the test relay server.
+fn region_code(relay: &TestRelay) -> String {
+    let region: serde_json::Value =
+        serde_json::from_str(relay.region()).expect("the region is JSON");
+    region["RegionCode"]
+        .as_str()
+        .expect("the region has a code")
+        .to_string()
+}
+
+/// Two linked Services with a Tailcat Path as the only Path, and the
+/// knob on. A opens a terminal session on B over the Tailcat Path, and
+/// types one line. The shell of B answers the line.
+async fn relayed(relay: &TestRelay) -> (Services, ForceRelay) {
+    let two = exchanged(relay).await;
+    let knob = ForceRelay::on();
+    let a_net = profile_id(&two.a_profile());
+    let a_closed = || two.log.lines_with("linked session closed").len();
+    let b_closed = || two.b_lines_with("linked session closed");
+    // The Local Path goes away, and the open Session closes.
+    two.a
+        .daemon()
+        .discovery_cache()
+        .lock()
+        .expect("the discovery cache lock")
+        .remove(&two.b_id);
+    let (a_before, b_before) = (a_closed(), b_closed());
+    close_session(&two);
+    assert!(
+        wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+            && b_closed() > b_before)
+        .await,
+        "both ends remove the Session before the terminal session"
+    );
+    let work = two.b_dir.path().join("work");
+    std::fs::create_dir(&work).expect("the work folder of B must exist");
+    let work = work.display().to_string();
+    let (dir, target) = (two.a.dir().to_path_buf(), two.b_id.full()[..12].to_string());
+    let (seen, screen, exit) = tokio::task::spawn_blocking(move || {
+        let mut shell = PtyClient::spawn(
+            &dir,
+            &[
+                "terminal", "new", &target, "--name", "relayed", "--cwd", &work, "--shell",
+                "/bin/sh",
+            ],
+            &[],
+            80,
+            24,
+        );
+        shell.type_bytes(b"echo line-$((6*7))\r");
+        let seen = shell.wait_text("line-42", COMMAND_BOUND);
+        let screen = shell.screen_text();
+        shell.type_bytes(DETACH);
+        let exit = shell.wait_exit(PTY_BOUND).and_then(|status| status.code());
+        (seen, screen, exit)
+    })
+    .await
+    .expect("the terminal task must end");
+    assert!(seen, "the shell of B answers the typed line: {screen}");
+    assert_eq!(exit, Some(0), "the detach exits with 0: {screen}");
+    assert_eq!(
+        a_session_profile(&two).as_deref(),
+        Some(a_net.as_str()),
+        "the terminal session uses the Tailcat Path"
+    );
+    (two, knob)
+}
+
+/// The test knob holds the tunnel on the test relay server. A terminal
+/// session over the Tailcat Path works. After 10 s, the row of each
+/// Service reads `relay` with the code of the test relay region. A, the
+/// dialer, names the region of its token. B, the server end, reads the
+/// region from the empty current address of its client.
+///
+/// Falsification: let the path read give `direct` for a relayed tunnel.
+/// The relay check goes RED. Build the knob as a call with no effect.
+/// The tunnel then goes direct, and the relay check goes RED.
+#[test]
+fn lan_tailcat_a_forced_relay_reads_relay_and_carries_a_session() {
+    run_case(|relay| async move {
+        let (two, _knob) = relayed(&relay).await;
+        let code = region_code(&relay);
+        tokio::time::sleep(ROW_WAIT).await;
+        for (dir, side) in [(two.a.dir(), "A"), (two.b_dir.path(), "B")] {
+            let row = only_row(dir).await;
+            assert_eq!(row["presence"], "online", "{side}: {row}");
+            assert_eq!(row["path"], "relay", "{side}: {row}");
+            assert_eq!(row["relay"], code.as_str(), "{side}: {row}");
+        }
+        let b_address = own_tunnel_address(two.b_dir.path()).await;
+        assert_eq!(
+            table_tail(two.a.dir(), "b", &b_address).await[..3],
+            ["online".to_string(), "relay".to_string(), code.to_string()],
+            "the PATH cell of A reads the region"
+        );
+    });
+}
+
+/// The watch of `network peers` on A prints one `updated` row with the
+/// `direct` path within 10 s of the lift of the knob. In the next 15 s,
+/// only the latency of the tunnel changes, and the watch prints no row.
+///
+/// Falsification: let the watch view count the latency as a change.
+/// The 15 s check goes RED. Let the node send no report after a path
+/// read. The wait for the `updated` row goes RED.
+#[test]
+fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
+    run_case(|relay| async move {
+        let (two, knob) = relayed(&relay).await;
+        let code = region_code(&relay);
+        assert!(
+            wait_row(two.a.dir(), ROW_WAIT, "online", "relay", Some(&code)).await,
+            "A reads the relay before the watch: {:?}",
+            peer_rows(two.a.dir()).await
+        );
+        let dir = two.a.dir().to_path_buf();
+        let lines = tokio::task::spawn_blocking(move || {
+            let mut watch = common::watch::WatchChild::spawn(
+                &dir,
+                &["network", "peers", NETWORK, "--watch", "--json"],
+                "C",
+            );
+            let snapshot = watch.next(COMMAND_BOUND).1;
+            drop(knob);
+            let lifted = Instant::now();
+            let mut early = Vec::new();
+            while let Some((_, line)) = watch.try_next(ROW_WAIT.saturating_sub(lifted.elapsed())) {
+                let direct = serde_json::from_str::<serde_json::Value>(&line)
+                    .is_ok_and(|value| value["row"]["path"] == "direct");
+                early.push(line);
+                if direct {
+                    break;
+                }
+            }
+            let mut late = Vec::new();
+            while let Some((_, line)) = watch.try_next(Duration::from_secs(15)) {
+                late.push(line);
+            }
+            (snapshot, early, late)
+        })
+        .await
+        .expect("the watch task must end");
+        let (snapshot, early, late) = lines;
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&snapshot).expect("the snapshot is JSON");
+        assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+        assert_eq!(snapshot["peers"][0]["path"], "relay", "{snapshot}");
+        assert_eq!(early.len(), 1, "one row within 10 s: {early:?}");
+        let row: serde_json::Value = serde_json::from_str(&early[0]).expect("the row is JSON");
+        assert_eq!(row["kind"], "updated", "{row}");
+        assert_eq!(row["row"]["path"], "direct", "{row}");
+        assert!(row["row"]["relay"].is_null(), "{row}");
+        assert!(late.is_empty(), "no row for a latency change: {late:?}");
     });
 }

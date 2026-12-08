@@ -53,7 +53,8 @@ pub fn identity_id(data_dir: &Path) -> (String, String) {
 }
 
 /// The display name of a seeded record.
-const SEEDED_NAME: &str = "peer";
+#[allow(dead_code)]
+pub const SEEDED_NAME: &str = "peer";
 
 /// A display name that no terminal must receive as it stands.
 ///
