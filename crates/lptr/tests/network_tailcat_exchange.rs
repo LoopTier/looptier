@@ -1888,14 +1888,16 @@ fn lan_tailcat_a_ping_takes_the_entry_of_the_point_when_two_entries_share_an_add
 
         // C is a linked Point of A whose Device ID sorts before that of
         // B. The peer list of the node then holds the entry of C first.
-        let c_dir = (0..64)
+        // The IDs are random. The ID of B sorts before all 4096 tries in
+        // about one run of 4097.
+        let c_dir = (0..4096)
             .map(|_| {
                 let dir = tempfile::TempDir::new().expect("the data folder of C must exist");
                 write_identity(dir.path());
                 dir
             })
             .find(|dir| common::seeded::identity_id(dir.path()).0 < b_full)
-            .expect("one of 64 new Device IDs sorts before that of B");
+            .expect("one of 4096 new Device IDs sorts before that of B");
         let c_id = two.a.seed_peer_record(c_dir.path(), "c");
         let mut c_file: serde_json::Value =
             serde_json::from_slice(&std::fs::read(two.a_file()).expect("the peer file of A for B"))
