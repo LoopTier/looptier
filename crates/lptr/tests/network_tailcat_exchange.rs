@@ -14,6 +14,7 @@
 mod common;
 
 use common::log_sink::LogSink;
+use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, write_trust};
 use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay, peer_names};
@@ -48,6 +49,9 @@ const BLOCKED_DISCOVERY: &str = "the DNS-SD daemon is not available";
 
 /// The name of the Tailcat network of each Service.
 const NETWORK: &str = "cat";
+
+/// The detach key of a terminal session: Ctrl-\ and then d.
+const DETACH: &[u8] = b"\x1cd";
 
 /// The log filter of both Services: the lines of the exchange and of
 /// the gate are at the `debug` level.
@@ -1675,6 +1679,186 @@ fn lan_tailcat_a_ping_passes_with_the_other_path_gone() {
             let routes = hints.hints_for_device(peer);
             assert!(routes.is_empty(), "no route in paths.json: {routes:?}");
         }
+    });
+}
+
+/// The profile of the Session of A with B, or nothing.
+fn a_session_profile(two: &Services) -> Option<String> {
+    let table = two
+        .a
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the session table lock must hold");
+    table
+        .get(&two.b_id)
+        .and_then(|session| session.connected_profile().map(str::to_string))
+}
+
+/// The SHA-256 value of the bytes of one file.
+fn sha256_of(path: &Path) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).expect("the file must read")).to_vec()
+}
+
+/// Two linked Points hold the token of each other. The Local Path of A
+/// to B goes away, and the open Session closes. A then runs one command
+/// on B and types one line in a terminal session on B. A also copies a
+/// file of 1 MiB to B and back. Each step gives the result of a Local Path. The
+/// copy back has the SHA-256 value of the file of A. Each dial of A after
+/// the close names the Tailcat profile of A, and the Session of A uses
+/// that profile.
+///
+/// Falsification: let `walk_plan` give no Tailcat candidate. A then has
+/// no Path to B, and the command of A goes RED.
+#[test]
+fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        // The listener gives A the values of the handshake, so the node
+        // of A accepts the dial of B.
+        two.a.listen().await;
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B lists A"
+        );
+        let a_net = profile_id(&two.a_profile());
+        let prefix = two.b_id.full()[..12].to_string();
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+
+        // The Local Path goes away, and the open Session closes.
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the command"
+        );
+        let dials_before = two.log.lines_with("session dialed").len();
+
+        // One command. The shell of B computes the word, so only a run of
+        // the command on B prints it.
+        let exec = lptr(
+            two.a.dir(),
+            &["terminal", "exec", &prefix, "--", "echo tunnel-$((6*7))"],
+        )
+        .await;
+        assert_eq!(
+            exec.status.code(),
+            Some(0),
+            "the command passes: {}",
+            String::from_utf8_lossy(&exec.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&exec.stdout), "tunnel-42\n");
+        assert_eq!(
+            a_session_profile(&two).as_deref(),
+            Some(a_net.as_str()),
+            "the command uses the Tailcat Path"
+        );
+
+        // One terminal session with one typed line.
+        let (dir, target) = (two.a.dir().to_path_buf(), prefix.clone());
+        let (seen, screen, exit) = tokio::task::spawn_blocking(move || {
+            let mut shell = PtyClient::spawn(
+                &dir,
+                &[
+                    "terminal", "new", &target, "--name", "tunnel", "--shell", "/bin/sh",
+                ],
+                &[],
+                80,
+                24,
+            );
+            shell.type_bytes(b"echo line-$((6*7))\r");
+            let seen = shell.wait_text("line-42", COMMAND_BOUND);
+            let screen = shell.screen_text();
+            shell.type_bytes(DETACH);
+            let exit = shell.wait_exit(PTY_BOUND).and_then(|status| status.code());
+            (seen, screen, exit)
+        })
+        .await
+        .expect("the terminal task must end");
+        assert!(seen, "the shell of B answers the typed line: {screen}");
+        assert_eq!(exit, Some(0), "the detach exits with 0: {screen}");
+        assert_eq!(
+            a_session_profile(&two).as_deref(),
+            Some(a_net.as_str()),
+            "the terminal session uses the Tailcat Path"
+        );
+
+        // A file of 1 MiB to B and back.
+        let local = tempfile::TempDir::new().expect("the local folder must exist");
+        let (sent, back) = (local.path().join("sent.bin"), local.path().join("back.bin"));
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let bytes: Vec<u8> = (0..(1 << 20))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        std::fs::write(&sent, &bytes).expect("the file must be written");
+        let far = two.b_dir.path().join("far.bin");
+        let remote = format!("{prefix}:{}", far.display());
+        let sent_text = sent.display().to_string();
+        let put = lptr(two.a.dir(), &["file", "put", &sent_text, &remote]).await;
+        assert_eq!(
+            put.status.code(),
+            Some(0),
+            "the copy to B passes: {}",
+            String::from_utf8_lossy(&put.stderr)
+        );
+        let back_text = back.display().to_string();
+        let get = lptr(two.a.dir(), &["file", "get", &remote, &back_text]).await;
+        assert_eq!(
+            get.status.code(),
+            Some(0),
+            "the copy back passes: {}",
+            String::from_utf8_lossy(&get.stderr)
+        );
+        assert_eq!(
+            std::fs::metadata(&back).map(|meta| meta.len()).ok(),
+            Some(1 << 20)
+        );
+        assert_eq!(sha256_of(&far), sha256_of(&sent), "B holds the same bytes");
+        assert_eq!(
+            sha256_of(&back),
+            sha256_of(&sent),
+            "the two SHA-256 values are equal"
+        );
+        assert_eq!(
+            a_session_profile(&two).as_deref(),
+            Some(a_net.as_str()),
+            "the copy uses the Tailcat Path"
+        );
+
+        let dials = two.log.lines_with("session dialed");
+        assert!(dials.len() > dials_before, "A dialed B after the close");
+        let tailcat = format!("(peer {}, network {a_net})", two.b_id.short());
+        assert!(
+            dials[dials_before..]
+                .iter()
+                .all(|line| line.contains(&tailcat)),
+            "each dial after the close goes over Tailcat: {dials:?}"
+        );
     });
 }
 
