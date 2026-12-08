@@ -16,7 +16,7 @@ mod common;
 use common::log_sink::LogSink;
 use common::seeded::{Markers, write_trust};
 use common::services::Service;
-use common::tailcat::{OWN_RELAY_HOST, TestRelay};
+use common::tailcat::{OWN_RELAY_HOST, TestRelay, peer_names};
 use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::hints::HintStore;
@@ -426,21 +426,6 @@ async fn add_tailcat_on(dir: &Path, relay: &str) {
         "the add must pass: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-/// The values of each `name` field of a JSON value.
-fn peer_names(value: &serde_json::Value) -> Vec<String> {
-    match value {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .flat_map(|(key, value)| match (key.as_str(), value) {
-                ("name", serde_json::Value::String(name)) => vec![name.clone()],
-                _ => peer_names(value),
-            })
-            .collect(),
-        serde_json::Value::Array(items) => items.iter().flat_map(peer_names).collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// The mode bits of one path.
@@ -1831,6 +1816,12 @@ fn lan_tailcat_a_new_token_reaches_the_peer_over_the_tunnel() {
         two.b_marked(EXCHANGE_WAIT)
             .await
             .expect("both peer files exist within 60 s");
+        // The node of A takes the client key of B after the save, in a
+        // task of its own. The node of A then admits the dial of B.
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
         let (b_profile, b_net) = (two.b_profile(), profile_id(&two.b_profile()));
         let a_closed = || two.log.lines_with("linked session closed").len();
         let b_closed = || two.b_lines_with("linked session closed");

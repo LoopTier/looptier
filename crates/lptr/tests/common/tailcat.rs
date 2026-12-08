@@ -242,3 +242,19 @@ pub fn is_tunnel_address(text: &str) -> bool {
     text.parse::<std::net::Ipv6Addr>()
         .is_ok_and(|addr| addr.segments()[..3] == TUNNEL_PREFIX)
 }
+
+/// The values of each `name` field of a JSON value. The answer of
+/// `network peers --json` holds one such field for each peer of a node.
+pub fn peer_names(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, value)| match (key.as_str(), value) {
+                ("name", serde_json::Value::String(name)) => vec![name.clone()],
+                _ => peer_names(value),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items.iter().flat_map(peer_names).collect(),
+        _ => Vec::new(),
+    }
+}

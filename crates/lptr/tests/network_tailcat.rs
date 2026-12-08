@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::tailcat::{OWN_RELAY_HOST, TestRelay, is_tunnel_address};
+use common::tailcat::{OWN_RELAY_HOST, TestRelay, is_tunnel_address, peer_names};
 use common::{ServiceProcess, detail_field, lptr_cmd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1099,6 +1099,20 @@ fn lan_tailcat_a_tailscale_profile_and_a_tailcat_profile_carry_a_ping_each() {
             && target_file.exists()),
         "both Services hold the token of the other within 60 s"
     );
+    // Each node takes the peer entry after the save, in a task of its
+    // own. The node of the Target then admits the client key of the
+    // Controller.
+    for dir in [controller, target] {
+        assert!(
+            poll(Duration::from_secs(60), || {
+                let peers = network(dir, &["peers", "cat", "--json"]);
+                peers.status.success()
+                    && serde_json::from_slice::<serde_json::Value>(&peers.stdout)
+                        .is_ok_and(|value| !peer_names(&value).is_empty())
+            }),
+            "the node of each Service lists the other"
+        );
+    }
 
     let pinged = ping_on(controller, &linked.target_short, "cat");
     let (stdout, stderr) = texts(&pinged);
