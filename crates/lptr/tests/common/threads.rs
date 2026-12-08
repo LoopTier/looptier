@@ -7,9 +7,9 @@
 /// The extra places in the thread list buffer of the macOS reader.
 ///
 /// The reader asks for the thread count first and for the list second.
-/// The service can start a thread between the two calls, and the
-/// kernel then cuts the list at the buffer end. The margin keeps the
-/// cut away from a leaked log thread.
+/// The service can start a thread between the two calls. The kernel
+/// then cuts the list at the buffer end. The margin keeps the cut away
+/// from a leaked log thread.
 #[cfg(target_os = "macos")]
 const THREAD_LIST_MARGIN: usize = 32;
 
@@ -20,8 +20,8 @@ const THREAD_LIST_MARGIN: usize = 32;
 /// the `libproc` crate reads. Any other target stops the test: a
 /// silent count of zero would pass the leak assertion on every run.
 ///
-/// Linux keeps the first 15 bytes of a thread name, so a prefix of
-/// 15 bytes or fewer gives the same count on both hosts.
+/// Linux keeps the first 15 bytes of a thread name. A prefix of 15
+/// bytes or fewer therefore gives the same count on both hosts.
 #[allow(dead_code)]
 pub fn named_threads(pid: i32, prefix: &str) -> usize {
     #[cfg(target_os = "linux")]
