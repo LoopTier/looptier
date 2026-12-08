@@ -18,6 +18,7 @@ use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, write_trust};
 use common::services::Service;
 use common::tailcat::{OWN_RELAY_HOST, TestRelay, peer_names};
+use common::threads::named_threads;
 use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::hints::HintStore;
@@ -2155,26 +2156,14 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
     });
 }
 
-/// The count of the threads of this process that read or write the log
-/// of a tunnel server.
+/// The name prefix of the threads that read or write the log of a tunnel
+/// server.
 ///
 /// The log reader of a route and its sink thread carry these names. The
-/// kernel keeps the first 15 bytes of a thread name, so the call compares
-/// a prefix. The reader ends at the close of its route. The sink ends
-/// after it wrote the last line of the reader. A count of zero therefore
-/// shows that each line of a closed route is in the log of the process.
-///
-/// The call reads the thread list of the kernel in `/proc/self/task`.
-fn tunnel_log_threads() -> usize {
-    std::fs::read_dir("/proc/self/task")
-        .expect("the thread list of the process must read")
-        .flatten()
-        .filter(|task| {
-            std::fs::read_to_string(task.path().join("comm"))
-                .is_ok_and(|name| name.starts_with("tailcat-log"))
-        })
-        .count()
-}
+/// reader ends at the close of its route. The sink ends after it wrote
+/// the last line of the reader. A count of zero therefore shows that each
+/// line of a closed route is in the log of the process.
+const TUNNEL_LOG_PREFIX: &str = "tailcat-log";
 
 /// The texts to search for one secret value: the whole value and its
 /// last 24 characters. A part of the value then counts too.
@@ -2368,13 +2357,15 @@ fn lan_tailcat_no_log_and_no_output_holds_a_token() {
         // A removes its network, so its node closes the log route of its
         // tunnel server. The reader and the sink of the route then end.
         // After that, no line of the tunnel can still reach the log of A.
+        let this_pid = i32::try_from(std::process::id()).expect("the process ID fits an i32");
+        let log_threads = || named_threads(this_pid, TUNNEL_LOG_PREFIX);
         assert!(
-            tunnel_log_threads() >= 2,
+            log_threads() >= 2,
             "the node of A runs the reader and the sink of its log route"
         );
         remove_a(&two).await;
         assert!(
-            wait_until(EXCHANGE_WAIT, || tunnel_log_threads() == 0).await,
+            wait_until(EXCHANGE_WAIT, || log_threads() == 0).await,
             "the log threads of the tunnel of A end"
         );
         let a_log = two.log.lines_with("").join("\n");

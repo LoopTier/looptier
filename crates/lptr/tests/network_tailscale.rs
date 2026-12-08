@@ -6,6 +6,7 @@ mod common;
 
 use common::headscale::{admin_call, join_one};
 use common::link::{Pick, drive_grant_add_network, self_device_id};
+use common::threads::named_threads;
 use common::{
     ServiceProcess, address_hint, detail_field, holds_local_row, lptr_cmd, profile_id_of,
     record_of, request_ids, wait_for_overlay_peer,
@@ -415,10 +416,10 @@ fn lan_unreachable_control_names_cause() {
     // deadline arm of the daemon router -> the threads stay and this
     // assertion fails.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut count = node_log_threads(_svc.pid());
+    let mut count = named_threads(_svc.pid(), LOG_THREAD_PREFIX);
     while count > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        count = node_log_threads(_svc.pid());
+        count = named_threads(_svc.pid(), LOG_THREAD_PREFIX);
     }
     assert_eq!(
         count, 0,
@@ -558,10 +559,10 @@ fn lan_rejoin_of_unreachable_control_closes_node() {
     // The service must let the node of the abandoned rejoin go. The log
     // route of the node ends with the node, so its two threads end.
     let thread_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut count = node_log_threads(svc.pid());
+    let mut count = named_threads(svc.pid(), LOG_THREAD_PREFIX);
     while count > 0 && std::time::Instant::now() < thread_deadline {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        count = node_log_threads(svc.pid());
+        count = named_threads(svc.pid(), LOG_THREAD_PREFIX);
     }
     assert_eq!(
         count, 0,
@@ -1453,15 +1454,6 @@ fn lan_one_gib_across_key_update_exact_count() {
 /// The name prefix of the two log threads of one embedded node.
 const LOG_THREAD_PREFIX: &str = "tsnet-log";
 
-/// The extra places in the thread list buffer of the macOS reader.
-///
-/// The reader asks for the thread count first and for the list second.
-/// The service can start a thread between the two calls, and the
-/// kernel then cuts the list at the buffer end. The margin keeps the
-/// cut away from a leaked log thread.
-#[cfg(target_os = "macos")]
-const THREAD_LIST_MARGIN: usize = 32;
-
 /// Watch the node log threads of one process and report the count.
 ///
 /// A count of zero after a close proves nothing by itself: a reader
@@ -1470,14 +1462,15 @@ const THREAD_LIST_MARGIN: usize = 32;
 /// the test asserts that count before it asserts the zero.
 ///
 /// The thread stops at the first count above zero, or at the bound.
-/// Both platform branches of [`node_log_threads`] serve it.
+/// The count comes from [`named_threads`], which reads the thread
+/// names on Linux and on macOS.
 fn watch_node_log_threads(pid: i32, bound: std::time::Duration) -> std::thread::JoinHandle<usize> {
     std::thread::Builder::new()
         .name("log-thread-watch".to_string())
         .spawn(move || {
             let deadline = std::time::Instant::now() + bound;
             loop {
-                let count = node_log_threads(pid);
+                let count = named_threads(pid, LOG_THREAD_PREFIX);
                 if count > 0 || std::time::Instant::now() >= deadline {
                     return count;
                 }
@@ -1485,66 +1478,6 @@ fn watch_node_log_threads(pid: i32, bound: std::time::Duration) -> std::thread::
             }
         })
         .expect("the watch thread must start")
-}
-
-/// Count the node log threads of one process.
-///
-/// Linux names each thread in `/proc/<pid>/task/<tid>/comm`. macOS
-/// gives the name in the `pth_name` field of the thread info, which
-/// the `libproc` crate reads. Any other target stops the test: a
-/// silent count of zero would pass the leak assertion on every run.
-fn node_log_threads(pid: i32) -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        let dir = std::fs::read_dir(format!("/proc/{pid}/task"))
-            .unwrap_or_else(|e| panic!("the task directory of process {pid} must open: {e}"));
-        dir.flatten()
-            .filter(|task| {
-                std::fs::read_to_string(task.path().join("comm"))
-                    .map(|comm| comm.trim_end().starts_with(LOG_THREAD_PREFIX))
-                    .unwrap_or(false)
-            })
-            .count()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use libproc::libproc::proc_pid::{ListThreads, listpidinfo, pidinfo};
-        use libproc::libproc::task_info::TaskInfo;
-        use libproc::libproc::thread_info::ThreadInfo;
-
-        let task = pidinfo::<TaskInfo>(pid, 0)
-            .unwrap_or_else(|e| panic!("the task info of process {pid} must be readable: {e}"));
-        let places = task.pti_threadnum.max(0) as usize + THREAD_LIST_MARGIN;
-        let threads = listpidinfo::<ListThreads>(pid, places)
-            .unwrap_or_else(|e| panic!("the thread list of process {pid} must be readable: {e}"));
-        threads
-            .into_iter()
-            .filter(|tid| {
-                pidinfo::<ThreadInfo>(pid, *tid)
-                    .map(|info| thread_name(&info.pth_name).starts_with(LOG_THREAD_PREFIX))
-                    .unwrap_or(false)
-            })
-            .count()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        panic!("this target offers no thread name source; the leak check needs one");
-    }
-}
-
-/// Read the name of one thread from its fixed C buffer.
-///
-/// The kernel writes the name and one NUL byte. The rest of the buffer
-/// holds no name.
-#[cfg(target_os = "macos")]
-fn thread_name(raw: &[std::os::raw::c_char]) -> String {
-    let bytes: Vec<u8> = raw
-        .iter()
-        .take_while(|byte| **byte != 0)
-        .map(|byte| *byte as u8)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn count_tun_devices() -> usize {
