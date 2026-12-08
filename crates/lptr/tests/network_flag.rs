@@ -559,7 +559,9 @@ mod tailcat {
     /// Only the Controller has a Tailcat profile, so it holds no token
     /// of the Target. The Target is reachable over Local. The node start
     /// of the Controller dials the Target one time over Local, for the
-    /// new offer. The ping comes after that dial.
+    /// new offer. The Session of that dial opens the path exchange, and
+    /// the Target answers with no offer. The ping comes after the end of
+    /// that exchange.
     /// `point ping --network cat` exits 1 with the no-path message. The
     /// ping adds no dial and no Local candidate to the log of the
     /// Controller. It closes the Local Session, and no Session opens.
@@ -588,6 +590,21 @@ mod tailcat {
                 "the dial of the offer: {offer_dials:?}"
             );
             assert!(offer_dials[0].contains("network local)"), "{offer_dials:?}");
+            // The Session of that dial opens the path exchange. The Target
+            // has no Tailcat profile, so its answer holds no offer. The ping
+            // comes after the end of that exchange.
+            let no_offer = format!(
+                "the peer {} answered with no offer of this network",
+                fixture.target.short_id()
+            );
+            let ended = Instant::now() + EXCHANGE_WAIT;
+            while log.lines_with(&no_offer).is_empty() && Instant::now() < ended {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                !log.lines_with(&no_offer).is_empty(),
+                "the exchange of the Session start ends with no offer"
+            );
             let before = candidates_of_target(&log, &fixture).len();
 
             let pinged = fixture
