@@ -254,8 +254,9 @@ mod tests {
         assert_eq!(saved(dir.path()), 5002, "the new start value is saved");
     }
 
-    /// A full counter after a deleted number file gives a start value
-    /// above the current one, also when the clock stays. The numbers go up.
+    /// The number file is deleted, and the counter is then full. The new
+    /// start value is above the current one, also when the clock stays.
+    /// The numbers go up.
     ///
     /// Falsification: let `new_start` ignore the current start value. The
     /// new start value is then the clock again, and the test goes RED.
