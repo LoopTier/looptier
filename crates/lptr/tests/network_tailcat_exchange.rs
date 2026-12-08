@@ -191,7 +191,13 @@ impl Services {
     /// `older` removes the `path` purpose from the stream table of B, as
     /// in a build before the exchange.
     fn start(relay: &TestRelay, older: bool) -> Self {
-        let log = LogSink::install_with(LOG_FILTER);
+        Self::start_with_log(relay, older, LOG_FILTER)
+    }
+
+    /// Start A and B as [`Services::start`] does, with the log filter
+    /// `filter` for both Services.
+    fn start_with_log(relay: &TestRelay, older: bool, filter: &str) -> Self {
+        let log = LogSink::install_with(filter);
         let mut a = Service::start();
         a.serve_ipc();
         let b_dir = tempfile::TempDir::new().expect("the data folder of B must exist");
@@ -206,7 +212,7 @@ impl Services {
                 },
             )],
         );
-        let b = start_b(relay, b_dir.path(), older);
+        let b = start_b(relay, b_dir.path(), older, filter);
         a.seed_peer_process(b_dir.path(), "b", b.port);
         let b_id = a.seed_peer_record(b_dir.path(), "b");
         let holders = NoHolderLeft(vec![b_dir.path().to_path_buf(), a.dir().to_path_buf()]);
@@ -369,8 +375,8 @@ async fn read_to_close(stream: &mut StreamHandle) -> Option<Vec<Vec<u8>>> {
 }
 
 /// Start B with the region of the test relay server.
-fn start_b(relay: &TestRelay, dir: &Path, older: bool) -> ServiceProcess {
-    let mut builder = relay.service(dir).env("RUST_LOG", LOG_FILTER);
+fn start_b(relay: &TestRelay, dir: &Path, older: bool, filter: &str) -> ServiceProcess {
+    let mut builder = relay.service(dir).env("RUST_LOG", filter);
     if older {
         builder = builder.env(NO_PATH_PURPOSE_VAR, "1");
     }
@@ -913,7 +919,7 @@ fn lan_tailcat_a_new_session_during_an_exchange_gets_one_more_exchange() {
         );
         let reached = clock.elapsed();
         two.b.stop_and_collect();
-        two.b = start_b(&relay, two.b_dir.path(), false);
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
         two.a.seed_peer_process(two.b_dir.path(), "b", two.b.port);
         let second = two.open_session().await;
         eprintln!(
@@ -1258,7 +1264,7 @@ fn lan_tailcat_a_broken_peer_file_is_deleted_and_written_again() {
         let b_path = two.b_file();
         two.b.stop_and_collect();
         std::fs::write(&b_path, "{").expect("the broken file must be written");
-        two.b = start_b(&relay, two.b_dir.path(), false);
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
         two.a.seed_peer_process(two.b_dir.path(), "b", two.b.port);
         assert!(two.b.is_alive(), "B starts with the broken file");
         two.open_session().await;
@@ -1862,6 +1868,133 @@ fn lan_tailcat_a_terminal_session_and_a_file_copy_work_over_the_tunnel() {
     });
 }
 
+/// The texts to search for one secret value: the whole value and its
+/// last 24 characters, so a part of the value counts too.
+fn needles(value: &str) -> [String; 2] {
+    let tail = value
+        .char_indices()
+        .rev()
+        .nth(23)
+        .map_or(value, |(at, _)| &value[at..]);
+    [value.to_string(), tail.to_string()]
+}
+
+/// Two linked Points exchange their tokens, and both Services log at the
+/// level `trace`. The test reads both tokens and the four client keys
+/// from the peer files. Each Service runs `network show`, `network
+/// peers`, `point paths`, and `status` with `--json`. It also runs
+/// `network list`, which has a text form only. No
+/// output, no log of A or B, and no `networks.json` holds a value or its
+/// end. The help of `network add tailcat` and `network set` names no
+/// token.
+///
+/// Falsification: let the save of a peer file log the token of the peer
+/// at the level `trace`. The log of a Service then holds the token, and
+/// the test goes RED.
+#[test]
+fn lan_tailcat_no_log_and_no_output_holds_a_token() {
+    run_case(|relay| async move {
+        let two = Services::start_with_log(&relay, false, "trace");
+        two.open_session().await;
+        add_tailcat(two.a.dir()).await;
+        add_tailcat(two.b_dir.path()).await;
+        let (a_file, b_file) = two
+            .b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B lists A"
+        );
+        let mut secrets = Vec::new();
+        for file in [&a_file, &b_file] {
+            secrets.extend(needles(file.peer_token().as_str()));
+            secrets.extend(needles(file.peer_client_key()));
+            secrets.extend(needles(file.own_client_key().as_str()));
+        }
+        assert!(
+            secrets.iter().all(|value| value.len() >= 24),
+            "each value has its full length"
+        );
+        let holds_a_secret = |text: &str| -> Vec<&String> {
+            secrets
+                .iter()
+                .filter(|value| text.contains(value.as_str()))
+                .collect()
+        };
+
+        let a_prefix = two.a.device_id().full()[..12].to_string();
+        let b_prefix = two.b_id.full()[..12].to_string();
+        for (dir, peer) in [(two.a.dir(), &b_prefix), (two.b_dir.path(), &a_prefix)] {
+            let commands: [&[&str]; 5] = [
+                &["network", "show", NETWORK, "--json"],
+                &["network", "peers", NETWORK, "--json"],
+                // `network list` has no JSON form, so its text form runs.
+                &["network", "list"],
+                &["point", "paths", peer, "--json"],
+                &["status", "--json"],
+            ];
+            for args in commands {
+                let output = lptr(dir, args).await;
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "{args:?} passes: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                for stream in [&output.stdout, &output.stderr] {
+                    let text = String::from_utf8_lossy(stream);
+                    assert!(
+                        holds_a_secret(&text).is_empty(),
+                        "the output of {args:?} holds no secret value"
+                    );
+                }
+            }
+            let networks = std::fs::read_to_string(dir.join("networks.json"))
+                .expect("the networks file must read");
+            assert!(
+                holds_a_secret(&networks).is_empty(),
+                "networks.json holds no secret value"
+            );
+        }
+
+        let a_trace = two.log.lines_with(" TRACE ").len();
+        let b_trace = two
+            .b
+            .captured_stderr()
+            .iter()
+            .filter(|line| line.contains(" TRACE "))
+            .count();
+        assert!(a_trace > 0 && b_trace > 0, "both logs hold trace lines");
+        let a_hits = secrets
+            .iter()
+            .filter(|value| !two.log.lines_with(value).is_empty())
+            .count();
+        assert_eq!(a_hits, 0, "the log of A holds no secret value");
+        let b_log = two.b.captured_stderr().join("\n");
+        assert_eq!(
+            holds_a_secret(&b_log).len(),
+            0,
+            "the log of B holds no secret value"
+        );
+
+        for args in [
+            &["network", "add", "tailcat", "--help"][..],
+            &["network", "set", "--help"][..],
+        ] {
+            let help = lptr(two.a.dir(), args).await;
+            assert_eq!(help.status.code(), Some(0), "{args:?} passes");
+            let text = String::from_utf8_lossy(&help.stdout).to_lowercase();
+            assert!(!text.is_empty(), "{args:?} prints its help");
+            assert!(!text.contains("token"), "{args:?} names no token: {text}");
+        }
+    });
+}
+
 /// Two linked Services hold a Local Path and no open Session. B holds a
 /// Tailcat profile. A adds its Tailcat network, and no other command
 /// runs. The node start of A dials B one time, over Local. The Session of
@@ -2107,7 +2240,7 @@ fn lan_tailcat_a_new_token_reaches_the_peer_over_the_tunnel() {
         two.b.stop_and_collect();
         std::fs::remove_file(b_profile.join("keys.json")).expect("the key file of B goes");
         let walks = two.a.daemon().dial_count();
-        two.b = start_b(&relay, two.b_dir.path(), false);
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
 
         // Step 3: A holds the new token of B, and B marks the new offer.
         assert!(
