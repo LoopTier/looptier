@@ -192,8 +192,10 @@ pub fn set_test_force_relay(on: bool) {
 }
 
 /// The size of each text buffer of a call. A token has at most a few
-/// hundred bytes. A status holds one short row for each client.
-const TEXT_BYTES: usize = 64 * 1024;
+/// hundred bytes. The relays answer of the server holds about 1,000
+/// regions of a relay map in this size. A status holds about 1,500
+/// rows, one short row for each client.
+const TEXT_BYTES: usize = 256 * 1024;
 
 /// The size of the error buffer of a call.
 const ERROR_BYTES: usize = 1024;
