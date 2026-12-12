@@ -378,9 +378,9 @@ struct PeerEntry {
     /// True when the token holds the relay nodes of the own server. The
     /// far server then uses the relay region of this node.
     own_relay: bool,
-    /// The number of the region of the own relay map for the token: the
-    /// number that the token names, else the region that holds the relay
-    /// nodes of the token. Any other token has the number 0.
+    /// The region number of the own relay map for the token. A token
+    /// with a number keeps it. Else the number is that of the region that
+    /// holds the relay nodes of the token, or 0.
     region_id: i64,
     /// The direction of the last connection with the entry: a passed
     /// dial or an accept.
@@ -2000,8 +2000,8 @@ struct ClientPath {
 /// The address is the tunnel address of the entry. The presence is
 /// `online` while a tunnel to or from the entry is up, else `unknown`.
 /// With a tunnel in each direction, the row is that of the tunnel of the
-/// last Session that became active over the entry. Before such a
-/// Session, it is that of the direction of the last connection. Without
+/// last active Session of the entry. Before such a Session, it is that
+/// of the direction of the last connection. Without
 /// such a connection, the tunnel out comes first. A tunnel out
 /// gives the path, the relay, and the latency. A tunnel in gives the
 /// path and the relay.
@@ -2054,9 +2054,9 @@ fn out_relay(shared: &Shared, peer: &PeerEntry, row: &PathRow) -> Option<String>
 
 /// Give the relay text of a tunnel out on the path `row`.
 ///
-/// A relayed tunnel out in the region number `region_id` of the own map
-/// takes the code of the region of that number in `regions`. With no
-/// such region, it takes the number. A relayed tunnel out on the relay
+/// A relayed tunnel out has the region number `region_id` of the own
+/// map. It takes the code of the region of that number in `regions`.
+/// With no such region, it takes the number. A relayed tunnel out on the relay
 /// nodes of the own server takes the code `own_code`. Any other row
 /// keeps the relay text of the client.
 fn relay_text(
@@ -2079,8 +2079,8 @@ fn relay_text(
     own_code.map(str::to_string).or_else(|| row.relay.clone())
 }
 
-/// Give the region number of the own map for a token with the region
-/// number `region_id` and the relay nodes `relays`.
+/// Give the region number of the own map for a token. The token names
+/// the region number `region_id` and the relay nodes `relays`.
 ///
 /// A token with a region number keeps it. The token of a tunnel server
 /// holds the relay nodes of its region and the number 0. Such a token
@@ -2659,7 +2659,7 @@ mod tests {
     }
 
     /// The row filter of the tunnels in keeps a row with a handshake of
-    /// 179 s and drops a row with a handshake of 181 s. It also drops a
+    /// 179 s. It drops a row with a handshake of 181 s. It also drops a
     /// row with no handshake. The kept row with no current address is
     /// relayed with the relay of the row.
     ///

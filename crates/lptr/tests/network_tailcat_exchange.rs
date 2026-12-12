@@ -3144,7 +3144,7 @@ const RELAY_ROW_WAIT: Duration = Duration::from_secs(20);
 /// table rows hold the same code.
 ///
 /// Falsification: let a relayed tunnel out keep the relay text of the
-/// client. The client numbers the region by its place in the token, so
+/// client. The client numbers the region by its place in the token. So
 /// the row of A reads a number, and the wait of A goes RED.
 #[test]
 fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
@@ -3231,7 +3231,7 @@ fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
 /// direction. The tie-break keeps one Session. Its initiator carries it
 /// on its tunnel out, and the other end on its tunnel in. Only a tunnel
 /// out has a latency. So within 20 s, the row of the initiator has a
-/// latency, and the row of the other end has none.
+/// latency. The row of the other end has none.
 ///
 /// Falsification: let the row show the tunnel of the last connection.
 /// The order of the two dials then decides the rows. In the runs of the

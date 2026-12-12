@@ -4073,8 +4073,8 @@ fn lan_tailscale_tunnel_a_tunnel_out_ends_after_the_close_of_its_server() {
     });
 }
 
-/// The bound of the end of a tunnel in after the close of its client:
-/// the handshake bound of 180 s, one path read, and some margin.
+/// The bound of the end of a tunnel in after the close of its client.
+/// It is the handshake bound of 180 s, one path read, and a margin.
 const TUNNEL_IN_END_WAIT: Duration = Duration::from_secs(190);
 
 /// The row of a tunnel in ends within 190 s after the close of its
