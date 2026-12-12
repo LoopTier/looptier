@@ -4420,6 +4420,51 @@ fn lan_tailscale_tunnel_a_public_node_lists_each_relay_node_of_its_map() {
     assert_eq!(own.relay_nodes(), facts.relays, "no map: the own token");
 }
 
+/// The count of regions of the large relay map.
+const LARGE_MAP_REGIONS: usize = 300;
+
+/// A node of the public relay source starts on a relay map of 300
+/// regions and lists each relay node of the map.
+///
+/// Each region holds one relay node. The answer of the library for this
+/// map is larger than 64 KiB.
+///
+/// Falsification: set the text buffer of the library calls to 64 KiB.
+/// The start then fails with ERANGE, and the test goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_public_node_starts_on_a_map_of_300_regions() {
+    use lptr_transport::tailcat::set_test_map_url;
+    let region: serde_json::Value = serde_json::from_str(&start_test_relay()).expect("JSON");
+    let mut regions = vec![region.clone()];
+    for index in 1..LARGE_MAP_REGIONS {
+        let id = TEST_REGION_ID + index as i64;
+        let mut other = region.clone();
+        other["RegionID"] = serde_json::json!(id);
+        other["RegionCode"] = serde_json::json!(format!("rgn{index:04}"));
+        other["Nodes"][0]["RegionID"] = serde_json::json!(id);
+        other["Nodes"][0]["HostName"] = serde_json::json!("localhost");
+        other["Nodes"][0]["IPv4"] = serde_json::json!("127.0.0.1");
+        other["Nodes"][0]["IPv6"] = serde_json::json!("");
+        other["Nodes"][0]["DERPPort"] = serde_json::json!(if index % 2 == 0 { 443 } else { 3478 });
+        other["Nodes"][0]["CertName"] = serde_json::json!("");
+        regions.push(other);
+    }
+    set_test_map_url(&serve_relay_map_of(&regions));
+    let node = TailcatNode::start(&TailcatConfig {
+        relay: TailcatRelay::Public {
+            region_id: Some(TEST_REGION_ID as i32),
+        },
+        ..node_config(&region.to_string())
+    })
+    .unwrap_or_else(|e| panic!("a node must start on a map of 300 regions: {e}"));
+    assert_eq!(
+        node.relay_nodes().len(),
+        LARGE_MAP_REGIONS,
+        "the list holds the relay node of each region"
+    );
+    drop(node);
+}
+
 /// A failed relay check twice gives the state `error` with its cause.
 /// One failed check changes no state.
 ///
