@@ -1890,18 +1890,39 @@ impl TailcatPaths {
             let Some(_live) = life.hold() else {
                 return false;
             };
-            let names: HashMap<DeviceId, String> = match self.trust_store.lock() {
-                Ok(store) => saved_peers(&dir)
-                    .iter()
-                    .filter_map(|(id, _)| {
-                        store
-                            .get(id)
-                            .map(|record| (id.clone(), record.display_name.clone()))
-                    })
-                    .collect(),
+            let saved = saved_peers(&dir);
+            let (names, trusted): (
+                HashMap<DeviceId, String>,
+                std::collections::HashSet<DeviceId>,
+            ) = match self.trust_store.lock() {
+                Ok(store) => (
+                    saved
+                        .iter()
+                        .filter_map(|(id, _)| {
+                            store
+                                .get(id)
+                                .map(|record| (id.clone(), record.display_name.clone()))
+                        })
+                        .collect(),
+                    store
+                        .peers()
+                        .map(|record| record.device_id.clone())
+                        .collect(),
+                ),
                 Err(_) => return false,
             };
-            let entries: Vec<lptr_transport::tailcat::TailcatPeer> = saved_peers(&dir)
+            // A Point with no record keeps no peer file and no state here.
+            // Its entry leaves the list below, so the node drops its
+            // client and each connection of that client.
+            self.offers.retain_peers(&|peer| trusted.contains(peer));
+            for (id, _) in saved.iter().filter(|(id, _)| !names.contains_key(id)) {
+                match std::fs::remove_file(peer_path(&dir, id)) {
+                    Ok(()) => tracing::debug!("removed the peer file of {}", id.short()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => tracing::debug!("the peer file of {}: {e}", id.short()),
+                }
+            }
+            let entries: Vec<lptr_transport::tailcat::TailcatPeer> = saved
                 .into_iter()
                 .filter_map(|(id, file)| {
                     let name = names.get(&id)?.clone();
@@ -1925,6 +1946,40 @@ impl TailcatPaths {
         }
         #[cfg(not(feature = "net-tailcat"))]
         false
+    }
+
+    /// Follow the trust store for the node `stack`.
+    ///
+    /// Each trust event of `events` gives the node a new peer list. So
+    /// the allow list of the tunnel server follows the trust store. A
+    /// lost event gives a new subscription and one more list. The task
+    /// ends at the close of the node or of the hub.
+    #[cfg(feature = "net-tailcat")]
+    pub async fn follow_trust(
+        self: Arc<Self>,
+        changes: Arc<crate::watch::ChangeHub>,
+        mut events: crate::watch::Subscription,
+        stack: std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
+    ) {
+        loop {
+            match events.next().await {
+                Ok(_) => {}
+                Err(crate::watch::SubscriptionEnd::Lagged) => {
+                    events = changes.subscribe(&[crate::watch::Source::Trust]);
+                }
+                Err(crate::watch::SubscriptionEnd::Closed) => return,
+            }
+            if stack.upgrade().is_none_or(|stack| stack.is_closed()) {
+                return;
+            }
+            let paths = Arc::clone(&self);
+            if tokio::task::spawn_blocking(move || paths.apply_peers())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
     }
 
     /// Give the outcome of one exchange to the node and to the log.

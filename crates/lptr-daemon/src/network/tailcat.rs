@@ -2421,6 +2421,110 @@ mod tests {
         assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
+    /// The node holds the saved peers of two trust records. The trust
+    /// store then removes one record. Within 10 s the node drops that
+    /// peer from its list, which gives the allow list of its tunnel
+    /// server. The peer file of that Point is gone too. The other peer and its file stay. A later write of
+    /// the kept record changes nothing.
+    ///
+    /// Falsification: let `TailcatPaths::follow_trust` skip its call of
+    /// `apply_peers`. The node then keeps the removed peer, and the test
+    /// goes RED.
+    #[test]
+    fn lan_tailcat_a_trust_change_changes_the_allow_list_within_ten_seconds() {
+        use lptr_trust::store::{StoreEvent, StoreSink};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(
+            lptr_trust::store::TrustStore::load(store_dir.path().to_path_buf()).unwrap(),
+        ));
+        let hub = Arc::new(crate::watch::ChangeHub::new());
+        {
+            let hub = Arc::clone(&hub);
+            store.lock().unwrap().set_sink(StoreSink::new(move |event| {
+                hub.publish(match event {
+                    StoreEvent::Written(record) => crate::watch::Change::RecordWritten(record),
+                    StoreEvent::Removed(id) => crate::watch::Change::RecordRemoved(id),
+                });
+            }));
+        }
+        let record = |name: &str, seed: u8| lptr_trust::store::PeerRecord {
+            device_id: lptr_identity::DeviceId::from_spki(&[seed; 91]),
+            public_key_spki: lptr_identity::SpkiDer::from(vec![seed; 91]),
+            display_name: name.to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+        };
+        let (kept, gone) = (record("kept", 51), record("gone", 52));
+        for each in [&kept, &gone] {
+            store.lock().unwrap().insert(each.clone()).unwrap();
+        }
+        let paths = Arc::new(TailcatPaths::new(Arc::clone(&store), store_dir.path()));
+        let (stack, node) = start_closed_node();
+        paths.set_node("cat", tmp.path(), &stack);
+        let own = paths.own_side().expect("the node runs");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+            .unwrap()
+            .as_str()
+            .to_string();
+        for each in [&kept, &gone] {
+            let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
+            let end = runtime.block_on(paths.offers().answer(
+                &mut stream,
+                Some(&own),
+                &each.device_id,
+                &live(),
+            ));
+            assert_eq!(end, ExchangeEnd::Saved);
+        }
+        assert!(paths.apply_peers(), "the node takes the first list");
+        let names = || {
+            let mut names: Vec<String> = stack
+                .peers_sync()
+                .into_iter()
+                .map(|peer| peer.name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), ["gone", "kept"]);
+        let events = hub.subscribe(&[crate::watch::Source::Trust]);
+        let follower = runtime.spawn(Arc::clone(&paths).follow_trust(
+            Arc::clone(&hub),
+            events,
+            Arc::downgrade(&stack),
+        ));
+        store.lock().unwrap().remove(&gone.device_id).unwrap();
+        let clock = std::time::Instant::now();
+        while (names() != ["kept"] || peer_path(tmp.path(), &gone.device_id).exists())
+            && clock.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(names(), ["kept"], "the node drops the removed peer");
+        assert!(
+            !peer_path(tmp.path(), &gone.device_id).exists(),
+            "the peer file of the removed Point is gone"
+        );
+        assert!(
+            load_peer(tmp.path(), &kept.device_id).is_some(),
+            "the kept peer file stays"
+        );
+        store.lock().unwrap().insert(kept.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(names(), ["kept"], "a write of the kept record keeps it");
+        paths.clear_node("cat");
+        runtime.block_on(stack.close());
+        follower.abort();
+    }
+
     /// A call of the peer list holds the life of the old node. A new node
     /// then starts. The new node stays out of the slot until the old life
     /// ends. So no exchange sees it while the old life still runs. After

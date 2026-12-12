@@ -4187,6 +4187,16 @@ impl Daemon {
                 }
                 #[cfg(feature = "net-tailcat")]
                 if let Some(dir) = &tailcat_dir {
+                    // The watch of the trust store starts before the node
+                    // takes its first list. So no trust change falls
+                    // between the two.
+                    let events = self.changes.subscribe(&[watch::Source::Trust]);
+                    os.tasks
+                        .push(tokio::spawn(Arc::clone(&self.tailcat_paths).follow_trust(
+                            Arc::clone(&self.changes),
+                            events,
+                            Arc::downgrade(stack),
+                        )));
                     self.tailcat_paths.set_node(profile_id, dir, stack);
                 }
                 true
