@@ -2843,7 +2843,7 @@ impl Daemon {
     /// change nothing.
     ///
     /// Each call holds the lock `session_carry` from its read of the
-    /// Sessions to the end of its write to the node. Two calls
+    /// Sessions to its write to the node. Two calls
     /// thus write in the order of their reads. The lock comes first.
     /// The call then takes the Session table, the overlay state, and
     /// the node lock in that order. It holds one of them at a time.
