@@ -3482,3 +3482,444 @@ fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
         assert!(running, "the watch still runs at the end");
     });
 }
+
+/// The bound of the return of a Path after a restart.
+const RESTART_PING_BOUND: Duration = Duration::from_secs(120);
+
+/// The time between two pings after a restart.
+const PING_STEP: Duration = Duration::from_secs(5);
+
+/// The `network show --json` answer of the Service of `dir`.
+async fn shown(dir: &Path) -> serde_json::Value {
+    let output = lptr(dir, &["network", "show", NETWORK, "--json"]).await;
+    assert!(
+        output.status.success(),
+        "the network show must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("the show is JSON")
+}
+
+/// Wait until the Tailcat network of `dir` reads `joined`. Give the last
+/// answer of `network show`.
+async fn wait_shown_joined(dir: &Path) -> serde_json::Value {
+    let deadline = Instant::now() + EXCHANGE_WAIT;
+    loop {
+        let value = shown(dir).await;
+        if value["state"] == "joined" || Instant::now() >= deadline {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Run `point ping peer` on the Service of `dir` every 5 s until it
+/// passes. Give the time from `since` to the pass. Give nothing when no
+/// ping passes within 2 minutes of `since`.
+async fn ping_until_pass(dir: &Path, peer: &str, since: Instant) -> Option<Duration> {
+    loop {
+        let output = lptr(dir, &["point", "ping", peer]).await;
+        if output.status.success() {
+            return Some(since.elapsed());
+        }
+        if since.elapsed() + PING_STEP > RESTART_PING_BOUND {
+            return None;
+        }
+        tokio::time::sleep(PING_STEP).await;
+    }
+}
+
+/// The count of the overlay networks in `network list` of `dir`.
+async fn overlay_count(dir: &Path) -> usize {
+    let output = lptr(dir, &["network", "list"]).await;
+    assert!(output.status.success(), "the network list must pass");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            matches!(
+                line.split_whitespace().nth(1),
+                Some("tailscale" | "easytier" | "tailcat")
+            )
+        })
+        .count()
+}
+
+/// Start A and B, and let each hold the token of the other. The Local
+/// Path of A to B then goes away, and the open Session closes. B never
+/// had a Local Path to A. The Tailcat Path is then the only Path.
+///
+/// The listener gives A the values of the handshake, so the node of A
+/// accepts the dial of B.
+async fn tailcat_only(relay: &TestRelay) -> Services {
+    let mut two = Services::start(relay, false);
+    two.a.listen().await;
+    two.open_session().await;
+    add_tailcat(two.a.dir()).await;
+    add_tailcat(two.b_dir.path()).await;
+    two.b_marked(EXCHANGE_WAIT)
+        .await
+        .expect("both peer files exist within 60 s");
+    assert!(
+        node_lists_a_peer(two.a.dir()).await,
+        "the node of A lists B"
+    );
+    assert!(
+        node_lists_a_peer(two.b_dir.path()).await,
+        "the node of B lists A"
+    );
+    two.a
+        .daemon()
+        .discovery_cache()
+        .lock()
+        .expect("the discovery cache lock")
+        .remove(&two.b_id);
+    let a_closed = || two.log.lines_with("linked session closed").len();
+    let b_closed = || two.b_lines_with("linked session closed");
+    let (a_before, b_before) = (a_closed(), b_closed());
+    close_session(&two);
+    assert!(
+        wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+            && b_closed() > b_before)
+        .await,
+        "both ends remove the Session"
+    );
+    two
+}
+
+/// Whether the discovery cache of A holds an entry of B.
+fn a_finds_b_on_the_local_network(two: &Services) -> bool {
+    two.a
+        .daemon()
+        .discovery_cache()
+        .lock()
+        .expect("the discovery cache lock")
+        .contains(&two.b_id)
+}
+
+/// The Tailcat Path is the only Path of A to B. The Service of B stops
+/// and starts again from its saved files. A runs no command between the
+/// stop and the first ping. A `point ping` of A passes within 2 minutes
+/// of the restart. The Session of the ping uses the Tailcat profile of
+/// A, and A has no Local Path to B. The Service of A did not restart, so
+/// its node keeps its tunnel address. B keeps its tunnel address too.
+/// Each Service has one overlay network.
+///
+/// A runs in the test process, so its process ID cannot change. The
+/// test therefore reads the tunnel address of A.
+///
+/// Falsification: let the start of a saved profile in
+/// `rejoin_saved_profiles` skip the Tailcat type. B then has no node,
+/// and the ping goes RED.
+#[test]
+fn lan_tailcat_the_path_returns_after_a_restart_of_the_far_service() {
+    run_case(|relay| async move {
+        let mut two = tailcat_only(&relay).await;
+        let a_net = profile_id(&two.a_profile());
+        let (a_address, b_address) = (
+            own_tunnel_address(two.a.dir()).await,
+            own_tunnel_address(two.b_dir.path()).await,
+        );
+
+        two.b.stop_and_collect();
+        let restart = Instant::now();
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
+        let passed = ping_until_pass(two.a.dir(), &two.b_id.full(), restart).await;
+        assert!(
+            passed.is_some_and(|time| time <= RESTART_PING_BOUND),
+            "a ping of A passes within 2 minutes of the restart of B: {passed:?}"
+        );
+        assert_eq!(
+            a_session_profile(&two),
+            Some(a_net),
+            "the Session of the ping uses the Tailcat Path"
+        );
+        assert!(!a_finds_b_on_the_local_network(&two), "no Local Path");
+        assert_eq!(own_tunnel_address(two.a.dir()).await, a_address);
+        assert_eq!(own_tunnel_address(two.b_dir.path()).await, b_address);
+        for dir in [two.a.dir(), two.b_dir.path()] {
+            assert_eq!(overlay_count(dir).await, 1, "one overlay network");
+        }
+    });
+}
+
+/// The Tailcat Path is the only Path between A and B. The Service of B
+/// stops and starts again. B reads the token of A from its saved peer
+/// file and dials A with it. A `point ping` of B passes within 2 minutes
+/// of the restart. The dial line of B names its Tailcat profile.
+/// B ran no network command after the restart. Each Service has one
+/// overlay network.
+///
+/// The Service of A runs in the test process and keeps its folder only
+/// while it runs. B is therefore the near Service that restarts.
+///
+/// Falsification: let the start of a node take no saved peer file. The
+/// node of B then knows no token of A, and the ping goes RED.
+#[test]
+fn lan_tailcat_the_near_service_dials_with_its_saved_token() {
+    run_case(|relay| async move {
+        let mut two = tailcat_only(&relay).await;
+        let b_net = profile_id(&two.b_profile());
+
+        two.b.stop_and_collect();
+        let restart = Instant::now();
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
+        let passed = ping_until_pass(two.b_dir.path(), &two.a.device_id().full(), restart).await;
+        assert!(
+            passed.is_some_and(|time| time <= RESTART_PING_BOUND),
+            "a ping of B passes within 2 minutes of its restart: {passed:?}"
+        );
+        let line = format!(
+            "session dialed (peer {}, network {b_net})",
+            two.a.short_id()
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(&line) >= 1).await,
+            "B dialed A over its Tailcat profile"
+        );
+        assert!(!a_finds_b_on_the_local_network(&two), "no Local Path");
+        for dir in [two.a.dir(), two.b_dir.path()] {
+            assert_eq!(overlay_count(dir).await, 1, "one overlay network");
+        }
+    });
+}
+
+/// The Tailcat Path is the only Path between A and B. Both Services stop.
+/// A starts again first, and B starts after it. Each Service starts its
+/// profile from its saved files. A `point ping` of A and then of B
+/// passes within 2 minutes of the restart. The Session of A uses its
+/// Tailcat profile. Each Service has one overlay network.
+///
+/// The Service of A runs in the test process. Its restart stops the
+/// daemon of A and starts a new one on the same data folder. The new
+/// daemon has an empty discovery cache.
+///
+/// Falsification: let the start of a saved profile in
+/// `rejoin_saved_profiles` skip the Tailcat type. A then has no node, and
+/// the ping of A goes RED.
+#[test]
+fn lan_tailcat_the_path_returns_after_both_services_restart() {
+    run_case(|relay| async move {
+        let mut two = tailcat_only(&relay).await;
+        let a_net = profile_id(&two.a_profile());
+        let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+
+        two.b.stop_and_collect();
+        let restart = Instant::now();
+        two.a.restart().await;
+        two.b = start_b(&relay, two.b_dir.path(), false, LOG_FILTER);
+        let passed = ping_until_pass(two.a.dir(), &b_full, restart).await;
+        assert!(
+            passed.is_some_and(|time| time <= RESTART_PING_BOUND),
+            "a ping of A passes within 2 minutes of the restart: {passed:?}"
+        );
+        assert_eq!(
+            a_session_profile(&two),
+            Some(a_net),
+            "the Session of A uses the Tailcat Path"
+        );
+        let passed = ping_until_pass(two.b_dir.path(), &a_full, restart).await;
+        assert!(
+            passed.is_some_and(|time| time <= RESTART_PING_BOUND),
+            "a ping of B passes within 2 minutes of the restart: {passed:?}"
+        );
+        assert!(!a_finds_b_on_the_local_network(&two), "no Local Path");
+        for dir in [two.a.dir(), two.b_dir.path()] {
+            assert_eq!(overlay_count(dir).await, 1, "one overlay network");
+        }
+    });
+}
+
+/// A and B hold the token of each other. The Service of B stops, and
+/// `damage` changes its key file. B then starts on new keys. B reads
+/// `joined` with a new tunnel address and no cause of an error. A linked
+/// Session opens, and A holds the new token of B within 60 s of it. The
+/// mark of B names the new values that A holds.
+async fn new_keys_case(relay: &TestRelay, damage: impl FnOnce(&Path)) {
+    let mut two = Services::start(relay, false);
+    two.open_session().await;
+    add_tailcat(two.a.dir()).await;
+    add_tailcat(two.b_dir.path()).await;
+    let (old, _) = two
+        .b_marked(EXCHANGE_WAIT)
+        .await
+        .expect("both peer files exist within 60 s");
+    let old_address = own_tunnel_address(two.b_dir.path()).await;
+
+    let keys = two.b_profile().join("keys.json");
+    two.b.stop_and_collect();
+    damage(&keys);
+    two.b = start_b(relay, two.b_dir.path(), false, LOG_FILTER);
+    two.a.seed_peer_process(two.b_dir.path(), "b", two.b.port);
+    let shown = wait_shown_joined(two.b_dir.path()).await;
+    assert_eq!(shown["state"], "joined", "B starts on new keys: {shown}");
+    assert!(shown["cause"].is_null(), "no error: {shown}");
+    let new_address = shown["address"]
+        .as_str()
+        .expect("the show holds the address");
+    assert_ne!(new_address, old_address, "B has a new tunnel address");
+
+    let clock = Instant::now();
+    two.open_session().await;
+    let changed = wait_until(EXCHANGE_WAIT, || {
+        load_peer(&two.a_profile(), &two.b_id)
+            .is_some_and(|file| **file.peer_token() != **old.peer_token())
+    })
+    .await;
+    assert!(changed, "A holds a new token of B");
+    assert!(clock.elapsed() <= EXCHANGE_WAIT, "{:?}", clock.elapsed());
+    let (a_file, _) = two
+        .b_marked(EXCHANGE_WAIT)
+        .await
+        .expect("both peer files parse");
+    assert_eq!(
+        a_file.tunnel_address().as_deref(),
+        Some(new_address),
+        "the token of A names the new address of B"
+    );
+    assert!(
+        wait_until(EXCHANGE_WAIT, || load_peer(
+            &two.b_profile(),
+            &two.a.device_id()
+        )
+        .is_some_and(|file| file.confirmed_offer()
+            == Some(
+                offer_mark(a_file.peer_token(), a_file.peer_client_key()).as_str()
+            )))
+        .await,
+        "the mark of B names the new values that A holds"
+    );
+}
+
+/// The key file of B is gone at its start. B makes new keys, and A gets
+/// the new token of B through the next exchange.
+///
+/// Falsification: let `load_or_create` fail on a missing key file. The
+/// node of B then does not start, and the state assertion goes RED.
+#[test]
+fn lan_tailcat_a_missing_key_file_gives_new_keys_and_a_new_offer() {
+    run_case(|relay| async move {
+        new_keys_case(&relay, |keys| {
+            std::fs::remove_file(keys).expect("the key file of B goes");
+        })
+        .await;
+    });
+}
+
+/// The key file of B holds the text `{` at its start. B makes new keys,
+/// and A gets the new token of B through the next exchange.
+///
+/// Falsification: let `load_or_create` return the parse error of a
+/// broken key file. The node of B then does not start, and the state
+/// assertion goes RED.
+#[test]
+fn lan_tailcat_a_broken_key_file_gives_new_keys_and_a_new_offer() {
+    run_case(|relay| async move {
+        new_keys_case(&relay, |keys| {
+            std::fs::write(keys, "{").expect("the broken key file is written");
+        })
+        .await;
+    });
+}
+
+/// A is linked with B and with C, and all three hold a Tailcat network.
+/// A then holds two peer files with mode 0600 in a folder with mode
+/// 0700. Each file of A holds the peer token, the peer client key, the
+/// own client key, and the confirmed mark. No log of the three Services
+/// holds a saved token, a client key, or the end of one.
+///
+/// A adds its network last, so A opens the exchange with each peer and
+/// sets the mark.
+///
+/// Falsification: let `write_peer` keep the mode of the umask. The mode
+/// assertion then goes RED.
+#[test]
+fn lan_tailcat_each_peer_file_has_mode_0600() {
+    run_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        let c_dir = tempfile::TempDir::new().expect("the data folder of C must exist");
+        write_identity(c_dir.path());
+        write_trust(
+            c_dir.path(),
+            &[(
+                two.a.dir(),
+                Markers {
+                    grant: Some(1_789_000_000),
+                    link: Some(1_789_000_000),
+                },
+            )],
+        );
+        let mut c = start_b(&relay, c_dir.path(), false, LOG_FILTER);
+        let _c_holders = NoHolderLeft(vec![c_dir.path().to_path_buf()]);
+        two.a.seed_peer_process(c_dir.path(), "c", c.port);
+        let c_id = two.a.seed_peer_record(c_dir.path(), "c");
+
+        add_tailcat(two.b_dir.path()).await;
+        add_tailcat(c_dir.path()).await;
+        two.open_session().await;
+        lptr_daemon::dial_session_by_id(two.a.daemon(), &c_id)
+            .await
+            .expect("the linked dial of A to C must pass");
+        add_tailcat(two.a.dir()).await;
+
+        let a_profile = two.a_profile();
+        let marked = |peer: &DeviceId| {
+            load_peer(&a_profile, peer).is_some_and(|file| file.confirmed_offer().is_some())
+        };
+        assert!(
+            wait_until(EXCHANGE_WAIT, || marked(&two.b_id) && marked(&c_id)).await,
+            "A holds a marked peer file of B and of C within 60 s"
+        );
+        let peers = lptr_daemon::network::tailcat::peers_dir(&a_profile);
+        assert_eq!(mode_of(&peers), 0o700, "the peer folder of A");
+        let files: Vec<PathBuf> = std::fs::read_dir(&peers)
+            .expect("the peer folder reads")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(files.len(), 2, "two peer files: {files:?}");
+        for file in &files {
+            assert_eq!(mode_of(file), 0o600, "{}", file.display());
+        }
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(two.a_file()).expect("the peer file of A for B reads"),
+        )
+        .expect("the peer file is JSON");
+        for key in [
+            "peer_token",
+            "peer_client_key",
+            "own_client_key",
+            "confirmed_offer",
+        ] {
+            assert!(
+                value[key].as_str().is_some_and(|text| !text.is_empty()),
+                "the peer file holds {key}"
+            );
+        }
+
+        let mut secrets = Vec::new();
+        for peer in [&two.b_id, &c_id] {
+            let file = load_peer(&a_profile, peer).expect("the peer file of A parses");
+            secrets.extend(needles(file.peer_token().as_str()));
+            secrets.extend(needles(file.peer_client_key()));
+            secrets.extend(needles(file.own_client_key().as_str()));
+        }
+        for (dir, peer) in [
+            (two.b_dir.path(), two.a.device_id()),
+            (c_dir.path(), two.a.device_id()),
+        ] {
+            let file = load_peer(&profile_dir(dir), &peer).expect("the peer file of a peer parses");
+            secrets.extend(needles(file.peer_token().as_str()));
+        }
+        let mut logs = vec![two.log.lines_with("").join("\n")];
+        logs.push(String::from_utf8_lossy(&two.b.stop_and_collect().stderr).into_owned());
+        logs.push(String::from_utf8_lossy(&c.stop_and_collect().stderr).into_owned());
+        for (index, log) in logs.iter().enumerate() {
+            assert!(!log.is_empty(), "log {index} holds lines");
+            let held: Vec<&String> = secrets
+                .iter()
+                .filter(|value| log.contains(value.as_str()))
+                .collect();
+            assert!(held.is_empty(), "log {index} holds {} values", held.len());
+        }
+    });
+}

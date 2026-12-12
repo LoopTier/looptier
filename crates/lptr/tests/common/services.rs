@@ -208,6 +208,42 @@ impl Service {
         }));
     }
 
+    /// Stop the daemon of the service, and start a new daemon in the
+    /// same data directory.
+    ///
+    /// The stop runs the stop steps of `service run`. The new daemon
+    /// reads the saved files of the directory. A channel listener and an
+    /// IPC socket that ran before the stop start again, on a new port.
+    /// The call then starts the saved network profiles in the background,
+    /// as `service run` does. The discovery cache starts empty.
+    pub async fn restart(&mut self) {
+        let listened = self.accept.is_some();
+        let served = self.ipc.is_some();
+        if let Some(task) = self.accept.take() {
+            task.abort();
+        }
+        if let Some(tracked) = self.listener.take() {
+            tracked.log_stop(super::fixture_log::End::InProcess);
+        }
+        if let Some(task) = self.ipc.take() {
+            task.abort();
+        }
+        ipc_server::remove_socket(self.dir.path());
+        self.daemon.shutdown(None).await;
+        self.daemon = Arc::new(
+            Daemon::start(self.dir.path().to_path_buf()).expect("the service must start again"),
+        );
+        self.port = 0;
+        if listened {
+            self.listen().await;
+        }
+        if served {
+            self.serve_ipc();
+        }
+        let daemon = Arc::clone(&self.daemon);
+        tokio::spawn(async move { daemon.rejoin_saved_profiles().await });
+    }
+
     /// Write one record of a peer into the trust store.
     ///
     /// `grant` says that the peer controls this service. `link` says

@@ -3795,4 +3795,122 @@ mod tests {
         );
         paths.clear_node("cat");
     }
+
+    // SAFETY: this function is an export of the overlay file
+    // `go/looptier_tailcat_testhooks.go` of the transport crate. It takes
+    // two buffers with their length, and it writes at most that length
+    // into a buffer. The tests of this crate turn the test hooks of the
+    // transport crate on, so the archive holds the export.
+    unsafe extern "C" {
+        fn TailcatTestRelayStart(
+            region_out: *mut std::os::raw::c_char,
+            region_len: std::os::raw::c_int,
+            err_out: *mut std::os::raw::c_char,
+            err_len: std::os::raw::c_int,
+        ) -> std::os::raw::c_int;
+    }
+
+    /// Start one test relay server, and give its region as JSON.
+    fn start_test_relay() -> serde_json::Value {
+        const TEXT_BUFFER: usize = 4096;
+        let mut region = vec![0u8; TEXT_BUFFER];
+        let mut err = vec![0u8; TEXT_BUFFER];
+        // SAFETY: both buffers are writable and carry their true length.
+        let rc = unsafe {
+            TailcatTestRelayStart(
+                region.as_mut_ptr().cast(),
+                TEXT_BUFFER as std::os::raw::c_int,
+                err.as_mut_ptr().cast(),
+                TEXT_BUFFER as std::os::raw::c_int,
+            )
+        };
+        let text = |buf: &[u8]| {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        };
+        assert_eq!(rc, 0, "the test relay must start: {}", text(&err));
+        serde_json::from_str(&text(&region)).expect("the region is JSON")
+    }
+
+    /// Serve a relay map with `regions` in this order on the loopback
+    /// address. Give the address of the map.
+    ///
+    /// The body names the regions in the order of the list. Each
+    /// connection gets the whole body, and then the server closes it.
+    fn serve_map(regions: &[serde_json::Value]) -> String {
+        use std::io::{BufRead, Write};
+        let entries: Vec<String> = regions
+            .iter()
+            .map(|region| format!("\"{}\":{region}", region["RegionID"]))
+            .collect();
+        let body = format!("{{\"Regions\":{{{}}}}}", entries.join(","));
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in socket.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Ok(read) = stream.try_clone() else { return };
+                let mut reader = std::io::BufReader::new(read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}/derpmap.json")
+    }
+
+    /// The first start of a profile of the public relay source picks one
+    /// region of a map with three regions. The start saves that region in
+    /// the key file. A second start reads a map with the regions in the
+    /// other order. It starts on the saved region, and the token stays.
+    /// The second start writes no key file, so the region is saved once.
+    ///
+    /// Falsification: let `start_saved` skip `save_region`. The key file
+    /// then holds no region, and the region assertion goes RED.
+    #[test]
+    fn lan_tailcat_the_region_is_saved_at_the_first_start() {
+        let regions: Vec<serde_json::Value> = (0..3)
+            .map(|index| {
+                let mut region = start_test_relay();
+                let id = lptr_transport::tailcat::OWN_REGION_ID + index;
+                region["RegionID"] = serde_json::json!(id);
+                region["RegionCode"] = serde_json::json!(format!("test{index}"));
+                region["Nodes"][0]["RegionID"] = serde_json::json!(id);
+                region
+            })
+            .collect();
+        let ids: Vec<i32> = regions
+            .iter()
+            .filter_map(|region| region["RegionID"].as_i64())
+            .filter_map(|id| i32::try_from(id).ok())
+            .collect();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("tailcat-01");
+
+        lptr_transport::tailcat::set_test_map_url(&serve_map(&regions));
+        let node = start_saved(&dir, lptr_ipc::RELAY_PUBLIC).expect("the first start");
+        let (region, token) = (node.region_id(), node.token());
+        drop(node);
+        assert!(ids.contains(&region), "a region of the map: {region}");
+        assert_eq!(read_region(&dir), Some(region), "the region is saved");
+        let saved = std::fs::read(dir.join(KEYS_FILE)).unwrap();
+
+        let reversed: Vec<serde_json::Value> = regions.iter().rev().cloned().collect();
+        lptr_transport::tailcat::set_test_map_url(&serve_map(&reversed));
+        let node = start_saved(&dir, lptr_ipc::RELAY_PUBLIC).expect("the second start");
+        assert_eq!(node.region_id(), region, "the saved region");
+        assert!(*node.token() == *token, "the token stays");
+        drop(node);
+        assert_eq!(
+            std::fs::read(dir.join(KEYS_FILE)).unwrap(),
+            saved,
+            "the second start writes no key file"
+        );
+    }
 }

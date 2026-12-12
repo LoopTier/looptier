@@ -5717,3 +5717,119 @@ fn lan_tailscale_tunnel_a_node_close_waits_for_two_removed_clients() {
         c.close().await;
     });
 }
+
+/// The variable that names the folder of the key file for the child run
+/// of the token test.
+const TOKEN_CHILD_DIR_VAR: &str = "LPTR_TEST_TUNNEL_TOKEN_DIR";
+
+/// The name of the key file of the token test.
+const TOKEN_KEY_FILE: &str = "keys.json";
+
+/// The name of the file that takes the token of the child run.
+const TOKEN_OUT_FILE: &str = "token";
+
+/// A first process writes a key file. The file holds a node key, a
+/// pre-shared key, and the region of the test relay server. It starts a tunnel server
+/// from these values and reads its token. A second process reads the
+/// key file and starts a tunnel server from it. The token of the second
+/// process has the same bytes. The output of the child holds no token.
+///
+/// The child writes its token into a file of mode 0600 in the folder of
+/// the key file.
+///
+/// Falsification: let the child make new keys in place of the read of
+/// the key file. The token then differs, and the test goes RED.
+#[test]
+fn lan_tailscale_tunnel_the_token_is_the_same_in_a_second_process() {
+    if let Some(dir) = std::env::var_os(TOKEN_CHILD_DIR_VAR) {
+        token_child(std::path::Path::new(&dir));
+        return;
+    }
+    let region = start_test_relay();
+    let (key, psk) = new_keys();
+    let (server, _) = try_server_start(&StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, e)| panic!("the first server must start: code {rc}: {e}"));
+    let token = server_token(server).expect("the token of the first server");
+    assert_eq!(server_close(server), 0);
+
+    let dir = tempfile::TempDir::new().expect("the key folder must exist");
+    let keys = serde_json::json!({ "key": key, "psk": psk, "region": region });
+    write_private(
+        &dir.path().join(TOKEN_KEY_FILE),
+        keys.to_string().as_bytes(),
+    );
+    let exe = std::env::current_exe().expect("the test binary must have a path");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "lan_tailscale_tunnel_the_token_is_the_same_in_a_second_process",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(TOKEN_CHILD_DIR_VAR, dir.path())
+        .output()
+        .expect("the child run must start");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !text.contains(&token),
+        "the output of the child holds no token"
+    );
+    assert!(
+        output.status.success(),
+        "the child run failed: {}",
+        output.status
+    );
+    let second = std::fs::read(dir.path().join(TOKEN_OUT_FILE)).expect("the child wrote a token");
+    assert!(
+        second == token.as_bytes(),
+        "the token of the second process has the same bytes"
+    );
+}
+
+/// Write `bytes` into a new file of mode 0600 at `path`.
+fn write_private(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("the private file must open");
+    file.write_all(bytes)
+        .expect("the private file must take the bytes");
+}
+
+/// The body of the child run of the token test. It reads the key file in
+/// `dir`, starts a tunnel server, and writes the token into `dir`.
+fn token_child(dir: &std::path::Path) {
+    let text = std::fs::read(dir.join(TOKEN_KEY_FILE)).expect("the child reads the key file");
+    let keys: serde_json::Value = serde_json::from_slice(&text).expect("the key file is JSON");
+    let field = |name: &str| {
+        keys[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("the key file holds {name}"))
+            .to_string()
+    };
+    let (key, psk, region) = (field("key"), field("psk"), field("region"));
+    let (server, _) = try_server_start(&StartArgs {
+        key: Some(&key),
+        psk: Some(&psk),
+        region: Some(&region),
+        ..StartArgs::default()
+    })
+    .unwrap_or_else(|(rc, _)| panic!("the second server must start: code {rc}"));
+    let token = server_token(server).unwrap_or_else(|(rc, _)| panic!("no token: code {rc}"));
+    write_private(&dir.join(TOKEN_OUT_FILE), token.as_bytes());
+    assert_eq!(server_close(server), 0);
+}
