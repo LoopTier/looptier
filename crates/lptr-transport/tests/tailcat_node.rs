@@ -4125,17 +4125,27 @@ fn lan_tailscale_tunnel_a_tunnel_in_ends_after_the_close_of_its_client() {
 /// B dials A, then A dials B. Each node then has a tunnel in each
 /// direction. Only a tunnel out has the latency. A dialed last, so its
 /// row has the latency, and the row of B has none. B dials A again. The
-/// rows then change sides.
+/// rows then change sides. A list of the same peer entries again keeps
+/// the row of A.
 ///
 /// Falsification: let `overlay_peers` take the tunnel of the other
-/// direction. The first wait then goes RED.
+/// direction. The first wait then goes RED. Let `set_peers` drop the
+/// direction of the last connection. The last check then goes RED.
 #[test]
 fn lan_tailscale_tunnel_with_no_session_the_row_shows_the_tunnel_of_the_last_connection() {
     let region = start_test_relay();
     let rt = runtime();
     let a = start_node(&region);
     let b = start_node(&region);
-    link_nodes(&a, &b);
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    let set_a = || {
+        a.set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+            .expect("the peers of a must set");
+    };
+    set_a();
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
     rt.block_on(async {
         let _first = connect(&a, &b).await;
         let _second = connect(&b, &a).await;
@@ -4156,6 +4166,12 @@ fn lan_tailscale_tunnel_with_no_session_the_row_shows_the_tunnel_of_the_last_con
             "b dialed last: {:?} {:?}",
             a.peers_sync(),
             b.peers_sync()
+        );
+        set_a();
+        assert!(
+            in_row(&a),
+            "the same entries keep the row: {:?}",
+            a.peers_sync()
         );
         a.close().await;
         b.close().await;
@@ -4222,6 +4238,71 @@ fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_active_session() {
         );
         a.close().await;
         b.close().await;
+    });
+}
+
+/// The Session of one Point moves the row of that Point only. The row
+/// of another Point on the same node stays as it is.
+///
+/// A links B and C. Each of B and C dials A, then A dials each. The rows
+/// of B and C on A then have the latency. The Session of B runs on the
+/// tunnel in of A. The row of B on A then loses the latency, and the row
+/// of C keeps it.
+///
+/// Falsification: let `carry_session` take each entry, not the entries
+/// of the address. The last check then goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_session_changes_the_row_of_its_point_only() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    let c = start_node(&region);
+    let (a_to_b, _) = new_keys();
+    let (b_to_a, _) = new_keys();
+    let (a_to_c, _) = new_keys();
+    let (c_to_a, _) = new_keys();
+    a.set_peers(vec![
+        entry_of(&b, "b", &b_to_a, &a_to_b),
+        entry_of(&c, "c", &c_to_a, &a_to_c),
+    ])
+    .expect("the peers of a must set");
+    b.set_peers(vec![entry_of(&a, "a", &a_to_b, &b_to_a)])
+        .expect("the peers of b must set");
+    c.set_peers(vec![entry_of(&a, "a", &a_to_c, &c_to_a)])
+        .expect("the peers of c must set");
+    rt.block_on(async {
+        let _b_in = connect(&a, &b).await;
+        let _b_out = connect(&b, &a).await;
+        let _c_in = connect(&a, &c).await;
+        let _c_out = connect(&c, &a).await;
+        let row = |name: &str| {
+            a.peers_sync()
+                .into_iter()
+                .find(|peer| peer.name == name)
+                .expect("a must have the row")
+        };
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || {
+                row("b").latency_ms.is_some() && row("c").latency_ms.is_some()
+            }),
+            "a dialed b and c last: {:?}",
+            a.peers_sync()
+        );
+        a.carry_session(b.address(), false);
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || row("b").latency_ms.is_none()),
+            "the Session of b moves the row of b: {:?}",
+            a.peers_sync()
+        );
+        assert!(
+            row("c").latency_ms.is_some(),
+            "the row of c keeps its tunnel out: {:?}",
+            a.peers_sync()
+        );
+        a.close().await;
+        b.close().await;
+        c.close().await;
     });
 }
 
