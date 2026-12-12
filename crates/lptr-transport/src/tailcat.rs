@@ -456,6 +456,15 @@ struct PathRow {
     latency_ms: Option<u32>,
 }
 
+/// The last passed path read of one tunnel out.
+#[derive(Debug, Clone, PartialEq)]
+struct OutPath {
+    /// The values of the last passed read.
+    row: PathRow,
+    /// True after one failed read that followed the last passed read.
+    missed: bool,
+}
+
 /// The state of the node behind one lock.
 struct Inner {
     /// True after the close started. No call starts after it.
@@ -471,7 +480,7 @@ struct Inner {
     /// server ends them all.
     owed_drops: BTreeSet<String>,
     /// The path of each tunnel out, by the tunnel address of the peer.
-    out_paths: HashMap<String, PathRow>,
+    out_paths: HashMap<String, OutPath>,
     /// The path of each tunnel in, by the client key of the peer.
     in_paths: HashMap<String, PathRow>,
     /// The state of the relay check.
@@ -1941,7 +1950,7 @@ fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
             let out = inner
                 .out_paths
                 .get(&peer.address)
-                .map(|row| (row, Side::Out));
+                .map(|out| (&out.row, Side::Out));
             let tunnel_in = inner
                 .in_paths
                 .get(&peer.client_key)
@@ -2050,13 +2059,29 @@ fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
     // A client that this sweep did not reach keeps its last row.
     let live: BTreeSet<&String> = clients.iter().map(|(_, address)| address).collect();
     inner.out_paths.retain(|address, _| live.contains(address));
-    for (address, row) in rows {
-        match row {
-            Some(row) => inner.out_paths.insert(address, row),
-            None => inner.out_paths.remove(&address),
-        };
+    for (address, read) in rows {
+        take_read(&mut inner.out_paths, address, read);
     }
     next
+}
+
+/// Apply one path read of the tunnel out to `address`.
+///
+/// A passed read sets the row. A tunnel out is up until two reads in
+/// sequence fail. After one failed read, the row keeps the values of
+/// the last passed read. The second failed read in sequence removes it.
+fn take_read(paths: &mut HashMap<String, OutPath>, address: String, read: Option<PathRow>) {
+    match read {
+        Some(row) => {
+            paths.insert(address, OutPath { row, missed: false });
+        }
+        None => match paths.get_mut(&address) {
+            Some(out) if !out.missed => out.missed = true,
+            _ => {
+                paths.remove(&address);
+            }
+        },
+    }
 }
 
 /// Read the path of the clients in turn, from the place `first` on.
@@ -2286,8 +2311,9 @@ impl Drop for TailcatNode {
 #[cfg(test)]
 mod tests {
     use super::{CAUSE_REFUSED, CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut};
-    use super::{PATH_BOUND, PathKind, PathRow, sweep};
+    use super::{OutPath, PATH_BOUND, PathKind, PathRow, sweep, take_read};
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     /// The region of a relay server of the user names the host and the
@@ -2363,6 +2389,50 @@ mod tests {
         );
         let (later, _) = sweep(&clients, next, Instant::now() + window, read);
         assert_eq!(later.first().map(|(key, _)| *key), Some(next));
+    }
+
+    /// One failed read keeps the row of a tunnel out with its last
+    /// values. A passed read after it starts the count again. Two failed
+    /// reads in sequence remove the row. A failed read with no row adds
+    /// none.
+    ///
+    /// Falsification: let `take_read` remove the row at the first failed
+    /// read. The first check then goes RED.
+    #[test]
+    fn a_tunnel_out_leaves_after_two_failed_reads_in_sequence() {
+        let address = "100.64.0.2".to_string();
+        let relayed = PathRow {
+            path: PathKind::Relay,
+            relay: Some("test".to_string()),
+            latency_ms: Some(12),
+        };
+        let direct = PathRow {
+            path: PathKind::Direct,
+            relay: None,
+            latency_ms: Some(3),
+        };
+        let mut paths = HashMap::new();
+        take_read(&mut paths, address.clone(), Some(relayed.clone()));
+        take_read(&mut paths, address.clone(), None);
+        assert_eq!(
+            paths.get(&address).map(|out| &out.row),
+            Some(&relayed),
+            "one failed read keeps the last values"
+        );
+        take_read(&mut paths, address.clone(), Some(direct.clone()));
+        take_read(&mut paths, address.clone(), None);
+        assert_eq!(
+            paths.get(&address),
+            Some(&OutPath {
+                row: direct,
+                missed: true
+            }),
+            "a passed read starts the count again"
+        );
+        take_read(&mut paths, address.clone(), None);
+        assert!(paths.is_empty(), "two failed reads remove the row");
+        take_read(&mut paths, address, None);
+        assert!(paths.is_empty(), "a failed read adds no row");
     }
 
     /// A name with two addresses that do not answer ends inside the one

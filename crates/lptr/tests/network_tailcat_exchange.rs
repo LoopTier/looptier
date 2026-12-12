@@ -3129,14 +3129,55 @@ fn lan_tailcat_a_forced_relay_reads_relay_and_carries_a_session() {
     });
 }
 
+/// Read the watch from `start` to `start + window`. The watch must print
+/// exactly one row in that time, inside `within` after `start`, and the
+/// row must meet `expected`. Any other row fails the test at once.
+fn one_row_in(
+    watch: &mut common::watch::WatchChild,
+    start: Instant,
+    window: Duration,
+    within: Duration,
+    expected: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = start + window;
+    let mut found: Option<serde_json::Value> = None;
+    while let Some((at, line)) = watch.try_next(deadline.saturating_duration_since(Instant::now()))
+    {
+        let row: serde_json::Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("each line of the watch is JSON: {line}"));
+        assert!(
+            found.is_none() && expected(&row),
+            "a row that the step does not expect: {row}; seen {:?}",
+            watch.seen
+        );
+        let after = at.saturating_duration_since(start);
+        assert!(after <= within, "the row came after {after:?}: {row}");
+        found = Some(row);
+    }
+    found.unwrap_or_else(|| {
+        panic!(
+            "one row inside {within:?}; seen {:?}; stderr {}",
+            watch.seen,
+            watch.stderr_text()
+        )
+    })
+}
+
 /// A runs the watch of `network peers`, and the test lifts the knob.
 /// Within 10 s, the watch prints one `updated` row with the `direct`
-/// path. In the next 15 s, only the latency of the tunnel changes, and
-/// the watch prints no row.
+/// path. Until 30 s after the lift, only the latency of the tunnel
+/// changes, and the watch prints no other row. The test then sets the
+/// knob again. Within
+/// 15 s, the watch prints one `updated` row with the `relay` path and
+/// the code of the test region. In 20 s, it prints no other row, so no
+/// row with `unknown`. The watch still runs at the end.
 ///
 /// Falsification: let the watch view count the latency as a change.
-/// The 15 s check goes RED. Let the node send no report after a path
-/// read. The wait for the `updated` row goes RED.
+/// The read of the direct step goes RED. Let the node send no report
+/// after a path read. The wait for the first `updated` row goes RED.
+/// Let a tunnel out leave at the first failed read. The move back to
+/// the relay can then print an `unknown` row, and the last step goes
+/// RED.
 #[test]
 fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
     run_case(|relay| async move {
@@ -3148,42 +3189,51 @@ fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
             peer_rows(two.a.dir()).await
         );
         let dir = two.a.dir().to_path_buf();
-        let lines = tokio::task::spawn_blocking(move || {
+        let relay_code = code.clone();
+        let (snapshot, direct, relayed, running) = tokio::task::spawn_blocking(move || {
             let mut watch = common::watch::WatchChild::spawn(
                 &dir,
                 &["network", "peers", NETWORK, "--watch", "--json"],
                 "C",
             );
             let snapshot = watch.next(COMMAND_BOUND).1;
+            // Steps 1 to 3: the lift, then 30 s with one row.
             drop(knob);
-            let lifted = Instant::now();
-            let mut early = Vec::new();
-            while let Some((_, line)) = watch.try_next(ROW_WAIT.saturating_sub(lifted.elapsed())) {
-                let direct = serde_json::from_str::<serde_json::Value>(&line)
-                    .is_ok_and(|value| value["row"]["path"] == "direct");
-                early.push(line);
-                if direct {
-                    break;
-                }
-            }
-            let mut late = Vec::new();
-            while let Some((_, line)) = watch.try_next(Duration::from_secs(15)) {
-                late.push(line);
-            }
-            (snapshot, early, late)
+            let direct = one_row_in(
+                &mut watch,
+                Instant::now(),
+                Duration::from_secs(30),
+                ROW_WAIT,
+                |row| {
+                    row["kind"] == "updated"
+                        && row["row"]["presence"] == "online"
+                        && row["row"]["path"] == "direct"
+                },
+            );
+            // Step 4: the knob again, then 20 s with one row.
+            let _again = ForceRelay::on();
+            let relayed = one_row_in(
+                &mut watch,
+                Instant::now(),
+                Duration::from_secs(20),
+                Duration::from_secs(15),
+                |row| {
+                    row["kind"] == "updated"
+                        && row["row"]["presence"] == "online"
+                        && row["row"]["path"] == "relay"
+                        && row["row"]["relay"] == relay_code.as_str()
+                },
+            );
+            (snapshot, direct, relayed, watch.running())
         })
         .await
         .expect("the watch task must end");
-        let (snapshot, early, late) = lines;
         let snapshot: serde_json::Value =
             serde_json::from_str(&snapshot).expect("the snapshot is JSON");
         assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
         assert_eq!(snapshot["peers"][0]["path"], "relay", "{snapshot}");
-        assert_eq!(early.len(), 1, "one row within 10 s: {early:?}");
-        let row: serde_json::Value = serde_json::from_str(&early[0]).expect("the row is JSON");
-        assert_eq!(row["kind"], "updated", "{row}");
-        assert_eq!(row["row"]["path"], "direct", "{row}");
-        assert!(row["row"]["relay"].is_null(), "{row}");
-        assert!(late.is_empty(), "no row for a latency change: {late:?}");
+        assert!(direct["row"]["relay"].is_null(), "{direct}");
+        assert_eq!(relayed["row"]["relay"], code.as_str(), "{relayed}");
+        assert!(running, "the watch still runs at the end");
     });
 }

@@ -4009,6 +4009,70 @@ fn lan_tailscale_tunnel_a_held_tunnel_reads_the_relay_and_a_lifted_one_reads_dir
     });
 }
 
+/// The row of a tunnel out ends within 20 s after the close of its
+/// server node. One failed read keeps the row.
+///
+/// B dials A, so B has a tunnel out and no tunnel in. The test reads
+/// each report of B. After the close of A, a report first keeps the row
+/// `online` with its last path. Then the row reads `unknown` with no
+/// path within 20 s.
+///
+/// Falsification: let `take_read` remove the row at the first failed
+/// read. The first report after the close then reads `unknown`, and
+/// the check of the kept row goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_tunnel_out_ends_after_the_close_of_its_server() {
+    use lptr_transport::stack::{PeerSink, PeerUpdate};
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (_dialed, _accepted) = connect(&a, &b).await;
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || {
+                let peer = only_peer(&b);
+                peer.presence == "online" && peer.latency_ms.is_some()
+            }),
+            "b reads its tunnel out: {:?}",
+            b.peers_sync()
+        );
+        let (sender, reports) = std::sync::mpsc::channel::<PeerUpdate>();
+        let sender = std::sync::Mutex::new(sender);
+        assert!(b.watch_peers(PeerSink::new(move |update| {
+            let _ = sender.lock().map(|s| s.send(update));
+        })));
+        while reports.try_recv().is_ok() {}
+        let before = only_peer(&b);
+        a.close().await;
+        let closed = Instant::now();
+        let mut seen = Vec::new();
+        while let Ok(update) =
+            reports.recv_timeout(PATH_CHANGE_WAIT.saturating_sub(closed.elapsed()))
+        {
+            let peer = update.peers.first().cloned().expect("one peer");
+            let gone = peer.presence == "unknown";
+            seen.push(peer);
+            if gone {
+                break;
+            }
+        }
+        let gone = seen.last().expect("a report after the close");
+        assert!(
+            gone.presence == "unknown" && gone.path.is_none(),
+            "the row reads unknown within 20 s: {seen:?}"
+        );
+        assert!(
+            seen.first().is_some_and(|first| first.presence == "online"
+                && first.path == before.path
+                && first.relay == before.relay),
+            "the first failed read keeps the row: {seen:?}"
+        );
+        b.close().await;
+    });
+}
+
 /// With a tunnel in each direction, the row is that of the tunnel of
 /// the last connection.
 ///
