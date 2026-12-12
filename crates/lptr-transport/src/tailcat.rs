@@ -378,6 +378,10 @@ struct PeerEntry {
     /// True when the token holds the relay nodes of the own server. The
     /// far server then uses the relay region of this node.
     own_relay: bool,
+    /// The number of the region of the own relay map for the token: the
+    /// number that the token names, else the region that holds the relay
+    /// nodes of the token. Any other token has the number 0.
+    region_id: i64,
     /// The direction of the last connection with the entry: a passed
     /// dial or an accept. That connection carries the active Session.
     carrier: Option<Side>,
@@ -505,6 +509,9 @@ struct Shared {
     /// The code of the relay region of a server on a region of the
     /// caller. A server of the public map has `None`.
     region_code: Option<String>,
+    /// Each region of the relay map of the server. A server with no map
+    /// has no region.
+    map_regions: Vec<MapRegion>,
     closed: AtomicBool,
     inner: Mutex<Inner>,
     /// Serializes the calls of `set_peers`.
@@ -783,19 +790,31 @@ struct ServerRelays {
     map: bool,
     /// Each relay node of that map.
     relays: Vec<RelayNode>,
+    /// Each region of that map.
+    #[serde(default)]
+    regions: Vec<MapRegion>,
 }
 
-/// Read the relay nodes of the relay map of a server, or `None` for a
-/// server with no map.
-fn server_relays(server: c_int) -> Result<Option<Vec<RelayNode>>, TransportError> {
+/// One region of the relay map of a server.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct MapRegion {
+    /// The region number.
+    id: i64,
+    /// The region code.
+    code: String,
+    /// The relay nodes of the region.
+    relays: Vec<RelayNode>,
+}
+
+/// Read the relay map of a server. A server with no map gives no node
+/// and no region.
+fn server_relays(server: c_int) -> Result<ServerRelays, TransportError> {
     // SAFETY: both buffers are writable and carry their true length.
     let text = text_call(|out, len, err, err_len| unsafe {
         TailcatServerRelays(server, out, len, err, err_len)
     })
     .map_err(|e| call_error("the relay map", e))?;
-    let answer: ServerRelays =
-        serde_json::from_str(&text).map_err(|e| io_error("the relay map", e.to_string()))?;
-    Ok(answer.map.then_some(answer.relays))
+    serde_json::from_str(&text).map_err(|e| io_error("the relay map", e.to_string()))
 }
 
 /// The values of a token that the Service checks.
@@ -1180,13 +1199,21 @@ impl TailcatNode {
             // The source `public` gives each node of the fetched map. A
             // start on a region of the caller has no map. The source then
             // gives the nodes of the own token.
-            let relays = match server_relays(server)? {
-                Some(relays) => relays,
-                None => info.relays.clone(),
+            let map = server_relays(server)?;
+            let relays = if map.map {
+                map.relays
+            } else {
+                info.relays.clone()
             };
-            Ok::<_, TransportError>((token, address.to_string(), relay_target(&info), relays))
+            Ok::<_, TransportError>((
+                token,
+                address.to_string(),
+                relay_target(&info),
+                relays,
+                map.regions,
+            ))
         })();
-        let (token, address, relay_target, relays) = match facts {
+        let (token, address, relay_target, relays, map_regions) = match facts {
             Ok(facts) => facts,
             Err(e) => {
                 // SAFETY: the handle comes from the start above, and
@@ -1206,6 +1233,7 @@ impl TailcatNode {
                 relay_target,
                 relays,
                 region_code: region_code_of(&config.relay),
+                map_regions,
                 closed: AtomicBool::new(false),
                 inner: Mutex::new(Inner {
                     closed: false,
@@ -1289,6 +1317,7 @@ impl TailcatNode {
                 client: None,
                 passed: false,
                 own_relay: info.region_id == 0 && info.relays == self.shared.relays,
+                region_id: map_region_of(info.region_id, &info.relays, &self.shared.map_regions),
                 carrier: None,
             });
         }
@@ -1944,8 +1973,8 @@ struct ClientPath {
 /// path and the relay.
 ///
 /// The client numbers the region of a token by its place in the token,
-/// so it names no region. A relayed tunnel out on the relay nodes of the
-/// own server therefore takes the code of the own region.
+/// so it names no region. A relayed tunnel out therefore takes its relay
+/// text from [`out_relay`].
 fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
     inner
         .peers
@@ -1963,11 +1992,9 @@ fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
                 Some(Side::In) => tunnel_in.or(out),
                 _ => out.or(tunnel_in),
             };
-            let relay = row.and_then(|(row, side)| match (&shared.region_code, side) {
-                (Some(code), Side::Out) if peer.own_relay && row.path == PathKind::Relay => {
-                    Some(code.clone())
-                }
-                _ => row.relay.clone(),
+            let relay = row.and_then(|(row, side)| match side {
+                Side::Out => out_relay(shared, peer, row),
+                Side::In => row.relay.clone(),
             });
             OverlayPeer {
                 name: peer.name.clone(),
@@ -1979,6 +2006,60 @@ fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
             }
         })
         .collect()
+}
+
+/// Give the relay text of the tunnel out of `peer` on the path `row`.
+fn out_relay(shared: &Shared, peer: &PeerEntry, row: &PathRow) -> Option<String> {
+    relay_text(
+        row,
+        peer.region_id,
+        &shared.map_regions,
+        shared.region_code.as_deref().filter(|_| peer.own_relay),
+    )
+}
+
+/// Give the relay text of a tunnel out on the path `row`.
+///
+/// A relayed tunnel out in the region number `region_id` of the own map
+/// takes the code of the region of that number in `regions`. With no
+/// such region, it takes the number. A relayed tunnel out on the relay
+/// nodes of the own server takes the code `own_code`. Any other row
+/// keeps the relay text of the client.
+fn relay_text(
+    row: &PathRow,
+    region_id: i64,
+    regions: &[MapRegion],
+    own_code: Option<&str>,
+) -> Option<String> {
+    if row.path != PathKind::Relay {
+        return row.relay.clone();
+    }
+    if region_id != 0 {
+        return Some(
+            regions
+                .iter()
+                .find(|region| region.id == region_id)
+                .map_or_else(|| region_id.to_string(), |region| region.code.clone()),
+        );
+    }
+    own_code.map(str::to_string).or_else(|| row.relay.clone())
+}
+
+/// Give the region number of the own map for a token with the region
+/// number `region_id` and the relay nodes `relays`.
+///
+/// A token with a region number keeps it. The token of a tunnel server
+/// holds the relay nodes of its region and the number 0. Such a token
+/// takes the number of the region of `regions` that holds each of its
+/// relay nodes. Any other token gives 0.
+fn map_region_of(region_id: i64, relays: &[RelayNode], regions: &[MapRegion]) -> i64 {
+    if region_id != 0 || relays.is_empty() {
+        return region_id;
+    }
+    regions
+        .iter()
+        .find(|region| relays.iter().all(|node| region.relays.contains(node)))
+        .map_or(0, |region| region.id)
 }
 
 /// The state and the peers of the node, or `None` after the close.
@@ -2344,9 +2425,9 @@ impl Drop for TailcatNode {
 #[cfg(test)]
 mod tests {
     use super::{CAUSE_REFUSED, CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut};
+    use super::{MapRegion, RelayNode, handshake_is_fresh, in_paths_of, map_region_of, relay_text};
     use super::{OutPath, PATH_BOUND, PathKind, PathRow, StatusRow, sweep, take_read};
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
-    use super::{handshake_is_fresh, in_paths_of};
     use std::collections::HashMap;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -2467,6 +2548,68 @@ mod tests {
         assert!(paths.is_empty(), "two failed reads remove the row");
         take_read(&mut paths, address, None);
         assert!(paths.is_empty(), "a failed read adds no row");
+    }
+
+    /// A relay node with the host name `host`.
+    fn node(host: &str) -> RelayNode {
+        RelayNode {
+            host: host.to_string(),
+            ipv4: String::new(),
+            ipv6: String::new(),
+            port: 443,
+            cert_name: String::new(),
+        }
+    }
+
+    /// A region of a relay map with one relay node of the host `host`.
+    fn region(id: i64, code: &str, host: &str) -> MapRegion {
+        MapRegion {
+            id,
+            code: code.to_string(),
+            relays: vec![node(host)],
+        }
+    }
+
+    /// A token with a region number keeps it. A token with the number 0
+    /// takes the region of the own map that holds its relay nodes. A
+    /// token with other relay nodes or with no relay node gives 0.
+    ///
+    /// Falsification: let `map_region_of` give the number of the token.
+    /// The second check then reads 0 and goes RED.
+    #[test]
+    fn a_token_takes_the_region_of_the_own_map_that_holds_its_relays() {
+        let regions = [region(900, "test", "a"), region(901, "other", "b")];
+        assert_eq!(map_region_of(902, &[node("a")], &regions), 902);
+        assert_eq!(map_region_of(0, &[node("b")], &regions), 901);
+        assert_eq!(map_region_of(0, &[node("c")], &regions), 0);
+        assert_eq!(map_region_of(0, &[], &regions), 0);
+    }
+
+    /// A relayed tunnel out takes the code of the own map for the region
+    /// number of its token. With no such region, it takes the number. A
+    /// direct row has no relay.
+    ///
+    /// Falsification: let a relayed row keep the relay text of the
+    /// client. The first check then reads `1` and goes RED.
+    #[test]
+    fn a_relayed_tunnel_out_names_the_region_of_the_own_map() {
+        let codes = [region(900, "test", "a"), region(901, "other", "b")];
+        let relayed = PathRow {
+            path: PathKind::Relay,
+            relay: Some("1".to_string()),
+            latency_ms: Some(5),
+        };
+        let direct = PathRow {
+            path: PathKind::Direct,
+            relay: None,
+            latency_ms: Some(1),
+        };
+        let text = |row: &PathRow, id: i64, own: Option<&str>| relay_text(row, id, &codes, own);
+        assert_eq!(text(&relayed, 901, None).as_deref(), Some("other"));
+        assert_eq!(text(&relayed, 902, None).as_deref(), Some("902"));
+        assert_eq!(text(&direct, 901, None), None);
+        assert_eq!(text(&relayed, 0, Some("own")).as_deref(), Some("own"));
+        assert_eq!(text(&relayed, 0, None).as_deref(), Some("1"));
     }
 
     /// A tunnel in with a handshake of 179 s is up. One with a

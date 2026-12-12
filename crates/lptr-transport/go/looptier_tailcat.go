@@ -681,7 +681,16 @@ func TailcatServerToken(h C.int, out *C.char, outLen C.int, errOut *C.char, errL
 
 // tailcatServerRelays is the answer of TailcatServerRelays.
 type tailcatServerRelays struct {
-	Map    bool           `json:"map"`
+	Map     bool               `json:"map"`
+	Relays  []tailcatRelay     `json:"relays"`
+	Regions []tailcatMapRegion `json:"regions"`
+}
+
+// tailcatMapRegion is one region of the relay map of a server: its
+// number, its code, and its relay nodes.
+type tailcatMapRegion struct {
+	ID     int            `json:"id"`
+	Code   string         `json:"code"`
 	Relays []tailcatRelay `json:"relays"`
 }
 
@@ -690,9 +699,10 @@ type tailcatServerRelays struct {
 //
 // The map is the one that the start of the server fetched. The answer
 // holds each node of each region of the map, in the order of the region
-// numbers. Each node gives the fields of TailcatTokenInfo. A server that
-// started on a region of the caller has no map. Its answer has the flag
-// map false and no node.
+// numbers. Each node gives the fields of TailcatTokenInfo. The answer
+// also gives each region of the map with its number, its code, and its
+// nodes. A server that started on a region of the caller has no map. Its
+// answer has the flag map false, no node, and no region.
 //
 // It returns 0 on success, EBADF for an unknown handle, and ERANGE
 // when the buffer is too short.
@@ -705,7 +715,7 @@ func TailcatServerRelays(h C.int, out *C.char, outLen C.int, errOut *C.char, err
 		return C.EBADF
 	}
 	defer s.gate.leave()
-	answer := tailcatServerRelays{Relays: []tailcatRelay{}}
+	answer := tailcatServerRelays{Relays: []tailcatRelay{}, Regions: []tailcatMapRegion{}}
 	if s.relayMap != nil {
 		answer.Map = true
 		ids := make([]int, 0, len(s.relayMap.Regions))
@@ -718,11 +728,14 @@ func TailcatServerRelays(h C.int, out *C.char, outLen C.int, errOut *C.char, err
 			if r == nil {
 				continue
 			}
+			region := tailcatMapRegion{ID: id, Code: r.RegionCode, Relays: []tailcatRelay{}}
 			for _, n := range r.Nodes {
 				if n != nil {
 					answer.Relays = append(answer.Relays, relayOf(n))
+					region.Relays = append(region.Relays, relayOf(n))
 				}
 			}
+			answer.Regions = append(answer.Regions, region)
 		}
 	}
 	return jsonOut(out, outLen, answer, errOut, errLen)

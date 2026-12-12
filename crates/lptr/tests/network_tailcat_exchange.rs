@@ -3129,6 +3129,100 @@ fn lan_tailcat_a_forced_relay_reads_relay_and_carries_a_session() {
     });
 }
 
+/// The bound of a relayed row after the ping: four path reads.
+const RELAY_ROW_WAIT: Duration = Duration::from_secs(20);
+
+/// Two Points of the relay source `public` hold a tunnel on the relay.
+/// The row of each Service names the region code of the relay map.
+///
+/// The map of the fixture holds two regions of one server. Each Point
+/// can start on either region. The knob holds the tunnel on the relay.
+/// After the Session closes, a ping of A dials B over the tunnel. A, the
+/// dialer, takes the code of the region of the token of B from its own
+/// map. B, the server end, reads the code of its own region. So within
+/// 20 s, both rows read `relay` with the code of the region of B. The
+/// table rows hold the same code.
+///
+/// Falsification: let a relayed tunnel out keep the relay text of the
+/// client. The client numbers the region by its place in the token, so
+/// the row of A reads a number, and the wait of A goes RED.
+#[test]
+fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
+    run_public_case(|relay| async move {
+        let mut two = Services::start(&relay, false);
+        two.a.listen().await;
+        two.open_session().await;
+        add_tailcat_on(two.a.dir(), "public").await;
+        add_tailcat_on(two.b_dir.path(), "public").await;
+        two.b_marked(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files exist within 60 s");
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B lists A"
+        );
+        let first: serde_json::Value =
+            serde_json::from_str(relay.region()).expect("the region is JSON");
+        let b_region = lptr_daemon::network::tailcat::read_region(&two.b_profile())
+            .expect("B saved its region");
+        let code = if i64::from(b_region) == first["RegionID"].as_i64().unwrap_or_default() {
+            region_code(&relay)
+        } else {
+            "other".to_string()
+        };
+        let _knob = ForceRelay::on();
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the ping"
+        );
+        let pinged = lptr(
+            two.a.dir(),
+            &["point", "ping", "--network", NETWORK, &two.b_id.full()],
+        )
+        .await;
+        assert!(
+            pinged.status.success(),
+            "the ping of A: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        let pinged_at = Instant::now();
+        let a_address = own_tunnel_address(two.a.dir()).await;
+        let b_address = own_tunnel_address(two.b_dir.path()).await;
+        for (dir, name, address) in [
+            (two.a.dir(), "b", b_address.as_str()),
+            (two.b_dir.path(), SEEDED_NAME, a_address.as_str()),
+        ] {
+            let left = RELAY_ROW_WAIT.saturating_sub(pinged_at.elapsed());
+            assert!(
+                wait_row(dir, left, "online", "relay", Some(code.as_str())).await,
+                "{name} reads relay {code} within 20 s: {:?}",
+                peer_rows(dir).await
+            );
+            assert_eq!(
+                table_tail(dir, name, address).await[..3],
+                ["online".to_string(), "relay".to_string(), code.clone()],
+                "the PATH cell of {name} names the region"
+            );
+        }
+    });
+}
+
 /// Read the watch from `start` to `start + window`. The watch must print
 /// exactly one row in that time, inside `within` after `start`, and the
 /// row must meet `expected`. Any other row fails the test at once.
