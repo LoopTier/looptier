@@ -22,7 +22,9 @@ use common::threads::named_threads;
 use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::hints::HintStore;
-use lptr_daemon::network::tailcat::{PathStop, PeerFile, load_peer, offer_mark};
+use lptr_daemon::network::tailcat::{
+    PathStop, PeerFile, load_peer, offer_mark, read_keys, save_region,
+};
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::DeviceId;
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
@@ -3136,16 +3138,20 @@ const RELAY_ROW_WAIT: Duration = Duration::from_secs(20);
 /// The row of each Service names the region code of the relay map.
 ///
 /// The map of the fixture holds two regions of one server. Each Point
-/// can start on either region. The knob holds the tunnel on the relay.
-/// After the Session closes, a ping of A dials B over the tunnel. A, the
-/// dialer, takes the code of the region of the token of B from its own
-/// map. B, the server end, reads the code of its own region. So within
-/// 20 s, both rows read `relay` with the code of the region of B. The
-/// table rows hold the same code.
+/// can start on either region. The test then moves A to the region that
+/// B does not use: A stops its network, saves that region, and starts
+/// its network again. So the two Points always sit on two regions. The
+/// knob holds the tunnel on the relay. After the Session closes, a ping
+/// of A dials B over the tunnel. A, the dialer, takes the code of the
+/// region of the token of B from its own map. B, the server end, reads
+/// the code of its own region. So within 20 s, both rows read `relay`
+/// with the code of the region of B. The table rows hold the same code.
 ///
 /// Falsification: let a relayed tunnel out keep the relay text of the
 /// client. The client numbers the region by its place in the token. So
-/// the row of A reads a number, and the wait of A goes RED.
+/// the row of A reads a number, and the wait of A goes RED. Let
+/// `set_peers` give each token the own region. The row of A then reads
+/// the code of the region of A, and the wait of A goes RED.
 #[test]
 fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
     run_public_case(|relay| async move {
@@ -3167,13 +3173,40 @@ fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
         );
         let first: serde_json::Value =
             serde_json::from_str(relay.region()).expect("the region is JSON");
+        let first_id = first["RegionID"].as_i64().unwrap_or_default();
         let b_region = lptr_daemon::network::tailcat::read_region(&two.b_profile())
             .expect("B saved its region");
-        let code = if i64::from(b_region) == first["RegionID"].as_i64().unwrap_or_default() {
-            region_code(&relay)
+        let (code, a_region) = if i64::from(b_region) == first_id {
+            (region_code(&relay), first_id + 1)
         } else {
-            "other".to_string()
+            ("other".to_string(), first_id)
         };
+        let a_region = i32::try_from(a_region).expect("a region number");
+        let a_profile = two.a_profile();
+        let down = lptr(two.a.dir(), &["network", "down", NETWORK]).await;
+        assert!(
+            down.status.success(),
+            "the down of A: {}",
+            String::from_utf8_lossy(&down.stderr)
+        );
+        let mut keys = read_keys(&a_profile).expect("A has its key file");
+        save_region(&a_profile, &mut keys, a_region).expect("A saves the other region");
+        drop(keys);
+        let up = lptr(two.a.dir(), &["network", "up", NETWORK]).await;
+        assert!(
+            up.status.success(),
+            "the up of A: {}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        assert_eq!(
+            lptr_daemon::network::tailcat::read_region(&a_profile),
+            Some(a_region),
+            "A starts on the region that B does not use"
+        );
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B after its start"
+        );
         let _knob = ForceRelay::on();
         let a_closed = || two.log.lines_with("linked session closed").len();
         let b_closed = || two.b_lines_with("linked session closed");
