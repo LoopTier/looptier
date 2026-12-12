@@ -1999,9 +1999,9 @@ struct ClientPath {
 ///
 /// The address is the tunnel address of the entry. The presence is
 /// `online` while a tunnel to or from the entry is up, else `unknown`.
-/// With a tunnel in each direction, the row is that of the tunnel of the
-/// last active Session of the entry. Before such a Session, it is that
-/// of the direction of the last connection. Without
+/// With a tunnel in each direction, the row shows the tunnel of the last
+/// active Session of the entry. Before such a Session, it shows the
+/// tunnel of the last connection. Without
 /// such a connection, the tunnel out comes first. A tunnel out
 /// gives the path, the relay, and the latency. A tunnel in gives the
 /// path and the relay.
