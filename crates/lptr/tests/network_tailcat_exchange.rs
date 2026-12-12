@@ -3139,7 +3139,7 @@ const RELAY_ROW_WAIT: Duration = Duration::from_secs(20);
 ///
 /// The map of the fixture holds two regions of one server. Each Point
 /// can start on either region. The test then moves A to the region that
-/// B does not use: A stops its network, saves that region, and starts
+/// B does not use. A stops its network, saves that region, and starts
 /// its network again. So the two Points always sit on two regions. The
 /// knob holds the tunnel on the relay. After the Session closes, a ping
 /// of A dials B over the tunnel. A, the dialer, takes the code of the
@@ -3258,8 +3258,8 @@ fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
 
 /// The count of dual dials in one run of the dual dial test.
 ///
-/// A row that follows the last connection still shows the tunnel of the
-/// Session after one dual dial in some runs. Each further dual dial
+/// A row that follows the last connection can pass one dual dial. It
+/// shows the tunnel of the Session in some runs. Each further dual dial
 /// gives that row one more chance to go wrong.
 const DUAL_DIALS: usize = 6;
 
