@@ -1028,6 +1028,11 @@ pub struct Daemon {
     /// by profile ID. A new retry, a stop, a removal, a manual start, and
     /// the Service stop end the task.
     tailcat_retries: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// The order of the calls of [`Daemon::carry_session`]. Each call
+    /// holds it from its read of the Sessions to its write to the node.
+    /// An older read thus never wins.
+    #[cfg(feature = "net-tailcat")]
+    session_carry: Mutex<()>,
     /// The path exchange of the Service: the offer state, the running
     /// Tailcat node, and the peer files.
     tailcat_paths: Arc<network::tailcat::TailcatPaths>,
@@ -2676,6 +2681,8 @@ impl Daemon {
             profile_locks: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(HashMap::new()),
             tailcat_retries: Mutex::new(HashMap::new()),
+            #[cfg(feature = "net-tailcat")]
+            session_carry: Mutex::new(()),
             tailcat_paths,
             #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
             join_holds: Mutex::new(HashMap::new()),
@@ -2834,9 +2841,21 @@ impl Daemon {
     /// The node then shows that tunnel in the row of the Point. A Point
     /// with no active Session, and a Session over another network,
     /// change nothing.
+    ///
+    /// Each call holds the lock `session_carry` from its read of the
+    /// Sessions to the end of its write to the node. Two calls
+    /// thus write in the order of their reads. The lock comes first.
+    /// The call then takes the Session table, the overlay state, and
+    /// the node lock in that order. It holds one of them at a time.
+    /// No other call takes `session_carry`. The call holds it across no `await`,
+    /// and nothing that it calls reaches this function again.
     pub(crate) fn carry_session(&self, peer: &DeviceId) {
         #[cfg(feature = "net-tailcat")]
         {
+            let _order = self
+                .session_carry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let facts = self.sessions.lock().ok().and_then(|table| {
                 let session = table.get(peer)?;
                 let profile = session.connected_profile()?.to_string();
