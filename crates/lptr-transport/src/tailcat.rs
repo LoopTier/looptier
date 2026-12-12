@@ -26,7 +26,7 @@ use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
@@ -1919,6 +1919,10 @@ struct StatusRow {
     key: String,
     addr: String,
     relay: String,
+    /// The time of the last handshake with the client, in Unix seconds.
+    /// A client with no handshake has 0.
+    #[serde(default)]
+    handshake: i64,
 }
 
 /// One answer of a path read of a client.
@@ -2009,21 +2013,33 @@ fn region_code_of(relay: &TailcatRelay) -> Option<String> {
     region["RegionCode"].as_str().map(str::to_string)
 }
 
-/// Read the path of each tunnel in and of the tunnels out, until `end`.
+/// The age of the last handshake at which a tunnel in ends. WireGuard
+/// rejects a session key at this age.
+const HANDSHAKE_BOUND: Duration = Duration::from_secs(180);
+
+/// Give whether a tunnel in whose last handshake is `age` old is up.
+fn handshake_is_fresh(age: Duration) -> bool {
+    age < HANDSHAKE_BOUND
+}
+
+/// Give the path of each tunnel in of the status `rows` at the time
+/// `now`, by the client key.
 ///
-/// The sweep of the tunnels out starts at the place `first`. It gives
-/// the place of the first client of the next sweep.
-fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
-    let server = shared.server;
-    // SAFETY: both buffers are writable and carry their true length.
-    let status = text_call(|out, len, err, err_len| unsafe {
-        TailcatServerStatus(server, out, len, err, err_len)
-    });
-    let in_paths: HashMap<String, PathRow> = status
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<StatusRow>>(&text).ok())
-        .unwrap_or_default()
-        .into_iter()
+/// A tunnel in is up while the last handshake of its client is younger
+/// than [`HANDSHAKE_BOUND`]. A row with an older handshake or with no
+/// handshake gives no path. A row with no current address is relayed.
+fn in_paths_of(rows: Vec<StatusRow>, now: SystemTime) -> HashMap<String, PathRow> {
+    rows.into_iter()
+        .filter(|row| {
+            let secs = match u64::try_from(row.handshake) {
+                Ok(secs) if secs > 0 => secs,
+                _ => return false,
+            };
+            let age = now
+                .duration_since(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap_or(Duration::ZERO);
+            handshake_is_fresh(age)
+        })
         .map(|row| {
             let path = if row.addr.is_empty() {
                 PathRow {
@@ -2040,7 +2056,24 @@ fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
             };
             (row.key, path)
         })
-        .collect();
+        .collect()
+}
+
+/// Read the path of each tunnel in and of the tunnels out, until `end`.
+///
+/// The sweep of the tunnels out starts at the place `first`. It gives
+/// the place of the first client of the next sweep.
+fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
+    let server = shared.server;
+    // SAFETY: both buffers are writable and carry their true length.
+    let status = text_call(|out, len, err, err_len| unsafe {
+        TailcatServerStatus(server, out, len, err, err_len)
+    });
+    let rows: Vec<StatusRow> = status
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let in_paths = in_paths_of(rows, SystemTime::now());
     let clients: Vec<(c_int, String)> = {
         let inner = lock(&shared.inner);
         inner
@@ -2311,10 +2344,11 @@ impl Drop for TailcatNode {
 #[cfg(test)]
 mod tests {
     use super::{CAUSE_REFUSED, CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut};
-    use super::{OutPath, PATH_BOUND, PathKind, PathRow, sweep, take_read};
+    use super::{OutPath, PATH_BOUND, PathKind, PathRow, StatusRow, sweep, take_read};
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
+    use super::{handshake_is_fresh, in_paths_of};
     use std::collections::HashMap;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     /// The region of a relay server of the user names the host and the
     /// ports of the spec. The test variable is not set, so the region
@@ -2433,6 +2467,49 @@ mod tests {
         assert!(paths.is_empty(), "two failed reads remove the row");
         take_read(&mut paths, address, None);
         assert!(paths.is_empty(), "a failed read adds no row");
+    }
+
+    /// A tunnel in with a handshake of 179 s is up. One with a
+    /// handshake of 181 s is not.
+    ///
+    /// Falsification: let `handshake_is_fresh` give true for each age.
+    /// The 181 s check goes RED. Reverse the compare. The 179 s check
+    /// goes RED.
+    #[test]
+    fn a_tunnel_in_is_up_while_its_handshake_is_younger_than_180_s() {
+        assert!(handshake_is_fresh(Duration::from_secs(179)), "179 s");
+        assert!(!handshake_is_fresh(Duration::from_secs(181)), "181 s");
+    }
+
+    /// The row filter of the tunnels in keeps a row with a handshake of
+    /// 179 s and drops a row with a handshake of 181 s. It also drops a
+    /// row with no handshake. The kept row with no current address is
+    /// relayed with the relay of the row.
+    ///
+    /// Falsification: let `in_paths_of` keep each row. The test then
+    /// gets three rows and goes RED.
+    #[test]
+    fn the_row_filter_of_the_tunnels_in_drops_an_old_handshake() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let row = |key: &str, age: u64| StatusRow {
+            key: key.to_string(),
+            addr: String::new(),
+            relay: "test".to_string(),
+            handshake: i64::try_from(2_000_000_000 - age).expect("a time"),
+        };
+        let mut none = row("none", 0);
+        none.handshake = 0;
+        let paths = in_paths_of(vec![row("young", 179), row("old", 181), none], now);
+        let keys: Vec<&String> = paths.keys().collect();
+        assert_eq!(keys, ["young"], "only the young row stays");
+        assert_eq!(
+            paths.get("young"),
+            Some(&PathRow {
+                path: PathKind::Relay,
+                relay: Some("test".to_string()),
+                latency_ms: None,
+            })
+        );
     }
 
     /// A name with two addresses that do not answer ends inside the one

@@ -53,6 +53,14 @@ filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transp
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
+# The end of a tunnel in waits up to 190 s for the handshake bound of
+# 180 s. That one test therefore stops after five periods of 60 s. The
+# first override that sets a value wins, so this section comes before
+# the prefix rule below.
+[[profile.default.overrides]]
+filter = "test(=lan_tailscale_tunnel_a_tunnel_in_ends_after_the_close_of_its_client)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # A hung test with the `lan_tailscale_` prefix ends at its stop time.
 # One hang then does not stop the whole run. The slowest test of
 # the group took 38 s in the gate of 2026-12-05. The stop comes after

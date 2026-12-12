@@ -4073,6 +4073,52 @@ fn lan_tailscale_tunnel_a_tunnel_out_ends_after_the_close_of_its_server() {
     });
 }
 
+/// The bound of the end of a tunnel in after the close of its client:
+/// the handshake bound of 180 s, one path read, and some margin.
+const TUNNEL_IN_END_WAIT: Duration = Duration::from_secs(190);
+
+/// The row of a tunnel in ends within 190 s after the close of its
+/// client node.
+///
+/// B dials A, so A has a tunnel in and no tunnel out. The row of A
+/// reads `online`. After the close of B, no new handshake comes. The
+/// row of A then reads `unknown` with no path within 190 s.
+///
+/// Falsification: let `handshake_is_fresh` give true for each age. The
+/// row of A then stays `online`, and the wait goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_tunnel_in_ends_after_the_close_of_its_client() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (dialed, accepted) = connect(&a, &b).await;
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || {
+                let peer = only_peer(&a);
+                peer.presence == "online" && peer.path.is_some() && peer.latency_ms.is_none()
+            }),
+            "a reads its tunnel in: {:?}",
+            a.peers_sync()
+        );
+        drop((dialed, accepted));
+        b.close().await;
+        let closed = Instant::now();
+        assert!(
+            wait_until(TUNNEL_IN_END_WAIT, || {
+                let peer = only_peer(&a);
+                peer.presence == "unknown" && peer.path.is_none()
+            }),
+            "the row of a reads unknown within 190 s: {:?}",
+            a.peers_sync()
+        );
+        println!("the row of a ended after {:?}", closed.elapsed());
+        a.close().await;
+    });
+}
+
 /// With a tunnel in each direction, the row is that of the tunnel of
 /// the last connection.
 ///

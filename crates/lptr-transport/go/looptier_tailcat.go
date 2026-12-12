@@ -981,16 +981,18 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 
 // tailcatStatusRow is one client of TailcatServerStatus.
 type tailcatStatusRow struct {
-	Key   string `json:"key"`
-	Addr  string `json:"addr"`
-	Relay string `json:"relay"`
+	Key       string `json:"key"`
+	Addr      string `json:"addr"`
+	Relay     string `json:"relay"`
+	Handshake int64  `json:"handshake"`
 }
 
 // TailcatServerStatus gives one JSON row for each client of a server.
 //
 // A row holds the public key of the client, its current direct
 // address, and its relay region. An empty address means no direct
-// path.
+// path. The row also holds the time of the last handshake with the
+// client, in Unix seconds. A client with no handshake has 0.
 //
 // It returns 0 on success, EBADF for an unknown handle, and ERANGE
 // when the buffer is too short.
@@ -1008,7 +1010,16 @@ func TailcatServerStatus(h C.int, out *C.char, outLen C.int, errOut *C.char, err
 		if p == nil {
 			continue
 		}
-		rows = append(rows, tailcatStatusRow{Key: k.String(), Addr: p.CurAddr, Relay: p.Relay})
+		var handshake int64
+		if !p.LastHandshake.IsZero() {
+			handshake = p.LastHandshake.Unix()
+		}
+		rows = append(rows, tailcatStatusRow{
+			Key:       k.String(),
+			Addr:      p.CurAddr,
+			Relay:     p.Relay,
+			Handshake: handshake,
+		})
 	}
 	return jsonOut(out, outLen, rows, errOut, errLen)
 }
