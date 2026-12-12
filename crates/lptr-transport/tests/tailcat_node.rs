@@ -4119,8 +4119,8 @@ fn lan_tailscale_tunnel_a_tunnel_in_ends_after_the_close_of_its_client() {
     });
 }
 
-/// With a tunnel in each direction, the row is that of the tunnel of
-/// the last connection.
+/// With a tunnel in each direction and no Session, the row is that of
+/// the tunnel of the last connection.
 ///
 /// B dials A, then A dials B. Each node then has a tunnel in each
 /// direction. Only a tunnel out has the latency. A dialed last, so its
@@ -4130,7 +4130,7 @@ fn lan_tailscale_tunnel_a_tunnel_in_ends_after_the_close_of_its_client() {
 /// Falsification: let `overlay_peers` take the tunnel of the other
 /// direction. The first wait then goes RED.
 #[test]
-fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_last_connection() {
+fn lan_tailscale_tunnel_with_no_session_the_row_shows_the_tunnel_of_the_last_connection() {
     let region = start_test_relay();
     let rt = runtime();
     let a = start_node(&region);
@@ -4156,6 +4156,69 @@ fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_last_connection() {
             "b dialed last: {:?} {:?}",
             a.peers_sync(),
             b.peers_sync()
+        );
+        a.close().await;
+        b.close().await;
+    });
+}
+
+/// With a tunnel in each direction, the row is that of the tunnel of
+/// the active Session. A later connection does not move the row, and a
+/// new list of the same peer entries keeps it.
+///
+/// B dials A, then A dials B. A dialed last, so its row has the latency.
+/// The Session of A then runs on the tunnel in, and the row of A loses
+/// the latency at once. A dials B again. The row of A still has no
+/// latency. A list of the same entries again keeps the row.
+///
+/// Falsification: let `overlay_peers` read the direction of the last
+/// connection only. The first check after the Session goes RED. Let
+/// `set_peers` drop the direction of the Session. The last check goes
+/// RED.
+#[test]
+fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_active_session() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    let set_a = || {
+        a.set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+            .expect("the peers of a must set");
+    };
+    set_a();
+    b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+        .expect("the peers of b must set");
+    rt.block_on(async {
+        let _first = connect(&a, &b).await;
+        let _second = connect(&b, &a).await;
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || only_peer(&a).latency_ms.is_some()),
+            "a dialed last: {:?}",
+            a.peers_sync()
+        );
+        let in_row = |node: &TailcatNode| {
+            let peer = only_peer(node);
+            peer.presence == "online" && peer.path.is_some() && peer.latency_ms.is_none()
+        };
+        a.carry_session(b.address(), false);
+        assert!(
+            in_row(&a),
+            "the Session moves the row: {:?}",
+            a.peers_sync()
+        );
+        let _third = connect(&b, &a).await;
+        assert!(
+            in_row(&a),
+            "a later dial keeps the row: {:?}",
+            a.peers_sync()
+        );
+        set_a();
+        assert!(
+            in_row(&a),
+            "the same entries keep the row: {:?}",
+            a.peers_sync()
         );
         a.close().await;
         b.close().await;

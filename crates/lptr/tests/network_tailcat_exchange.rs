@@ -3223,6 +3223,108 @@ fn lan_tailcat_a_relayed_row_of_the_public_source_names_the_region_code() {
     });
 }
 
+/// Two Points ping each other at the same moment with no open Session.
+/// The row of each Service then shows the tunnel of the Session that
+/// stays after the tie-break.
+///
+/// Each ping dials a tunnel, so each node holds a tunnel in each
+/// direction. The tie-break keeps one Session. Its initiator carries it
+/// on its tunnel out, and the other end on its tunnel in. Only a tunnel
+/// out has a latency. So within 20 s, the row of the initiator has a
+/// latency, and the row of the other end has none.
+///
+/// Falsification: let the row show the tunnel of the last connection.
+/// The order of the two dials then decides the rows. In the runs of the
+/// gate lane, a row then had the wrong latency, and the wait goes RED.
+#[test]
+fn lan_tailcat_after_a_dual_dial_the_rows_show_the_tunnel_of_the_session() {
+    run_case(|relay| async move {
+        let two = exchanged(&relay).await;
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the pings"
+        );
+        let (b_full, a_full) = (two.b_id.full(), two.a.device_id().full());
+        let a_args = ["point", "ping", "--network", NETWORK, b_full.as_str()];
+        let b_args = ["point", "ping", "--network", NETWORK, a_full.as_str()];
+        let (a_pinged, b_pinged) =
+            tokio::join!(lptr(two.a.dir(), &a_args), lptr(two.b_dir.path(), &b_args),);
+        assert!(
+            a_pinged.status.success() || b_pinged.status.success(),
+            "one ping passes: {} {}",
+            String::from_utf8_lossy(&a_pinged.stderr),
+            String::from_utf8_lossy(&b_pinged.stderr)
+        );
+        let pinged_at = Instant::now();
+        let a_initiator = || {
+            two.a
+                .daemon()
+                .sessions()
+                .lock()
+                .expect("the session table lock")
+                .get(&two.b_id)
+                .filter(|session| session.connected_profile().is_some())
+                .map(|session| session.is_initiator())
+        };
+        assert!(
+            wait_until(ROW_WAIT, || a_initiator().is_some()).await,
+            "A holds a Session over the Tailcat Path"
+        );
+        let a_dials = a_initiator() == Some(true);
+        let deadline = pinged_at + RELAY_ROW_WAIT;
+        let (mut a_row, mut b_row);
+        loop {
+            a_row = only_row(two.a.dir()).await;
+            b_row = only_row(two.b_dir.path()).await;
+            let (out_row, in_row) = if a_dials {
+                (&a_row, &b_row)
+            } else {
+                (&b_row, &a_row)
+            };
+            let shown = out_row["presence"] == "online"
+                && in_row["presence"] == "online"
+                && !out_row["latency_ms"].is_null()
+                && in_row["latency_ms"].is_null();
+            if shown || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(
+            a_initiator(),
+            Some(a_dials),
+            "the Session of A stays the same"
+        );
+        let (out_row, in_row) = if a_dials {
+            (&a_row, &b_row)
+        } else {
+            (&b_row, &a_row)
+        };
+        assert_eq!(out_row["presence"], "online", "{out_row}");
+        assert_eq!(in_row["presence"], "online", "{in_row}");
+        assert!(
+            !out_row["latency_ms"].is_null(),
+            "the initiator shows its tunnel out (A dials: {a_dials}): {out_row}"
+        );
+        assert!(
+            in_row["latency_ms"].is_null(),
+            "the other end shows its tunnel in (A dials: {a_dials}): {in_row}"
+        );
+    });
+}
+
 /// Read the watch from `start` to `start + window`. The watch must print
 /// exactly one row in that time, inside `within` after `start`, and the
 /// row must meet `expected`. Any other row fails the test at once.

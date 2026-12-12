@@ -2828,6 +2828,37 @@ impl Daemon {
         self.tailcat_paths.offer_path(&self.session_channels, peer);
     }
 
+    /// Name the tunnel of the active Session of `peer` to its Tailcat
+    /// node.
+    ///
+    /// The node then shows that tunnel in the row of the Point. A Point
+    /// with no active Session, and a Session over another network,
+    /// change nothing.
+    pub(crate) fn carry_session(&self, peer: &DeviceId) {
+        #[cfg(feature = "net-tailcat")]
+        {
+            let facts = self.sessions.lock().ok().and_then(|table| {
+                let session = table.get(peer)?;
+                let profile = session.connected_profile()?.to_string();
+                let (address, _) = session.connected_addr()?;
+                Some((profile, address.to_string(), session.is_initiator()))
+            });
+            let Some((profile, address, initiator)) = facts else {
+                return;
+            };
+            let stack = self
+                .overlay_state
+                .lock()
+                .ok()
+                .and_then(|state| state.stacks.get(&profile).cloned());
+            if let Some(node) = stack.as_deref().and_then(|stack| stack.as_tailcat()) {
+                node.carry_session(&address, initiator);
+            }
+        }
+        #[cfg(not(feature = "net-tailcat"))]
+        let _ = peer;
+    }
+
     /// Open a path exchange with each linked Point that has an open
     /// Session. The own offer changed, or a node started.
     ///

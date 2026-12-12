@@ -383,8 +383,12 @@ struct PeerEntry {
     /// nodes of the token. Any other token has the number 0.
     region_id: i64,
     /// The direction of the last connection with the entry: a passed
-    /// dial or an accept. That connection carries the active Session.
+    /// dial or an accept.
     carrier: Option<Side>,
+    /// The direction of the tunnel of the last Session that became
+    /// active over the entry. The Service gives it. It comes before
+    /// `carrier`.
+    session: Option<Side>,
 }
 
 /// The direction of a tunnel of one peer entry.
@@ -1285,6 +1289,30 @@ impl TailcatNode {
         self.shared.region_id
     }
 
+    /// Name the tunnel that carries the active Session with the entries
+    /// of the tunnel address `address`.
+    ///
+    /// The Service calls this when a Session becomes active over the
+    /// node. `initiator` is true when this end dialed the Session: the
+    /// tunnel out carries it. Else the tunnel in carries it. With a
+    /// tunnel in each direction, the row of the entry then shows that
+    /// tunnel, also after a later connection. Before the first such
+    /// call, the row shows the tunnel of the last connection.
+    pub fn carry_session(&self, address: &str, initiator: bool) {
+        let side = if initiator { Side::Out } else { Side::In };
+        let changed = {
+            let mut inner = lock(&self.shared.inner);
+            let mut changed = false;
+            for peer in inner.peers.iter_mut().filter(|p| p.address == address) {
+                changed |= peer.session.replace(side) != Some(side);
+            }
+            changed
+        };
+        if changed {
+            report(&self.shared);
+        }
+    }
+
     /// Set the peer entries of the node.
     ///
     /// The call gives the new allow list to the server first. A failed
@@ -1319,6 +1347,7 @@ impl TailcatNode {
                 own_relay: info.region_id == 0 && info.relays == self.shared.relays,
                 region_id: map_region_of(info.region_id, &info.relays, &self.shared.map_regions),
                 carrier: None,
+                session: None,
             });
         }
         let allowed: BTreeSet<String> = peers.iter().map(|p| p.client_key.clone()).collect();
@@ -1333,13 +1362,17 @@ impl TailcatNode {
                 return Err(closed_error("set the peers"));
             }
             // An entry with the same address and the same client key
-            // keeps the direction of its last connection.
+            // keeps the direction of its last connection and of its
+            // last Session.
             for new in &mut peers {
-                new.carrier = inner
+                if let Some(old) = inner
                     .peers
                     .iter()
                     .find(|old| old.address == new.address && old.client_key == new.client_key)
-                    .and_then(|old| old.carrier);
+                {
+                    new.carrier = old.carrier;
+                    new.session = old.session;
+                }
             }
             let removed: Vec<String> = inner.allowed.difference(&allowed).cloned().collect();
             inner.owed_drops.extend(removed);
@@ -1966,9 +1999,10 @@ struct ClientPath {
 ///
 /// The address is the tunnel address of the entry. The presence is
 /// `online` while a tunnel to or from the entry is up, else `unknown`.
-/// With a tunnel in each direction, the row is that of the direction of
-/// the last connection. That connection carries the active Session.
-/// Without such a connection, the tunnel out comes first. A tunnel out
+/// With a tunnel in each direction, the row is that of the tunnel of the
+/// last Session that became active over the entry. Before such a
+/// Session, it is that of the direction of the last connection. Without
+/// such a connection, the tunnel out comes first. A tunnel out
 /// gives the path, the relay, and the latency. A tunnel in gives the
 /// path and the relay.
 ///
@@ -1988,7 +2022,7 @@ fn overlay_peers(shared: &Shared, inner: &Inner) -> Vec<OverlayPeer> {
                 .in_paths
                 .get(&peer.client_key)
                 .map(|row| (row, Side::In));
-            let row = match peer.carrier {
+            let row = match peer.session.or(peer.carrier) {
                 Some(Side::In) => tunnel_in.or(out),
                 _ => out.or(tunnel_in),
             };

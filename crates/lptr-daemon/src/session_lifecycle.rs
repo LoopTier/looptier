@@ -1402,9 +1402,12 @@ impl Daemon {
         drop(connection);
         // The Session is active. A Point that did not confirm the current
         // own offer gets a path exchange on it. The exchange runs in its
-        // own task, so the Session start never waits for it.
+        // own task, so the Session start never waits for it. The node of
+        // the Session also learns the tunnel that carries it. A losing
+        // candidate names the tunnel of the Session that stays.
         if let Ok(request) = &admitted {
             self.offer_path(&request.peer);
+            self.carry_session(&request.peer);
         }
         admitted
     }
