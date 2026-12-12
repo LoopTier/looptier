@@ -220,3 +220,54 @@ fn lan_tailcat_a_refusal_reads_relay_refused() {
     );
     println!("joined {:?} after the relay came back", back.elapsed());
 }
+
+/// A relay map that takes the connection and never answers holds the
+/// start of a saved Tailcat profile. The Service answers while the start
+/// waits. The profile reads `error` with `relay_map_failed` inside the
+/// join deadline. The EasyTier profile of the same Service reads
+/// `joined`.
+///
+/// Falsification: let `rejoin_saved_profiles` in
+/// `lptr-daemon/src/lib.rs` skip a saved Tailcat profile. The profile
+/// then never leaves `joining`, and the state assertion goes RED.
+#[test]
+fn lan_tailcat_a_hung_relay_map_ends_the_start_inside_the_join_deadline() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let peer = tempfile::TempDir::new().unwrap();
+    let svc = relay.service(tmp.path()).start();
+    let _peer_svc = ServiceProcess::builder(peer.path())
+        .without_local_discovery()
+        .start();
+    add_joined(tmp.path(), "cat", None);
+    join_easytier(tmp.path(), peer.path());
+    drop(svc);
+
+    // The listener takes each connection in the kernel and never
+    // answers. It lives until the end of the test.
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port must bind");
+    let port = hung.local_addr().expect("the socket has an address").port();
+    let hung_url = format!("http://127.0.0.1:{port}/derpmap.json");
+    let _svc = relay
+        .service(tmp.path())
+        .env(lptr_transport::tailcat::MAP_URL_VAR, &hung_url)
+        .start();
+    let started = Instant::now();
+    let first = show_json(tmp.path(), "cat");
+    assert_eq!(first["state"], "joining", "the start waits: {first}");
+
+    let shown = wait_for_show(tmp.path(), "cat", ERROR_WAIT, |s| s["state"] != "joining");
+    let elapsed = started.elapsed();
+    println!("the start ended after {elapsed:?}: {shown}");
+    assert_eq!(shown["state"], "error", "the start ends: {shown}");
+    assert!(
+        is_error_with(&shown, "relay_map_failed"),
+        "the cause names the relay map: {shown}"
+    );
+    assert!(
+        elapsed <= lptr_daemon::NETWORK_JOIN_DEADLINE,
+        "the start ends inside the join deadline: {elapsed:?}"
+    );
+    let other = show_json(tmp.path(), "et");
+    assert_eq!(other["state"], "joined", "the EasyTier profile: {other}");
+}
