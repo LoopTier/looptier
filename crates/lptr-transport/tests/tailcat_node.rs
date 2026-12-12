@@ -4245,9 +4245,11 @@ fn lan_tailscale_tunnel_the_row_shows_the_tunnel_of_the_active_session() {
 /// of another Point on the same node stays as it is.
 ///
 /// A links B and C. Each of B and C dials A, then A dials each. The rows
-/// of B and C on A then have the latency. The Session of B runs on the
-/// tunnel in of A. The row of B on A then loses the latency, and the row
-/// of C keeps it.
+/// of B and C on A then have the latency. The test first proves both
+/// directions of C. A Session of C on the tunnel in of A removes the
+/// latency of the row of C. A Session of C on the tunnel out of A gives
+/// the latency back. Then the Session of B runs on the tunnel in of A.
+/// The row of B on A then loses the latency, and the row of C keeps it.
 ///
 /// Falsification: let `carry_session` take each entry, not the entries
 /// of the address. The last check then goes RED.
@@ -4287,6 +4289,18 @@ fn lan_tailscale_tunnel_a_session_changes_the_row_of_its_point_only() {
                 row("b").latency_ms.is_some() && row("c").latency_ms.is_some()
             }),
             "a dialed b and c last: {:?}",
+            a.peers_sync()
+        );
+        a.carry_session(c.address(), false);
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || row("c").latency_ms.is_none()),
+            "a holds the tunnel in of c: {:?}",
+            a.peers_sync()
+        );
+        a.carry_session(c.address(), true);
+        assert!(
+            wait_until(PATH_CHANGE_WAIT, || row("c").latency_ms.is_some()),
+            "the row of c shows its tunnel out again: {:?}",
             a.peers_sync()
         );
         a.carry_session(b.address(), false);
