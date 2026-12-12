@@ -4424,7 +4424,7 @@ fn lan_tailscale_tunnel_a_public_node_lists_each_relay_node_of_its_map() {
 const LARGE_MAP_REGIONS: usize = 300;
 
 /// A node of the public relay source starts on a relay map of 300
-/// regions and lists each relay node of the map.
+/// regions. The node lists each relay node of the map.
 ///
 /// Each region holds one relay node. The answer of the library for this
 /// map is larger than 64 KiB.
