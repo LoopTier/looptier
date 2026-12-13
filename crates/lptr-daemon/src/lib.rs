@@ -4218,7 +4218,8 @@ impl Daemon {
     /// Give the saved peer entries to the node of the path exchange.
     ///
     /// The install of the stack set the slot of the node. The node takes
-    /// the saved peer entries first. The own offer is new then, so each
+    /// the saved peer entries first, through the follow task of the trust
+    /// store. The own offer is new then, so each
     /// linked Point with an open Session gets an exchange. Each other
     /// linked Point with no mark of the offer gets one dial. A profile
     /// that ended before the task runs gives no entry to its node.
@@ -4227,12 +4228,17 @@ impl Daemon {
         let paths = Arc::clone(&self.tailcat_paths);
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                #[cfg(any(test, feature = "test-util"))]
-                paths.offers().wait_at(network::tailcat::PathStop::Install);
-                paths.apply_peers()
-            })
-            .await;
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                let paths = Arc::clone(&paths);
+                let _ = tokio::task::spawn_blocking(move || {
+                    paths.offers().wait_at(network::tailcat::PathStop::Install);
+                })
+                .await;
+            }
+            // The follow task of the trust store gives the list. A new
+            // node has no last list, so the step waits for no Session.
+            paths.submit_peers().await;
             daemon.offer_path_to_open_sessions();
         });
     }
