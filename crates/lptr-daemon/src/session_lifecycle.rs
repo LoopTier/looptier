@@ -365,6 +365,68 @@ impl TrackedConnection {
     }
 }
 
+/// Register one authenticated connection of `peer` in the table
+/// `connections`.
+///
+/// The returned share owns the entry. The entry leaves the table when
+/// the last share drops. A poisoned table gives `None`.
+pub(crate) fn track_in(connections: &ConnectionMap, peer: &DeviceId) -> Option<ConnectionShare> {
+    let (ended, ended_signal) = watch::channel(());
+    let entry = Arc::new(TrackedConnection {
+        cancel: watch::Sender::new(false),
+        ended: ended_signal,
+        request: OnceLock::new(),
+        acknowledged: AtomicBool::new(false),
+        peer_close: watch::Sender::new(PeerClose::Idle),
+    });
+    // The share exists before the entry enters the table. Every path
+    // after this point therefore takes the entry out again.
+    let share = ConnectionShare(Arc::new(ConnectionOwner {
+        connections: Arc::clone(connections),
+        peer: peer.clone(),
+        entry: Arc::clone(&entry),
+        _ended: ended,
+    }));
+    connections
+        .lock()
+        .ok()?
+        .entry(peer.clone())
+        .or_default()
+        .push(entry);
+    Some(share)
+}
+
+/// Wait for the end of each tracked connection of the Points `peers`.
+///
+/// The call captures the connections of the Points first. It then waits
+/// for the end of each one, as the close of the Sessions of a profile
+/// does. The wait ends at `bound`. A connection that starts after the
+/// capture is not part of the wait. The answer is true when each
+/// captured connection ended.
+pub(crate) async fn wait_for_connections_of(
+    connections: &ConnectionMap,
+    peers: &[DeviceId],
+    bound: std::time::Duration,
+) -> bool {
+    let captured: Vec<Arc<TrackedConnection>> = match connections.lock() {
+        Ok(table) => peers
+            .iter()
+            .filter_map(|peer| table.get(peer))
+            .flatten()
+            .cloned()
+            .collect(),
+        Err(_) => return false,
+    };
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut ended = true;
+    for connection in captured {
+        ended &= tokio::time::timeout_at(deadline, connection.ended())
+            .await
+            .is_ok();
+    }
+    ended
+}
+
 /// One share of the ownership of a tracked connection.
 ///
 /// The connection ends when the last share drops. The owner of the
@@ -1307,29 +1369,7 @@ impl Daemon {
     /// The returned share owns the entry. The entry leaves the table
     /// when the last share drops. A poisoned table gives `None`.
     pub(crate) fn track_connection(&self, peer: &DeviceId) -> Option<ConnectionShare> {
-        let (ended, ended_signal) = watch::channel(());
-        let entry = Arc::new(TrackedConnection {
-            cancel: watch::Sender::new(false),
-            ended: ended_signal,
-            request: OnceLock::new(),
-            acknowledged: AtomicBool::new(false),
-            peer_close: watch::Sender::new(PeerClose::Idle),
-        });
-        // The share exists before the entry enters the table. Every
-        // path after this point therefore takes the entry out again.
-        let share = ConnectionShare(Arc::new(ConnectionOwner {
-            connections: Arc::clone(&self.connections),
-            peer: peer.clone(),
-            entry: Arc::clone(&entry),
-            _ended: ended,
-        }));
-        self.connections
-            .lock()
-            .ok()?
-            .entry(peer.clone())
-            .or_default()
-            .push(entry);
-        Some(share)
+        track_in(&self.connections, peer)
     }
 
     /// Check one linked candidate and register its connection.

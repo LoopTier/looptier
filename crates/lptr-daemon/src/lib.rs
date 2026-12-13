@@ -4196,6 +4196,7 @@ impl Daemon {
                             Arc::clone(&self.changes),
                             events,
                             Arc::downgrade(stack),
+                            Arc::clone(&self.connections),
                         )));
                     self.tailcat_paths.set_node(profile_id, dir, stack);
                 }

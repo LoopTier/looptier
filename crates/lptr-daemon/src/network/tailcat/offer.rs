@@ -1544,7 +1544,33 @@ struct NodeSlot {
     /// The stack of the node. The Service owns it: a closed profile
     /// leaves only this weak reference.
     stack: std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
+    /// The last peer list that the node took. `None` before the first
+    /// list, and after a list that the node refused.
+    sent: Arc<Mutex<Option<Vec<SentPeer>>>>,
 }
+
+/// One entry of a peer list of the node, with the Point of the entry.
+///
+/// The type has no `Debug` form: it holds a token and a client key.
+#[cfg(feature = "net-tailcat")]
+#[derive(PartialEq, Eq)]
+struct SentPeer {
+    /// The Point of the entry.
+    id: DeviceId,
+    /// The name of the Point.
+    name: String,
+    /// The token of the tunnel server of the Point.
+    token: Zeroizing<String>,
+    /// The public key of the tunnel client of the Point.
+    client_key: String,
+    /// The private key of the own tunnel client for the Point.
+    own_client_key: Zeroizing<String>,
+}
+
+/// The bound of the wait for the Sessions of a Point whose key leaves
+/// the peer list.
+#[cfg(feature = "net-tailcat")]
+pub(crate) const DROP_SESSION_WAIT: Duration = Duration::from_secs(5);
 
 /// The path exchange of a Service.
 ///
@@ -1698,6 +1724,7 @@ impl TailcatPaths {
                 source,
                 life: ProfileLife::new(),
                 stack: Arc::downgrade(stack),
+                sent: Arc::new(Mutex::new(None)),
             });
         }
     }
@@ -1864,17 +1891,20 @@ impl TailcatPaths {
     ///
     /// Each peer needs a record in the trust store. The call blocks for
     /// the calls of the node. Two calls run one after the other, and each
-    /// one reads the saved peers inside its own step. The answer is false
-    /// when no node runs or the node refused the list.
+    /// one reads the saved peers inside its own step. A list that is
+    /// equal to the last list that the node took does not go to the node
+    /// again. The answer is false when no node runs or the node refused
+    /// the list.
     pub fn apply_peers(&self) -> bool {
         #[cfg(feature = "net-tailcat")]
         {
-            let Some((stack, dir, life)) = self.node.lock().ok().and_then(|node| {
+            let Some((stack, dir, life, sent)) = self.node.lock().ok().and_then(|node| {
                 node.as_ref().and_then(|slot| {
                     Some((
                         slot.stack.upgrade()?,
                         slot.dir.clone(),
                         Arc::clone(&slot.life),
+                        Arc::clone(&slot.sent),
                     ))
                 })
             }) else {
@@ -1922,11 +1952,12 @@ impl TailcatPaths {
                     Err(e) => tracing::debug!("the peer file of {}: {e}", id.short()),
                 }
             }
-            let entries: Vec<lptr_transport::tailcat::TailcatPeer> = saved
+            let list: Vec<SentPeer> = saved
                 .into_iter()
                 .filter_map(|(id, file)| {
                     let name = names.get(&id)?.clone();
-                    Some(lptr_transport::tailcat::TailcatPeer {
+                    Some(SentPeer {
+                        id,
                         name,
                         token: file.peer_token,
                         client_key: file.peer_client_key,
@@ -1934,18 +1965,64 @@ impl TailcatPaths {
                     })
                 })
                 .collect();
+            // The life of the profile orders the calls, so the last list
+            // cannot change between this read and the write below.
+            match sent.lock() {
+                Ok(last) if last.as_ref() == Some(&list) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            let entries: Vec<lptr_transport::tailcat::TailcatPeer> = list
+                .iter()
+                .map(|peer| lptr_transport::tailcat::TailcatPeer {
+                    name: peer.name.clone(),
+                    token: peer.token.clone(),
+                    client_key: peer.client_key.clone(),
+                    own_client_key: peer.own_client_key.clone(),
+                })
+                .collect();
             #[cfg(any(test, feature = "test-util"))]
             self.offers.wait_at(PathStop::PeerList);
-            match node.set_peers(entries) {
-                Ok(()) => true,
+            let (taken, applied) = match node.set_peers(entries) {
+                Ok(()) => (Some(list), true),
                 Err(e) => {
                     tracing::debug!("the peer list of the Tailcat node: {e}");
-                    false
+                    (None, false)
                 }
+            };
+            match sent.lock() {
+                Ok(mut last) => *last = taken,
+                Err(_) => return false,
             }
+            applied
         }
         #[cfg(not(feature = "net-tailcat"))]
         false
+    }
+
+    /// The Points of the last peer list of the node that have no trust
+    /// record now. The next list drops their keys.
+    #[cfg(feature = "net-tailcat")]
+    fn dropped_points(&self) -> Vec<DeviceId> {
+        let Some(sent) = self
+            .node
+            .lock()
+            .ok()
+            .and_then(|node| node.as_ref().map(|slot| Arc::clone(&slot.sent)))
+        else {
+            return Vec::new();
+        };
+        let listed: Vec<DeviceId> = match sent.lock() {
+            Ok(last) => last.iter().flatten().map(|peer| peer.id.clone()).collect(),
+            Err(_) => return Vec::new(),
+        };
+        match self.trust_store.lock() {
+            Ok(store) => listed
+                .into_iter()
+                .filter(|id| store.get(id).is_none())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Follow the trust store for the node `stack`.
@@ -1954,12 +2031,19 @@ impl TailcatPaths {
     /// the allow list of the tunnel server follows the trust store. A
     /// lost event gives a new subscription and one more list. The task
     /// ends at the close of the node or of the hub.
+    ///
+    /// A list that drops the key of a Point waits first for the end of
+    /// each connection of that Point in `connections`. The close of its
+    /// Sessions then still reaches the far Point through the tunnel. The
+    /// wait ends after [`DROP_SESSION_WAIT`]. A list that drops no key
+    /// goes to the node at once.
     #[cfg(feature = "net-tailcat")]
-    pub async fn follow_trust(
+    pub(crate) async fn follow_trust(
         self: Arc<Self>,
         changes: Arc<crate::watch::ChangeHub>,
         mut events: crate::watch::Subscription,
         stack: std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
+        connections: crate::session_lifecycle::ConnectionMap,
     ) {
         loop {
             match events.next().await {
@@ -1971,6 +2055,15 @@ impl TailcatPaths {
             }
             if stack.upgrade().is_none_or(|stack| stack.is_closed()) {
                 return;
+            }
+            let dropped = self.dropped_points();
+            if !dropped.is_empty() {
+                crate::session_lifecycle::wait_for_connections_of(
+                    &connections,
+                    &dropped,
+                    DROP_SESSION_WAIT,
+                )
+                .await;
             }
             let paths = Arc::clone(&self);
             if tokio::task::spawn_blocking(move || paths.apply_peers())

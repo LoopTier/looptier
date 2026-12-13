@@ -1215,9 +1215,8 @@ fn lan_tailcat_the_exchange_runs_on_an_open_session() {
         assert_eq!(**a_after.own_client_key(), **a_file.own_client_key());
         let b_after = load_peer(&two.b_profile(), &two.a.device_id()).expect("the file of B");
         assert_holds_offer_of(&b_after, &a_after, "B");
-        assert_eq!(
-            std::fs::read(two.b_file()).expect("the file of B"),
-            b_bytes,
+        assert!(
+            std::fs::read(two.b_file()).expect("the file of B") == b_bytes,
             "B writes nothing"
         );
         assert_eq!(two.b_lines_with(GATE_LINE), streams + 1, "one exchange");
@@ -1344,9 +1343,8 @@ fn lan_tailcat_a_new_session_gives_the_mark_to_an_end_that_was_only_the_target()
                 "{side} keeps its own client key"
             );
         }
-        assert_eq!(
-            std::fs::read(two.a_file()).expect("the file of A"),
-            a_bytes,
+        assert!(
+            std::fs::read(two.a_file()).expect("the file of A") == a_bytes,
             "A writes nothing"
         );
 
@@ -3838,7 +3836,8 @@ fn lan_tailcat_a_broken_key_file_gives_new_keys_and_a_new_offer() {
 /// holds a saved token, a client key, or the end of one.
 ///
 /// A adds its network last, so A opens the exchange with each peer and
-/// sets the mark.
+/// sets the mark. The search reads the log of A after the end of the log
+/// threads of its tunnel.
 ///
 /// Falsification: let `write_peer` keep the mode of the umask. The mode
 /// assertion then goes RED.
@@ -3920,9 +3919,32 @@ fn lan_tailcat_each_peer_file_has_mode_0600() {
             let file = load_peer(&profile_dir(dir), &peer).expect("the peer file of a peer parses");
             secrets.extend(needles(file.peer_token().as_str()));
         }
+        // B and C stop first, so their captures hold their last lines.
+        let captures = [two.b.stop_and_collect(), c.stop_and_collect()];
+        for capture in &captures {
+            assert!(
+                capture.stdout_read_error.is_none() && capture.stderr_read_error.is_none(),
+                "the capture of a peer is complete"
+            );
+        }
+        // A removes its network, so its node closes the log route of its
+        // tunnel. The reader and the sink of the route then end. After
+        // that, no line of the tunnel can still reach the log of A.
+        let this_pid = i32::try_from(std::process::id()).expect("the process ID fits an i32");
+        let log_threads = || named_threads(this_pid, TUNNEL_LOG_PREFIX);
+        assert!(
+            log_threads() >= 2,
+            "the node of A runs the reader and the sink of its log route"
+        );
+        remove_a(&two).await;
+        assert!(
+            wait_until(EXCHANGE_WAIT, || log_threads() == 0).await,
+            "the log threads of the tunnel of A end"
+        );
         let mut logs = vec![two.log.lines_with("").join("\n")];
-        logs.push(String::from_utf8_lossy(&two.b.stop_and_collect().stderr).into_owned());
-        logs.push(String::from_utf8_lossy(&c.stop_and_collect().stderr).into_owned());
+        for capture in &captures {
+            logs.push(String::from_utf8_lossy(&capture.stderr).into_owned());
+        }
         for (index, log) in logs.iter().enumerate() {
             assert!(!log.is_empty(), "log {index} holds lines");
             let held: Vec<&String> = secrets
