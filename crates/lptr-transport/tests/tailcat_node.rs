@@ -5833,3 +5833,130 @@ fn token_child(dir: &std::path::Path) {
     write_private(&dir.join(TOKEN_OUT_FILE), token.as_bytes());
     assert_eq!(server_close(server), 0);
 }
+
+/// A tunnel server with an empty allow list admits nobody.
+///
+/// A dial with the valid token and a new key gets no answer: it fails
+/// at the limit of the library, not at a refusal. The accept does not
+/// return, and the status of the server lists no client. An allow list
+/// with another key gives the same.
+///
+/// Falsification: let the server take each key while its allow list is
+/// empty. The dial then reaches the listener, and the test goes RED.
+#[test]
+fn lan_tailscale_tunnel_an_empty_allow_list_admits_nobody() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, PORT);
+    allow_keys(server, &[]);
+    let accepted = std::thread::spawn(move || accept_tunnel(server));
+    let (key, _) = new_keys();
+    let dial = |bound_ms: c_int| {
+        let dialing = Instant::now();
+        let dialed = try_dial(&DialArgs {
+            token: &token,
+            key: Some(&key),
+            port: c_int::from(PORT),
+            bound_ms,
+            log_server: server,
+        });
+        if let Ok((conn, client)) = dialed {
+            close_fd(conn);
+            client_close(client);
+            panic!("a key outside the allow list must get no tunnel");
+        }
+        dialing.elapsed()
+    };
+
+    let elapsed = dial(TUNNEL_DIAL_BOUND_MS);
+    assert!(
+        elapsed >= Duration::from_secs(9),
+        "the dial fails at the limit of the library, not at a refusal: {elapsed:?}"
+    );
+    let rows = server_status(server).expect("the status");
+    assert_eq!(rows.as_array().map(Vec::len), Some(0), "{rows}");
+
+    let (other, _) = new_keys();
+    let other_public = key_public(&other).expect("the public key");
+    allow_keys(server, &[&other_public]);
+    let elapsed = dial(REFUSED_DIAL_BOUND_MS);
+    assert!(
+        elapsed >= Duration::from_millis(REFUSED_DIAL_BOUND_MS as u64),
+        "a list with another key gives no answer either: {elapsed:?}"
+    );
+    let rows = server_status(server).expect("the status");
+    assert_eq!(rows.as_array().map(Vec::len), Some(0), "{rows}");
+    assert!(!accepted.is_finished(), "the accept takes no connection");
+
+    assert_eq!(server_close(server), 0, "the close of the server");
+    assert!(
+        wait_until(CLOSE_WAIT, || accepted.is_finished()),
+        "the close ends the accept"
+    );
+    assert!(
+        accepted.join().expect("the accept thread").is_err(),
+        "the accept ends without a connection"
+    );
+}
+
+/// The tunnel serves one TCP port: 47100.
+///
+/// B dials port 47100 of A, and the bytes pass. A dial of port 47101
+/// is refused at once. A listener of the host on a port of 40000 or
+/// higher gets no connection from a dial of that port through the
+/// tunnel. A listen of A on another port fails.
+///
+/// Falsification: let the node open its listener on a port other than
+/// the asked one. The dial of port 47100 then fails, and the test goes
+/// RED.
+#[test]
+fn lan_tailscale_tunnel_another_port_of_the_tunnel_is_refused() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let a = start_node(&region);
+    let b = start_node(&region);
+    link_nodes(&a, &b);
+    rt.block_on(async {
+        let (mut dialed, accepted) = connect(&a, &b).await;
+        let mut conn = accepted.conn;
+        assert!(
+            pass(&mut dialed, &mut conn, b"port").await,
+            "port 47100 connects"
+        );
+
+        let dialing = Instant::now();
+        let other = tokio::time::timeout(DIAL_BOUND, b.dial(a.address(), PORT + 1)).await;
+        assert!(
+            matches!(other, Ok(Err(_))),
+            "a dial of port 47101 must fail"
+        );
+        assert!(
+            dialing.elapsed() < QUICK_ANSWER,
+            "port 47101 refuses at once: {:?}",
+            dialing.elapsed()
+        );
+
+        let host = (40_000..41_000)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("a host listener on a port of 40000 or higher");
+        host.set_nonblocking(true)
+            .expect("the host listener must not block");
+        let host_port = host.local_addr().expect("the host address").port();
+        let forward = tokio::time::timeout(DIAL_BOUND, b.dial(a.address(), host_port)).await;
+        assert!(
+            matches!(forward, Ok(Err(_))),
+            "a dial of the host port through the tunnel must fail"
+        );
+        assert!(
+            matches!(host.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the host listener gets no connection"
+        );
+
+        let listened = tokio::time::timeout(QUICK_ANSWER, a.listen(PORT + 1)).await;
+        assert!(
+            matches!(listened, Ok(Err(_))),
+            "a listen on another port must fail"
+        );
+        a.close().await;
+        b.close().await;
+    });
+}

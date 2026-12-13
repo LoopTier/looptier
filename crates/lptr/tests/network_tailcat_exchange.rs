@@ -26,12 +26,17 @@ use lptr_daemon::network::tailcat::{
     PathStop, PeerFile, load_peer, offer_mark, read_keys, save_region,
 };
 use lptr_daemon::{StreamEvent, StreamHandle};
-use lptr_identity::DeviceId;
+use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
+use lptr_secure::{ClientPolicy, DialKind};
+use lptr_transport::DEFAULT_PORT;
+use lptr_transport::stack::{ConnResult, NetworkStack};
 use lptr_transport::tailcat::{
-    NO_PATH_PURPOSE_VAR, set_test_force_relay, set_test_map_url, set_test_relay_region,
+    DIAL_BOUND, NO_PATH_PURPOSE_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
+    client_public_key, new_keys, set_test_force_relay, set_test_map_url, set_test_relay_region,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The bound of one CLI command. It holds the join deadline of an add.
@@ -3551,7 +3556,12 @@ async fn overlay_count(dir: &Path) -> usize {
 /// The listener gives A the values of the handshake, so the node of A
 /// accepts the dial of B.
 async fn tailcat_only(relay: &TestRelay) -> Services {
-    let mut two = Services::start(relay, false);
+    tailcat_only_with(Services::start(relay, false)).await
+}
+
+/// Give `two` the Tailcat Path as its only Path, as [`tailcat_only`]
+/// does.
+async fn tailcat_only_with(mut two: Services) -> Services {
     two.a.listen().await;
     two.open_session().await;
     add_tailcat(two.a.dir()).await;
@@ -3921,5 +3931,476 @@ fn lan_tailcat_each_peer_file_has_mode_0600() {
                 .collect();
             assert!(held.is_empty(), "log {index} holds {} values", held.len());
         }
+    });
+}
+
+/// The bound of the end of a tunnel after a trust change.
+const DROP_BOUND: Duration = Duration::from_secs(10);
+
+/// The texts of A that tell that an inbound connection reached the
+/// handshake of A.
+const INBOUND_LINES: [&str; 2] = ["inbound connection closed", "inbound handshake failed"];
+
+/// The text without its runs of white space: the screen of a terminal
+/// breaks a long line.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The count of the open Sessions of the Service of `dir`, from
+/// `status --json`.
+async fn session_count(dir: &Path) -> Option<u64> {
+    let output = lptr(dir, &["status", "--json"]).await;
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()?
+        .get("sessions")?
+        .as_u64()
+}
+
+/// Whether the trust file of `dir` holds a record of `peer`.
+fn holds_record(dir: &Path, peer: &str) -> bool {
+    let text = std::fs::read_to_string(dir.join("trust.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    value["peers"]
+        .as_array()
+        .is_some_and(|peers| peers.iter().any(|record| record["device_id"] == peer))
+}
+
+/// The count of the lines of B that tell that an inbound connection
+/// reached the handshake of B.
+fn b_inbound_lines(two: &Services) -> usize {
+    INBOUND_LINES
+        .iter()
+        .map(|text| two.b_lines_with(text))
+        .sum()
+}
+
+/// The Tailcat Path is the only Path of A to B. A holds a terminal
+/// session on B. B then runs `command` with the prefix of A, and the
+/// trust store of B loses the record of A.
+///
+/// The terminal session of A ends with the lost-Session line within
+/// 10 s, not with a stall. Within 10 s B holds no Session and no peer
+/// file of A. A `point ping` of A over the Tailcat network then fails,
+/// and no connection of A reaches the handshake of B. So the tunnel
+/// server of B gave the client of A no tunnel.
+async fn assert_trust_loss_ends_the_tunnel(two: &Services, command: &[&str]) {
+    let catalog = Catalog::english();
+    let (a_prefix, b_prefix) = (
+        two.a.device_id().full()[..12].to_string(),
+        two.b_id.full()[..12].to_string(),
+    );
+    let work = two.b_dir.path().join("work");
+    std::fs::create_dir(&work).expect("the work folder of B must exist");
+    let work = work.display().to_string();
+    let dir = two.a.dir().to_path_buf();
+    let (mut shell, seen) = tokio::task::spawn_blocking(move || {
+        let mut shell = PtyClient::spawn(
+            &dir,
+            &[
+                "terminal", "new", &b_prefix, "--name", "keep", "--cwd", &work, "--shell",
+                "/bin/sh",
+            ],
+            &[],
+            80,
+            24,
+        );
+        shell.type_bytes(b"echo line-$((6*7))\r");
+        let seen = shell.wait_text("line-42", COMMAND_BOUND);
+        (shell, seen)
+    })
+    .await
+    .expect("the terminal task must end");
+    assert!(seen, "the shell of B answers: {}", shell.screen_text());
+    let a_net = profile_id(&two.a_profile());
+    assert_eq!(
+        a_session_profile(two).as_deref(),
+        Some(a_net.as_str()),
+        "the terminal session uses the Tailcat Path"
+    );
+
+    let clock = Instant::now();
+    let mut args = command.to_vec();
+    args.push(&a_prefix);
+    let output = lptr(two.b_dir.path(), &args).await;
+    assert!(
+        output.status.success(),
+        "the command of B passes: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (screen, status) = tokio::task::spawn_blocking(move || {
+        let mut shell = shell;
+        let status = shell.wait_exit(DROP_BOUND + Duration::from_secs(5));
+        (shell.screen_text(), status)
+    })
+    .await
+    .expect("the terminal task must end");
+    let ended = clock.elapsed();
+    assert!(
+        ended < DROP_BOUND,
+        "the terminal session ends within 10 s: {ended:?}"
+    );
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(1),
+        "the lost Session exits with 1"
+    );
+    assert!(
+        squash(&screen).contains(&squash(&catalog.get("error-session-lost"))),
+        "the client reports the lost Session: {screen}"
+    );
+
+    let b_file = two.b_file();
+    let left = DROP_BOUND.saturating_sub(clock.elapsed());
+    let mut sessions = session_count(two.b_dir.path()).await;
+    while (sessions != Some(0) || b_file.exists()) && clock.elapsed() < DROP_BOUND {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        sessions = session_count(two.b_dir.path()).await;
+    }
+    eprintln!("the drop: {:?} of a bound of {left:?}", clock.elapsed());
+    assert_eq!(sessions, Some(0), "B holds no Session after 10 s");
+    assert!(!b_file.exists(), "B holds no peer file of A after 10 s");
+    assert!(
+        !holds_record(two.b_dir.path(), &two.a.device_id().full()),
+        "the trust store of B holds no record of A"
+    );
+
+    let inbound = b_inbound_lines(two);
+    let pinged = lptr(
+        two.a.dir(),
+        &["point", "ping", "--network", NETWORK, &two.b_id.full()],
+    )
+    .await;
+    assert_ne!(pinged.status.code(), Some(0), "the ping of A fails");
+    // A reader thread fills the log of B, so a late line can come.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        b_inbound_lines(two),
+        inbound,
+        "no connection of A reaches the handshake of B"
+    );
+    assert_eq!(two.session_id(), None, "A holds no Session with B");
+}
+
+/// The Tailcat Path is the only Path of A to B. A holds a terminal
+/// session on B. B runs `point remove` of A. Within 10 s the terminal
+/// session ends with the lost-Session line, B holds no Session and no
+/// peer file of A, and a ping of A over the Tailcat network fails with
+/// no connection at the handshake of B.
+///
+/// Falsification: let `TailcatPaths::apply_peers` keep the peer file of
+/// a Point with no record. The file then stays, and the test goes RED.
+#[test]
+fn lan_tailcat_point_remove_ends_the_tunnel_within_ten_seconds() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        assert_trust_loss_ends_the_tunnel(&two, &["point", "remove"]).await;
+    });
+}
+
+/// The Tailcat Path is the only Path of A to B. B holds a grant of A,
+/// and no control link to A. A holds a terminal session on B. B runs
+/// `grant revoke` of A, and with no link left the record of A goes.
+/// Within 10 s the terminal session ends with the lost-Session line, B
+/// holds no Session and no peer file of A, and a ping of A over the
+/// Tailcat network fails with no connection at the handshake of B.
+///
+/// Falsification: let `TailcatPaths::follow_trust` skip its call of
+/// `apply_peers`. The peer file of A then stays in B, and the test goes
+/// RED.
+#[test]
+fn lan_tailcat_a_revoke_with_no_link_left_ends_the_tunnel() {
+    run_case(|relay| async move {
+        let two = tailcat_only_with(Services::start_one_way(&relay)).await;
+        assert_eq!(
+            link_directions(two.b_dir.path(), &two.a.device_id().full()),
+            (true, false),
+            "B holds a grant of A and no control link"
+        );
+        assert_trust_loss_ends_the_tunnel(&two, &["grant", "revoke"]).await;
+    });
+}
+
+/// The Tailcat Path is the only Path of A to B. B holds a grant of A and
+/// also controls A, and A grants B. B runs `grant revoke` of A, and the
+/// control link keeps the record of A.
+///
+/// A command of B on A then passes over the tunnel. A command of A on B
+/// fails at the stream gate of B with the grant error. After both
+/// commands B still holds the peer file of A, and the node of B still
+/// lists A.
+///
+/// Falsification: let `TailcatPaths::apply_peers` give the node only the
+/// peers whose record holds a grant. B then drops the tunnel of A, and
+/// the command of B goes RED.
+#[test]
+fn lan_tailcat_a_revoke_with_a_link_left_keeps_the_tunnel() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        // A runs inside the test process. Its session holder runs from
+        // the `lptr` binary of this build.
+        two.a
+            .daemon()
+            .terminal()
+            .set_holder_exe(assert_cmd::cargo::cargo_bin("lptr"));
+        let a_full = two.a.device_id().full();
+        {
+            let mut store = two
+                .a
+                .daemon()
+                .trust_store()
+                .lock()
+                .expect("the trust store lock must hold");
+            let key = store
+                .get(&two.b_id)
+                .expect("A holds the record of B")
+                .public_key_spki
+                .clone();
+            store
+                .add_grant(&two.b_id, &key, "b", 1000)
+                .expect("A grants B");
+        }
+        assert_eq!(
+            link_directions(two.b_dir.path(), &a_full),
+            (true, true),
+            "B holds a grant of A and controls A"
+        );
+        let (a_prefix, b_prefix) = (a_full[..12].to_string(), two.b_id.full()[..12].to_string());
+        let revoked = lptr(two.b_dir.path(), &["grant", "revoke", &a_prefix]).await;
+        assert!(
+            revoked.status.success(),
+            "the revoke of B passes: {}",
+            String::from_utf8_lossy(&revoked.stderr)
+        );
+        assert_eq!(
+            link_directions(two.b_dir.path(), &a_full),
+            (false, true),
+            "the control link keeps the record of A"
+        );
+        // The trust watch of B acts within milliseconds. The wait gives a
+        // wrong drop the time to land before the commands.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let b_net = profile_id(&two.b_profile());
+        let a_work = two.a.dir().join("work");
+        std::fs::create_dir(&a_work).expect("the work folder of A must exist");
+        let a_work = a_work.display().to_string();
+        let exec = lptr(
+            two.b_dir.path(),
+            &[
+                "terminal",
+                "exec",
+                &a_prefix,
+                "--cwd",
+                &a_work,
+                "--",
+                "echo kept-$((6*7))",
+            ],
+        )
+        .await;
+        assert_eq!(
+            exec.status.code(),
+            Some(0),
+            "the command of B on A passes: {}",
+            String::from_utf8_lossy(&exec.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&exec.stdout), "kept-42\n");
+        let b_tailcat_line = format!(
+            "session dialed (peer {}, network {b_net})",
+            two.a.short_id()
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(&b_tailcat_line) >= 1).await,
+            "B dialed A over its Tailcat profile"
+        );
+
+        let refused_before = two.b_lines_with("link refused");
+        let b_work = two.b_dir.path().display().to_string();
+        let refused = lptr(
+            two.a.dir(),
+            &[
+                "terminal", "exec", &b_prefix, "--cwd", &b_work, "--", "echo", "no",
+            ],
+        )
+        .await;
+        assert_eq!(refused.status.code(), Some(1), "the command of A fails");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains(&Catalog::english().get("error-no-grant")),
+            "the command of A gets the grant error: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || {
+                two.b
+                    .captured_stderr()
+                    .iter()
+                    .filter(|line| line.contains("link refused") && line.contains("no_grant"))
+                    .count()
+                    > 0
+                    && two.b_lines_with("link refused") > refused_before
+            })
+            .await,
+            "the stream gate of B refuses the command with no grant"
+        );
+
+        assert!(two.b_file().exists(), "B still holds the peer file of A");
+        assert!(
+            load_peer(&two.b_profile(), &two.a.device_id()).is_some(),
+            "the peer file of A still parses"
+        );
+        assert!(
+            node_lists_a_peer(two.b_dir.path()).await,
+            "the node of B still lists A"
+        );
+    });
+}
+
+/// The least time of a dial that gets no answer. The library gives up
+/// after 10 s. A refused dial ends much sooner.
+const NO_ANSWER_MIN: Duration = Duration::from_secs(9);
+
+/// The count of the inbound lines of A.
+fn a_inbound_lines(two: &Services) -> usize {
+    INBOUND_LINES
+        .iter()
+        .map(|text| two.log.lines_with(text).len())
+        .sum()
+}
+
+/// The count of the Sessions of A.
+fn a_sessions(two: &Services) -> usize {
+    two.a
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the session table lock must hold")
+        .len()
+}
+
+/// Start a bare Tailcat node in the test process, on the test relay
+/// server. The node stands for a third Point C that runs no Service.
+fn bare_node(relay: &TestRelay) -> TailcatNode {
+    let (node_key, psk) = new_keys().expect("the node keys");
+    let (check_key, _) = new_keys().expect("the check key");
+    TailcatNode::start(&TailcatConfig {
+        node_key,
+        psk,
+        check_key,
+        relay: TailcatRelay::Region(relay.region().to_owned()),
+    })
+    .unwrap_or_else(|e| panic!("the bare node must start: {e}"))
+}
+
+/// Give the bare node `c` an entry with the token `token` and the own
+/// client key `key`, and dial port 47100 of that entry. Give the
+/// result and the time of the dial.
+async fn dial_from(c: &TailcatNode, token: &str, key: &str) -> (ConnResult, Duration) {
+    let (far_key, _) = new_keys().expect("the far key");
+    c.set_peers(vec![TailcatPeer {
+        name: "a".to_owned(),
+        token: token.to_owned().into(),
+        client_key: client_public_key(&far_key).expect("the public key"),
+        own_client_key: key.to_owned().into(),
+    }])
+    .expect("the entry of C must set");
+    let started = Instant::now();
+    let dialed = c.dial_entry(token, key, DEFAULT_PORT).await;
+    (dialed, started.elapsed())
+}
+
+/// A and B finished the exchange. C holds the token of A, which B saved,
+/// and a client key of its own. The allow list of A does not hold that
+/// key.
+///
+/// The dial of C gets no answer: it fails after the limit of the
+/// library. A writes no inbound line, and its Session count stays.
+///
+/// Falsification: let the allow list of A take each key. The dial of
+/// C then reaches A, and the test goes RED.
+#[test]
+fn lan_tailcat_a_copied_token_with_an_unknown_key_gets_no_tunnel() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let (_, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files must parse");
+        let (sessions, inbound) = (a_sessions(&two), a_inbound_lines(&two));
+        let c = bare_node(&relay);
+        let (key, _) = new_keys().expect("the client key of C");
+        let (dialed, elapsed) = dial_from(&c, b_file.peer_token(), &key).await;
+        assert!(
+            dialed.is_err(),
+            "a key outside the allow list gets no tunnel"
+        );
+        assert!(
+            elapsed >= NO_ANSWER_MIN && elapsed <= DIAL_BOUND + Duration::from_secs(5),
+            "the dial fails at the limit of the library, not at a refusal: {elapsed:?}"
+        );
+        assert_eq!(a_inbound_lines(&two), inbound, "A gave no answer");
+        assert_eq!(a_sessions(&two), sessions, "A holds no Session with C");
+        c.close().await;
+    });
+}
+
+/// A and B finished the exchange. C holds the token of A and the
+/// client key of B for A, as B saved them. C has a device key of its
+/// own.
+///
+/// The tunnel server of A admits the key. The handshake then fails,
+/// because C cannot prove the Device ID of B. A starts no Session with
+/// C, and A logs the failed handshake.
+///
+/// Falsification: let the verifier of A take each device key. The
+/// handshake of C then passes, and the test goes RED.
+#[test]
+fn lan_tailcat_an_admitted_key_with_another_device_id_starts_no_session() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let (_, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files must parse");
+        let (sessions, inbound) = (a_sessions(&two), a_inbound_lines(&two));
+        let c = bare_node(&relay);
+        let (dialed, _) = dial_from(&c, b_file.peer_token(), b_file.own_client_key()).await;
+        let Ok(conn) = dialed else {
+            panic!("the tunnel server of A admits the client key of B");
+        };
+        let signer = Arc::new(SoftwareSigner::generate().expect("the device key of C"));
+        let c_id = DeviceId::from_spki(signer.public_key().as_bytes());
+        let config = lptr_secure::client_config(signer, ClientPolicy::Target(two.a.device_id()))
+            .expect("the dialer configuration must build");
+        // TLS 1.3 ends the handshake of the dialer before the listener
+        // checks the dialer key. The refusal of A then ends the stream
+        // within the bound. A read that waits past the bound fails.
+        let refused = match lptr_secure::connect(conn, config, DialKind::Linked).await {
+            Err(_) => true,
+            Ok((mut stream, _)) => {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 64];
+                matches!(
+                    tokio::time::timeout(DROP_BOUND, stream.read(&mut buf)).await,
+                    Ok(Ok(0) | Err(_))
+                )
+            }
+        };
+        assert!(refused, "A refuses the handshake of C");
+        assert!(
+            wait_until(DROP_BOUND, || a_inbound_lines(&two) > inbound).await,
+            "A logs the failed handshake"
+        );
+        let with_c = two
+            .a
+            .daemon()
+            .sessions()
+            .lock()
+            .expect("the session table lock must hold")
+            .get(&c_id)
+            .is_some();
+        assert!(!with_c, "A starts no Session with C");
+        assert_eq!(a_sessions(&two), sessions, "the Session count of A stays");
+        c.close().await;
     });
 }
