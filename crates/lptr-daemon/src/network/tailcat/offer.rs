@@ -2277,8 +2277,8 @@ impl TailcatPaths {
     }
 
     /// One step of [`Self::follow_trust`] for the node `own`. The answer
-    /// is false when the task ends. The task ends at a plan of another
-    /// node, at the end of the life of the node, or at a failed task.
+    /// is false when the task ends. A plan of another node ends it. The
+    /// end of the life of the node and a failed task end it too.
     #[cfg(feature = "net-tailcat")]
     async fn follow_step(
         self: &Arc<Self>,
