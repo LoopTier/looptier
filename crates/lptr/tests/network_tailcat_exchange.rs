@@ -4084,9 +4084,9 @@ async fn assert_trust_loss_ends_the_tunnel(two: &Services, command: &[&str]) {
 
 /// The Tailcat Path is the only Path of A to B. A holds a terminal
 /// session on B. B runs `point remove` of A. Within 10 s the terminal
-/// session ends with the lost-Session line, B holds no Session and no
-/// peer file of A, and a ping of A over the Tailcat network fails with
-/// no connection at the handshake of B.
+/// session ends with the lost-Session line. B then holds no Session and
+/// no peer file of A. A ping of A over the Tailcat network fails, and
+/// no connection reaches the handshake of B.
 ///
 /// Falsification: let `TailcatPaths::apply_peers` keep the peer file of
 /// a Point with no record. The file then stays, and the test goes RED.
@@ -4101,9 +4101,9 @@ fn lan_tailcat_point_remove_ends_the_tunnel_within_ten_seconds() {
 /// The Tailcat Path is the only Path of A to B. B holds a grant of A,
 /// and no control link to A. A holds a terminal session on B. B runs
 /// `grant revoke` of A, and with no link left the record of A goes.
-/// Within 10 s the terminal session ends with the lost-Session line, B
-/// holds no Session and no peer file of A, and a ping of A over the
-/// Tailcat network fails with no connection at the handshake of B.
+/// Within 10 s the terminal session ends with the lost-Session line. B
+/// then holds no Session and no peer file of A. A ping of A over the
+/// Tailcat network fails, and no connection reaches the handshake of B.
 ///
 /// Falsification: let `TailcatPaths::follow_trust` skip its call of
 /// `apply_peers`. The peer file of A then stays in B, and the test goes
@@ -4293,8 +4293,8 @@ fn bare_node(relay: &TestRelay) -> TailcatNode {
 }
 
 /// Give the bare node `c` an entry with the token `token` and the own
-/// client key `key`, and dial port 47100 of that entry. Give the
-/// result and the time of the dial.
+/// client key `key`. Dial port 47100 of that entry, and give the result
+/// and the time of the dial.
 async fn dial_from(c: &TailcatNode, token: &str, key: &str) -> (ConnResult, Duration) {
     let (far_key, _) = new_keys().expect("the far key");
     c.set_peers(vec![TailcatPeer {

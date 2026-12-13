@@ -5836,7 +5836,7 @@ fn token_child(dir: &std::path::Path) {
 
 /// A tunnel server with an empty allow list admits nobody.
 ///
-/// A dial with the valid token and a new key gets no answer: it fails
+/// A dial with the valid token and a new key gets no answer. It fails
 /// at the limit of the library, not at a refusal. The accept does not
 /// return, and the status of the server lists no client. An allow list
 /// with another key gives the same.
@@ -5901,9 +5901,9 @@ fn lan_tailscale_tunnel_an_empty_allow_list_admits_nobody() {
 /// The tunnel serves one TCP port: 47100.
 ///
 /// B dials port 47100 of A, and the bytes pass. A dial of port 47101
-/// is refused at once. A listener of the host on a port of 40000 or
-/// higher gets no connection from a dial of that port through the
-/// tunnel. A listen of A on another port fails.
+/// is refused at once. A host listener stands on a port of 40000 or
+/// higher. A dial of that port through the tunnel does not reach it.
+/// A listen of A on another port fails.
 ///
 /// Falsification: let the node open its listener on a port other than
 /// the asked one. The dial of port 47100 then fails, and the test goes
