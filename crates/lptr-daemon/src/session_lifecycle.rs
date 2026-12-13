@@ -403,6 +403,7 @@ pub(crate) fn track_in(connections: &ConnectionMap, peer: &DeviceId) -> Option<C
 /// does. The wait ends at `bound`. A connection that starts after the
 /// capture is not part of the wait. The answer is true when each
 /// captured connection ended.
+#[cfg(feature = "net-tailcat")]
 pub(crate) async fn wait_for_connections_of(
     connections: &ConnectionMap,
     peers: &[DeviceId],
