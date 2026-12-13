@@ -2776,6 +2776,59 @@ mod tests {
         case.end();
     }
 
+    /// The gone Point holds an open Session, and the trust store removes
+    /// it. While the node waits for that Session, an offer end submits a
+    /// list. The submission waits for the step of the follow task, so the
+    /// node keeps the gone Point for 1 s. The end of the Session then
+    /// drops the Point, and the submission ends within 2 s.
+    ///
+    /// Falsification: let `TailcatPaths::submit_peers` give the list to
+    /// the node at once. The submission then drops the gone Point while
+    /// its Session is open, and the test goes RED.
+    #[test]
+    fn lan_tailcat_an_offer_end_during_a_wait_takes_the_same_wait() {
+        let case = FollowCase::start();
+        let session = crate::session_lifecycle::track_in(&case.connections, &case.gone.device_id)
+            .expect("the table takes the connection");
+        case.store
+            .lock()
+            .unwrap()
+            .remove(&case.gone.device_id)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let paths = Arc::clone(&case.paths);
+        let submission = case
+            .runtime
+            .spawn(async move { paths.submit_peers().await });
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            !submission.is_finished(),
+            "the submission waits for the step of the follow task"
+        );
+        assert_eq!(
+            case.names(),
+            ["gone", "kept"],
+            "the submission keeps the Point while its Session is open"
+        );
+        assert!(
+            peer_path(case.tmp.path(), &case.gone.device_id).exists(),
+            "the peer file stays while the Session is open"
+        );
+        let clock = std::time::Instant::now();
+        drop(session);
+        case.runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), submission).await })
+            .expect("the submission ends within 2 s of the end of the Session")
+            .expect("the submission task ends");
+        let waited = clock.elapsed();
+        assert_eq!(case.names(), ["kept"], "the step drops the Point");
+        assert!(
+            waited < Duration::from_secs(2),
+            "the submission follows the end of the Session: {waited:?}"
+        );
+        case.end();
+    }
+
     /// The kept Point holds an open Session. A trust change then gives a
     /// new name to that Point. The list drops no key, so the node takes
     /// it within 1 s, while the Session stays open.

@@ -154,6 +154,9 @@ unsafe extern "C" {
     fn TailcatClientClose(client: c_int) -> c_int;
     fn TailcatServerOpenConns(server: c_int, key: *const c_char) -> c_int;
     fn TailcatClientOpenConns(client: c_int) -> c_int;
+    fn TsnetConnCleanupHoldArm(id: std::ffi::c_ulonglong) -> c_int;
+    fn TsnetConnCleanupHoldWait(bound_ms: c_int) -> c_int;
+    fn TsnetConnCleanupHoldRelease() -> c_int;
     fn TailcatTokenInfo(
         token: *const c_char,
         out: *mut c_char,
@@ -2608,15 +2611,16 @@ fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
 ///
 /// The server end of one connection closes first. The client end reads
 /// the end of the stream, and the record of the server ends within 2 s.
-/// A second client then dials, and its node closes. The server end of
-/// that connection closes next. No far end can read that close, so the
+/// On a second connection, a test hold stops the first cleanup of a
+/// record. The server end closes. The record of the client reads that
+/// close and enters the hold, so its tunnel connection stays open. The
 /// record of the server stays open for 1 s. It ends at the bound of the
 /// wait: after 4 s and before 8 s. A wrong handle and a wrong key give
 /// -1.
 ///
 /// Falsification: let a tunnel connection end at the close of its own
-/// end. The second record of the server then ends at once, and the test
-/// goes RED.
+/// end. The cleanup of the server record then enters the hold first. The
+/// record of the client ends, and the test goes RED.
 #[test]
 fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_close() {
     let region = start_test_relay();
@@ -2660,16 +2664,19 @@ fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_clos
 
     let client = new_client(&token, Some(&key), 0).expect("the second client");
     let (conn, peer) = pair(client);
-    assert_eq!(client_close(client), 0);
-    close_fd(conn);
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        server_open_conns(server, &public_key),
-        1,
-        "the close of the far node sends no close of the connection"
-    );
+    // SAFETY: the input is the id 0, a number: it arms the hold for the
+    // next cleanup of any record.
+    assert_eq!(unsafe { TsnetConnCleanupHoldArm(0) }, 0);
     let clock = Instant::now();
     close_fd(peer);
+    // SAFETY: the input is the bound, a number.
+    let held = unsafe { TsnetConnCleanupHoldWait(HOLD_WAIT_MS) } == 1;
+    assert!(held, "the far record reads the close and enters the hold");
+    assert_eq!(
+        client_open_conns(client),
+        1,
+        "the held record of the far end stays open"
+    );
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
         server_open_conns(server, &public_key),
@@ -2680,11 +2687,19 @@ fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_clos
         server_open_conns(server, &public_key) == 0
     });
     let waited = clock.elapsed();
+    // SAFETY: the call takes no input.
+    assert_eq!(unsafe { TsnetConnCleanupHoldRelease() }, 0);
     assert!(ended, "the server record ends at the bound of the wait");
     assert!(
         waited >= Duration::from_secs(4) && waited < Duration::from_secs(8),
         "the bound of the wait is 5 s: {waited:?}"
     );
+    assert!(
+        wait_until(Duration::from_secs(10), || client_open_conns(client) == 0),
+        "the released record of the far end ends"
+    );
+    close_fd(conn);
+    assert_eq!(client_close(client), 0);
 
     for wrong in WRONG_HANDLES {
         assert_eq!(server_open_conns(wrong, &public_key), -1);
