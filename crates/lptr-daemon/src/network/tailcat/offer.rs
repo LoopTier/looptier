@@ -1965,7 +1965,7 @@ impl TailcatPaths {
                     })
                 })
                 .collect();
-            // The life of the profile orders the calls, so the last list
+            // The life of the profile orders the calls. So the last list
             // cannot change between this read and the write below.
             match sent.lock() {
                 Ok(last) if last.as_ref() == Some(&list) => return true,
@@ -2032,8 +2032,8 @@ impl TailcatPaths {
     /// lost event gives a new subscription and one more list. The task
     /// ends at the close of the node or of the hub.
     ///
-    /// A list that drops the key of a Point waits first for the end of
-    /// each connection of that Point in `connections`. The close of its
+    /// A list can drop the key of a Point. The task then waits first for
+    /// the end of each connection of that Point in `connections`. The close of its
     /// Sessions then still reaches the far Point through the tunnel. The
     /// wait ends after [`DROP_SESSION_WAIT`]. A list that drops no key
     /// goes to the node at once.

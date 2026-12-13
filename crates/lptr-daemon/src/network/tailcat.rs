@@ -2418,8 +2418,8 @@ mod tests {
         assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
-    /// A node with the saved peers "kept" and "gone", each with a trust
-    /// record, and a task that follows the trust store for the node.
+    /// A node with the saved peers "kept" and "gone". Each peer has a
+    /// trust record. A task follows the trust store for the node.
     struct FollowCase {
         /// The profile folder of the node.
         tmp: tempfile::TempDir,
@@ -2535,8 +2535,8 @@ mod tests {
             names
         }
 
-        /// Wait until the node holds only the kept peer and the peer file
-        /// of the removed Point is gone, with a bound of 10 s.
+        /// Wait until the node holds only the kept peer, and the peer file
+        /// of the removed Point is gone. The bound is 10 s.
         fn wait_for_drop(&self) {
             let clock = std::time::Instant::now();
             while (self.names() != ["kept"]

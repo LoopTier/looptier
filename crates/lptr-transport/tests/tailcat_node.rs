@@ -5997,7 +5997,8 @@ const FORWARD_WAIT: Duration = Duration::from_secs(2);
 
 /// A host listener and a host UDP socket stand on ports of 40000 or
 /// higher on loopback. A live client of the tunnel sends one datagram
-/// to the UDP port and dials the TCP port, both through the server.
+/// to the UDP port through the server. It then dials the TCP port
+/// through the server.
 ///
 /// The ping of the client passes, so the tunnel works. The dial gets no
 /// connection. The host listener gets 0 connections, and the host UDP
