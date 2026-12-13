@@ -2418,8 +2418,9 @@ mod tests {
         assert_eq!(names, ["first", "second"], "the node holds both peers");
     }
 
-    /// A node with the saved peers "kept" and "gone". Each peer has a
-    /// trust record. A task follows the trust store for the node.
+    /// A node with the saved peers "kept" and "gone", and the peer
+    /// "third" on request. Each peer has a trust record. A task follows
+    /// the trust store for the node.
     struct FollowCase {
         /// The profile folder of the node.
         tmp: tempfile::TempDir,
@@ -2441,11 +2442,25 @@ mod tests {
         kept: lptr_trust::store::PeerRecord,
         /// The record that the test removes.
         gone: lptr_trust::store::PeerRecord,
+        /// The third record, when the case has one.
+        third: Option<lptr_trust::store::PeerRecord>,
     }
 
     impl FollowCase {
         /// Start the node with both saved peers, and the follow task.
         fn start() -> Self {
+            Self::start_with(false)
+        }
+
+        /// Start the node with the saved peers "kept", "gone", and
+        /// "third", and the follow task.
+        fn start_with_third() -> Self {
+            Self::start_with(true)
+        }
+
+        /// Start the node with the saved peers, and the follow task. The
+        /// peer "third" is one of them when `third` is true.
+        fn start_with(third: bool) -> Self {
             use lptr_trust::store::{StoreEvent, StoreSink};
             let tmp = tempfile::TempDir::new().unwrap();
             let store_dir = tempfile::TempDir::new().unwrap();
@@ -2472,7 +2487,8 @@ mod tests {
                 control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
             };
             let (kept, gone) = (record("kept", 51), record("gone", 52));
-            for each in [&kept, &gone] {
+            let third = third.then(|| record("third", 53));
+            for each in [&kept, &gone].into_iter().chain(third.as_ref()) {
                 store.lock().unwrap().insert(each.clone()).unwrap();
             }
             let paths = Arc::new(TailcatPaths::new(Arc::clone(&store), store_dir.path()));
@@ -2488,7 +2504,7 @@ mod tests {
                 .unwrap()
                 .as_str()
                 .to_string();
-            for each in [&kept, &gone] {
+            for each in [&kept, &gone].into_iter().chain(third.as_ref()) {
                 let mut stream = FakeStream::new(vec![offer_body("tailcat", &token)]);
                 let end = runtime.block_on(paths.offers().answer(
                     &mut stream,
@@ -2518,8 +2534,11 @@ mod tests {
                 follower,
                 kept,
                 gone,
+                third,
             };
-            assert_eq!(case.names(), ["gone", "kept"]);
+            let mut all = vec!["gone", "kept"];
+            all.extend(case.third.as_ref().map(|_| "third"));
+            assert_eq!(case.names(), all);
             case
         }
 
@@ -2538,9 +2557,14 @@ mod tests {
         /// Wait until the node holds only the kept peer, and the peer file
         /// of the removed Point is gone. The bound is 10 s.
         fn wait_for_drop(&self) {
+            self.wait_for_names(&["kept"], &self.gone.device_id);
+        }
+
+        /// Wait until the node holds the peers `names`, and the peer file
+        /// of `gone` is gone. The bound is 10 s.
+        fn wait_for_names(&self, names: &[&str], gone: &lptr_identity::DeviceId) {
             let clock = std::time::Instant::now();
-            while (self.names() != ["kept"]
-                || peer_path(self.tmp.path(), &self.gone.device_id).exists())
+            while (self.names() != names || peer_path(self.tmp.path(), gone).exists())
                 && clock.elapsed() < Duration::from_secs(10)
             {
                 std::thread::sleep(Duration::from_millis(20));
@@ -2646,11 +2670,12 @@ mod tests {
     }
 
     /// The removed Point holds a Session that does not end. The node
-    /// still drops the peer and its peer file within 10 s, after the
-    /// bound of the wait.
+    /// still drops the peer and its peer file after the bound of the
+    /// wait. The drop comes after 4.5 s and before 6.5 s.
     ///
     /// Falsification: let the wait of `TailcatPaths::follow_trust` have
-    /// no bound. The node then keeps the peer, and the test goes RED.
+    /// no bound, or a bound of 8 s. The node then keeps the peer past
+    /// the upper limit, and the test goes RED.
     #[test]
     fn lan_tailcat_the_drop_of_a_point_waits_five_seconds_at_most() {
         let case = FollowCase::start();
@@ -2674,9 +2699,172 @@ mod tests {
             "the peer file goes while the Session is open"
         );
         assert!(
-            waited >= super::offer::DROP_SESSION_WAIT - Duration::from_millis(500),
+            waited >= Duration::from_millis(4500),
             "the drop waits for the bound first: {waited:?}"
         );
+        assert!(
+            waited < Duration::from_millis(6500),
+            "the bound of the wait is 5 s: {waited:?}"
+        );
+        case.end();
+    }
+
+    /// The Points B and C hold open Sessions. The trust store removes B.
+    /// While the node waits for the Session of B, the trust store removes
+    /// C. The Session of B then ends first. The node drops B, and keeps C
+    /// while the Session of C is open. The end of the Session of C then
+    /// drops C within 2 s, before the bound of its own wait.
+    ///
+    /// Falsification: let the step of `TailcatPaths::follow_trust` read
+    /// the trust store again after its wait. The list of the step for B
+    /// then drops C too, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_point_removed_during_a_wait_waits_for_its_own_session() {
+        let case = FollowCase::start_with_third();
+        let third = case.third.clone().expect("the case has a third peer");
+        let session_b = crate::session_lifecycle::track_in(&case.connections, &case.gone.device_id)
+            .expect("the table takes the connection of B");
+        let session_c = crate::session_lifecycle::track_in(&case.connections, &third.device_id)
+            .expect("the table takes the connection of C");
+        case.store
+            .lock()
+            .unwrap()
+            .remove(&case.gone.device_id)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        case.store.lock().unwrap().remove(&third.device_id).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            case.names(),
+            ["gone", "kept", "third"],
+            "the node keeps both peers while the Session of B is open"
+        );
+        drop(session_b);
+        case.wait_for_names(&["kept", "third"], &case.gone.device_id);
+        assert_eq!(
+            case.names(),
+            ["kept", "third"],
+            "the end of the Session of B drops B and keeps C"
+        );
+        assert!(
+            peer_path(case.tmp.path(), &third.device_id).exists(),
+            "the peer file of C stays while its Session is open"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            case.names(),
+            ["kept", "third"],
+            "the node keeps C while its Session is open"
+        );
+        let clock = std::time::Instant::now();
+        drop(session_c);
+        case.wait_for_names(&["kept"], &third.device_id);
+        let waited = clock.elapsed();
+        assert_eq!(
+            case.names(),
+            ["kept"],
+            "the end of the Session of C drops C"
+        );
+        assert!(
+            !peer_path(case.tmp.path(), &third.device_id).exists(),
+            "the peer file of C goes after its Session"
+        );
+        assert!(
+            waited < Duration::from_secs(2),
+            "the drop of C follows the end of its Session: {waited:?}"
+        );
+        case.end();
+    }
+
+    /// The kept Point holds an open Session. A trust change then gives a
+    /// new name to that Point. The list drops no key, so the node takes
+    /// it within 1 s, while the Session stays open.
+    ///
+    /// Falsification: let the step of `TailcatPaths::follow_trust` wait
+    /// for the Sessions of each Point of the list. The node then takes the
+    /// new name only after the bound, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_change_that_drops_no_key_goes_at_once() {
+        let case = FollowCase::start();
+        let _session = crate::session_lifecycle::track_in(&case.connections, &case.kept.device_id)
+            .expect("the table takes the connection");
+        let mut renamed = case.kept.clone();
+        renamed.display_name = "renamed".to_string();
+        let clock = std::time::Instant::now();
+        case.store.lock().unwrap().insert(renamed).unwrap();
+        while case.names() != ["gone", "renamed"] && clock.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waited = clock.elapsed();
+        assert_eq!(
+            case.names(),
+            ["gone", "renamed"],
+            "the node takes the new name"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "a list that drops no key goes at once: {waited:?}"
+        );
+        case.end();
+    }
+
+    /// The saved token of one peer file does not parse in the library.
+    /// The next list deletes that file and gives the other peer to the
+    /// node. No log line holds the token.
+    ///
+    /// Falsification: let `TailcatPaths::plan_peers` keep a file with a
+    /// token that the library does not read. The node then refuses the
+    /// whole list, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_peer_file_with_a_bad_token_is_deleted() {
+        /// A log sink in memory for the debug lines of the test.
+        #[derive(Clone, Default)]
+        struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let case = FollowCase::start();
+        let path = peer_path(case.tmp.path(), &case.gone.device_id);
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let bad = "tcAA";
+        assert!(
+            super::offer::token_form(bad),
+            "the token has the form that the peer file takes"
+        );
+        assert!(
+            !lptr_transport::tailcat::token_reads(bad),
+            "the library does not read the token"
+        );
+        text["peer_token"] = serde_json::Value::String(bad.to_string());
+        std::fs::write(&path, serde_json::to_vec(&text).unwrap()).unwrap();
+        let sink = LogSink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let applied = tracing::subscriber::with_default(subscriber, || case.paths.apply_peers());
+        let lines = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(applied, "the node takes the rest of the list");
+        assert_eq!(case.names(), ["kept"], "the node holds the other peer");
+        assert!(!path.exists(), "the file with the bad token is gone");
+        assert!(
+            load_peer(case.tmp.path(), &case.kept.device_id).is_some(),
+            "the other peer file stays"
+        );
+        assert!(
+            lines.contains("the Service deletes it"),
+            "the deletion has a log line: {lines}"
+        );
+        assert!(!lines.contains(bad), "no log line holds the token: {lines}");
         case.end();
     }
 

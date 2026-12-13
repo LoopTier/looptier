@@ -152,6 +152,8 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TailcatClientClose(client: c_int) -> c_int;
+    fn TailcatServerOpenConns(server: c_int, key: *const c_char) -> c_int;
+    fn TailcatClientOpenConns(client: c_int) -> c_int;
     fn TailcatTokenInfo(
         token: *const c_char,
         out: *mut c_char,
@@ -516,6 +518,23 @@ fn server_status(server: c_int) -> Result<serde_json::Value, (c_int, String)> {
         TailcatServerStatus(server, out, len, err, err_len)
     })
     .map(|text| serde_json::from_str(&text).expect("the status is JSON"))
+}
+
+/// The count of the open connections that a server accepted from the
+/// client key `public_key`.
+fn server_open_conns(server: c_int, public_key: &str) -> c_int {
+    let key = c_text(public_key);
+    // SAFETY: the inputs are the handle `server` and the key `key`. The
+    // key ends with a NUL byte and lives until the call returns. The
+    // call checks the handle.
+    unsafe { TailcatServerOpenConns(server, key.as_ptr()) }
+}
+
+/// The count of the open connections of the dials of a client.
+fn client_open_conns(client: c_int) -> c_int {
+    // SAFETY: the only input is the handle `client`, a number. The call
+    // checks it.
+    unsafe { TailcatClientOpenConns(client) }
 }
 
 /// Close a server, and give the code.
@@ -2581,6 +2600,97 @@ fn lan_tailscale_tunnel_a_drop_closes_each_connection_of_its_key_only() {
     }
     assert_eq!(client_close(client_a), 0);
     assert_eq!(client_close(client_b), 0);
+    assert_eq!(server_close(server), 0);
+}
+
+/// A tunnel connection stays open after the close of its own end, until
+/// the far end reads that close.
+///
+/// The server end of one connection closes first. The client end reads
+/// the end of the stream, and the record of the server ends within 2 s.
+/// A second client then dials, and its node closes. The server end of
+/// that connection closes next. No far end can read that close, so the
+/// record of the server stays open for 1 s. It ends at the bound of the
+/// wait: after 4 s and before 8 s. A wrong handle and a wrong key give
+/// -1.
+///
+/// Falsification: let a tunnel connection end at the close of its own
+/// end. The second record of the server then ends at once, and the test
+/// goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_close() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let key = admit_new_client(server);
+    let public_key = key_public(&key).expect("the public key");
+    let pair = |client: c_int| {
+        let accepted = std::thread::spawn(move || accept_tunnel(server));
+        let conn =
+            client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS).expect("the dial");
+        let (peer, _) =
+            join_within(accepted, ACCEPT_WAIT, "the accept thread").expect("the accept");
+        assert!(echo_round(conn, peer, b"one"), "the bytes must pass");
+        (conn, peer)
+    };
+
+    let client = new_client(&token, Some(&key), 0).expect("the client");
+    let (conn, peer) = pair(client);
+    assert_eq!(server_open_conns(server, &public_key), 1);
+    assert_eq!(client_open_conns(client), 1);
+    let clock = Instant::now();
+    close_fd(peer);
+    assert!(
+        reads_eof(conn, ACCEPT_WAIT),
+        "the client end reads the close"
+    );
+    let ended = wait_until(Duration::from_secs(10), || {
+        server_open_conns(server, &public_key) == 0
+    });
+    let waited = clock.elapsed();
+    assert!(
+        ended,
+        "the server record ends after the far end reads the close"
+    );
+    assert!(
+        waited < Duration::from_secs(2),
+        "the record ends by the far end, not by the bound: {waited:?}"
+    );
+    close_fd(conn);
+    assert_eq!(client_close(client), 0);
+
+    let client = new_client(&token, Some(&key), 0).expect("the second client");
+    let (conn, peer) = pair(client);
+    assert_eq!(client_close(client), 0);
+    close_fd(conn);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        server_open_conns(server, &public_key),
+        1,
+        "the close of the far node sends no close of the connection"
+    );
+    let clock = Instant::now();
+    close_fd(peer);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        server_open_conns(server, &public_key),
+        1,
+        "the server record waits for the far end"
+    );
+    let ended = wait_until(Duration::from_secs(12), || {
+        server_open_conns(server, &public_key) == 0
+    });
+    let waited = clock.elapsed();
+    assert!(ended, "the server record ends at the bound of the wait");
+    assert!(
+        waited >= Duration::from_secs(4) && waited < Duration::from_secs(8),
+        "the bound of the wait is 5 s: {waited:?}"
+    );
+
+    for wrong in WRONG_HANDLES {
+        assert_eq!(server_open_conns(wrong, &public_key), -1);
+        assert_eq!(client_open_conns(wrong), -1);
+    }
+    assert_eq!(server_open_conns(server, "not a key"), -1);
     assert_eq!(server_close(server), 0);
 }
 

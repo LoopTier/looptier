@@ -3594,6 +3594,12 @@ async fn tailcat_only_with(mut two: Services) -> Services {
     two
 }
 
+/// The bytes of the profile file `networks.json` of `dir`. A network
+/// command that changes a profile writes this file.
+fn profile_file(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join("networks.json")).expect("the profile file is readable")
+}
+
 /// Whether the discovery cache of A holds an entry of B.
 fn a_finds_b_on_the_local_network(two: &Services) -> bool {
     two.a
@@ -3612,8 +3618,9 @@ fn a_finds_b_on_the_local_network(two: &Services) -> bool {
 /// its node keeps its tunnel address. B keeps its tunnel address too.
 /// Each Service has one overlay network.
 ///
-/// A runs in the test process, so its process ID cannot change. The
-/// test therefore reads the tunnel address of A.
+/// A runs in the test process. The test reads the process ID of A, and
+/// keeps the daemon of A, before the restart of B. After the ping, A has
+/// the same process ID and the same daemon.
 ///
 /// Falsification: let the start of a saved profile in
 /// `rejoin_saved_profiles` skip the Tailcat type. B then has no node,
@@ -3627,6 +3634,7 @@ fn lan_tailcat_the_path_returns_after_a_restart_of_the_far_service() {
             own_tunnel_address(two.a.dir()).await,
             own_tunnel_address(two.b_dir.path()).await,
         );
+        let (a_pid, a_daemon) = (std::process::id(), std::sync::Arc::clone(two.a.daemon()));
 
         two.b.stop_and_collect();
         let restart = Instant::now();
@@ -3635,6 +3643,11 @@ fn lan_tailcat_the_path_returns_after_a_restart_of_the_far_service() {
         assert!(
             passed.is_some_and(|time| time <= RESTART_PING_BOUND),
             "a ping of A passes within 2 minutes of the restart of B: {passed:?}"
+        );
+        assert_eq!(std::process::id(), a_pid, "the process ID of A is the same");
+        assert!(
+            std::sync::Arc::ptr_eq(two.a.daemon(), &a_daemon),
+            "the daemon of A did not restart"
         );
         assert_eq!(
             a_session_profile(&two),
@@ -3654,8 +3667,8 @@ fn lan_tailcat_the_path_returns_after_a_restart_of_the_far_service() {
 /// stops and starts again. B reads the token of A from its saved peer
 /// file and dials A with it. A `point ping` of B passes within 2 minutes
 /// of the restart. The dial line of B names its Tailcat profile.
-/// B ran no network command after the restart. Each Service has one
-/// overlay network.
+/// No network command ran after the restart: the profile file of each
+/// Service keeps its bytes. Each Service has one overlay network.
 ///
 /// The Service of A runs in the test process and keeps its folder only
 /// while it runs. B is therefore the near Service that restarts.
@@ -3667,6 +3680,7 @@ fn lan_tailcat_the_near_service_dials_with_its_saved_token() {
     run_case(|relay| async move {
         let mut two = tailcat_only(&relay).await;
         let b_net = profile_id(&two.b_profile());
+        let files = [profile_file(two.a.dir()), profile_file(two.b_dir.path())];
 
         two.b.stop_and_collect();
         let restart = Instant::now();
@@ -3684,6 +3698,11 @@ fn lan_tailcat_the_near_service_dials_with_its_saved_token() {
             wait_until(EXCHANGE_WAIT, || two.b_lines_with(&line) >= 1).await,
             "B dialed A over its Tailcat profile"
         );
+        assert_eq!(
+            [profile_file(two.a.dir()), profile_file(two.b_dir.path())],
+            files,
+            "no network command changed a profile"
+        );
         assert!(!a_finds_b_on_the_local_network(&two), "no Local Path");
         for dir in [two.a.dir(), two.b_dir.path()] {
             assert_eq!(overlay_count(dir).await, 1, "one overlay network");
@@ -3695,7 +3714,9 @@ fn lan_tailcat_the_near_service_dials_with_its_saved_token() {
 /// A starts again first, and B starts after it. Each Service starts its
 /// profile from its saved files. A `point ping` of A and then of B
 /// passes within 2 minutes of the restart. The Session of A uses its
-/// Tailcat profile. Each Service has one overlay network.
+/// Tailcat profile. No network command ran after the restart: the
+/// profile file of each Service keeps its bytes. Each Service has one
+/// overlay network.
 ///
 /// The Service of A runs in the test process. Its restart stops the
 /// daemon of A and starts a new one on the same data folder. The new
@@ -3710,6 +3731,7 @@ fn lan_tailcat_the_path_returns_after_both_services_restart() {
         let mut two = tailcat_only(&relay).await;
         let a_net = profile_id(&two.a_profile());
         let (a_full, b_full) = (two.a.device_id().full(), two.b_id.full());
+        let files = [profile_file(two.a.dir()), profile_file(two.b_dir.path())];
 
         two.b.stop_and_collect();
         let restart = Instant::now();
@@ -3729,6 +3751,11 @@ fn lan_tailcat_the_path_returns_after_both_services_restart() {
         assert!(
             passed.is_some_and(|time| time <= RESTART_PING_BOUND),
             "a ping of B passes within 2 minutes of the restart: {passed:?}"
+        );
+        assert_eq!(
+            [profile_file(two.a.dir()), profile_file(two.b_dir.path())],
+            files,
+            "no network command changed a profile"
         );
         assert!(!a_finds_b_on_the_local_network(&two), "no Local Path");
         for dir in [two.a.dir(), two.b_dir.path()] {
@@ -3963,6 +3990,13 @@ const DROP_BOUND: Duration = Duration::from_secs(10);
 /// handshake of A.
 const INBOUND_LINES: [&str; 2] = ["inbound connection closed", "inbound handshake failed"];
 
+/// The debug line of a Service at the close of a linked Session.
+const CLOSE_LINE: &str = "linked session closed";
+
+/// The reason of a close line when the liveness check ended the
+/// Session.
+const SILENT_REASON: &str = "reason=\"peer_silent\"";
+
 /// The text without its runs of white space: the screen of a terminal
 /// breaks a long line.
 fn squash(text: &str) -> String {
@@ -4002,7 +4036,8 @@ fn b_inbound_lines(two: &Services) -> usize {
 /// trust store of B loses the record of A.
 ///
 /// The terminal session of A ends with the lost-Session line within
-/// 10 s, not with a stall. Within 10 s B holds no Session and no peer
+/// 10 s, not with a stall. A logs the close of its Session, and no close
+/// by the liveness check. Within 10 s B holds no Session and no peer
 /// file of A. A `point ping` of A over the Tailcat network then fails,
 /// and no connection of A reaches the handshake of B. So the tunnel
 /// server of B gave the client of A no tunnel.
@@ -4041,6 +4076,7 @@ async fn assert_trust_loss_ends_the_tunnel(two: &Services, command: &[&str]) {
         "the terminal session uses the Tailcat Path"
     );
 
+    let closes_before = two.log.lines_with(CLOSE_LINE).len();
     let clock = Instant::now();
     let mut args = command.to_vec();
     args.push(&a_prefix);
@@ -4070,6 +4106,18 @@ async fn assert_trust_loss_ends_the_tunnel(two: &Services, command: &[&str]) {
     assert!(
         squash(&screen).contains(&squash(&catalog.get("error-session-lost"))),
         "the client reports the lost Session: {screen}"
+    );
+    // The close of B reaches A through the tunnel. So A ends its Session
+    // by the close, and not by its liveness check.
+    let closed = wait_until(DROP_BOUND, || {
+        two.log.lines_with(CLOSE_LINE).len() > closes_before
+    })
+    .await;
+    let closes = two.log.lines_with(CLOSE_LINE);
+    assert!(closed, "A logs the close of its Session: {closes:?}");
+    assert!(
+        closes.iter().all(|line| !line.contains(SILENT_REASON)),
+        "A does not end its Session by the liveness check: {closes:?}"
     );
 
     let b_file = two.b_file();
