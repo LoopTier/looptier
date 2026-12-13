@@ -4131,8 +4131,9 @@ fn lan_tailcat_a_revoke_with_no_link_left_ends_the_tunnel() {
 /// lists A.
 ///
 /// Falsification: let `TailcatPaths::apply_peers` give the node only the
-/// peers whose record holds a grant. B then drops the tunnel of A, and
-/// the command of B goes RED.
+/// peers whose record holds a grant. The record of B on A holds no grant
+/// before the test adds one. A then never lists B, and the setup goes
+/// RED at the peer file check.
 #[test]
 fn lan_tailcat_a_revoke_with_a_link_left_keeps_the_tunnel() {
     run_case(|relay| async move {
