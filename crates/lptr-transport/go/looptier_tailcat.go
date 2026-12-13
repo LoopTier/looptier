@@ -69,6 +69,12 @@ const (
 // the region at a server start.
 const tailcatStartBound = 30 * time.Second
 
+// tunnelCloseLinger bounds the wait of a tunnel record for the close
+// of the far end, after the host program closed its end first. The
+// library waits as long for the acknowledgement of its own close
+// (closeProxyConn).
+const tunnelCloseLinger = 5 * time.Second
+
 // callGate counts the running calls of one handle, and it marks the
 // close of the handle.
 //
@@ -208,6 +214,28 @@ func (s *tailcatServer) keepConn(k key.NodePublic, id uint64) bool {
 	return true
 }
 
+// openConns gives the count of the accepted connections of the client
+// k whose record did not end yet.
+func (s *tailcatServer) openConns(k key.NodePublic) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return liveRecords(s.conns[k])
+}
+
+// liveRecords gives the count of the ids of ids whose record is still
+// in the connection table.
+func liveRecords(ids []uint64) int {
+	trackedConns.mu.Lock()
+	defer trackedConns.mu.Unlock()
+	n := 0
+	for _, id := range ids {
+		if trackedConns.m[id] != nil {
+			n++
+		}
+	}
+	return n
+}
+
 // closeConns ends each accepted connection of the client k.
 //
 // The end of a record closes its Go end and its tunnel connection. The
@@ -270,6 +298,14 @@ func (c *tailcatClient) keepConn(id uint64) bool {
 	trackedConns.mu.Unlock()
 	c.conns = append(live, id)
 	return true
+}
+
+// openConns gives the count of the connections of the dials of the
+// client whose record did not end yet.
+func (c *tailcatClient) openConns() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return liveRecords(c.conns)
 }
 
 // closeConns marks the client shut, and it ends each connection of its
@@ -977,7 +1013,7 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	// The step closes the connection on its own failure.
 	tracked := conn
 	conn = nil
-	id, err := trackDialedConn(tracked, connOut)
+	id, err := trackConn(tracked, connOut, tunnelCloseLinger)
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
@@ -990,6 +1026,32 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 	}
 	done = true
 	return 0
+}
+
+// TailcatServerOpenConns gives the count of the open connections that
+// the accept gave for the client key pub.
+//
+// A connection stays open after the close of its host end until the
+// far end closes too, or up to tunnelCloseLinger. A count of 0 thus
+// shows that the close of each connection of the key reached the far
+// end, or that its wait ended. The call reads the tables alone, so it
+// does not wait for a call of the server that runs.
+//
+// It returns -1 for an unknown handle and for a key text that is not
+// valid.
+//
+//export TailcatServerOpenConns
+func TailcatServerOpenConns(h C.int, pub *C.char) (rc C.int) {
+	defer recoverTailcat(&rc, nil, 0)
+	s := tailcatServerOf(h)
+	if s == nil || pub == nil {
+		return -1
+	}
+	var k key.NodePublic
+	if err := k.UnmarshalText([]byte(C.GoString(pub))); err != nil {
+		return -1
+	}
+	return C.int(s.openConns(k))
 }
 
 // tailcatStatusRow is one client of TailcatServerStatus.
@@ -1218,7 +1280,7 @@ func TailcatClientDial(h C.int, port, timeoutMs C.int, connOut *C.int, errOut *C
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
-	id, err := trackDialedConn(conn, connOut)
+	id, err := trackConn(conn, connOut, tunnelCloseLinger)
 	if err != nil {
 		return failTailcat(errOut, errLen, err)
 	}
@@ -1230,6 +1292,24 @@ func TailcatClientDial(h C.int, port, timeoutMs C.int, connOut *C.int, errOut *C
 	}
 	passed = true
 	return 0
+}
+
+// TailcatClientOpenConns gives the count of the open connections of
+// the dials of a client. A connection stays open after the close of
+// its host end, as TailcatServerOpenConns tells.
+//
+// It returns -1 for an unknown handle.
+//
+//export TailcatClientOpenConns
+func TailcatClientOpenConns(h C.int) (rc C.int) {
+	defer recoverTailcat(&rc, nil, 0)
+	tailcatTable.mu.Lock()
+	c := tailcatTable.clients[h]
+	tailcatTable.mu.Unlock()
+	if c == nil {
+		return -1
+	}
+	return C.int(c.openConns())
 }
 
 // tailcatPath is the answer of TailcatClientPath.

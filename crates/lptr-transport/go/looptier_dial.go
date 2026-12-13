@@ -56,7 +56,14 @@ import (
 // It returns the id of the record on success. It closes netConn and
 // returns the error of the failed step otherwise.
 func trackDialedConn(netConn net.Conn, connOut *C.int) (uint64, error) {
-	c, err := newTrackedConn(netConn, connOut)
+	return trackConn(netConn, connOut, 0)
+}
+
+// trackConn is trackDialedConn with the linger of newTrackedConn. A
+// tunnel connection takes a linger, and a connection of the tsnet node
+// takes none.
+func trackConn(netConn net.Conn, connOut *C.int, linger time.Duration) (uint64, error) {
+	c, err := newTrackedConn(netConn, connOut, linger)
 	if err != nil {
 		netConn.Close()
 		return 0, err

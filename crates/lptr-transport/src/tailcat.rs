@@ -152,6 +152,8 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TailcatClientClose(client: c_int) -> c_int;
+    fn TailcatServerOpenConns(server: c_int, key: *const c_char) -> c_int;
+    fn TailcatClientOpenConns(client: c_int) -> c_int;
     fn TailcatTokenInfo(
         token: *const c_char,
         out: *mut c_char,
@@ -227,6 +229,10 @@ const ACCEPT_QUEUE: usize = 64;
 
 /// The wait of the accept thread after a failed accept.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The time between two reads of the open connections in
+/// [`TailcatNode::wait_for_closes`].
+const CLOSE_POLL: Duration = Duration::from_millis(10);
 
 /// The size of the queue between the log reader and its sink thread.
 const LOG_QUEUE_LINES: usize = 256;
@@ -846,6 +852,15 @@ pub struct TokenFacts {
 /// token. The call therefore gives this text in its place.
 pub const TOKEN_NOT_VALID: &str = "the token is not valid";
 
+/// Whether the node reads the token `token`.
+///
+/// [`TailcatNode::set_peers`] refuses a whole list when the node does not
+/// read one token of it. The answer gives no text, so it holds no part of
+/// the token.
+pub fn token_reads(token: &str) -> bool {
+    token_info(token).is_ok()
+}
+
 /// Read the tunnel address of the node that a token names.
 ///
 /// A dial of the node gives this address. The address is no secret. The
@@ -1421,6 +1436,62 @@ impl TailcatNode {
         }
         lock(&self.shared.inner).owed_drops.extend(failed);
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Wait until no connection of the Points with the client keys
+    /// `client_keys` is open, or until `deadline`.
+    ///
+    /// The connections are the ones that the server accepted from each
+    /// key, and the ones of the dials of the own client of each entry
+    /// with such a key. A connection of the tunnel stays open after the
+    /// close of its own end, until the far end closes too. So the end of
+    /// each connection shows that its close reached the far Point. A
+    /// connection that stays open ends after a bound of its own.
+    ///
+    /// The call blocks. The answer is true when no such connection is
+    /// open. A closed node has no open connection.
+    pub fn wait_for_closes(&self, client_keys: &[String], deadline: Instant) -> bool {
+        loop {
+            if self.is_closed() || self.open_conns(client_keys) == 0 {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(CLOSE_POLL));
+        }
+    }
+
+    /// The count of the open connections of the client keys
+    /// `client_keys`. See [`Self::wait_for_closes`].
+    fn open_conns(&self, client_keys: &[String]) -> usize {
+        let clients: Vec<c_int> = lock(&self.shared.inner)
+            .peers
+            .iter()
+            .filter(|peer| client_keys.contains(&peer.client_key))
+            .filter_map(|peer| peer.client)
+            .collect();
+        let server = self.shared.server;
+        let accepted = client_keys
+            .iter()
+            .filter_map(|key| c_text(key, "the key").ok())
+            // SAFETY: the inputs are the handle `server` and the key
+            // `key`. `c_text` made the key: it ends with a NUL byte and
+            // lives until the call returns. The call copies the key and
+            // keeps no pointer. The call checks the handle: an unknown
+            // handle gives -1, and the sum below counts it as 0.
+            .map(|key| unsafe { TailcatServerOpenConns(server, key.as_ptr()) });
+        let dialed = clients.into_iter().map(|client| {
+            // SAFETY: the only input is the handle `client`, a number.
+            // The call checks it: an unknown handle gives -1, and the sum
+            // below counts it as 0.
+            unsafe { TailcatClientOpenConns(client) }
+        });
+        accepted
+            .chain(dialed)
+            .map(|count| usize::try_from(count).unwrap_or(0))
+            .sum()
     }
 
     /// Dial the peer entry with the token `token` and the own client key

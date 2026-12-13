@@ -605,6 +605,15 @@ const acceptRecvFlags = recvFlags &^ syscall.MSG_WAITALL
 // directions. A half-close names the socket of the runtime, so no
 // reused number can receive it.
 //
+// A linger of zero or less gives the upstream close. A positive linger
+// changes one case: the host program closes its end before the far
+// end closes. The record then sends the end of the stream, and it
+// keeps the connection until the far end closes its side too. The
+// bytes that the far end sends in that time go nowhere. The wait ends
+// at the linger. So the end of the stream is not lost in a queue of
+// the connection, and the end of the record shows that the far end
+// read it.
+//
 // The caller gives the C end of the pair to the host program. The
 // accept path sends that number, and the accept call closes the copy
 // of the Go side. The dial path hands the number to the caller of the
@@ -614,7 +623,7 @@ const acceptRecvFlags = recvFlags &^ syscall.MSG_WAITALL
 // It returns the record and nil on success, and it writes the C end
 // of the pair into connOut. It returns nil and the error of the failed
 // step otherwise. The caller closes netConn on that path.
-func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
+func newTrackedConn(netConn net.Conn, connOut *C.int, linger time.Duration) (*trackedConn, error) {
 	// The upstream socketpair sets the close-on-exec flag on both ends.
 	// On Linux the call that makes the pair sets it. On macOS the flag
 	// follows the creation, under the read side of syscall.ForkLock.
@@ -660,6 +669,14 @@ func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 		defer c.cleanup()
 		var b [connCopyBuffer]byte
 		io.CopyBuffer(goEnd, netConn, b[:])
+		if linger > 0 {
+			// The host program can have closed its end, so the copy
+			// stopped at a write. The read goes on up to the end of
+			// the far side, or up to the deadline of the linger. A
+			// copy that stopped at that end or at the deadline reads
+			// it again at once.
+			io.CopyBuffer(io.Discard, netConn, b[:])
+		}
 		// The host program reads the end of file on its own end.
 		goEnd.CloseWrite()
 		if cr, ok := netConn.(interface{ CloseRead() error }); ok {
@@ -668,12 +685,23 @@ func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 	}()
 	go func() {
 		defer noteCopyExit(c.id)
-		defer c.cleanup()
+		lingers := false
+		defer func() {
+			if !lingers {
+				c.cleanup()
+			}
+		}()
 		var b [connCopyBuffer]byte
 		io.CopyBuffer(netConn, goEnd, b[:])
 		goEnd.CloseRead()
 		if cw, ok := netConn.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
+		}
+		if linger > 0 {
+			// The other goroutine ends the record at the end of the
+			// far side, or at this deadline.
+			netConn.SetReadDeadline(time.Now().Add(linger))
+			lingers = true
 		}
 	}()
 
@@ -763,7 +791,7 @@ var errSendRefused = errors.New("the host program took no connection of the list
 // error.
 func forwardOne(l *trackedListener, netConn net.Conn) error {
 	var connFd C.int
-	c, err := newTrackedConn(netConn, &connFd)
+	c, err := newTrackedConn(netConn, &connFd, 0)
 	if err != nil {
 		netConn.Close()
 		return err
