@@ -1441,9 +1441,9 @@ impl TailcatNode {
     /// Wait until no connection of the Points with the client keys
     /// `client_keys` is open, or until `deadline`.
     ///
-    /// The connections are the ones that the server accepted from each
-    /// key, and the ones of the dials of the own client of each entry
-    /// with such a key. A connection of the tunnel stays open after the
+    /// The connections are of two kinds. The server accepted some from
+    /// each key. The own client of each entry with such a key dialed the
+    /// others. A connection of the tunnel stays open after the
     /// close of its own end, until the far end closes too. So the end of
     /// each connection shows that its close reached the far Point. A
     /// connection that stays open ends after a bound of its own.

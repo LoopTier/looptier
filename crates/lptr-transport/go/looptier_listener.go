@@ -607,12 +607,11 @@ const acceptRecvFlags = recvFlags &^ syscall.MSG_WAITALL
 //
 // A linger of zero or less gives the upstream close. A positive linger
 // changes one case: the host program closes its end before the far
-// end closes. The record then sends the end of the stream, and it
-// keeps the connection until the far end closes its side too. The
-// bytes that the far end sends in that time go nowhere. The wait ends
-// at the linger. So the end of the stream is not lost in a queue of
-// the connection, and the end of the record shows that the far end
-// read it.
+// end closes. The record then sends the end of the stream. It keeps
+// the connection until the far end closes its side too. The bytes
+// that the far end sends in that time go nowhere. The wait ends at the
+// linger. So no queue of the connection loses the end of the stream.
+// The end of the record shows that the far end read it.
 //
 // The caller gives the C end of the pair to the host program. The
 // accept path sends that number, and the accept call closes the copy

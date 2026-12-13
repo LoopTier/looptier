@@ -70,7 +70,8 @@ const (
 const tailcatStartBound = 30 * time.Second
 
 // tunnelCloseLinger bounds the wait of a tunnel record for the close
-// of the far end, after the host program closed its end first. The
+// of the far end. The wait starts when the host program closes its end
+// first. The
 // library waits as long for the acknowledgement of its own close
 // (closeProxyConn).
 const tunnelCloseLinger = 5 * time.Second
@@ -1031,10 +1032,10 @@ func TailcatServerAccept(h C.int, connOut *C.int, keyOut *C.char, keyLen C.int, 
 // TailcatServerOpenConns gives the count of the open connections that
 // the accept gave for the client key pub.
 //
-// A connection stays open after the close of its host end until the
-// far end closes too, or up to tunnelCloseLinger. A count of 0 thus
-// shows that the close of each connection of the key reached the far
-// end, or that its wait ended. The call reads the tables alone, so it
+// A connection stays open after the close of its host end. It ends
+// when the far end closes too, or at tunnelCloseLinger. So a count of
+// 0 shows one of two facts for each connection of the key. Its close
+// reached the far end, or its wait ended. The call reads the tables alone, so it
 // does not wait for a call of the server that runs.
 //
 // It returns -1 for an unknown handle and for a key text that is not

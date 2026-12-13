@@ -2147,7 +2147,7 @@ impl TailcatPaths {
     }
 
     /// The Points of the last list of the node that leave the list of
-    /// `plan`, and the client keys that leave with them.
+    /// `plan`. The client keys that leave with them come second.
     ///
     /// A Point leaves when the new list has no entry of it with the same
     /// client key. Its key leaves when no entry of the new list holds it.
