@@ -2562,8 +2562,8 @@ mod tests {
         }
 
         /// Stop the profile, and start it again with a new node and a new
-        /// follow task, in the order of the Service. The answer is the
-        /// old node and the old follow task.
+        /// follow task. The order is the order of the Service. The answer
+        /// is the old node and the old follow task.
         fn restart(
             &mut self,
         ) -> (

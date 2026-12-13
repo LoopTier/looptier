@@ -4193,7 +4193,7 @@ impl Daemon {
                     let events = self.changes.subscribe(&[watch::Source::Trust]);
                     // The node takes the slot before its follow task
                     // starts. A follow task ends at a plan of another
-                    // node, so it must not read the slot of an old node.
+                    // node. So it must not read the slot of an old node.
                     self.tailcat_paths.set_node(profile_id, dir, stack);
                     os.tasks
                         .push(tokio::spawn(Arc::clone(&self.tailcat_paths).follow_trust(

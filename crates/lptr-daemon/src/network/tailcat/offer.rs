@@ -629,8 +629,9 @@ pub enum PathStop {
     /// In an exchange that this end opens, after the answer of the gate of
     /// the peer. [`PathHold::fail`] then makes the open fail.
     Open,
-    /// In a step of the follow task of the trust store, after the check
-    /// of its node, before the read of the saved peers.
+    /// In a step of the follow task of the trust store. The stop comes
+    /// after the check of the node of the task. It comes before the read
+    /// of the slot and of the saved peers.
     FollowRead,
     /// In a step of the follow task of the trust store, after the waits
     /// of its plan, before the apply.
@@ -2276,8 +2277,8 @@ impl TailcatPaths {
     }
 
     /// One step of [`Self::follow_trust`] for the node `own`. The answer
-    /// is false when the task ends: the plan is of another node, the life
-    /// of the node ended, or a task of the step failed.
+    /// is false when the task ends. The task ends at a plan of another
+    /// node, at the end of the life of the node, or at a failed task.
     #[cfg(feature = "net-tailcat")]
     async fn follow_step(
         self: &Arc<Self>,
