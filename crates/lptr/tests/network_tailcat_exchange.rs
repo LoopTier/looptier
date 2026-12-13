@@ -4475,3 +4475,79 @@ fn lan_tailcat_an_admitted_key_with_another_device_id_starts_no_session() {
         c.close().await;
     });
 }
+
+/// The least time of the drop in the test of a silent tunnel. A drop
+/// that does not wait for the tunnel records comes much sooner.
+const SILENT_DROP_MIN: Duration = Duration::from_millis(4000);
+
+/// The most time of the drop in the test of a silent tunnel. The wait
+/// for the tunnel records ends at its bound of 5 s.
+const SILENT_DROP_MAX: Duration = Duration::from_millis(7000);
+
+/// A and B finished the exchange. C holds the token of A and the client
+/// key of B for A, as B saved them. C dials A and holds the tunnel open
+/// with no handshake. So the node of A holds a tunnel record of the key
+/// of B. A then runs `point remove` of B.
+///
+/// The drop of B waits for the end of each tunnel record of its key. The
+/// record of C does not end, so the wait ends at its bound of 5 s. The
+/// peer file of B on A goes after 4 s and before 7 s.
+///
+/// Falsification: let `TailcatPaths::follow_trust` skip its wait for the
+/// tunnel records. The file then goes at once, and the test goes RED.
+/// Let the wait have a deadline 3600 s later. The file then stays past
+/// 7 s, and the test goes RED.
+#[test]
+fn lan_tailcat_a_silent_tunnel_of_a_removed_key_holds_the_drop_until_the_bound() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let (_, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files must parse");
+        let c = bare_node(&relay);
+        let (far_key, _) = new_keys().expect("the far key");
+        let token = b_file.peer_token().to_string();
+        let key = b_file.own_client_key().to_string();
+        c.set_peers(vec![TailcatPeer {
+            name: "a".to_owned(),
+            token: token.clone().into(),
+            client_key: client_public_key(&far_key).expect("the public key"),
+            own_client_key: key.clone().into(),
+        }])
+        .expect("the entry of C must set");
+        let dialed = c.dial_entry(&token, &key, DEFAULT_PORT).await;
+        let Ok(conn) = dialed else {
+            panic!("the tunnel server of A admits the client key of B");
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let a_file = two.a_file();
+        assert!(a_file.exists(), "A holds the peer file of B");
+        let b_prefix = two.b_id.full()[..12].to_string();
+        let clock = Instant::now();
+        let out = lptr(two.a.dir(), &["point", "remove", &b_prefix]).await;
+        let mut dropped = None;
+        while clock.elapsed() < Duration::from_secs(25) && dropped.is_none() {
+            if !a_file.exists() {
+                dropped = Some(clock.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(conn);
+        c.close().await;
+        assert!(
+            out.status.success(),
+            "the remove of B passes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dropped = dropped.expect("the peer file of B goes within 25 s");
+        assert!(
+            dropped >= SILENT_DROP_MIN,
+            "the drop waits for the tunnel record of the key: {dropped:?}"
+        );
+        assert!(
+            dropped < SILENT_DROP_MAX,
+            "the wait for the tunnel records ends at its bound: {dropped:?}"
+        );
+    });
+}
