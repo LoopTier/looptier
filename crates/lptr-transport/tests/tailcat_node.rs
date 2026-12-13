@@ -192,6 +192,15 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_len: c_int,
     ) -> c_int;
+    fn TailcatTestClientForward(
+        client: c_int,
+        tcp_port: c_int,
+        udp_port: c_int,
+        timeout_ms: c_int,
+        connected_out: *mut c_int,
+        err_out: *mut c_char,
+        err_len: c_int,
+    ) -> c_int;
 }
 
 /// The service port. The Tailscale node and the tunnel server each
@@ -5959,4 +5968,79 @@ fn lan_tailscale_tunnel_another_port_of_the_tunnel_is_refused() {
         a.close().await;
         b.close().await;
     });
+}
+
+/// Ask the server of the client `client` to forward to the host. The
+/// client sends one UDP datagram to `udp_port` and dials `tcp_port`,
+/// both on 127.0.0.1. Give whether the dial connected.
+fn client_forward(client: c_int, tcp_port: u16, udp_port: u16) -> Result<bool, String> {
+    let mut connected: c_int = -1;
+    // SAFETY: the out value and the buffer are writable, and the buffer
+    // carries its true length.
+    plain_call(|err, err_len| unsafe {
+        TailcatTestClientForward(
+            client,
+            c_int::from(tcp_port),
+            c_int::from(udp_port),
+            PING_BOUND_MS,
+            &mut connected,
+            err,
+            err_len,
+        )
+    })
+    .map(|()| connected == 1)
+    .map_err(|(rc, e)| format!("code {rc}: {e}"))
+}
+
+/// The wait for a late datagram or connection at the host.
+const FORWARD_WAIT: Duration = Duration::from_secs(2);
+
+/// A host listener and a host UDP socket stand on ports of 40000 or
+/// higher on loopback. A live client of the tunnel sends one datagram
+/// to the UDP port and dials the TCP port, both through the server.
+///
+/// The ping of the client passes, so the tunnel works. The dial gets no
+/// connection. The host listener gets 0 connections, and the host UDP
+/// socket gets 0 datagrams.
+///
+/// Falsification: let the tunnel server forward each TCP connection and
+/// each UDP datagram to the host. The host then gets both, and the test
+/// goes RED.
+#[test]
+fn lan_tailscale_tunnel_a_forward_reaches_no_host_listener() {
+    let region = start_test_relay();
+    let (server, token) = start_tunnel_server(&region, OTHER_PORT);
+    let key = admit_new_client(server);
+    let client = new_client(&token, Some(&key), 0).expect("the client");
+    let (_, pinged) = client_ping(client, PING_BOUND_MS);
+    assert!(pinged.is_ok(), "the ping of the client passes: {pinged:?}");
+
+    let listener = (40_000..41_000)
+        .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+        .expect("a host listener on a port of 40000 or higher");
+    listener
+        .set_nonblocking(true)
+        .expect("the host listener must not block");
+    let udp = (40_000..41_000)
+        .find_map(|port| std::net::UdpSocket::bind(("127.0.0.1", port)).ok())
+        .expect("a host UDP socket on a port of 40000 or higher");
+    udp.set_nonblocking(true)
+        .expect("the host UDP socket must not block");
+    let tcp_port = listener.local_addr().expect("the listener address").port();
+    let udp_port = udp.local_addr().expect("the socket address").port();
+
+    let connected = client_forward(client, tcp_port, udp_port).expect("the forward call");
+    std::thread::sleep(FORWARD_WAIT);
+    assert!(!connected, "the dial through the tunnel gets no connection");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the host listener gets 0 connections"
+    );
+    let mut datagram = [0u8; 64];
+    assert!(
+        matches!(udp.recv_from(&mut datagram), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the host UDP socket gets 0 datagrams"
+    );
+    assert_eq!(client_close(client), 0, "the close of the client");
+    assert_eq!(server_close(server), 0, "the close of the server");
 }

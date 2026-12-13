@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -285,6 +286,48 @@ func TailcatTestClientPing(h C.int, timeoutMs C.int, latencyOut *C.int, errOut *
 	}
 	if latencyOut != nil {
 		*latencyOut = C.int(res.Latency.Microseconds())
+	}
+	return 0
+}
+
+// TailcatTestClientForward asks the server of a live client to forward
+// to a host address. The client sends one UDP datagram to 127.0.0.1 at
+// udpPort through the server. It then dials 127.0.0.1 at tcpPort
+// through the server.
+//
+// The dial gives up after timeoutMs milliseconds. A dial that connects
+// sets connectedOut to 1 and closes the connection. A failed dial sets
+// it to 0. The pointer connectedOut must not be null.
+//
+// It returns 0 when the datagram was sent, and EBADF for an unknown
+// handle. It returns -1 for a failed send, with the error text in
+// errOut.
+//
+//export TailcatTestClientForward
+func TailcatTestClientForward(h C.int, tcpPort C.int, udpPort C.int, timeoutMs C.int, connectedOut *C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	c := enterClient(h)
+	if c == nil {
+		return C.EBADF
+	}
+	defer c.gate.leave()
+	ctx, cancel := context.WithTimeout(c.ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	host := netip.MustParseAddr("127.0.0.1")
+	pc, err := c.c.DialUDP(ctx, netip.AddrPortFrom(host, uint16(udpPort)))
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	_, err = pc.Write([]byte("forward"))
+	pc.Close()
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
+	*connectedOut = 0
+	conn, err := c.c.DialTCP(ctx, netip.AddrPortFrom(host, uint16(tcpPort)))
+	if err == nil {
+		*connectedOut = 1
+		conn.Close()
 	}
 	return 0
 }
