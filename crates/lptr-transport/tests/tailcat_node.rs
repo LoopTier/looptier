@@ -2627,7 +2627,7 @@ fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_clos
     let (server, token) = start_tunnel_server(&region, OTHER_PORT);
     let key = admit_new_client(server);
     let public_key = key_public(&key).expect("the public key");
-    let pair = |client: c_int| {
+    let open_tunnel = |client: c_int| {
         let accepted = std::thread::spawn(move || accept_tunnel(server));
         let conn =
             client_dial(client, c_int::from(OTHER_PORT), TUNNEL_DIAL_BOUND_MS).expect("the dial");
@@ -2638,7 +2638,7 @@ fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_clos
     };
 
     let client = new_client(&token, Some(&key), 0).expect("the client");
-    let (conn, peer) = pair(client);
+    let (conn, peer) = open_tunnel(client);
     assert_eq!(server_open_conns(server, &public_key), 1);
     assert_eq!(client_open_conns(client), 1);
     let clock = Instant::now();
@@ -2663,7 +2663,7 @@ fn lan_tailscale_tunnel_a_connection_stays_open_until_the_far_end_reads_its_clos
     assert_eq!(client_close(client), 0);
 
     let client = new_client(&token, Some(&key), 0).expect("the second client");
-    let (conn, peer) = pair(client);
+    let (conn, peer) = open_tunnel(client);
     // SAFETY: the input is the id 0, a number: it arms the hold for the
     // next cleanup of any record.
     assert_eq!(unsafe { TsnetConnCleanupHoldArm(0) }, 0);
