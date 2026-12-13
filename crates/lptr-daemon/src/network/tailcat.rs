@@ -2436,6 +2436,10 @@ mod tests {
         runtime: tokio::runtime::Runtime,
         /// The tracked connections that the follow task reads.
         connections: crate::session_lifecycle::ConnectionMap,
+        /// The change hub of the trust store.
+        hub: Arc<crate::watch::ChangeHub>,
+        /// The token of the offers of the saved peers.
+        token: String,
         /// The follow task.
         follower: tokio::task::JoinHandle<()>,
         /// The record that stays.
@@ -2449,18 +2453,26 @@ mod tests {
     impl FollowCase {
         /// Start the node with both saved peers, and the follow task.
         fn start() -> Self {
-            Self::start_with(false)
+            Self::start_with(false, true)
         }
 
         /// Start the node with the saved peers "kept", "gone", and
         /// "third", and the follow task.
         fn start_with_third() -> Self {
-            Self::start_with(true)
+            Self::start_with(true, true)
+        }
+
+        /// Save both peers, and start the follow task. The node gets no
+        /// list.
+        fn start_with_no_list() -> Self {
+            Self::start_with(false, false)
         }
 
         /// Start the node with the saved peers, and the follow task. The
-        /// peer "third" is one of them when `third` is true.
-        fn start_with(third: bool) -> Self {
+        /// peer "third" is one of them when `third` is true. The node
+        /// takes the first list before the follow task starts when
+        /// `first` is true.
+        fn start_with(third: bool, first: bool) -> Self {
             use lptr_trust::store::{StoreEvent, StoreSink};
             let tmp = tempfile::TempDir::new().unwrap();
             let store_dir = tempfile::TempDir::new().unwrap();
@@ -2514,7 +2526,9 @@ mod tests {
                 ));
                 assert_eq!(end, ExchangeEnd::Saved);
             }
-            assert!(paths.apply_peers(), "the node takes the first list");
+            if first {
+                assert!(paths.apply_peers(), "the node takes the first list");
+            }
             let connections = crate::session_lifecycle::ConnectionMap::default();
             let events = hub.subscribe(&[crate::watch::Source::Trust]);
             let follower = runtime.spawn(Arc::clone(&paths).follow_trust(
@@ -2531,6 +2545,8 @@ mod tests {
                 stack,
                 runtime,
                 connections,
+                hub,
+                token,
                 follower,
                 kept,
                 gone,
@@ -2538,8 +2554,47 @@ mod tests {
             };
             let mut all = vec!["gone", "kept"];
             all.extend(case.third.as_ref().map(|_| "third"));
+            if !first {
+                all.clear();
+            }
             assert_eq!(case.names(), all);
             case
+        }
+
+        /// Stop the profile, and start it again with a new node and a new
+        /// follow task, in the order of the Service. The answer is the
+        /// old node and the old follow task.
+        fn restart(
+            &mut self,
+        ) -> (
+            Arc<dyn lptr_transport::stack::NetworkStack>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            self.paths.clear_node("cat");
+            self.runtime.block_on(self.stack.close());
+            let events = self.hub.subscribe(&[crate::watch::Source::Trust]);
+            let (stack, _) = start_closed_node();
+            self.paths.set_node("cat", self.tmp.path(), &stack);
+            let follower = self.runtime.spawn(Arc::clone(&self.paths).follow_trust(
+                Arc::clone(&self.hub),
+                events,
+                Arc::downgrade(&stack),
+                Arc::clone(&self.connections),
+            ));
+            (
+                std::mem::replace(&mut self.stack, stack),
+                std::mem::replace(&mut self.follower, follower),
+            )
+        }
+
+        /// Submit a list, and give the time until the step that covers
+        /// it ends.
+        fn submit(&self) -> Duration {
+            let paths = Arc::clone(&self.paths);
+            let clock = std::time::Instant::now();
+            self.runtime
+                .block_on(async move { paths.submit_peers().await });
+            clock.elapsed()
         }
 
         /// The sorted names of the peers of the node.
@@ -2857,6 +2912,182 @@ mod tests {
         assert!(
             waited < Duration::from_secs(1),
             "a list that drops no key goes at once: {waited:?}"
+        );
+        case.end();
+    }
+
+    /// The follow task of a node stops after the check of its node, before
+    /// its read of the saved peers. The profile then stops and starts
+    /// again with a new node and a new follow task. The new task gives
+    /// the saved peers to the new node. The old task then reads the slot,
+    /// makes a plan with the gone Point, and stops before its apply. The
+    /// trust store removes the gone Point, and the new task drops it.
+    ///
+    /// The old task then goes on. Its plan is of another node, so the old
+    /// task ends and gives no list to the new node. The new node keeps only the kept
+    /// Point, and the peer file of the gone Point stays deleted.
+    ///
+    /// Falsification: let the step of `TailcatPaths::follow_trust` apply
+    /// a plan with no check of its node. The old task then gives the gone
+    /// Point back to the new node, and the test goes RED.
+    #[test]
+    fn lan_tailcat_an_old_follow_task_applies_no_plan_to_a_new_node() {
+        let mut case = FollowCase::start();
+        let read = case
+            .paths
+            .offers()
+            .hold_for_test(super::PathStop::FollowRead);
+        let paths = Arc::clone(&case.paths);
+        let first = case
+            .runtime
+            .spawn(async move { paths.submit_peers().await });
+        reach(&read, "the old follow task stops before its read");
+        let (old_stack, old_follower) = case.restart();
+        assert!(old_stack.is_closed(), "the old node is closed");
+        case.submit();
+        assert_eq!(
+            case.names(),
+            ["gone", "kept"],
+            "the new follow task gives the saved peers to the new node"
+        );
+        let apply = case
+            .paths
+            .offers()
+            .hold_for_test(super::PathStop::FollowApply);
+        read.release();
+        reach(&apply, "the old follow task stops before its apply");
+        case.store
+            .lock()
+            .unwrap()
+            .remove(&case.gone.device_id)
+            .unwrap();
+        case.wait_for_drop();
+        assert_eq!(
+            case.names(),
+            ["kept"],
+            "the new follow task drops the Point"
+        );
+        // A later step of the new task can repair a wrong list. So the
+        // stop of the peer list shows each list that reaches the node.
+        let list = case.paths.offers().hold_for_test(super::PathStop::PeerList);
+        apply.release();
+        let clock = std::time::Instant::now();
+        while !old_follower.is_finished()
+            && !list.is_reached()
+            && clock.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let listed = list.is_reached();
+        if listed {
+            list.release();
+        }
+        assert!(!listed, "the old follow task gives no list to the new node");
+        assert_eq!(
+            case.names(),
+            ["kept"],
+            "the old follow task gives no plan to the new node"
+        );
+        assert!(
+            !peer_path(case.tmp.path(), &case.gone.device_id).exists(),
+            "the peer file of the removed Point stays deleted"
+        );
+        assert!(old_follower.is_finished(), "the old follow task ends");
+        assert!(
+            !case.follower.is_finished(),
+            "the follow task of the new node runs"
+        );
+        let _ = case.runtime.block_on(first);
+        case.end();
+    }
+
+    /// The kept Point holds an open Session. A new offer of that Point
+    /// then gives it a new client key. The Point stays in the list, so
+    /// the list does not wait for its Session. The changed list reaches
+    /// the node within 1 s, and the submission ends within 1 s.
+    ///
+    /// Falsification: let `TailcatPaths::follow_trust` count a Point with
+    /// a new client key as a Point that leaves the list. The step then
+    /// waits for the Session first, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_new_client_key_of_a_kept_point_does_not_wait_for_its_session() {
+        let case = FollowCase::start();
+        let _session = crate::session_lifecycle::track_in(&case.connections, &case.kept.device_id)
+            .expect("the table takes the connection");
+        let own = case.paths.own_side().expect("the node runs");
+        let new_key = [7u8; lptr_proto::PATH_CLIENT_KEY_BYTES];
+        let body = lptr_proto::encode_path_msg(&lptr_proto::PathMsg::Offer {
+            network: "tailcat".to_string(),
+            token: Zeroizing::new(case.token.clone()),
+            client_key: new_key,
+            number: NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        })
+        .unwrap()
+        .to_vec();
+        let mut stream = FakeStream::new(vec![body]);
+        let end = case.runtime.block_on(case.paths.offers().answer(
+            &mut stream,
+            Some(&own),
+            &case.kept.device_id,
+            &live(),
+        ));
+        assert_eq!(end, ExchangeEnd::Saved, "the new client key is saved");
+        let file = load_peer(case.tmp.path(), &case.kept.device_id).expect("the peer file");
+        assert_eq!(file.peer_client_key(), client_key_text(&new_key));
+        let hold = case.paths.offers().hold_for_test(super::PathStop::PeerList);
+        let paths = Arc::clone(&case.paths);
+        let clock = std::time::Instant::now();
+        let submission = case
+            .runtime
+            .spawn(async move { paths.submit_peers().await });
+        while !hold.is_reached() && clock.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reached = clock.elapsed();
+        hold.release();
+        case.runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), submission).await })
+            .expect("the submission ends")
+            .expect("the submission task ends");
+        let waited = clock.elapsed();
+        assert!(
+            reached < Duration::from_secs(1),
+            "the changed list reaches the node at once: {reached:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "the submission does not wait for the Session: {waited:?}"
+        );
+        assert_eq!(case.names(), ["gone", "kept"], "the kept Point stays");
+        case.end();
+    }
+
+    /// The node holds no list yet, and the follow task runs. Both saved
+    /// Points hold an open Session. The first list of the node then goes
+    /// to the node within 1 s: it drops no Point.
+    ///
+    /// Falsification: let `TailcatPaths::follow_trust` count each Point of
+    /// a first list as a Point that leaves the list. The step then waits
+    /// for the Sessions, and the test goes RED.
+    #[test]
+    fn lan_tailcat_the_first_list_of_a_node_does_not_wait_for_open_sessions() {
+        let case = FollowCase::start_with_no_list();
+        let _kept = crate::session_lifecycle::track_in(&case.connections, &case.kept.device_id)
+            .expect("the table takes the connection");
+        let _gone = crate::session_lifecycle::track_in(&case.connections, &case.gone.device_id)
+            .expect("the table takes the connection");
+        // The follow task starts its wait for an event before the call.
+        std::thread::sleep(Duration::from_millis(500));
+        let waited = case.submit();
+        assert_eq!(
+            case.names(),
+            ["gone", "kept"],
+            "the node takes the first list"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "the first list goes at once: {waited:?}"
         );
         case.end();
     }

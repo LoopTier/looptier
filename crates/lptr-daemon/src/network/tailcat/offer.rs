@@ -629,6 +629,12 @@ pub enum PathStop {
     /// In an exchange that this end opens, after the answer of the gate of
     /// the peer. [`PathHold::fail`] then makes the open fail.
     Open,
+    /// In a step of the follow task of the trust store, after the check
+    /// of its node, before the read of the saved peers.
+    FollowRead,
+    /// In a step of the follow task of the trust store, after the waits
+    /// of its plan, before the apply.
+    FollowApply,
 }
 
 /// The longest stop at a [`PathStop`] (test hook).
@@ -2147,10 +2153,12 @@ impl TailcatPaths {
     }
 
     /// The Points of the last list of the node that leave the list of
-    /// `plan`. The client keys that leave with them come second.
+    /// `plan`. The client keys that leave the list come second.
     ///
-    /// A Point leaves when the new list has no entry of it with the same
-    /// client key. Its key leaves when no entry of the new list holds it.
+    /// A Point leaves when the new list has no entry of it. A Point with
+    /// an entry and a new client key is a kept Point: it does not leave.
+    /// A client key leaves when no entry of the new list holds it. So the
+    /// old key of a kept Point can leave.
     #[cfg(feature = "net-tailcat")]
     fn dropped(plan: &PeerPlan) -> (Vec<DeviceId>, Vec<String>) {
         let Ok(last) = plan.sent.lock() else {
@@ -2159,14 +2167,9 @@ impl TailcatPaths {
         let mut points = Vec::new();
         let mut keys: Vec<String> = Vec::new();
         for old in last.iter().flatten() {
-            let kept = plan
-                .list
-                .iter()
-                .any(|new| new.id == old.id && new.client_key == old.client_key);
-            if kept {
-                continue;
+            if !plan.list.iter().any(|new| new.id == old.id) {
+                points.push(old.id.clone());
             }
-            points.push(old.id.clone());
             let held = plan.list.iter().any(|new| new.client_key == old.client_key);
             if !held && !keys.contains(&old.client_key) {
                 keys.push(old.client_key.clone());
@@ -2219,12 +2222,19 @@ impl TailcatPaths {
     /// One step reads the trust store one time. The list of that read
     /// can drop the entry of a Point. The step then waits first for the
     /// end of each connection of that Point in `connections`. It then
-    /// waits for the end of each tunnel connection of the key of that
-    /// entry in the node. A tunnel connection ends when the far Point
+    /// waits for the end of each tunnel connection of each client key
+    /// that leaves the list. A tunnel connection ends when the far Point
     /// closed it too. So the close of the Sessions reaches the far Point
     /// before the node drops the key. Both waits end within
     /// [`DROP_SESSION_WAIT`]. Only then does the list of that read go to
-    /// the node. A list that drops no entry goes to the node at once.
+    /// the node. A Point that keeps its entry with a new client key does
+    /// not leave. Its old key waits only for its tunnel connections. A
+    /// list that drops no entry and no key goes to the node at once.
+    ///
+    /// The task belongs to the node `stack`. Its plan goes only to that
+    /// node. The task ends when the node closes, when the profile ends,
+    /// or when another node takes the slot. It applies no plan after
+    /// that.
     #[cfg(feature = "net-tailcat")]
     pub(crate) async fn follow_trust(
         self: Arc<Self>,
@@ -2254,7 +2264,10 @@ impl TailcatPaths {
                 break;
             }
             let asked = self.submissions.asked.load(Ordering::SeqCst);
-            if !self.follow_step(&connections).await {
+            if !self.follow_step(&connections, &stack).await {
+                // A follow task of a new node can run. It takes the wake
+                // that this task took.
+                self.submissions.wake.notify_one();
                 break;
             }
             self.cover(asked);
@@ -2262,15 +2275,19 @@ impl TailcatPaths {
         self.cover(self.submissions.asked.load(Ordering::SeqCst));
     }
 
-    /// One step of [`Self::follow_trust`]. The answer is false when a
-    /// task of the step failed.
+    /// One step of [`Self::follow_trust`] for the node `own`. The answer
+    /// is false when the task ends: the plan is of another node, the life
+    /// of the node ended, or a task of the step failed.
     #[cfg(feature = "net-tailcat")]
     async fn follow_step(
         self: &Arc<Self>,
         connections: &crate::session_lifecycle::ConnectionMap,
+        own: &std::sync::Weak<dyn lptr_transport::stack::NetworkStack>,
     ) -> bool {
         let paths = Arc::clone(self);
         let Ok(plan) = tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "test-util"))]
+            paths.offers.wait_at(PathStop::FollowRead);
             let life = paths.node_life()?;
             let _live = life.hold()?;
             paths
@@ -2285,7 +2302,7 @@ impl TailcatPaths {
             return true;
         };
         let (points, keys) = Self::dropped(&plan);
-        if !points.is_empty() {
+        if !points.is_empty() || !keys.is_empty() {
             let deadline = tokio::time::Instant::now() + DROP_SESSION_WAIT;
             crate::session_lifecycle::wait_for_connections_of(
                 connections,
@@ -2306,14 +2323,24 @@ impl TailcatPaths {
             }
         }
         let paths = Arc::clone(self);
+        let own = own.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "test-util"))]
+            paths.offers.wait_at(PathStop::FollowApply);
+            // The check of the node and the apply hold one life. So the
+            // node of the plan stays in the slot until the apply ends.
             let life = Arc::clone(&plan.life);
-            if let Some(_live) = life.hold() {
-                paths.apply_plan(plan);
+            let Some(_live) = life.hold() else {
+                return false;
+            };
+            if !std::ptr::addr_eq(Arc::as_ptr(&plan.stack), own.as_ptr()) {
+                return false;
             }
+            paths.apply_plan(plan);
+            true
         })
         .await
-        .is_ok()
+        .unwrap_or(false)
     }
 
     /// Give the outcome of one exchange to the node and to the log.
