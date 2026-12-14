@@ -1054,7 +1054,7 @@ impl PathOffers {
     }
 
     /// Check each saved offer of the profile folder `dir` against the own
-    /// relay source `source`, and block each offer that fails check two.
+    /// relay source `source`. Block each offer that fails check two.
     ///
     /// The node of the profile starts with `source`, so the call runs at
     /// each start of a node. A new relay source thus checks each saved
@@ -2408,7 +2408,8 @@ impl TailcatPaths {
     /// Give the outcome of one exchange to the node and to the log.
     ///
     /// A save gives the node a new list. A refusal by check two blocks the
-    /// saved offer of the peer, so the node gets a list without its entry.
+    /// saved offer of the peer. The node then gets a list without its
+    /// entry.
     pub(crate) async fn settle(self: &Arc<Self>, peer: &DeviceId, end: ExchangeEnd) {
         match end {
             ExchangeEnd::Saved => {
