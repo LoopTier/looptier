@@ -315,9 +315,9 @@ fn lan_tailcat_the_test_relay_stops_and_starts_on_the_same_port() {
     relay.set_relay_down(false);
 }
 
-/// A relay value that is not `public` and not a DNS name ends `network
-/// set` with the usage exit code before any IPC call. The usage line
-/// names the value.
+/// A relay value that is not `public` and not a DNS name is a bad
+/// value. A bad value ends `network set` with the usage exit code. The
+/// end comes before any IPC call. The usage line names the value.
 ///
 /// Falsification: drop the value check of `cmd_network_set`. The command
 /// then calls the Service, which is not there, and the exit code goes
@@ -574,8 +574,8 @@ fn lan_tailcat_a_direct_tunnel_lives_through_a_relay_stop() {
     });
 }
 
-/// The bound of the end of a relayed Session after a relay stop: three
-/// liveness pings of 15 s, plus 15 s.
+/// The bound of the end of a relayed Session after a relay stop. It is
+/// three liveness pings of 15 s, plus 15 s.
 const LOST_BOUND: Duration = Duration::from_secs(60);
 
 /// A terminal session runs over a relayed tunnel, and A also has a Local
@@ -583,9 +583,9 @@ const LOST_BOUND: Duration = Duration::from_secs(60);
 /// lost-Session line within 60 s. A ping with no network then passes
 /// over the Local Path.
 ///
-/// Falsification: let the stop of the test relay server in the test
-/// hooks of the transport crate keep the open connections. The session
-/// then lives, and the assertion of the lost line goes RED.
+/// Falsification: let the stop of the test relay server keep the open
+/// connections. The stop is in the test hooks of the transport crate.
+/// The session then lives, and the assertion of the lost line goes RED.
 #[test]
 fn lan_tailcat_a_relayed_tunnel_ends_with_the_lost_session_line() {
     run_case(|relay| async move {
