@@ -225,15 +225,18 @@ impl Services {
         loop {
             let a_file = lptr_daemon::network::tailcat::peer_path(&a_profile, &self.b_id);
             let b_file = lptr_daemon::network::tailcat::peer_path(&b_profile, &a_id);
-            if a_file.exists() && b_file.exists() {
-                let a = load_peer(&a_profile, &self.b_id);
-                let b = load_peer(&b_profile, &a_id);
-                if let (Some(a), Some(b)) = (a, b) {
-                    return Some((a, b));
-                }
-            }
-            if Instant::now() >= deadline {
+            let files = (a_file.exists() && b_file.exists()).then(|| {
+                (
+                    load_peer(&a_profile, &self.b_id),
+                    load_peer(&b_profile, &a_id),
+                )
+            });
+            // A read that ends after the bound does not count.
+            if Instant::now() > deadline {
                 return None;
+            }
+            if let Some((Some(a), Some(b))) = files {
+                return Some((a, b));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -247,11 +250,11 @@ impl Services {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let files = self.both_files(left).await?;
+            if Instant::now() > deadline {
+                return None;
+            }
             if files.1.confirmed_offer().is_some() {
                 return Some(files);
-            }
-            if Instant::now() >= deadline {
-                return None;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -297,16 +300,20 @@ impl Services {
     }
 }
 
-/// Wait until `condition` holds. The answer is false at the bound.
+/// Wait until `condition` holds. The answer is false at the bound. A
+/// hold that comes after the bound does not count.
 pub async fn wait_until(bound: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + bound;
-    while !condition() {
-        if Instant::now() >= deadline {
+    loop {
+        let holds = condition();
+        if Instant::now() > deadline {
             return false;
+        }
+        if holds {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    true
 }
 
 /// Start B with the region of the test relay server.
@@ -387,19 +394,20 @@ pub async fn own_tunnel_address(dir: &Path) -> String {
 }
 
 /// Wait until the node of the Service of `dir` lists a peer. The answer
-/// is false at the bound.
+/// is false at the bound. A list that comes after the bound does not
+/// count.
 pub async fn node_lists_a_peer(dir: &Path) -> bool {
     let deadline = Instant::now() + EXCHANGE_WAIT;
     loop {
         let output = lptr(dir, &["network", "peers", NETWORK, "--json"]).await;
-        if output.status.success()
+        let listed = output.status.success()
             && serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .is_ok_and(|value| !peer_names(&value).is_empty())
-        {
-            return true;
-        }
-        if Instant::now() >= deadline {
+                .is_ok_and(|value| !peer_names(&value).is_empty());
+        if Instant::now() > deadline {
             return false;
+        }
+        if listed {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -558,12 +566,16 @@ pub async fn shown(dir: &Path) -> serde_json::Value {
 }
 
 /// Wait until the Tailcat network of `dir` reads `joined`. Give the last
-/// answer of `network show`.
+/// answer of `network show`. An answer that comes after the bound does
+/// not count: the answer is then `{"late": <answer>}`, with no state.
 pub async fn wait_shown_joined(dir: &Path) -> serde_json::Value {
     let deadline = Instant::now() + EXCHANGE_WAIT;
     loop {
         let value = shown(dir).await;
-        if value["state"] == "joined" || Instant::now() >= deadline {
+        if Instant::now() > deadline {
+            return serde_json::json!({ "late": value });
+        }
+        if value["state"] == "joined" || Instant::now() == deadline {
             return value;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -572,12 +584,17 @@ pub async fn wait_shown_joined(dir: &Path) -> serde_json::Value {
 
 /// Run `point ping peer` on the Service of `dir` every 5 s until it
 /// passes. Give the time from `since` to the pass. Give nothing when no
-/// ping passes within 2 minutes of `since`.
+/// ping passes within 2 minutes of `since`. A pass that comes after the
+/// bound does not count.
 pub async fn ping_until_pass(dir: &Path, peer: &str, since: Instant) -> Option<Duration> {
     loop {
         let output = lptr(dir, &["point", "ping", peer]).await;
+        let elapsed = since.elapsed();
+        if elapsed > RESTART_PING_BOUND {
+            return None;
+        }
         if output.status.success() {
-            return Some(since.elapsed());
+            return Some(elapsed);
         }
         if since.elapsed() + PING_STEP > RESTART_PING_BOUND {
             return None;

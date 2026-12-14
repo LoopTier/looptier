@@ -238,13 +238,15 @@ fn lan_tailcat_a_bad_relay_value_is_a_usage_error() {
     let relay = TestRelay::start();
     let tmp = tempfile::TempDir::new().unwrap();
 
-    let (output, _) = add(tmp.path(), "cat", Some("not a host"));
-    let (_, stderr) = texts(&output);
-    assert_eq!(output.status.code(), Some(2), "no Service: {stderr}");
-    assert!(
-        stderr.contains("not a host"),
-        "the error names the value: {stderr}"
-    );
+    for value in ["not a host", "Public"] {
+        let (output, _) = add(tmp.path(), "cat", Some(value));
+        let (_, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(2), "no Service: {stderr}");
+        assert!(
+            stderr.contains(value),
+            "the error names the value: {stderr}"
+        );
+    }
 
     let _svc = relay.service(tmp.path()).start();
     let (output, _) = add(tmp.path(), "cat", Some("not a host"));

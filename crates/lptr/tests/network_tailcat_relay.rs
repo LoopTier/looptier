@@ -71,6 +71,9 @@ fn show_json(dir: &Path, name: &str) -> serde_json::Value {
 
 /// Poll `network show --json` of `name` until `ready` accepts the
 /// document, or until `bound` passes. Give the last document.
+///
+/// A document that comes after the bound does not count. The answer is
+/// then `{"late": <document>}`, which holds no state.
 fn wait_for_show(
     dir: &Path,
     name: &str,
@@ -80,7 +83,10 @@ fn wait_for_show(
     let deadline = Instant::now() + bound;
     loop {
         let shown = show_json(dir, name);
-        if ready(&shown) || Instant::now() >= deadline {
+        if Instant::now() > deadline {
+            return serde_json::json!({ "late": shown });
+        }
+        if ready(&shown) || Instant::now() == deadline {
             return shown;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -316,7 +322,8 @@ fn lan_tailcat_the_test_relay_stops_and_starts_on_the_same_port() {
 }
 
 /// A relay value that is not `public` and not a DNS name is a bad
-/// value. A bad value ends `network set` with the usage exit code. The
+/// value. Another case of `public`, such as `Public`, is a bad value
+/// too. A bad value ends `network set` with the usage exit code. The
 /// end comes before any IPC call. The usage line names the value.
 ///
 /// Falsification: drop the value check of `cmd_network_set`. The command
@@ -325,12 +332,14 @@ fn lan_tailcat_the_test_relay_stops_and_starts_on_the_same_port() {
 #[test]
 fn a_bad_relay_value_of_set_is_a_usage_error() {
     let tmp = tempfile::TempDir::new().expect("the data folder must exist");
-    let output = network(tmp.path(), &["set", NETWORK, "--relay", "not a host"]);
-    let (stdout, stderr) = texts(&output);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stdout.is_empty(), "no output: {stdout}");
-    let line = Catalog::english().get1("usage-network-relay", "value", "not a host");
-    assert!(stderr.contains(&line), "the usage line: {stderr}");
+    for value in ["not a host", "Public"] {
+        let output = network(tmp.path(), &["set", NETWORK, "--relay", value]);
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(2), "{value}: {stderr}");
+        assert!(stdout.is_empty(), "no output: {stdout}");
+        let line = Catalog::english().get1("usage-network-relay", "value", value);
+        assert!(stderr.contains(&line), "the usage line: {stderr}");
+    }
 }
 
 /// The bound of the first `status` answer after a start: the join
@@ -338,14 +347,17 @@ fn a_bad_relay_value_of_set_is_a_usage_error() {
 const STATUS_BOUND: Duration = lptr_daemon::NETWORK_JOIN_DEADLINE;
 
 /// The time from `since` to the first `status` answer of the Service of
-/// `dir`, or nothing past [`STATUS_BOUND`].
+/// `dir`, or nothing past [`STATUS_BOUND`]. An answer that comes after
+/// the bound does not count.
 async fn first_status(dir: &Path, since: Instant) -> Option<Duration> {
     loop {
-        if lptr(dir, &["status"]).await.status.success() {
-            return Some(since.elapsed());
-        }
-        if since.elapsed() >= STATUS_BOUND {
+        let answered = lptr(dir, &["status"]).await.status.success();
+        let elapsed = since.elapsed();
+        if elapsed > STATUS_BOUND {
             return None;
+        }
+        if answered {
+            return Some(elapsed);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -356,18 +368,27 @@ async fn first_status(dir: &Path, since: Instant) -> Option<Duration> {
 const READ_STEP: Duration = Duration::from_secs(10);
 
 /// Read `network show cat --json` of the Service of `dir` every 10 s
-/// until `ready` accepts it, or until `bound` passes from `since`. Give
-/// the last answer.
+/// until `ready` accepts it, or until `bound` passes from `since`.
+///
+/// The answer is `Ok` with the accepted answer. An answer that comes
+/// after the bound does not count. The answer is then `Err` with the
+/// last answer.
 async fn read_every_step(
     dir: &Path,
     since: Instant,
     bound: Duration,
     ready: impl Fn(&serde_json::Value) -> bool,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, serde_json::Value> {
     loop {
         let value = shown(dir).await;
-        if ready(&value) || since.elapsed() + READ_STEP > bound {
-            return value;
+        if since.elapsed() > bound {
+            return Err(value);
+        }
+        if ready(&value) {
+            return Ok(value);
+        }
+        if since.elapsed() + READ_STEP > bound {
+            return Err(value);
         }
         tokio::time::sleep(READ_STEP).await;
     }
@@ -442,11 +463,12 @@ async fn take_local_path(two: &Services) {
     let b_closed = || two.b_lines_with("linked session closed");
     let (a_before, b_before) = (a_closed(), b_closed());
     close_session(two);
-    let deadline = Instant::now() + EXCHANGE_WAIT;
-    while a_closed() <= a_before || b_closed() <= b_before {
-        assert!(Instant::now() < deadline, "both ends remove the Session");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(
+        wait_for(EXCHANGE_WAIT, || a_closed() > a_before
+            && b_closed() > b_before)
+        .await,
+        "both ends remove the Session"
+    );
 }
 
 /// Open a terminal session of A on B. Give the client after the shell of
@@ -502,19 +524,19 @@ async fn detach(shell: PtyClient) -> Option<i32> {
 }
 
 /// Wait until the peer row of A reads the path `direct`. The answer is
-/// false at the bound.
+/// false at the bound. A row that comes after the bound does not count.
 async fn wait_direct(two: &Services) -> bool {
     let deadline = Instant::now() + EXCHANGE_WAIT;
     loop {
-        if peer_rows(two.a.dir())
+        let direct = peer_rows(two.a.dir())
             .await
             .iter()
-            .any(|row| row["path"] == "direct")
-        {
-            return true;
-        }
-        if Instant::now() >= deadline {
+            .any(|row| row["path"] == "direct");
+        if Instant::now() > deadline {
             return false;
+        }
+        if direct {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -522,16 +544,19 @@ async fn wait_direct(two: &Services) -> bool {
 
 /// A terminal session runs over a direct tunnel, and the test relay
 /// server stops. For 130 s, each typed line gets its echo inside 5 s.
-/// After the Session closes, a ping of A fails while the relay server is
-/// still down.
+/// The Session then closes. A ping of A then passes over the live tunnel
+/// client, and the relay server is still down. The Service of A then
+/// starts again, still with no relay server, and its profile reads
+/// `error`. A new tunnel client needs the relay server, so the next ping
+/// of A fails.
 ///
-/// Falsification: let the stop of the test relay server in the test
-/// hooks of the transport crate do nothing. The ping after the close
-/// then passes, and the last assertion goes RED.
+/// Falsification: let `dial_target` of `lptr-transport` make a new
+/// client at each dial. The new client needs the relay server, so the
+/// ping after the close fails, and that assertion goes RED.
 #[test]
 fn lan_tailcat_a_direct_tunnel_lives_through_a_relay_stop() {
     run_case(|relay| async move {
-        let two = tailcat_only(&relay).await;
+        let mut two = tailcat_only(&relay).await;
         let b_full = two.b_id.full();
         let a_net = profile_id(&two.a_profile());
         assert!(
@@ -568,8 +593,29 @@ fn lan_tailcat_a_direct_tunnel_lives_through_a_relay_stop() {
         take_local_path(&two).await;
         let ping = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
         assert!(
+            ping.status.success(),
+            "the ping passes over the live tunnel client: {}",
+            String::from_utf8_lossy(&ping.stderr)
+        );
+
+        let restarted = Instant::now();
+        two.a.restart().await;
+        assert!(
+            first_status(two.a.dir(), restarted).await.is_some(),
+            "A answers status within 25 s"
+        );
+        let value = read_every_step(two.a.dir(), restarted, ERROR_WAIT, |value| {
+            is_error_with(value, "relay_unreachable")
+        })
+        .await;
+        assert!(
+            value.is_ok(),
+            "the start of A ends with relay_unreachable: {value:?}"
+        );
+        let ping = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
+        assert!(
             !ping.status.success(),
-            "a ping with no live tunnel fails while the relay server is down"
+            "after the restart, a ping with no relay server fails"
         );
     });
 }
@@ -660,8 +706,8 @@ fn lan_tailcat_a_relay_stop_reads_error_within_two_minutes() {
         })
         .await;
         assert!(
-            is_error_with(&value, "relay_unreachable"),
-            "the profile reads relay_unreachable within 2 minutes: {value}"
+            value.is_ok(),
+            "the profile reads relay_unreachable within 2 minutes: {value:?}"
         );
         let b_dir = two.b_dir.path().to_path_buf();
         let other = tokio::task::spawn_blocking(move || show_json(&b_dir, "et"))
@@ -689,8 +735,8 @@ fn lan_tailcat_the_profile_joins_again_when_the_relay_returns() {
         })
         .await;
         assert!(
-            is_error_with(&value, "relay_unreachable"),
-            "the profile reads relay_unreachable: {value}"
+            value.is_ok(),
+            "the profile reads relay_unreachable: {value:?}"
         );
 
         relay.start_relay();
@@ -698,9 +744,9 @@ fn lan_tailcat_the_profile_joins_again_when_the_relay_returns() {
             value["state"] == "joined"
         })
         .await;
-        assert_eq!(
-            value["state"], "joined",
-            "the profile joins within 2 minutes: {value}"
+        assert!(
+            value.is_ok(),
+            "the profile joins within 2 minutes: {value:?}"
         );
         let ping = lptr(two.a.dir(), &["point", "ping", &b_full]).await;
         assert!(
@@ -723,16 +769,20 @@ fn held_token(profile: &Path, peer: &lptr_identity::DeviceId) -> String {
         .expect("the peer file holds a token")
 }
 
-/// Wait until `condition` holds. The answer is false at the bound.
+/// Wait until `condition` holds. The answer is false at the bound. A
+/// hold that comes after the bound does not count.
 async fn wait_for(bound: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + bound;
-    while !condition() {
-        if Instant::now() >= deadline {
+    loop {
+        let holds = condition();
+        if Instant::now() > deadline {
             return false;
+        }
+        if holds {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    true
 }
 
 /// The values of the peer files of both Points: each token and each
@@ -770,29 +820,96 @@ fn a_refused_b(two: &Services) -> bool {
     two.a.daemon().tailcat_paths().offers().cause_of(&two.b_id) == Some("relay_differs")
 }
 
+/// The first point of the relay warning, in English.
+const WARNING_OLD_TOKEN: &str = "A Point with the old token only has no Tailcat Path.";
+
+/// The second point of the relay warning, in English.
+const WARNING_SAME_SOURCE: &str = "Each linked Point needs the same relay source.";
+
+/// Whether `stderr` holds each point of the relay warning one time.
+fn warns_once(stderr: &str) -> bool {
+    stderr.matches(WARNING_OLD_TOKEN).count() == 1
+        && stderr.matches(WARNING_SAME_SOURCE).count() == 1
+}
+
+/// The log line of a Service that blocks the saved offer of `peer`.
+fn blocked_line(peer: &lptr_identity::DeviceId) -> String {
+    format!(
+        "the saved path offer of {} is blocked: relay_differs",
+        peer.short()
+    )
+}
+
+/// Wait until the node of the Service of `dir` lists no peer. The answer
+/// is false at the bound. A list that comes after the bound does not
+/// count.
+async fn lists_no_peer(dir: &Path) -> bool {
+    let deadline = Instant::now() + EXCHANGE_WAIT;
+    loop {
+        let empty = peer_rows(dir).await.is_empty();
+        if Instant::now() > deadline {
+            return false;
+        }
+        if empty {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Run `point ping --network cat <peer>` on the Service of `dir`.
+async fn ping_over_cat(dir: &Path, peer: &str) -> std::process::Output {
+    lptr(dir, &["point", "ping", "--network", NETWORK, peer]).await
+}
+
+/// Run `point ping --network cat <peer>` on the Service of `dir` until it
+/// passes. The answer is false when no ping passes within `bound`. A
+/// pass that comes after the bound does not count.
+async fn ping_over_cat_passes(dir: &Path, peer: &str, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        let passed = ping_over_cat(dir, peer).await.status.success();
+        if Instant::now() > deadline {
+            return false;
+        }
+        if passed {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// B runs `network set cat --relay <second host>`. The roles of the case
 /// swap: B is the Service that sets, and A is the Service that reads.
 /// The test can take the Local Path away only on A.
 ///
-/// The output names the changed field, the restart, the closed
-/// Sessions, and the warning about the token. B keeps its tunnel
-/// address. A gets the new offer of B and refuses it with
-/// `relay_differs`. The old token of B passed the same check, so the
-/// refused offer holds a new token. A keeps the old token of B. With no
-/// Local Path, a ping of A to B over the Tailcat network then fails. No
-/// output holds a token or a client key.
+/// The output names the changed field, the restart, and the exact
+/// count of the closed Sessions. The Session runs over the Local Path,
+/// so the count is 0. The warning names each point of the relay change
+/// one time, in English. B keeps its tunnel address.
 ///
-/// Falsification: let `set_profile` of `lptr-daemon` leave
-/// `token_changed` false. The warning then goes away, and the warning
+/// B checks the saved offer of A against its new relay source and
+/// blocks it. A gets the new offer of B and refuses it with
+/// `relay_differs`, so A blocks the saved offer of B. The old token of B
+/// passed the same check, so the refused offer holds a new token. A
+/// keeps the old token of B. No node lists the other Point. With no
+/// Local Path, a ping over the Tailcat network fails in each direction.
+/// No output holds a token or a client key.
+///
+/// Falsification: let `TailcatPaths::set_node` of `lptr-daemon` skip the
+/// check of the saved offers. B then logs no block of A, and that
 /// assertion goes RED.
 #[test]
 fn lan_tailcat_a_new_relay_source_changes_the_token_and_warns() {
     run_case(|relay| async move {
         let two = exchanged(&relay).await;
+        let a_id = two.a.device_id();
         let address = own_tunnel_address(two.b_dir.path()).await;
         let a_held = held_token(&two.a_profile(), &two.b_id);
         let secrets = secret_values(&two);
         assert!(!a_refused_b(&two), "no refusal before the set");
+        assert_eq!(two.b_lines_with(&blocked_line(&a_id)), 0, "no block");
+        assert_eq!(a_session_profile(&two), None, "the Session is Local");
 
         let (stdout, stderr) = set_second_relay(two.b_dir.path()).await;
         let lines: Vec<&str> = stdout.lines().collect();
@@ -803,14 +920,12 @@ fn lan_tailcat_a_new_relay_source_changes_the_token_and_warns() {
                 .is_some_and(|line| line.starts_with("restarted \"cat\" (")),
             "the restart line: {stdout}"
         );
-        assert!(
-            lines
-                .get(2)
-                .is_some_and(|line| line.starts_with("sessions closed: ")),
-            "the sessions line: {stdout}"
+        assert_eq!(
+            lines.get(2),
+            Some(&"sessions closed: 0"),
+            "the Local Session stays: {stdout}"
         );
-        let warning = Catalog::english().get("msg-network-relay-changed");
-        assert!(stderr.contains(&warning), "the warning: {stderr}");
+        assert!(warns_once(&stderr), "each point once: {stderr}");
         for value in &secrets {
             assert!(
                 !stdout.contains(value.as_str()) && !stderr.contains(value.as_str()),
@@ -824,33 +939,46 @@ fn lan_tailcat_a_new_relay_source_changes_the_token_and_warns() {
             "B keeps its tunnel address"
         );
         assert!(
+            wait_for(EXCHANGE_WAIT, || two.b_lines_with(&blocked_line(&a_id)) > 0).await,
+            "B shows relay_differs for A"
+        );
+        assert!(
             wait_for(EXCHANGE_WAIT, || a_refused_b(&two)).await,
-            "A refuses the new offer of B with relay_differs"
+            "A shows relay_differs for B"
         );
         assert_eq!(
             held_token(&two.a_profile(), &two.b_id),
             a_held,
             "A keeps the old token of B"
         );
+        assert!(
+            load_peer(&two.b_profile(), &a_id).is_some(),
+            "B keeps the peer file of A"
+        );
         let a_show = shown(two.a.dir()).await;
         assert_eq!(a_show["state"], "joined", "the profile of A: {a_show}");
+        for (dir, name) in [(two.a.dir(), "A"), (two.b_dir.path(), "B")] {
+            assert!(lists_no_peer(dir).await, "the node of {name} lists no peer");
+        }
 
         take_local_path(&two).await;
-        let ping = lptr(
-            two.a.dir(),
-            &["point", "ping", "--network", NETWORK, &two.b_id.full()],
-        )
-        .await;
+        let ping = ping_over_cat(two.a.dir(), &two.b_id.full()).await;
         assert!(
             !ping.status.success(),
-            "the ping of A over the Tailcat network fails"
+            "the ping of A to B over the Tailcat network fails"
+        );
+        let ping = ping_over_cat(two.b_dir.path(), &a_id.full()).await;
+        assert!(
+            !ping.status.success(),
+            "the ping of B to A over the Tailcat network fails"
         );
     });
 }
 
 /// B and then A run `network set cat --relay <second host>`. Within
 /// 60 s of the second set, each peer file holds a new token of the other
-/// Point.
+/// Point. A ping over the Tailcat network then passes in each
+/// direction.
 ///
 /// Falsification: let `check_offer` of `lptr-daemon` refuse each offer
 /// with `relay_differs`. No new token is saved, and the assertion goes
@@ -879,7 +1007,47 @@ fn lan_tailcat_both_points_on_the_new_relay_get_the_path_again() {
             .await,
             "both Points hold a new token within 60 s"
         );
+        assert!(!a_refused_b(&two), "A no longer blocks B");
+        assert!(
+            ping_over_cat_passes(two.a.dir(), &two.b_id.full(), EXCHANGE_WAIT).await,
+            "the ping of A to B over the Tailcat network passes again"
+        );
+        assert!(
+            ping_over_cat_passes(two.b_dir.path(), &a_id.full(), EXCHANGE_WAIT).await,
+            "the ping of B to A over the Tailcat network passes again"
+        );
     });
+}
+
+/// A joined Tailcat profile uses the own relay server, and the relay map
+/// goes down. `network set cat --relay public` then saves the new relay
+/// source, and its restart fails on the map fetch. The command exits 1.
+/// Its error line names the saved relay source, and it gives each point
+/// of the warning one time. The profile holds the new relay
+/// source.
+///
+/// Falsification: let `set_profile` of `lptr-daemon` give `relay_saved`
+/// false for a failed restart. The error line then names no saved relay
+/// source, and that assertion goes RED.
+#[test]
+fn lan_tailcat_a_failed_restart_after_a_new_relay_source_still_warns() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().expect("the data folder must exist");
+    let _svc = relay.service(tmp.path()).start();
+    add_joined(tmp.path(), NETWORK, Some(OWN_RELAY_HOST));
+    relay.set_map_down(true);
+
+    let output = network(tmp.path(), &["set", NETWORK, "--relay", "public"]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("join failed: ")
+            && stderr.contains("The new relay source is saved, and the next start uses it."),
+        "the error names the saved relay source: {stderr}"
+    );
+    assert!(warns_once(&stderr), "each point once: {stderr}");
+    let shown = show_json(tmp.path(), NETWORK);
+    assert_eq!(shown["relay"], "public", "{shown}");
 }
 
 /// One Service has a Tailcat profile in the `error` state, because the
