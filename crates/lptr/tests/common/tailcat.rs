@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 // `go/looptier_tailcat_testhooks.go` of the transport crate. Each one
 // takes buffers with their length, and it writes at most that length
 // into a buffer. The tests of this crate turn the test hooks of the
-// transport crate on, so the archive holds both exports.
+// transport crate on, so the archive holds each export.
 unsafe extern "C" {
     fn TailcatTestRelayStart(
         region_out: *mut c_char,
@@ -30,6 +30,8 @@ unsafe extern "C" {
         err_len: c_int,
     ) -> c_int;
     fn TailcatTestRelaySetDown(port: c_int, down: c_int) -> c_int;
+    fn TailcatTestRelayStop(port: c_int) -> c_int;
+    fn TailcatTestRelayRestart(port: c_int, err_out: *mut c_char, err_len: c_int) -> c_int;
 }
 
 /// The size of each text buffer of a call.
@@ -136,6 +138,11 @@ impl TestRelay {
         &self.region
     }
 
+    /// The TCP port of the relay server on the loopback address.
+    pub fn relay_port(&self) -> u16 {
+        u16::try_from(self.port).expect("the relay port is a TCP port")
+    }
+
     /// The address of the relay map.
     pub fn map_url(&self) -> &str {
         &self.map_url
@@ -176,6 +183,28 @@ impl TestRelay {
         // SAFETY: the call takes two numbers and keeps nothing.
         let rc = unsafe { TailcatTestRelaySetDown(self.port, c_int::from(down)) };
         assert_eq!(rc, 0, "the test relay must change its mode");
+    }
+
+    /// Stop the relay server. The relay map stays as it is.
+    ///
+    /// The stop closes the port of the relay server and each open
+    /// connection. A new connection then gets no answer, and the cause
+    /// check of a node reads `relay_unreachable`.
+    pub fn stop_relay(&self) {
+        // SAFETY: the call takes one number and keeps nothing.
+        let rc = unsafe { TailcatTestRelayStop(self.port) };
+        assert_eq!(rc, 0, "the test relay must stop");
+    }
+
+    /// Start the stopped relay server again, on the same port and with
+    /// the same certificate.
+    pub fn start_relay(&self) {
+        let mut err = vec![0u8; TEXT_BUFFER];
+        // SAFETY: the buffer is writable and carries its true length.
+        let rc = unsafe {
+            TailcatTestRelayRestart(self.port, err.as_mut_ptr().cast(), TEXT_BUFFER as c_int)
+        };
+        assert_eq!(rc, 0, "the test relay must start again: {}", text_of(&err));
     }
 
     /// Take the relay server and its relay map down.

@@ -271,3 +271,29 @@ fn lan_tailcat_a_hung_relay_map_ends_the_start_inside_the_join_deadline() {
     let other = show_json(tmp.path(), "et");
     assert_eq!(other["state"], "joined", "the EasyTier profile: {other}");
 }
+
+/// Whether a TCP connection to the relay port of `relay` opens.
+fn relay_port_answers(relay: &TestRelay) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], relay.relay_port()));
+    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).is_ok()
+}
+
+/// The stop of the test relay server closes its port, and the start
+/// opens the same port again. The refuse mode keeps the port open. The
+/// region of the relay keeps its port through each change.
+///
+/// Falsification: let the stop of the relay listener in the test hooks
+/// of the transport crate keep its socket open. The port then answers
+/// after the stop, and the second assertion goes RED.
+#[test]
+fn lan_tailcat_the_test_relay_stops_and_starts_on_the_same_port() {
+    let relay = TestRelay::start();
+    assert!(relay_port_answers(&relay), "a started relay answers");
+    relay.stop_relay();
+    assert!(!relay_port_answers(&relay), "a stopped relay gives no answer");
+    relay.start_relay();
+    assert!(relay_port_answers(&relay), "the relay answers after the start");
+    relay.set_relay_down(true);
+    assert!(relay_port_answers(&relay), "a refusing relay takes the connection");
+    relay.set_relay_down(false);
+}

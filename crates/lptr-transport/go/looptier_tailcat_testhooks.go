@@ -70,14 +70,27 @@ var testRelays map[int]*testRelay
 // down. The port stays the same, so the relay comes back on the same
 // address.
 //
-// The mutex covers the down mark and the list of the connections. An
-// accept reads the mark and adds its connection in one section. The
-// take-down therefore sees each connection that an accept added.
+// A test can also stop the relay. The stop closes the socket and each
+// open connection, so a new connection gets no answer from the port.
+// The start opens a new socket on the same address. An accept waits
+// while the relay is stopped, so the HTTP server keeps its listener.
+//
+// The mutex covers the down mark, the socket, the wake channel, the
+// close mark, and the list of the connections. An accept reads the
+// mark and adds its connection in one section. The take-down and the
+// stop therefore see each connection that an accept added.
 type relayListener struct {
-	net.Listener
-	mu    sync.Mutex
-	down  bool
-	conns map[*relayConn]bool
+	// live is the open socket. It is nil while the relay is stopped.
+	live net.Listener
+	// addr is the address of the first socket. A start binds it again.
+	addr   net.Addr
+	mu     sync.Mutex
+	down   bool
+	conns  map[*relayConn]bool
+	closed bool
+	// wake closes at the start or the close after a stop. It is nil
+	// while the relay runs.
+	wake chan struct{}
 }
 
 // relayConn is one connection of a relay listener.
@@ -95,16 +108,33 @@ func (c *relayConn) Close() error {
 }
 
 // Accept gives the next connection. It closes each connection that
-// comes while the relay is down.
+// comes while the relay is down. While the relay is stopped, it waits
+// for the start or the close.
 func (l *relayListener) Accept() (net.Conn, error) {
 	for {
-		conn, err := l.Listener.Accept()
+		l.mu.Lock()
+		live, wake, closed := l.live, l.wake, l.closed
+		l.mu.Unlock()
+		if closed {
+			return nil, net.ErrClosed
+		}
+		if live == nil {
+			<-wake
+			continue
+		}
+		conn, err := live.Accept()
 		if err != nil {
+			l.mu.Lock()
+			stopped := l.live != live && !l.closed
+			l.mu.Unlock()
+			if stopped {
+				continue
+			}
 			return nil, err
 		}
 		c := &relayConn{Conn: conn, l: l}
 		l.mu.Lock()
-		if l.down {
+		if l.down || l.live != live {
 			l.mu.Unlock()
 			conn.Close()
 			continue
@@ -138,6 +168,73 @@ func (l *relayListener) setDown(down bool) {
 	for _, c := range open {
 		c.Close()
 	}
+}
+
+// Addr gives the address of the first socket, also while the relay is
+// stopped.
+func (l *relayListener) Addr() net.Addr {
+	return l.addr
+}
+
+// Close closes the socket and ends each accept, also an accept that
+// waits for a start.
+func (l *relayListener) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.wake != nil {
+		close(l.wake)
+		l.wake = nil
+	}
+	if l.live == nil {
+		return nil
+	}
+	return l.live.Close()
+}
+
+// stop closes the socket and each open connection. A stopped relay
+// stays stopped.
+func (l *relayListener) stop() {
+	l.mu.Lock()
+	if l.live == nil || l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.live.Close()
+	l.live = nil
+	l.wake = make(chan struct{})
+	open := make([]*relayConn, 0, len(l.conns))
+	for c := range l.conns {
+		open = append(open, c)
+	}
+	l.mu.Unlock()
+	for _, c := range open {
+		c.Close()
+	}
+}
+
+// start opens a new socket on the address of the first socket, and
+// wakes the waiting accept. A running relay stays as it is.
+func (l *relayListener) start() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return net.ErrClosed
+	}
+	if l.live != nil {
+		return nil
+	}
+	live, err := net.Listen(l.addr.Network(), l.addr.String())
+	if err != nil {
+		return err
+	}
+	l.live = live
+	close(l.wake)
+	l.wake = nil
+	return nil
 }
 
 // relayAcceptHold holds one accept of a test relay after the read of
@@ -188,7 +285,7 @@ func TailcatTestRelayStart(regionOut *C.char, regionLen C.int, errOut *C.char, e
 	defer recoverTailcat(&rc, errOut, errLen)
 	d := derpserver.New(key.NewNode(), logger.Discard)
 	hs := httptest.NewUnstartedServer(derpserver.Handler(d))
-	ln := &relayListener{Listener: hs.Listener}
+	ln := &relayListener{live: hs.Listener, addr: hs.Listener.Addr()}
 	hs.Listener = ln
 	// The relay protocol upgrades an HTTP/1.1 connection. HTTP/2 stays
 	// off, as on a relay server of the library.
@@ -257,6 +354,53 @@ func TailcatTestRelaySetDown(port C.int, down C.int) C.int {
 		return C.EBADF
 	}
 	r.ln.setDown(down != 0)
+	return 0
+}
+
+// testRelayOf gives the test relay server on the relay port port, or
+// nil for a port that names no test relay server.
+func testRelayOf(port C.int) *testRelay {
+	tailcatTable.mu.Lock()
+	defer tailcatTable.mu.Unlock()
+	return testRelays[int(port)]
+}
+
+// TailcatTestRelayStop stops the test relay server on the relay port
+// port. The stop closes the port and each open connection, so a new
+// connection gets no answer. The STUN server and the relay map stay as
+// they are.
+//
+// It returns 0 on success, and EBADF for a port that names no test
+// relay server.
+//
+//export TailcatTestRelayStop
+func TailcatTestRelayStop(port C.int) C.int {
+	r := testRelayOf(port)
+	if r == nil {
+		return C.EBADF
+	}
+	r.ln.stop()
+	return 0
+}
+
+// TailcatTestRelayRestart starts the stopped test relay server on the
+// relay port port again, on the same address and with the same
+// certificate and key.
+//
+// It returns 0 on success, and EBADF for a port that names no test
+// relay server. It returns -1 for a failed start, with the error text
+// in errOut.
+//
+//export TailcatTestRelayRestart
+func TailcatTestRelayRestart(port C.int, errOut *C.char, errLen C.int) (rc C.int) {
+	defer recoverTailcat(&rc, errOut, errLen)
+	r := testRelayOf(port)
+	if r == nil {
+		return C.EBADF
+	}
+	if err := r.ln.start(); err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
 	return 0
 }
 
