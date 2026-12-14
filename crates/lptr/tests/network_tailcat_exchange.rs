@@ -4476,12 +4476,13 @@ fn lan_tailcat_an_admitted_key_with_another_device_id_starts_no_session() {
     });
 }
 
-/// The least time of the drop in the test of a silent tunnel. A drop
-/// that does not wait for the tunnel records comes much sooner.
+/// The least time of the drop or the list in the tests of a silent
+/// tunnel. A step that does not wait for the tunnel records comes much
+/// sooner.
 const SILENT_DROP_MIN: Duration = Duration::from_millis(4000);
 
-/// The most time of the drop in the test of a silent tunnel. The wait
-/// for the tunnel records ends at its bound of 5 s.
+/// The most time of the drop or the list in the tests of a silent
+/// tunnel. The wait for the tunnel records ends at its bound of 5 s.
 const SILENT_DROP_MAX: Duration = Duration::from_millis(7000);
 
 /// A and B finished the exchange. C holds the token of A and the client
@@ -4549,5 +4550,100 @@ fn lan_tailcat_a_silent_tunnel_of_a_removed_key_holds_the_drop_until_the_bound()
             dropped < SILENT_DROP_MAX,
             "the wait for the tunnel records ends at its bound: {dropped:?}"
         );
+    });
+}
+
+/// A and B finished the exchange. A also holds the record of a Point D
+/// with no Service and no peer file. C holds the token of A and the
+/// client key of B for A, as B saved them. C dials A and holds the
+/// tunnel open with no handshake. So the node of A holds a tunnel record
+/// of the old key of B.
+///
+/// The peer file of B on A then gets a new client key. B keeps its
+/// entry, so B is a kept Point. `point remove` of D wakes the follow
+/// task of the trust store. The old key of B leaves the list. The list
+/// waits for the end of each tunnel record of that key. The record of C
+/// does not end, so the wait ends at its bound of 5 s. The list reaches
+/// the node after 4 s and before 7 s. The node then refuses the old key
+/// and admits the new key.
+///
+/// Falsification: let `TailcatPaths::follow_trust` keep the old key of a
+/// kept Point out of its wait. The list then goes at once, and the test
+/// goes RED. Let the wait read the new key in place of the old key. The
+/// list then goes at once too, and the test goes RED.
+#[test]
+fn lan_tailcat_a_silent_tunnel_of_the_old_key_of_a_kept_point_holds_the_list_until_the_bound() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let (_, b_file) = two
+            .both_files(EXCHANGE_WAIT)
+            .await
+            .expect("both peer files must parse");
+        let d_dir = tempfile::TempDir::new().expect("the data folder of D must exist");
+        write_identity(d_dir.path());
+        let d_id = two.a.seed_peer_record(d_dir.path(), "d");
+        let token = b_file.peer_token().to_string();
+        let old_key = b_file.own_client_key().to_string();
+        let c = bare_node(&relay);
+        let (dialed, _) = dial_from(&c, &token, &old_key).await;
+        let Ok(conn) = dialed else {
+            panic!("the tunnel server of A admits the client key of B");
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (new_key, _) = new_keys().expect("the new client key of B");
+        let a_file = two.a_file();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&a_file).expect("A holds the peer file of B"))
+                .expect("the peer file of B parses");
+        file["peer_client_key"] = client_public_key(&new_key).expect("the public key").into();
+        std::fs::write(
+            &a_file,
+            serde_json::to_vec(&file).expect("the peer file serializes"),
+        )
+        .expect("the peer file of B is written");
+        let hold = two
+            .a
+            .daemon()
+            .tailcat_paths()
+            .offers()
+            .hold_for_test(PathStop::PeerList);
+        let d_prefix = d_id.full()[..12].to_string();
+        let clock = Instant::now();
+        let out = lptr(two.a.dir(), &["point", "remove", &d_prefix]).await;
+        let reached = wait_until(Duration::from_secs(25), || hold.is_reached())
+            .await
+            .then(|| clock.elapsed());
+        if reached.is_some() {
+            hold.release();
+        }
+        drop(conn);
+        c.close().await;
+        assert!(
+            out.status.success(),
+            "the remove of D passes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reached = reached.expect("the list reaches the node of A within 25 s");
+        eprintln!("the list reached the node of A after {reached:?}");
+        assert!(
+            reached >= SILENT_DROP_MIN,
+            "the list waits for the tunnel record of the old key: {reached:?}"
+        );
+        assert!(
+            reached < SILENT_DROP_MAX,
+            "the wait for the tunnel records ends at its bound: {reached:?}"
+        );
+        let old = bare_node(&relay);
+        let (old_dial, _) = dial_from(&old, &token, &old_key).await;
+        let old_refused = old_dial.is_err();
+        drop(old_dial);
+        old.close().await;
+        let new = bare_node(&relay);
+        let (new_dial, _) = dial_from(&new, &token, &new_key).await;
+        let new_admitted = new_dial.is_ok();
+        drop(new_dial);
+        new.close().await;
+        assert!(old_refused, "the node of A refuses the old client key of B");
+        assert!(new_admitted, "the node of A admits the new client key of B");
     });
 }
