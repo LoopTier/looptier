@@ -934,6 +934,32 @@ struct Offer<'a> {
     number: u64,
 }
 
+/// The cause of one peer, and the block of its saved offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerCause {
+    /// The cause of the last failed check of an offer of the peer.
+    cause: &'static str,
+    /// Whether the saved offer of the peer fails check two against the
+    /// own relay source. Such an offer is blocked.
+    blocked: bool,
+}
+
+/// Whether the saved offer `file` fails check two against the own relay
+/// source `source`. Each event that blocks a saved offer uses this check.
+fn fails_relay_check(file: &PeerFile, source: &RelaySource) -> bool {
+    check_offer(&file.peer_token, source) == Err(OfferFault::RelayDiffers)
+}
+
+/// Write the line of the block of the saved offer of `peer`. The line
+/// names no token and no key.
+fn log_block(peer: &DeviceId) {
+    tracing::debug!(
+        "the saved path offer of {} is blocked: {}",
+        peer.short(),
+        CAUSE_RELAY_DIFFERS
+    );
+}
+
 /// The own client keys and the records of the peers.
 #[derive(Default)]
 struct PeerBook {
@@ -966,10 +992,11 @@ pub struct PathOffers {
     /// two exchanges with one peer send one client key. The check of a
     /// number, its record, and the write of the file are one step.
     book: Mutex<PeerBook>,
-    /// The cause of each peer whose last offer failed a check. A cause
-    /// enters the map only while the life of its profile holds. The end of
-    /// the profile clears the map: one profile runs a node at one time.
-    causes: Mutex<HashMap<DeviceId, &'static str>>,
+    /// The cause of each peer whose last offer failed a check, and the
+    /// block of its saved offer. A cause enters the map only while the
+    /// life of its profile holds. The end of the profile clears the map:
+    /// one profile runs a node at one time.
+    causes: Mutex<HashMap<DeviceId, PeerCause>>,
     /// The source of the numbers of the own messages.
     numbers: PathNumbers,
     /// The armed stops of the exchange (test hook).
@@ -1032,25 +1059,63 @@ impl PathOffers {
         self.causes
             .lock()
             .ok()
-            .and_then(|causes| causes.get(peer).copied())
+            .and_then(|causes| causes.get(peer).map(|state| state.cause))
     }
 
     /// Whether the saved offer of `peer` is blocked.
     ///
-    /// A Point with the cause `relay_differs` is blocked. Its saved offer
-    /// gives no dial, no candidate, and no entry of the node. The saved
-    /// offer and the peer file stay. A later offer that the exchange takes
-    /// ends the block.
+    /// A saved offer that fails check two against the own relay source is
+    /// blocked. Two events check it: a refusal by check two of an offer of
+    /// that Point, and the start of a node. A blocked Point shows the cause
+    /// `relay_differs`. Its saved offer gives no dial, no candidate, and no
+    /// entry of the node. The saved offer and the peer file stay. A later
+    /// offer that the exchange takes ends the block.
     pub fn blocked(&self, peer: &DeviceId) -> bool {
-        self.cause_of(peer) == Some(CAUSE_RELAY_DIFFERS)
+        self.causes
+            .lock()
+            .ok()
+            .and_then(|causes| causes.get(peer).map(|state| state.blocked))
+            .unwrap_or(false)
     }
 
     /// Block the saved offer of `peer` (test hook).
     #[cfg(all(test, feature = "net-tailcat"))]
     pub(crate) fn block_for_test(&self, peer: &DeviceId) {
         if let Ok(mut causes) = self.causes.lock() {
-            causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
+            causes.insert(
+                peer.clone(),
+                PeerCause {
+                    cause: CAUSE_RELAY_DIFFERS,
+                    blocked: true,
+                },
+            );
         }
+    }
+
+    /// Record the cause `relay_differs` of `peer` after check two refused
+    /// an offer of that Point.
+    ///
+    /// The refusal checks the saved offer of `peer` against the own relay
+    /// source of `own`, with the check of [`Self::block_differing`]. A
+    /// saved offer that fails it is blocked. A saved offer that passes it
+    /// stays usable. The caller holds the life of the profile, so no save
+    /// runs beside the check.
+    fn record_relay_differs(&self, own: &OwnSide, peer: &DeviceId) {
+        let blocked =
+            load_peer(&own.dir, peer).is_some_and(|file| fails_relay_check(&file, &own.source));
+        let Ok(mut causes) = self.causes.lock() else {
+            return;
+        };
+        if blocked {
+            log_block(peer);
+        }
+        causes.insert(
+            peer.clone(),
+            PeerCause {
+                cause: CAUSE_RELAY_DIFFERS,
+                blocked,
+            },
+        );
     }
 
     /// Check each saved offer of the profile folder `dir` against the own
@@ -1067,22 +1132,21 @@ impl PathOffers {
         };
         let differing: Vec<DeviceId> = saved_peers(dir)
             .into_iter()
-            .filter(|(_, file)| {
-                check_offer(&file.peer_token, source) == Err(OfferFault::RelayDiffers)
-            })
+            .filter(|(_, file)| fails_relay_check(file, source))
             .map(|(id, _)| id)
             .collect();
         let Ok(mut causes) = self.causes.lock() else {
             return;
         };
         for id in differing {
-            // The line names no token and no key.
-            tracing::debug!(
-                "the saved path offer of {} is blocked: {}",
-                id.short(),
-                CAUSE_RELAY_DIFFERS
+            log_block(&id);
+            causes.insert(
+                id,
+                PeerCause {
+                    cause: CAUSE_RELAY_DIFFERS,
+                    blocked: true,
+                },
             );
-            causes.insert(id, CAUSE_RELAY_DIFFERS);
         }
     }
 
@@ -1376,9 +1440,10 @@ impl PathOffers {
     ///
     /// A failed check takes nothing, and it writes one line with the
     /// cause and no token. Check two sets the cause `relay_differs` for
-    /// the peer, and so blocks its saved offer. A taken offer clears the
-    /// cause. An offer with a number that is not higher takes nothing, so
-    /// it clears no cause.
+    /// the peer. It blocks the saved offer of the peer when that offer
+    /// fails check two too. A taken offer clears the cause and the block.
+    /// An offer with a number that is not higher takes nothing, so it
+    /// clears no cause.
     ///
     /// `mark` is the mark of the own offer of an opener. The opener sets it
     /// in its peer file, also when it takes no value of the answer. A
@@ -1401,9 +1466,8 @@ impl PathOffers {
                 );
                 if fault == OfferFault::RelayDiffers
                     && let Some(_life) = own.life.hold()
-                    && let Ok(mut causes) = self.causes.lock()
                 {
-                    causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
+                    self.record_relay_differs(own, peer);
                 }
                 if mark.is_none() {
                     return ExchangeEnd::Refused(fault);
@@ -2407,19 +2471,18 @@ impl TailcatPaths {
 
     /// Give the outcome of one exchange to the node and to the log.
     ///
-    /// A save gives the node a new list. A refusal by check two blocks the
-    /// saved offer of the peer. The node then gets a list without its
-    /// entry.
+    /// A save gives the node a new list. A blocked peer gives the node a
+    /// list without its entry, whatever the end of the exchange. An
+    /// exchange can set the block and then end broken, for example. The
+    /// list takes the drop path of the node.
     pub(crate) async fn settle(self: &Arc<Self>, peer: &DeviceId, end: ExchangeEnd) {
+        #[cfg(feature = "net-tailcat")]
+        if end == ExchangeEnd::Saved || self.offers.blocked(peer) {
+            self.submit_peers().await;
+        }
         match end {
             ExchangeEnd::Saved => {
-                #[cfg(feature = "net-tailcat")]
-                self.submit_peers().await;
                 tracing::debug!("the path offer of {} is saved", peer.short());
-            }
-            ExchangeEnd::Refused(OfferFault::RelayDiffers) => {
-                #[cfg(feature = "net-tailcat")]
-                self.submit_peers().await;
             }
             ExchangeEnd::Broken => {
                 tracing::debug!(

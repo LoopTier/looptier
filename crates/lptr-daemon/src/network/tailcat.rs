@@ -3180,16 +3180,35 @@ mod tests {
         case.end();
     }
 
-    /// Wait until the node holds the peers `names`. The bound is 10 s.
+    /// Wait until the node holds the peers `names`. The bound is 10 s. A
+    /// list that comes after the bound does not count.
     fn wait_for_list(case: &FollowCase, names: &[&str]) -> bool {
         let clock = std::time::Instant::now();
-        while case.names() != names {
+        loop {
+            let same = case.names() == names;
             if clock.elapsed() > Duration::from_secs(10) {
                 return false;
             }
+            if same {
+                return true;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        true
+    }
+
+    /// Write `token` as the saved token of the peer file of `peer`. The
+    /// other values of the file stay.
+    fn set_saved_token(case: &FollowCase, peer: &lptr_identity::DeviceId, token: &str) {
+        let path = peer_path(case.tmp.path(), peer);
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        text["peer_token"] = serde_json::Value::String(token.to_string());
+        std::fs::write(&path, serde_json::to_vec(&text).unwrap()).unwrap();
+    }
+
+    /// A token on another relay server than the node of `case`.
+    fn other_relay_token(case: &FollowCase) -> String {
+        node_token(with(case.node.clone(), "HostName", "relay.example.org"))
     }
 
     /// Answer one offer `body` of `peer` on the node of `case`, and settle
@@ -3199,8 +3218,18 @@ mod tests {
         peer: &lptr_identity::DeviceId,
         body: Vec<u8>,
     ) -> ExchangeEnd {
+        answer_all_and_settle(case, peer, vec![body])
+    }
+
+    /// Answer the stream with the messages `bodies` of `peer` on the node
+    /// of `case`, and settle the end as the Service does. Give the end.
+    fn answer_all_and_settle(
+        case: &FollowCase,
+        peer: &lptr_identity::DeviceId,
+        bodies: Vec<Vec<u8>>,
+    ) -> ExchangeEnd {
         let own = case.paths.own_side().expect("the node runs");
-        let mut stream = FakeStream::new(vec![body]);
+        let mut stream = FakeStream::new(bodies);
         case.runtime.block_on(async {
             let end = case
                 .paths
@@ -3212,21 +3241,24 @@ mod tests {
         })
     }
 
-    /// A Point with a saved offer sends an offer on another relay server.
-    /// Check two refuses it, and the refusal blocks the saved offer. The
-    /// node then holds no entry of that Point, and its peer file keeps the
-    /// old token. An offer with a number that is not higher does not end
-    /// the block. A later offer that passes each check ends it, and the
-    /// node holds the entry again.
+    /// The saved offer of a Point fails check two against the own relay
+    /// source, and the node still holds its entry. The Point then sends an
+    /// offer on another relay server. Check two refuses it, and the
+    /// refusal checks the saved offer: it blocks it. The node then holds
+    /// no entry of that Point, and its peer file keeps the saved token. An
+    /// offer with a number that is not higher does not end the block. A
+    /// later offer that passes each check ends it, and the node holds the
+    /// entry again.
     ///
-    /// Falsification: let `TailcatPaths::settle` give no list after a
-    /// refusal by check two. The node then keeps the entry, and the first
-    /// list assertion goes RED.
+    /// Falsification: let `PathOffers::record_relay_differs` block no
+    /// saved offer. The node then keeps the entry, and the first list
+    /// assertion goes RED.
     #[test]
     fn lan_tailcat_a_refused_offer_blocks_the_saved_offer_of_its_point() {
         let case = FollowCase::start();
         let kept = case.kept.device_id.clone();
-        let other = node_token(with(case.node.clone(), "HostName", "relay.example.org"));
+        let other = other_relay_token(&case);
+        set_saved_token(&case, &kept, &other);
         let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
         assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
         assert!(case.paths.offers().blocked(&kept), "the Point is blocked");
@@ -3240,7 +3272,7 @@ mod tests {
             case.names()
         );
         let file = load_peer(case.tmp.path(), &kept).expect("the peer file stays");
-        assert_eq!(**file.peer_token(), case.token, "the saved offer stays");
+        assert_eq!(**file.peer_token(), other, "the saved offer stays");
 
         let replay = numbered_body("tailcat", &case.token, 1);
         let end = answer_and_settle(&case, &kept, replay);
@@ -3329,6 +3361,128 @@ mod tests {
         assert!(
             wait_for_list(&case, &["gone", "kept"]),
             "the new node holds both entries: {:?}",
+            case.names()
+        );
+        case.end();
+    }
+
+    /// A Point sends an offer on another relay server, and check two
+    /// refuses it. The refusal records the cause `relay_differs`. The
+    /// saved offer of that Point passes check two against the own relay
+    /// source, so the refusal does not block it. The node keeps the entry.
+    ///
+    /// Falsification: let `PathOffers::record_relay_differs` block the
+    /// saved offer at each refusal. The Point is then blocked, and the
+    /// block assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_refused_offer_keeps_a_saved_offer_that_passes_the_check() {
+        let case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = other_relay_token(&case);
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert_eq!(
+            case.paths.offers().cause_of(&kept),
+            Some(CAUSE_RELAY_DIFFERS),
+            "the refusal records the cause"
+        );
+        assert!(
+            !case.paths.offers().blocked(&kept),
+            "a saved offer that passes the check is not blocked"
+        );
+        case.submit();
+        assert_eq!(case.names(), ["gone", "kept"], "the node keeps the entry");
+        let file = load_peer(case.tmp.path(), &kept).expect("the peer file stays");
+        assert_eq!(**file.peer_token(), case.token, "the saved offer stays");
+        case.end();
+    }
+
+    /// A refusal blocks the saved offer of a Point that fails check two.
+    /// The profile then starts again on the same relay source, with no
+    /// later offer of that Point. The start checks the saved offer again,
+    /// and the block stays. The new node holds no entry of that Point.
+    ///
+    /// Falsification: let `PathOffers::block_differing` block no saved
+    /// offer. The restart then ends the block, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_reconnect_keeps_the_block_of_a_saved_offer_that_still_fails() {
+        let mut case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = other_relay_token(&case);
+        set_saved_token(&case, &kept, &other);
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(case.paths.offers().blocked(&kept), "the refusal blocks");
+        let (_old_stack, _old_follower) = case.restart();
+        case.submit();
+        assert!(
+            case.paths.offers().blocked(&kept),
+            "the block stays after the restart"
+        );
+        assert_eq!(
+            case.paths.offers().cause_of(&kept),
+            Some(CAUSE_RELAY_DIFFERS),
+            "the blocked Point shows the cause"
+        );
+        assert!(
+            wait_for_list(&case, &["gone"]),
+            "the new node holds no entry of the blocked Point: {:?}",
+            case.names()
+        );
+        case.end();
+    }
+
+    /// A refusal by check two keeps a saved offer that passes the check.
+    /// The profile then starts again on the same relay source. The start
+    /// applies the same check, so no block appears, and the new node holds
+    /// both entries.
+    ///
+    /// Falsification: let `PathOffers::block_differing` block each saved
+    /// offer of a Point with a cause. The restart then blocks the Point,
+    /// and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_reconnect_after_a_refusal_blocks_no_saved_offer_that_passes() {
+        let mut case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = other_relay_token(&case);
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(!case.paths.offers().blocked(&kept), "no block before");
+        let (_old_stack, _old_follower) = case.restart();
+        case.submit();
+        assert!(
+            !case.paths.offers().blocked(&kept),
+            "no block after the restart"
+        );
+        assert!(
+            wait_for_list(&case, &["gone", "kept"]),
+            "the new node holds both entries: {:?}",
+            case.names()
+        );
+        case.end();
+    }
+
+    /// An offer of a Point fails check two, and its saved offer fails it
+    /// too, so the exchange blocks the saved offer. The far end then sends
+    /// a second message, and the exchange ends broken. The settle of that
+    /// end still gives the node a list without the entry of that Point.
+    ///
+    /// Falsification: let `TailcatPaths::settle` give a list only for a
+    /// save or a refusal. The broken end then gives no list, the node
+    /// keeps the entry, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_block_in_a_broken_exchange_drops_the_entry() {
+        let case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = other_relay_token(&case);
+        set_saved_token(&case, &kept, &other);
+        let body = offer_body("tailcat", &other);
+        let end = answer_all_and_settle(&case, &kept, vec![body.clone(), body]);
+        assert_eq!(end, ExchangeEnd::Broken, "the second message breaks it");
+        assert!(case.paths.offers().blocked(&kept), "the Point is blocked");
+        assert!(
+            wait_for_list(&case, &["gone"]),
+            "the node holds no entry of the blocked Point: {:?}",
             case.names()
         );
         case.end();
