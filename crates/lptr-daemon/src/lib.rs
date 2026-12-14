@@ -4966,6 +4966,7 @@ impl Daemon {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
         let mut changed = Vec::new();
+        let mut token_changed = false;
         let data_dir = {
             let mut reg = self
                 .network_registry()
@@ -5016,6 +5017,7 @@ impl Daemon {
                         network::tailcat::clear_region(&dir).map_err(|e| {
                             SetError::Failed(format!("the key file write failed: {e}"))
                         })?;
+                        token_changed = true;
                     }
                     params["relay"] = serde_json::Value::String(relay.clone());
                     changed.push("relay".to_string());
@@ -5053,6 +5055,7 @@ impl Daemon {
             return Ok(SetOutcome {
                 changed,
                 restarted: None,
+                token_changed,
             });
         }
         let restarted = if self.has_stack(profile_id) {
@@ -5064,7 +5067,11 @@ impl Daemon {
         } else {
             None
         };
-        Ok(SetOutcome { changed, restarted })
+        Ok(SetOutcome {
+            changed,
+            restarted,
+            token_changed,
+        })
     }
 
     /// Remove one profile: close its Sessions and its stack, drop its
@@ -9302,6 +9309,9 @@ pub struct SetOutcome {
     pub changed: Vec<String>,
     /// The Session count of the restart, when a stack ran.
     pub restarted: Option<u32>,
+    /// Whether the change gave a Tailcat profile a new relay source. The
+    /// token of the profile then changes.
+    pub token_changed: bool,
 }
 
 /// Why [`Daemon::set_profile`] changed nothing, or why its restart

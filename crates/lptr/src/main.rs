@@ -909,6 +909,10 @@ enum NetworkAction {
         /// The new hostname of a Tailscale node. The node takes it live.
         #[arg(long)]
         hostname: Option<String>,
+        /// The new relay source of a Tailcat network: "public" or the DNS
+        /// name of a relay server of the user.
+        #[arg(long, value_name = "public|host")]
+        relay: Option<String>,
         /// Refused: the control server of a network cannot change.
         #[arg(long, hide = true, value_name = "url")]
         control_server: Option<String>,
@@ -1394,6 +1398,7 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
             );
             let action = set_arg_help(action, "peer", cat.get("msg-network-set-peer-help"));
             let action = set_arg_help(action, "hostname", cat.get("msg-network-set-hostname-help"));
+            let action = set_arg_help(action, "relay", cat.get("msg-network-set-relay-help"));
             set_arg_help(action, "address", cat.get("msg-network-set-address-help"))
         }
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
@@ -1652,6 +1657,7 @@ fn main() {
                 peer,
                 address,
                 hostname,
+                relay,
                 control_server,
             } => {
                 // The node reads its control server at its start only.
@@ -1670,6 +1676,7 @@ fn main() {
                     peer,
                     address,
                     hostname,
+                    relay,
                 };
                 cmd_network_set(&cat, &data_dir, network, fields)
             }
@@ -4459,14 +4466,18 @@ struct SetFields {
     address: Option<String>,
     /// The new hostname of a Tailscale node.
     hostname: Option<String>,
+    /// The new relay source of a Tailcat network.
+    relay: Option<String>,
 }
 
 /// `lptr network set <network> [fields]`: change the fields of a
 /// profile and print the changed fields, the restart, and the Session
 /// count.
 ///
-/// No field and a duplicate peer URL are usage errors before any IPC
-/// call. The secret comes from stdin, as `network add` reads it.
+/// No field, a duplicate peer URL, and a relay value that is not
+/// `public` and not a DNS name are usage errors before any IPC call. The
+/// secret comes from stdin, as `network add` reads it. A new relay
+/// source prints the warning of the changed token on stderr.
 fn cmd_network_set(
     cat: &Catalog,
     data_dir: &Path,
@@ -4479,8 +4490,14 @@ fn cmd_network_set(
         peer,
         address,
         hostname,
+        relay,
     } = fields;
-    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() && hostname.is_none()
+    if name.is_none()
+        && !secret_stdin
+        && peer.is_empty()
+        && address.is_none()
+        && hostname.is_none()
+        && relay.is_none()
     {
         eprintln!(
             "{}: {}",
@@ -4497,6 +4514,17 @@ fn cmd_network_set(
         );
         process::exit(lptr_ipc::EXIT_CODE_USAGE);
     }
+    if let Some(value) = relay
+        .as_deref()
+        .filter(|value| !lptr_ipc::is_relay_value(value))
+    {
+        eprintln!(
+            "{}: {}",
+            cat.error_prefix(),
+            cat.get1("usage-network-relay", "value", value)
+        );
+        process::exit(lptr_ipc::EXIT_CODE_USAGE);
+    }
     let secret = if secret_stdin {
         Some(read_secret_line(cat)?)
     } else {
@@ -4509,12 +4537,15 @@ fn cmd_network_set(
         peers: (!peer.is_empty()).then_some(peer),
         address,
         hostname,
-        relay: None,
+        relay,
     })
     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
     cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_SET, &params, |body| {
         let result: lptr_ipc::NetworkLifecycleResult = decode_body(body)?;
         commands::network::print_network_set(cat, &result);
+        if result.token_changed {
+            eprintln!("{}", cat.get("msg-network-relay-changed"));
+        }
         Ok(())
     })
 }

@@ -1311,6 +1311,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "label-tunnel-address",
     "label-relay",
     "label-relay-region",
+    "msg-network-set-relay-help",
+    "msg-network-relay-changed",
 ];
 
 /// The catalog key of a parameter error.

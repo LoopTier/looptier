@@ -3390,6 +3390,7 @@ fn lifecycle_reply(
         sessions_closed,
         restarted,
         changed: Vec::new(),
+        token_changed: false,
         logout_failed: false,
         hostname: None,
     };
@@ -4698,6 +4699,7 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 sessions_closed: outcome.restarted.unwrap_or(0),
                 restarted: outcome.restarted.is_some(),
                 changed: outcome.changed,
+                token_changed: outcome.token_changed,
                 logout_failed: false,
                 hostname: None,
             };
@@ -4748,6 +4750,7 @@ async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
                 sessions_closed: removed.sessions_closed,
                 restarted: false,
                 changed: Vec::new(),
+                token_changed: false,
                 logout_failed: removed.machine_kept.is_some(),
                 hostname: removed.machine_kept,
             };
@@ -5743,7 +5746,11 @@ mod tests {
         let result: lptr_ipc::NetworkLifecycleResult = reply_body(reply);
         assert_eq!(result.changed, vec!["relay"]);
         assert!(!result.restarted, "a stopped profile starts no node");
+        assert!(result.token_changed, "a new relay source changes the token");
         assert_eq!(relay_of(&daemon), "relay.example.org");
+        let reply = route(&daemon, CMD_NETWORK_SET, &set("cat", "relay.example.org")).await;
+        let same: lptr_ipc::NetworkLifecycleResult = reply_body(reply);
+        assert!(!same.token_changed, "the same relay source keeps the token");
         let after = key_text(&dir);
         assert!(after["region"].is_null(), "the saved region goes: {after}");
         for key in ["node_key", "psk", "check_key"] {

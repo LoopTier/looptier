@@ -2109,6 +2109,11 @@ pub struct NetworkLifecycleResult {
     /// commands.
     #[serde(default)]
     pub changed: Vec<String>,
+    /// Whether `network_set` gave a Tailcat profile a new relay source.
+    /// The token of the profile then changes. The field is absent when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_changed: bool,
     /// Whether the logout before a removal failed. The machine then
     /// stays on the control server with a valid key.
     #[serde(default)]
@@ -7427,6 +7432,38 @@ mod tests {
         assert_eq!(decode_body::<WatchUpdate>(&body).ok(), Some(field));
         assert_eq!(ChangeKind::Added.as_str(), "added");
         assert_eq!(ChangeKind::Updated.as_str(), "updated");
+    }
+
+    /// A lifecycle result holds `token_changed` only when it is true. A
+    /// body of an older Service has no such key and decodes as false.
+    #[test]
+    fn the_token_change_is_on_the_wire_only_when_true() {
+        let mut result = NetworkLifecycleResult {
+            id: "p".into(),
+            name: "cat".into(),
+            state: "joined".into(),
+            sessions_closed: 0,
+            restarted: true,
+            changed: vec!["relay".into()],
+            token_changed: false,
+            logout_failed: false,
+            hostname: None,
+        };
+        let body = encode_body(&result).expect("the body encodes");
+        let value: ciborium::Value = decode_body(&body).expect("the body is CBOR");
+        assert!(!keys_of(&value).contains(&"token_changed".to_string()));
+        assert_eq!(
+            decode_body::<NetworkLifecycleResult>(&body).ok(),
+            Some(result.clone())
+        );
+        result.token_changed = true;
+        let body = encode_body(&result).expect("the body encodes");
+        let value: ciborium::Value = decode_body(&body).expect("the body is CBOR");
+        assert!(keys_of(&value).contains(&"token_changed".to_string()));
+        assert_eq!(
+            decode_body::<NetworkLifecycleResult>(&body).ok(),
+            Some(result)
+        );
     }
 
     /// The keys of one CBOR map, in wire order.
