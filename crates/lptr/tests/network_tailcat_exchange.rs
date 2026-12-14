@@ -13,13 +13,12 @@
 
 mod common;
 
-use common::log_sink::LogSink;
 use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, SEEDED_NAME, write_trust};
-use common::services::Service;
-use common::tailcat::{OWN_RELAY_HOST, TestRelay, peer_names};
+use common::tailcat::{TestRelay, peer_names};
+use common::tailcat_services::*;
 use common::threads::named_threads;
-use common::{ServiceProcess, detail_field, lptr_cmd, write_identity};
+use common::{detail_field, write_identity};
 use lptr::i18n::Catalog;
 use lptr_daemon::network::hints::HintStore;
 use lptr_daemon::network::tailcat::{
@@ -32,18 +31,11 @@ use lptr_secure::{ClientPolicy, DialKind};
 use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::{ConnResult, NetworkStack};
 use lptr_transport::tailcat::{
-    DIAL_BOUND, NO_PATH_PURPOSE_VAR, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
-    client_public_key, new_keys, set_test_force_relay, set_test_map_url, set_test_relay_region,
+    DIAL_BOUND, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay, client_public_key, new_keys,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// The bound of one CLI command. It holds the join deadline of an add.
-const COMMAND_BOUND: Duration = Duration::from_secs(60);
-
-/// The bound of an exchange: both peer files exist inside it.
-const EXCHANGE_WAIT: Duration = Duration::from_secs(60);
 
 /// The debug line of A when B answers with no Tailcat offer.
 const NO_OFFER_LINE: &str = "answered with no offer of this network";
@@ -53,33 +45,6 @@ const NO_ANSWER_LINE: &str = "the peer gave no answer";
 
 /// The debug line of the gate of B for each path stream that it admits.
 const GATE_LINE: &str = "the path stream goes to the path exchange";
-
-/// The text of the warning of B about the blocked discovery daemon.
-const BLOCKED_DISCOVERY: &str = "the DNS-SD daemon is not available";
-
-/// The name of the Tailcat network of each Service.
-const NETWORK: &str = "cat";
-
-/// The detach key of a terminal session: Ctrl-\ and then d.
-const DETACH: &[u8] = b"\x1cd";
-
-/// The log filter of both Services: the lines of the exchange and of
-/// the gate are at the `debug` level.
-const LOG_FILTER: &str = "info,lptr_daemon=debug";
-
-/// Run one async case body on a runtime of its own.
-///
-/// The call starts the test relay server. The setter of the test build
-/// gives its region to the Service of the test process. The call writes
-/// nothing into the environment of the process. B gets the region in
-/// the environment of its command.
-fn run_case<F, Fut>(body: F)
-where
-    F: FnOnce(TestRelay) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    run_on(TestRelay::start(), body);
-}
 
 /// Run one async case body with a relay map of two regions.
 ///
@@ -91,66 +56,6 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     run_on(TestRelay::start_two_regions(), body);
-}
-
-/// Run one async case body on a runtime of its own with `relay`.
-fn run_on<F, Fut>(relay: TestRelay, body: F)
-where
-    F: FnOnce(TestRelay) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    set_test_relay_region(relay.region());
-    set_test_map_url(relay.map_url());
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .expect("the runtime must build")
-        .block_on(body(relay));
-}
-
-/// Two Services that know each other, and the log of the first one.
-///
-/// The fields drop in this order: B stops before its folder goes.
-struct Services {
-    /// Point B, its own process.
-    b: ServiceProcess,
-    /// The data folder of B.
-    b_dir: tempfile::TempDir,
-    /// The Device of B.
-    b_id: DeviceId,
-    /// Point A, in the test process.
-    a: Service,
-    /// The log of A.
-    log: LogSink,
-    /// The holders of both data folders. The field drops last, after
-    /// both Services.
-    _holders: NoHolderLeft,
-}
-
-/// The end of the session holders of the data folders of one test.
-///
-/// A `terminal exec` on a Point starts a session holder. The holder
-/// outlives the Service of the test. The drop ends each holder of the
-/// folders, and then checks that no holder of the folders is left. A
-/// holder is a process of the `lptr` binary with the exact holder
-/// arguments. No other process gets a signal.
-struct NoHolderLeft(Vec<PathBuf>);
-
-impl Drop for NoHolderLeft {
-    fn drop(&mut self) {
-        for dir in &self.0 {
-            common::holders::end_own_holders(dir);
-        }
-        let left: Vec<i32> = self
-            .0
-            .iter()
-            .flat_map(|dir| common::holders::own_holder_pids(dir))
-            .collect();
-        if !std::thread::panicking() {
-            assert!(left.is_empty(), "no holder of the test is left: {left:?}");
-        }
-    }
 }
 
 /// The arguments of a wrapper process end with the holder text of a data
@@ -192,196 +97,6 @@ fn the_holder_cleanup_leaves_a_wrapper_with_the_holder_text_alive() {
     assert!(alive, "the wrapper stays alive");
 }
 
-impl Services {
-    /// Start A and B. A controls B, and B holds no grant on A.
-    ///
-    /// The record of A in B also holds a control link. A command of B
-    /// toward A therefore leaves B and meets the gate of A.
-    ///
-    /// `older` removes the `path` purpose from the stream table of B, as
-    /// in a build before the exchange.
-    fn start(relay: &TestRelay, older: bool) -> Self {
-        Self::start_with_log(relay, older, LOG_FILTER)
-    }
-
-    /// Start A and B as [`Services::start`] does, with the log filter
-    /// `filter` for both Services.
-    fn start_with_log(relay: &TestRelay, older: bool, filter: &str) -> Self {
-        Self::start_on(relay, older, filter, Some(1_789_000_000))
-    }
-
-    /// Start A and B as [`Services::start`] does, but the record of A in
-    /// B holds no control link. Only A controls the other Point.
-    fn start_one_way(relay: &TestRelay) -> Self {
-        Self::start_on(relay, false, LOG_FILTER, None)
-    }
-
-    /// Start A and B. `b_link` is the control link time of the record of
-    /// A in B. `None` gives a record with no control link.
-    fn start_on(relay: &TestRelay, older: bool, filter: &str, b_link: Option<u64>) -> Self {
-        let log = LogSink::install_with(filter);
-        let mut a = Service::start();
-        a.serve_ipc();
-        let b_dir = tempfile::TempDir::new().expect("the data folder of B must exist");
-        write_identity(b_dir.path());
-        write_trust(
-            b_dir.path(),
-            &[(
-                a.dir(),
-                Markers {
-                    grant: Some(1_789_000_000),
-                    link: b_link,
-                },
-            )],
-        );
-        let b = start_b(relay, b_dir.path(), older, filter);
-        a.seed_peer_process(b_dir.path(), "b", b.port);
-        let b_id = a.seed_peer_record(b_dir.path(), "b");
-        let holders = NoHolderLeft(vec![b_dir.path().to_path_buf(), a.dir().to_path_buf()]);
-        Self {
-            b,
-            b_dir,
-            b_id,
-            a,
-            log,
-            _holders: holders,
-        }
-    }
-
-    /// Open one linked Session from A to B. Give the ID of the Session.
-    async fn open_session(&self) -> String {
-        let request = lptr_daemon::dial_session_by_id(self.a.daemon(), &self.b_id)
-            .await
-            .expect("the linked dial of A must pass");
-        format!("{:?}", request.id())
-    }
-
-    /// The ID of the Session of A with B, or nothing.
-    fn session_id(&self) -> Option<String> {
-        let table = self
-            .a
-            .daemon()
-            .sessions()
-            .lock()
-            .expect("the session table lock must hold");
-        table
-            .get(&self.b_id)
-            .map(|session| format!("{:?}", session.id()))
-    }
-
-    /// The Tailcat profile folder of A.
-    fn a_profile(&self) -> PathBuf {
-        profile_dir(self.a.dir())
-    }
-
-    /// The Tailcat profile folder of B.
-    fn b_profile(&self) -> PathBuf {
-        profile_dir(self.b_dir.path())
-    }
-
-    /// The peer file of A for B.
-    fn a_file(&self) -> PathBuf {
-        lptr_daemon::network::tailcat::peer_path(&self.a_profile(), &self.b_id)
-    }
-
-    /// The peer file of B for A.
-    fn b_file(&self) -> PathBuf {
-        lptr_daemon::network::tailcat::peer_path(&self.b_profile(), &self.a.device_id())
-    }
-
-    /// Wait until both peer files parse. Give both, or nothing at the
-    /// bound.
-    async fn both_files(&self, bound: Duration) -> Option<(PeerFile, PeerFile)> {
-        let deadline = Instant::now() + bound;
-        let (a_profile, b_profile) = (self.a_profile(), self.b_profile());
-        let a_id = self.a.device_id();
-        loop {
-            let a_file = lptr_daemon::network::tailcat::peer_path(&a_profile, &self.b_id);
-            let b_file = lptr_daemon::network::tailcat::peer_path(&b_profile, &a_id);
-            if a_file.exists() && b_file.exists() {
-                let a = load_peer(&a_profile, &self.b_id);
-                let b = load_peer(&b_profile, &a_id);
-                if let (Some(a), Some(b)) = (a, b) {
-                    return Some((a, b));
-                }
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-
-    /// Wait until the peer file of B holds a mark. Give both peer files
-    /// then, or nothing at the bound. B opens an exchange after the start
-    /// of its node, so B, the opener, sets its mark.
-    async fn b_marked(&self, bound: Duration) -> Option<(PeerFile, PeerFile)> {
-        let deadline = Instant::now() + bound;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let files = self.both_files(left).await?;
-            if files.1.confirmed_offer().is_some() {
-                return Some(files);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-
-    /// The count of the open data streams on the Session of A with B.
-    fn a_streams(&self) -> usize {
-        let table = self
-            .a
-            .daemon()
-            .sessions()
-            .lock()
-            .expect("the session table lock must hold");
-        table
-            .get(&self.b_id)
-            .map_or(0, |session| session.mux().data_stream_count())
-    }
-
-    /// The count of the lines of B that hold `text`.
-    fn b_lines_with(&self, text: &str) -> usize {
-        self.b
-            .captured_stderr()
-            .iter()
-            .filter(|line| line.contains(text))
-            .count()
-    }
-
-    /// The lines of A and B at the `warn` and `error` levels.
-    ///
-    /// The fixture keeps B away from the discovery daemon, and B warns
-    /// about that once. The list leaves that line out.
-    fn warnings(&self) -> Vec<String> {
-        let mut lines = self.log.lines_with(" WARN ");
-        lines.extend(self.log.lines_with(" ERROR "));
-        lines.extend(
-            self.b
-                .captured_stderr()
-                .into_iter()
-                .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
-                .filter(|line| !line.contains(BLOCKED_DISCOVERY)),
-        );
-        lines
-    }
-}
-
-/// Wait until `condition` holds. The answer is false at the bound.
-async fn wait_until(bound: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + bound;
-    while !condition() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    true
-}
-
 /// Read the events of a path stream up to its close. Give the message
 /// bodies, or nothing at the bound.
 async fn read_to_close(stream: &mut StreamHandle) -> Option<Vec<Vec<u8>>> {
@@ -394,70 +109,6 @@ async fn read_to_close(stream: &mut StreamHandle) -> Option<Vec<Vec<u8>>> {
             Err(_) => return None,
         }
     }
-}
-
-/// Start B with the region of the test relay server.
-fn start_b(relay: &TestRelay, dir: &Path, older: bool, filter: &str) -> ServiceProcess {
-    let mut builder = relay.service(dir).env("RUST_LOG", filter);
-    if older {
-        builder = builder.env(NO_PATH_PURPOSE_VAR, "1");
-    }
-    builder.start()
-}
-
-/// The Tailcat profile folder of one data folder.
-///
-/// The call reads the folder `net` on the disk and runs no command. A
-/// held task can then hold the Service, and the call still answers. Each
-/// Service of these tests holds one profile, so `net` holds one folder.
-fn profile_dir(data_dir: &Path) -> PathBuf {
-    let folders: Vec<PathBuf> = std::fs::read_dir(data_dir.join("net"))
-        .expect("the net folder must exist")
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    assert_eq!(folders.len(), 1, "one profile folder: {folders:?}");
-    folders.into_iter().next().expect("one profile folder")
-}
-
-/// Run one `lptr` command against a data folder, off the runtime.
-async fn lptr(dir: &Path, args: &[&str]) -> std::process::Output {
-    let dir = dir.to_path_buf();
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    tokio::task::spawn_blocking(move || {
-        lptr_cmd(&dir)
-            .env("LC_ALL", "C")
-            .args(&args)
-            .timeout(COMMAND_BOUND)
-            .output()
-            .expect("the command must run")
-    })
-    .await
-    .expect("the command task must end")
-}
-
-/// Add the Tailcat network on the relay server of the user. The add
-/// must pass.
-async fn add_tailcat(dir: &Path) {
-    add_tailcat_on(dir, OWN_RELAY_HOST).await;
-}
-
-/// Add the Tailcat network with the relay source `relay`. The add must
-/// pass.
-async fn add_tailcat_on(dir: &Path, relay: &str) {
-    let output = lptr(
-        dir,
-        &[
-            "network", "add", "tailcat", "--name", NETWORK, "--relay", relay,
-        ],
-    )
-    .await;
-    assert!(
-        output.status.success(),
-        "the add must pass: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// The mode bits of one path.
@@ -511,19 +162,6 @@ async fn profile_rows(dir: &Path, peer: &str, profile: &str) -> Vec<serde_json::
         .filter(|row| row["network"] == profile)
         .cloned()
         .collect()
-}
-
-/// The tunnel address of the own node of the Service of `dir`, as
-/// `network show --json` prints it.
-async fn own_tunnel_address(dir: &Path) -> String {
-    let output = lptr(dir, &["network", "show", NETWORK, "--json"]).await;
-    assert!(output.status.success(), "the network show must pass");
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("the show is JSON");
-    value["address"]
-        .as_str()
-        .expect("the show holds the tunnel address")
-        .to_string()
 }
 
 /// Assert that `point paths` of the Service of `dir` holds one row of
@@ -1672,39 +1310,6 @@ fn lan_tailcat_a_broken_path_message_leaves_the_session_open() {
     });
 }
 
-/// Wait until the node of the Service of `dir` lists a peer. The answer
-/// is false at the bound.
-async fn node_lists_a_peer(dir: &Path) -> bool {
-    let deadline = Instant::now() + EXCHANGE_WAIT;
-    loop {
-        let output = lptr(dir, &["network", "peers", NETWORK, "--json"]).await;
-        if output.status.success()
-            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .is_ok_and(|value| !peer_names(&value).is_empty())
-        {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-/// End the open linked Session of A with B. No new Session opens.
-fn close_session(two: &Services) {
-    let request = two
-        .a
-        .daemon()
-        .session_request(&two.b_id)
-        .expect("the admission lock")
-        .expect("an open Session");
-    two.a
-        .daemon()
-        .invalidate_session(&request)
-        .expect("the Session ends");
-}
-
 /// Whether no task of A holds the dial gate of B.
 ///
 /// A dial walk counts in `dial_count` after the take of the gate. The
@@ -1712,14 +1317,6 @@ fn close_session(two: &Services) {
 /// after a higher count therefore marks the end of that walk.
 fn dial_gate_is_free(two: &Services) -> bool {
     two.a.daemon().dial_gate(&two.b_id).try_lock().is_ok()
-}
-
-/// The profile ID of a Tailcat profile folder: the name of the folder.
-fn profile_id(dir: &Path) -> String {
-    dir.file_name()
-        .and_then(|name| name.to_str())
-        .expect("the folder has a name")
-        .to_string()
 }
 
 /// The lines of `lines` that name a dial candidate of the Tailcat
@@ -1967,19 +1564,6 @@ fn lan_tailcat_a_ping_takes_the_entry_of_the_point_when_two_entries_share_an_add
             "A dialed B over its Tailcat profile"
         );
     });
-}
-
-/// The profile of the Session of A with B, or nothing.
-fn a_session_profile(two: &Services) -> Option<String> {
-    let table = two
-        .a
-        .daemon()
-        .sessions()
-        .lock()
-        .expect("the session table lock must hold");
-    table
-        .get(&two.b_id)
-        .and_then(|session| session.connected_profile().map(str::to_string))
 }
 
 /// The SHA-256 value of the bytes of one file.
@@ -2839,19 +2423,6 @@ fn lan_tailcat_a_new_token_reaches_the_peer_over_the_tunnel() {
 /// The wait for a row change of `network peers`: two path reads of 5 s.
 const ROW_WAIT: Duration = Duration::from_secs(10);
 
-/// The JSON rows of `network peers cat --json` on the Service of `dir`.
-async fn peer_rows(dir: &Path) -> Vec<serde_json::Value> {
-    let output = lptr(dir, &["network", "peers", NETWORK, "--json"]).await;
-    assert!(
-        output.status.success(),
-        "the peers command must pass: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("the peers output is JSON");
-    value["peers"].as_array().cloned().unwrap_or_default()
-}
-
 /// The one JSON row of the Service of `dir`.
 async fn only_row(dir: &Path) -> serde_json::Value {
     let rows = peer_rows(dir).await;
@@ -2919,30 +2490,6 @@ async fn wait_row(
     }
 }
 
-/// Two linked Services after an exchange, with the Local Path as the
-/// Path of the open Session. Each node lists the other Point.
-async fn exchanged(relay: &TestRelay) -> Services {
-    let mut two = Services::start(relay, false);
-    // The listener gives A the values of the handshake, so the node of A
-    // accepts the dial of B.
-    two.a.listen().await;
-    two.open_session().await;
-    add_tailcat(two.a.dir()).await;
-    add_tailcat(two.b_dir.path()).await;
-    two.b_marked(EXCHANGE_WAIT)
-        .await
-        .expect("both peer files exist within 60 s");
-    assert!(
-        node_lists_a_peer(two.a.dir()).await,
-        "the node of A lists B"
-    );
-    assert!(
-        node_lists_a_peer(two.b_dir.path()).await,
-        "the node of B lists A"
-    );
-    two
-}
-
 /// Each Service lists the other Point with its name and its tunnel
 /// address. With no tunnel up, PRESENCE reads `unknown` and PATH reads
 /// `-`. The JSON row has `path`, `relay`, and `latency_ms`, each null. A
@@ -3007,24 +2554,6 @@ fn lan_tailcat_peers_lists_each_linked_point_and_a_ping_reads_direct() {
     });
 }
 
-/// The test knob holds each tunnel of the test process on the relay
-/// server. The drop lifts the knob.
-struct ForceRelay;
-
-impl ForceRelay {
-    /// Hold each tunnel of the test process on the relay server.
-    fn on() -> Self {
-        set_test_force_relay(true);
-        Self
-    }
-}
-
-impl Drop for ForceRelay {
-    fn drop(&mut self) {
-        set_test_force_relay(false);
-    }
-}
-
 /// The code of the region of the test relay server.
 fn region_code(relay: &TestRelay) -> String {
     let region: serde_json::Value =
@@ -3033,64 +2562,6 @@ fn region_code(relay: &TestRelay) -> String {
         .as_str()
         .expect("the region has a code")
         .to_string()
-}
-
-/// Two linked Services with a Tailcat Path as the only Path, and the
-/// knob on. A opens a terminal session on B over the Tailcat Path, and
-/// types one line. The shell of B answers the line.
-async fn relayed(relay: &TestRelay) -> (Services, ForceRelay) {
-    let two = exchanged(relay).await;
-    let knob = ForceRelay::on();
-    let a_net = profile_id(&two.a_profile());
-    let a_closed = || two.log.lines_with("linked session closed").len();
-    let b_closed = || two.b_lines_with("linked session closed");
-    // The Local Path goes away, and the open Session closes.
-    two.a
-        .daemon()
-        .discovery_cache()
-        .lock()
-        .expect("the discovery cache lock")
-        .remove(&two.b_id);
-    let (a_before, b_before) = (a_closed(), b_closed());
-    close_session(&two);
-    assert!(
-        wait_until(EXCHANGE_WAIT, || a_closed() > a_before
-            && b_closed() > b_before)
-        .await,
-        "both ends remove the Session before the terminal session"
-    );
-    let work = two.b_dir.path().join("work");
-    std::fs::create_dir(&work).expect("the work folder of B must exist");
-    let work = work.display().to_string();
-    let (dir, target) = (two.a.dir().to_path_buf(), two.b_id.full()[..12].to_string());
-    let (seen, screen, exit) = tokio::task::spawn_blocking(move || {
-        let mut shell = PtyClient::spawn(
-            &dir,
-            &[
-                "terminal", "new", &target, "--name", "relayed", "--cwd", &work, "--shell",
-                "/bin/sh",
-            ],
-            &[],
-            80,
-            24,
-        );
-        shell.type_bytes(b"echo line-$((6*7))\r");
-        let seen = shell.wait_text("line-42", COMMAND_BOUND);
-        let screen = shell.screen_text();
-        shell.type_bytes(DETACH);
-        let exit = shell.wait_exit(PTY_BOUND).and_then(|status| status.code());
-        (seen, screen, exit)
-    })
-    .await
-    .expect("the terminal task must end");
-    assert!(seen, "the shell of B answers the typed line: {screen}");
-    assert_eq!(exit, Some(0), "the detach exits with 0: {screen}");
-    assert_eq!(
-        a_session_profile(&two).as_deref(),
-        Some(a_net.as_str()),
-        "the terminal session uses the Tailcat Path"
-    );
-    (two, knob)
 }
 
 /// The test knob holds the tunnel on the test relay server. A terminal
@@ -3486,52 +2957,6 @@ fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
     });
 }
 
-/// The bound of the return of a Path after a restart.
-const RESTART_PING_BOUND: Duration = Duration::from_secs(120);
-
-/// The time between two pings after a restart.
-const PING_STEP: Duration = Duration::from_secs(5);
-
-/// The `network show --json` answer of the Service of `dir`.
-async fn shown(dir: &Path) -> serde_json::Value {
-    let output = lptr(dir, &["network", "show", NETWORK, "--json"]).await;
-    assert!(
-        output.status.success(),
-        "the network show must pass: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("the show is JSON")
-}
-
-/// Wait until the Tailcat network of `dir` reads `joined`. Give the last
-/// answer of `network show`.
-async fn wait_shown_joined(dir: &Path) -> serde_json::Value {
-    let deadline = Instant::now() + EXCHANGE_WAIT;
-    loop {
-        let value = shown(dir).await;
-        if value["state"] == "joined" || Instant::now() >= deadline {
-            return value;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Run `point ping peer` on the Service of `dir` every 5 s until it
-/// passes. Give the time from `since` to the pass. Give nothing when no
-/// ping passes within 2 minutes of `since`.
-async fn ping_until_pass(dir: &Path, peer: &str, since: Instant) -> Option<Duration> {
-    loop {
-        let output = lptr(dir, &["point", "ping", peer]).await;
-        if output.status.success() {
-            return Some(since.elapsed());
-        }
-        if since.elapsed() + PING_STEP > RESTART_PING_BOUND {
-            return None;
-        }
-        tokio::time::sleep(PING_STEP).await;
-    }
-}
-
 /// The count of the overlay networks in `network list` of `dir`.
 async fn overlay_count(dir: &Path) -> usize {
     let output = lptr(dir, &["network", "list"]).await;
@@ -3547,67 +2972,10 @@ async fn overlay_count(dir: &Path) -> usize {
         .count()
 }
 
-/// Start A and B, and let each hold the token of the other. The Local
-/// Path of A to B then goes away, and the open Session closes. B never
-/// had a Local Path to A. The Tailcat Path is then the only Path.
-///
-/// The listener gives A the values of the handshake, so the node of A
-/// accepts the dial of B.
-async fn tailcat_only(relay: &TestRelay) -> Services {
-    tailcat_only_with(Services::start(relay, false)).await
-}
-
-/// Give `two` the Tailcat Path as its only Path, as [`tailcat_only`]
-/// does.
-async fn tailcat_only_with(mut two: Services) -> Services {
-    two.a.listen().await;
-    two.open_session().await;
-    add_tailcat(two.a.dir()).await;
-    add_tailcat(two.b_dir.path()).await;
-    two.b_marked(EXCHANGE_WAIT)
-        .await
-        .expect("both peer files exist within 60 s");
-    assert!(
-        node_lists_a_peer(two.a.dir()).await,
-        "the node of A lists B"
-    );
-    assert!(
-        node_lists_a_peer(two.b_dir.path()).await,
-        "the node of B lists A"
-    );
-    two.a
-        .daemon()
-        .discovery_cache()
-        .lock()
-        .expect("the discovery cache lock")
-        .remove(&two.b_id);
-    let a_closed = || two.log.lines_with("linked session closed").len();
-    let b_closed = || two.b_lines_with("linked session closed");
-    let (a_before, b_before) = (a_closed(), b_closed());
-    close_session(&two);
-    assert!(
-        wait_until(EXCHANGE_WAIT, || a_closed() > a_before
-            && b_closed() > b_before)
-        .await,
-        "both ends remove the Session"
-    );
-    two
-}
-
 /// The bytes of the profile file `networks.json` of `dir`. A network
 /// command that changes a profile writes this file.
 fn profile_file(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join("networks.json")).expect("the profile file is readable")
-}
-
-/// Whether the discovery cache of A holds an entry of B.
-fn a_finds_b_on_the_local_network(two: &Services) -> bool {
-    two.a
-        .daemon()
-        .discovery_cache()
-        .lock()
-        .expect("the discovery cache lock")
-        .contains(&two.b_id)
 }
 
 /// The Tailcat Path is the only Path of A to B. The Service of B stops

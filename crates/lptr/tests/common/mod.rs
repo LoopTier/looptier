@@ -15,6 +15,8 @@ pub mod seeded;
 pub mod services;
 #[cfg(feature = "net-tailcat")]
 pub mod tailcat;
+#[cfg(feature = "net-tailcat")]
+pub mod tailcat_services;
 pub mod threads;
 pub mod watch;
 
