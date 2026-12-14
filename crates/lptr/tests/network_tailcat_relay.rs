@@ -893,7 +893,7 @@ async fn ping_over_cat_passes(dir: &Path, peer: &str, bound: Duration) -> bool {
 /// and refuses it with `relay_differs`. The old token of B passed the
 /// same check, so the refused offer holds a new token. A keeps the old
 /// token of B. That saved offer still passes the check of A, so A does
-/// not block it, and the node of A still lists B. With no Local Path, a
+/// not block it. The node of A still lists B. With no Local Path, a
 /// ping over the Tailcat network fails in each direction: B holds no
 /// entry of A. No output holds a token or a client key.
 ///

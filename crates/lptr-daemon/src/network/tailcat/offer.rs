@@ -1065,8 +1065,8 @@ impl PathOffers {
     /// Whether the saved offer of `peer` is blocked.
     ///
     /// A saved offer that fails check two against the own relay source is
-    /// blocked. Two events check it: a refusal by check two of an offer of
-    /// that Point, and the start of a node. A blocked Point shows the cause
+    /// blocked. Two events check it. The first is a refusal by check two
+    /// of an offer of that Point. The second is the start of a node. A blocked Point shows the cause
     /// `relay_differs`. Its saved offer gives no dial, no candidate, and no
     /// entry of the node. The saved offer and the peer file stay. A later
     /// offer that the exchange takes ends the block.

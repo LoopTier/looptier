@@ -8955,7 +8955,7 @@ fn tailcat_candidates(
 ///
 /// `tailcat` tells that the connection came in on a Tailcat node. Such a
 /// node admits no Point whose saved offer is blocked. The drop of the
-/// peer entry of that Point can still wait, so its tunnel client can
+/// peer entry of that Point can still wait. Its tunnel client can then
 /// still reach the node. The other overlay types admit each Point here.
 fn overlay_admits(paths: &network::tailcat::TailcatPaths, tailcat: bool, peer: &DeviceId) -> bool {
     !(tailcat && paths.offers().blocked(peer))

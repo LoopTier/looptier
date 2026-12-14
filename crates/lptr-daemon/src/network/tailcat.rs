@@ -3222,7 +3222,7 @@ mod tests {
     }
 
     /// Answer the stream with the messages `bodies` of `peer` on the node
-    /// of `case`, and settle the end as the Service does. Give the end.
+    /// of `case`. Settle the end as the Service does, and give the end.
     fn answer_all_and_settle(
         case: &FollowCase,
         peer: &lptr_identity::DeviceId,
@@ -3242,7 +3242,7 @@ mod tests {
     }
 
     /// The saved offer of a Point fails check two against the own relay
-    /// source, and the node still holds its entry. The Point then sends an
+    /// source. The node still holds its entry. The Point then sends an
     /// offer on another relay server. Check two refuses it, and the
     /// refusal checks the saved offer: it blocks it. The node then holds
     /// no entry of that Point, and its peer file keeps the saved token. An
@@ -3369,7 +3369,7 @@ mod tests {
     /// A Point sends an offer on another relay server, and check two
     /// refuses it. The refusal records the cause `relay_differs`. The
     /// saved offer of that Point passes check two against the own relay
-    /// source, so the refusal does not block it. The node keeps the entry.
+    /// source. The refusal so does not block it. The node keeps the entry.
     ///
     /// Falsification: let `PathOffers::record_relay_differs` block the
     /// saved offer at each refusal. The Point is then blocked, and the
@@ -3463,7 +3463,7 @@ mod tests {
     }
 
     /// An offer of a Point fails check two, and its saved offer fails it
-    /// too, so the exchange blocks the saved offer. The far end then sends
+    /// too. The exchange so blocks the saved offer. The far end then sends
     /// a second message, and the exchange ends broken. The settle of that
     /// end still gives the node a list without the entry of that Point.
     ///
