@@ -227,7 +227,7 @@ error-needs-auth = the network "{ $name }" is { $state }. Run `lptr network logi
 msg-network-set-hostname-help = The new hostname of a Tailscale node. The node takes it live, and its Sessions stay.
 msg-network-set-relay-help = The new relay source of a Tailcat network: "public" for the free relay servers of Tailscale, or the DNS name of your relay server. The tunnel server restarts, and its token changes.
 msg-network-relay-changed =
-    warning: the token of this network changed. A Point with the old token only has no Tailcat Path.
+    warning: the token of this network changed. A Point with the old token only has no Tailcat Path. Each linked Point needs the same relay source.
       Each linked Point needs the same relay source. Until then, each Point refuses the offer of the other with the cause "relay_differs".
 error-control-server-change = the control server of a network cannot change. Run `lptr network logout` and then `lptr network login`, or run `lptr network remove` and then `lptr network add`.
 
