@@ -1313,6 +1313,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "label-relay-region",
     "msg-network-set-relay-help",
     "msg-network-relay-changed",
+    "error-join-failed-relay-saved",
 ];
 
 /// The catalog key of a parameter error.

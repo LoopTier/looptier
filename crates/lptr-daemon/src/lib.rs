@@ -5058,15 +5058,17 @@ impl Daemon {
                 token_changed,
             });
         }
-        let restarted = if self.has_stack(profile_id) {
-            Some(
-                self.restart_locked(profile_id)
-                    .await
-                    .map_err(SetError::JoinFailed)?,
-            )
-        } else {
-            None
-        };
+        let restarted =
+            if self.has_stack(profile_id) {
+                Some(self.restart_locked(profile_id).await.map_err(|detail| {
+                    SetError::JoinFailed {
+                        detail,
+                        relay_saved: token_changed,
+                    }
+                })?)
+            } else {
+                None
+            };
         Ok(SetOutcome {
             changed,
             restarted,
@@ -8905,13 +8907,18 @@ fn peer_list_candidates(profile_id: &str, addresses: Vec<String>) -> Vec<Candida
 ///
 /// An enabled Tailcat profile with a saved token of the peer gives one
 /// candidate: the node of the token. A profile with the flag off, or
-/// with no saved token, gives none. `data_dir` is the data folder of the
+/// with no saved token, gives none. A blocked saved offer gives none
+/// either: `paths` holds the block. `data_dir` is the data folder of the
 /// Service.
 fn tailcat_candidates(
     profiles: &[PeerListProfile],
     data_dir: &std::path::Path,
+    paths: &network::tailcat::TailcatPaths,
     peer: &DeviceId,
 ) -> Vec<(u64, Candidate)> {
+    if paths.offers().blocked(peer) {
+        return Vec::new();
+    }
     profiles
         .iter()
         .filter(|profile| profile.enabled && profile.tailcat)
@@ -9340,8 +9347,14 @@ pub enum SetError {
     #[error("{0}")]
     Failed(String),
     /// The file changed, and the restart of the instance failed.
-    #[error("{0}")]
-    JoinFailed(String),
+    #[error("{detail}")]
+    JoinFailed {
+        /// Why the restart failed.
+        detail: String,
+        /// Whether the file holds a new relay source. The token then
+        /// changes at the next start.
+        relay_saved: bool,
+    },
 }
 
 /// The first URL that appears twice in a list, if any.
@@ -9534,7 +9547,12 @@ fn walk_plan(daemon: &Daemon, peer_id: &DeviceId, deadline: std::time::Instant) 
                 Candidate::Overlay(profile_id.to_string(), hint.address.clone(), hint.port),
             ));
         }
-        placed.extend(tailcat_candidates(&tailcat, reg.data_dir(), peer_id));
+        placed.extend(tailcat_candidates(
+            &tailcat,
+            reg.data_dir(),
+            daemon.tailcat_paths(),
+            peer_id,
+        ));
     }
     // The sort is stable: the hints of one profile keep their order.
     placed.sort_by_key(|(added, _)| std::cmp::Reverse(*added));
@@ -10642,6 +10660,54 @@ mod tests {
         lptr_transport::tailcat::token_address(&token).expect("the token names a node")
     }
 
+    /// A path state with an empty trust store and no node. The trust store
+    /// lives in the folder `store_dir/trust`.
+    #[cfg(feature = "net-tailcat")]
+    fn idle_paths(store_dir: &std::path::Path) -> network::tailcat::TailcatPaths {
+        let store = lptr_trust::store::TrustStore::load(store_dir.join("trust"))
+            .expect("the trust store loads");
+        network::tailcat::TailcatPaths::new(Arc::new(Mutex::new(store)), store_dir)
+    }
+
+    /// A blocked saved offer gives no Tailcat candidate. The peer file
+    /// stays, and the same peer gives its candidate again when the block
+    /// ends.
+    ///
+    /// Falsification: drop the check of the block in
+    /// `tailcat_candidates`. The blocked peer then gives a candidate, and
+    /// the first assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn a_blocked_saved_offer_gives_no_tailcat_candidate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let profiles = [PeerListProfile {
+            profile_id: "cat".to_string(),
+            added_utc: 100,
+            enabled: true,
+            tailcat: true,
+            stack: Arc::new(IdleStack),
+        }];
+        save_tailcat_peer(tmp.path(), "cat", &peer);
+        let paths = idle_paths(tmp.path());
+        paths.offers().block_for_test(&peer);
+        assert_eq!(
+            tailcat_candidates(&profiles, tmp.path(), &paths, &peer),
+            Vec::new(),
+            "a blocked saved offer gives no candidate"
+        );
+        assert!(
+            network::tailcat::load_peer(&tmp.path().join("net").join("cat"), &peer).is_some(),
+            "the peer file stays"
+        );
+        let open = idle_paths(tmp.path());
+        assert_eq!(
+            tailcat_candidates(&profiles, tmp.path(), &open, &peer).len(),
+            1,
+            "the same file with no block gives the candidate"
+        );
+    }
+
     /// Write enabled profiles with fixed types and add times into the
     /// registry file, before the daemon starts. Each entry is the ID,
     /// the type name, and the add time.
@@ -10696,8 +10762,9 @@ mod tests {
             profile("tailcat-empty", true, true),
             profile("easytier-on", true, false),
         ];
+        let paths = idle_paths(tmp.path());
         assert_eq!(
-            tailcat_candidates(&profiles, tmp.path(), &peer),
+            tailcat_candidates(&profiles, tmp.path(), &paths, &peer),
             vec![(
                 100,
                 Candidate::Tailcat(
@@ -10710,7 +10777,7 @@ mod tests {
         );
         let other = DeviceId::from_spki(&[8u8; 16]);
         assert_eq!(
-            tailcat_candidates(&profiles, tmp.path(), &other),
+            tailcat_candidates(&profiles, tmp.path(), &paths, &other),
             Vec::new(),
             "no saved token of the peer gives no candidate"
         );

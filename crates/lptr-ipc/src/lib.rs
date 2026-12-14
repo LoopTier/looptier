@@ -2014,10 +2014,11 @@ pub const MAX_RELAY_LEN: usize = 253;
 /// The value is `public`, or a DNS name of at most [`MAX_RELAY_LEN`]
 /// bytes. Each label of the name has 1 to 63 bytes. A label holds ASCII
 /// letters, digits, and hyphens. It does not start or end with a hyphen.
+/// Another case of `public`, such as `Public`, is not a relay value.
 /// The client and the Service run the same check.
 pub fn is_relay_value(value: &str) -> bool {
-    if value == RELAY_PUBLIC {
-        return true;
+    if value.eq_ignore_ascii_case(RELAY_PUBLIC) {
+        return value == RELAY_PUBLIC;
     }
     if value.is_empty() || value.len() > MAX_RELAY_LEN {
         return false;
@@ -4751,7 +4752,8 @@ mod tests {
     /// The relay check takes `public` and a DNS name. It refuses a text
     /// with a space and an empty label. It refuses a label with a hyphen
     /// at an end and a label over 63 bytes. A label of 63 bytes passes.
-    /// It refuses a name over 253 bytes.
+    /// It refuses a name over 253 bytes. It refuses another case of
+    /// `public`, such as `Public`.
     ///
     /// Falsification: lower the label limit of `is_relay_value` to 62
     /// bytes. The label of 63 bytes then fails, and the test goes RED.
@@ -4781,6 +4783,9 @@ mod tests {
             "a_b.c",
             "tcp://a.b",
             "a.b:443",
+            "Public",
+            "PUBLIC",
+            "pUbliC",
             long_label.as_str(),
             long_name.as_str(),
         ] {

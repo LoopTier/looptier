@@ -1825,8 +1825,10 @@ impl Daemon {
     /// Close every Session that runs over one network profile.
     ///
     /// The call captures each Session of the profile under the table
-    /// lock. A capture holds the command channel, the admission slot,
-    /// and the tracked connections. The slot comes from the slots lock
+    /// lock, active or draining, by its identifier. A capture holds the
+    /// command channel, the admission slot, and the tracked connections.
+    /// A draining capture holds no channel, and only the connection of
+    /// its own Session. The slot comes from the slots lock
     /// after the table guards drop, as a peer removal reads it. The
     /// call then retires each capture as a peer
     /// removal does. A later Session of the same peer with another
@@ -1849,17 +1851,27 @@ impl Daemon {
                 .session_channels
                 .lock()
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
-            table
+            let active = table
                 .iter()
                 .filter(|session| session.connected_profile() == Some(profile_id))
                 .map(|session| {
-                    (
-                        session.peer().clone(),
-                        TableRow {
-                            session_id: Some(session.id()),
-                            channel: channels.get(session.peer()).cloned(),
-                        },
-                    )
+                    let channel = channels.get(session.peer()).cloned();
+                    (session.peer().clone(), session.id(), channel, false)
+                });
+            // A draining Session owns no channel: the active Session of
+            // the peer owns it.
+            let draining = table
+                .iter_draining()
+                .filter(|session| session.connected_profile() == Some(profile_id))
+                .map(|session| (session.peer().clone(), session.id(), None, true));
+            active
+                .chain(draining)
+                .map(|(peer, id, channel, drains)| {
+                    let row = TableRow {
+                        session_id: Some(id),
+                        channel,
+                    };
+                    (peer, row, drains)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1870,17 +1882,32 @@ impl Daemon {
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
             self.reclaim_completed_admissions(&mut slots);
             rows.into_iter()
-                .map(|(peer, row)| CapturedSession {
-                    slot: slots.get(&peer).cloned(),
-                    peer,
-                    row,
+                .map(|(peer, row, drains)| {
+                    let capture = CapturedSession {
+                        slot: slots.get(&peer).cloned(),
+                        peer,
+                        row,
+                    };
+                    (capture, drains)
                 })
                 .collect::<Vec<_>>()
         };
         let mut connections = Vec::new();
         let mut closed = 0;
-        for capture in captured {
-            connections.extend(self.capture_connections(&capture.peer)?);
+        for (capture, drains) in captured {
+            let mut tracked = self.capture_connections(&capture.peer)?;
+            if drains {
+                // The active Session of the peer can run over another
+                // network. The call does not wait for its connection.
+                let id = capture.row.session_id;
+                tracked.retain(|connection| {
+                    connection
+                        .request
+                        .get()
+                        .is_some_and(|request| Some(request.id) == id)
+                });
+            }
+            connections.extend(tracked);
             self.retire_captured(capture).await?;
             closed += 1;
         }
@@ -2648,6 +2675,49 @@ mod tests {
     }
 
     const HELD_LOCK_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// The close of a profile closes and counts each Session of the
+    /// profile, also a draining one. The active Session of the same peer
+    /// on another network stays open.
+    ///
+    /// Falsification: let `close_sessions_of_profile` skip the draining
+    /// Sessions. The count then reads 0, and the test goes RED.
+    #[tokio::test]
+    async fn a_profile_close_counts_its_draining_session() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(temp.path().to_path_buf()).unwrap();
+        let peer = daemon.identity().device_id().clone();
+        let active = Session::new(peer.clone(), SessionMode::Linked, false);
+        let active_id = active.id();
+        let mut draining = Session::new(peer.clone(), SessionMode::Linked, true);
+        draining.set_connected_via("cat".into(), "100.64.0.2".into(), 7777);
+        let draining_id = draining.id();
+        let signal = draining.invalidation_receiver();
+        {
+            let mut table = daemon.sessions.lock().unwrap();
+            table.insert(active);
+            assert!(table.insert_draining(draining).is_none());
+            assert!(table.is_draining(&peer, draining_id));
+        }
+
+        let closed = daemon
+            .close_sessions_of_profile("cat", Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(closed, 1, "the draining Session of the profile counts");
+        assert!(
+            matches!(*signal.borrow(), Some(SessionInvalidation::Removed)),
+            "the draining Session gets the end signal"
+        );
+        let table = daemon.sessions.lock().unwrap();
+        assert!(table.draining(&peer).is_none(), "no draining Session stays");
+        assert!(
+            table
+                .get(&peer)
+                .is_some_and(|session| session.id() == active_id),
+            "the active Session of another network stays"
+        );
+    }
 
     #[test]
     fn caller_requests_observe_watch_closure_and_preserve_terminal_precedence() {

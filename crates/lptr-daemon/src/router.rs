@@ -4721,7 +4721,21 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             ))
         }
         Err(crate::SetError::Failed(detail)) => internal_error(&detail),
-        Err(crate::SetError::JoinFailed(detail)) => join_failed(detail),
+        Err(crate::SetError::JoinFailed {
+            detail,
+            relay_saved: true,
+        }) => {
+            // The same error code, with the line that names the saved
+            // relay source and the warning about the token.
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), detail);
+            ServerMsg::err(IpcError::with_args(
+                ERR_JOIN_FAILED,
+                "error-join-failed-relay-saved",
+                args,
+            ))
+        }
+        Err(crate::SetError::JoinFailed { detail, .. }) => join_failed(detail),
     }
 }
 
@@ -5736,6 +5750,15 @@ mod tests {
         assert_eq!(detail, "relay: the value is not public and not a DNS name");
         assert_eq!(relay_of(&daemon), "public", "a bad value changes nothing");
         assert_eq!(key_text(&dir), before, "a bad value keeps the region");
+        let (code, detail) =
+            reply_detail(route(&daemon, CMD_NETWORK_SET, &set("cat", "Public")).await);
+        assert_eq!(code, "invalid_params", "another case of public");
+        assert_eq!(detail, "relay: the value is not public and not a DNS name");
+        assert_eq!(
+            relay_of(&daemon),
+            "public",
+            "the case variant changes nothing"
+        );
 
         let (code, detail) =
             reply_detail(route(&daemon, CMD_NETWORK_SET, &set("et", "relay.example.org")).await);

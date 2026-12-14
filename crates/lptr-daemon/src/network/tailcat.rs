@@ -2315,6 +2315,17 @@ mod tests {
             .and_then(|socket| socket.local_addr())
             .map(|address| address.port())
             .unwrap();
+        start_closed_node_on(port)
+    }
+
+    /// Start a node on a relay region with the closed loopback port
+    /// `port`. Two nodes on one port have the same relay source.
+    pub(super) fn start_closed_node_on(
+        port: u16,
+    ) -> (
+        Arc<dyn lptr_transport::stack::NetworkStack>,
+        serde_json::Value,
+    ) {
         let node = serde_json::json!({
             "Name": "1",
             "RegionID": 900,
@@ -2440,6 +2451,8 @@ mod tests {
         hub: Arc<crate::watch::ChangeHub>,
         /// The token of the offers of the saved peers.
         token: String,
+        /// The relay node of the node. A restart keeps it.
+        node: serde_json::Value,
         /// The follow task.
         follower: tokio::task::JoinHandle<()>,
         /// The record that stays.
@@ -2512,7 +2525,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([node]))
+            let token = lptr_transport::tailcat::test_token(0, &serde_json::json!([&node]))
                 .unwrap()
                 .as_str()
                 .to_string();
@@ -2547,6 +2560,7 @@ mod tests {
                 connections,
                 hub,
                 token,
+                node,
                 follower,
                 kept,
                 gone,
@@ -2570,10 +2584,24 @@ mod tests {
             Arc<dyn lptr_transport::stack::NetworkStack>,
             tokio::task::JoinHandle<()>,
         ) {
+            let port = self.node["DERPPort"].as_u64().unwrap();
+            self.restart_on(u16::try_from(port).unwrap())
+        }
+
+        /// Restart as [`Self::restart`] does, with the new node on the
+        /// relay port `port`. Another port gives another relay source.
+        fn restart_on(
+            &mut self,
+            port: u16,
+        ) -> (
+            Arc<dyn lptr_transport::stack::NetworkStack>,
+            tokio::task::JoinHandle<()>,
+        ) {
             self.paths.clear_node("cat");
             self.runtime.block_on(self.stack.close());
             let events = self.hub.subscribe(&[crate::watch::Source::Trust]);
-            let (stack, _) = start_closed_node();
+            let (stack, node) = start_closed_node_on(port);
+            self.node = node;
             self.paths.set_node("cat", self.tmp.path(), &stack);
             let follower = self.runtime.spawn(Arc::clone(&self.paths).follow_trust(
                 Arc::clone(&self.hub),
@@ -3149,6 +3177,160 @@ mod tests {
             "the deletion has a log line: {lines}"
         );
         assert!(!lines.contains(bad), "no log line holds the token: {lines}");
+        case.end();
+    }
+
+    /// Wait until the node holds the peers `names`. The bound is 10 s.
+    fn wait_for_list(case: &FollowCase, names: &[&str]) -> bool {
+        let clock = std::time::Instant::now();
+        while case.names() != names {
+            if clock.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// Answer one offer `body` of `peer` on the node of `case`, and settle
+    /// the end as the Service does. Give the end.
+    fn answer_and_settle(
+        case: &FollowCase,
+        peer: &lptr_identity::DeviceId,
+        body: Vec<u8>,
+    ) -> ExchangeEnd {
+        let own = case.paths.own_side().expect("the node runs");
+        let mut stream = FakeStream::new(vec![body]);
+        case.runtime.block_on(async {
+            let end = case
+                .paths
+                .offers()
+                .answer(&mut stream, Some(&own), peer, &live())
+                .await;
+            case.paths.settle(peer, end).await;
+            end
+        })
+    }
+
+    /// A Point with a saved offer sends an offer on another relay server.
+    /// Check two refuses it, and the refusal blocks the saved offer. The
+    /// node then holds no entry of that Point, and its peer file keeps the
+    /// old token. An offer with a number that is not higher does not end
+    /// the block. A later offer that passes each check ends it, and the
+    /// node holds the entry again.
+    ///
+    /// Falsification: let `TailcatPaths::settle` give no list after a
+    /// refusal by check two. The node then keeps the entry, and the first
+    /// list assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_refused_offer_blocks_the_saved_offer_of_its_point() {
+        let case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = node_token(with(case.node.clone(), "HostName", "relay.example.org"));
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(case.paths.offers().blocked(&kept), "the Point is blocked");
+        assert_eq!(
+            case.paths.offers().cause_of(&kept),
+            Some(CAUSE_RELAY_DIFFERS)
+        );
+        assert!(
+            wait_for_list(&case, &["gone"]),
+            "the node holds no entry of the blocked Point: {:?}",
+            case.names()
+        );
+        let file = load_peer(case.tmp.path(), &kept).expect("the peer file stays");
+        assert_eq!(**file.peer_token(), case.token, "the saved offer stays");
+
+        let replay = numbered_body("tailcat", &case.token, 1);
+        let end = answer_and_settle(&case, &kept, replay);
+        assert_ne!(end, ExchangeEnd::Saved, "a number that is not higher");
+        assert!(
+            case.paths.offers().blocked(&kept),
+            "an offer that is not taken does not end the block"
+        );
+        assert_eq!(case.names(), ["gone"]);
+
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &case.token));
+        assert_eq!(
+            end,
+            ExchangeEnd::Saved,
+            "the same token with a higher number"
+        );
+        assert!(!case.paths.offers().blocked(&kept), "the block ends");
+        assert!(
+            wait_for_list(&case, &["gone", "kept"]),
+            "the node holds the entry again: {:?}",
+            case.names()
+        );
+        case.end();
+    }
+
+    /// The node of the profile starts again on another relay server. Each
+    /// saved offer of the old relay server then fails check two, so the
+    /// start blocks it. The new node holds no entry, and each peer file
+    /// stays. An offer on the new relay server ends the block of its Point
+    /// only.
+    ///
+    /// Falsification: let `TailcatPaths::set_node` skip the check of the
+    /// saved offers. The new node then holds both entries, and the first
+    /// list assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_new_relay_source_blocks_each_saved_offer_that_fails_the_check() {
+        let mut case = FollowCase::start();
+        let (kept, gone) = (case.kept.device_id.clone(), case.gone.device_id.clone());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .map(|address| address.port())
+            .unwrap();
+        let (_old_stack, _old_follower) = case.restart_on(port);
+        case.submit();
+        assert!(
+            case.paths.offers().blocked(&kept) && case.paths.offers().blocked(&gone),
+            "the start blocks each saved offer of the old relay server"
+        );
+        assert!(
+            wait_for_list(&case, &[]),
+            "the new node holds no entry: {:?}",
+            case.names()
+        );
+        for id in [&kept, &gone] {
+            let file = load_peer(case.tmp.path(), id).expect("the peer file stays");
+            assert_eq!(**file.peer_token(), case.token, "the saved offer stays");
+        }
+
+        let new_token = node_token(case.node.clone());
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &new_token));
+        assert_eq!(end, ExchangeEnd::Saved, "an offer on the new relay server");
+        assert!(
+            !case.paths.offers().blocked(&kept),
+            "the block of kept ends"
+        );
+        assert!(case.paths.offers().blocked(&gone), "gone stays blocked");
+        assert!(
+            wait_for_list(&case, &["kept"]),
+            "the node holds the entry of kept only: {:?}",
+            case.names()
+        );
+        case.end();
+    }
+
+    /// A restart of the node on the same relay server blocks no saved
+    /// offer. The new node holds each entry again.
+    ///
+    /// Falsification: let `PathOffers::block_differing` block each saved
+    /// offer. The new node then holds no entry, and the test goes RED.
+    #[test]
+    fn lan_tailcat_a_restart_on_the_same_relay_source_blocks_nothing() {
+        let mut case = FollowCase::start();
+        let (_old_stack, _old_follower) = case.restart();
+        case.submit();
+        assert!(!case.paths.offers().blocked(&case.kept.device_id));
+        assert!(
+            wait_for_list(&case, &["gone", "kept"]),
+            "the new node holds both entries: {:?}",
+            case.names()
+        );
         case.end();
     }
 

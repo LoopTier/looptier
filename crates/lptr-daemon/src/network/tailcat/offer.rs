@@ -1035,6 +1035,57 @@ impl PathOffers {
             .and_then(|causes| causes.get(peer).copied())
     }
 
+    /// Whether the saved offer of `peer` is blocked.
+    ///
+    /// A Point with the cause `relay_differs` is blocked. Its saved offer
+    /// gives no dial, no candidate, and no entry of the node. The saved
+    /// offer and the peer file stay. A later offer that the exchange takes
+    /// ends the block.
+    pub fn blocked(&self, peer: &DeviceId) -> bool {
+        self.cause_of(peer) == Some(CAUSE_RELAY_DIFFERS)
+    }
+
+    /// Block the saved offer of `peer` (test hook).
+    #[cfg(test)]
+    pub(crate) fn block_for_test(&self, peer: &DeviceId) {
+        if let Ok(mut causes) = self.causes.lock() {
+            causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
+        }
+    }
+
+    /// Check each saved offer of the profile folder `dir` against the own
+    /// relay source `source`, and block each offer that fails check two.
+    ///
+    /// The node of the profile starts with `source`, so the call runs at
+    /// each start of a node. A new relay source thus checks each saved
+    /// offer again. The call holds `life`. So no save of the same life
+    /// runs beside the check. A life that ended blocks nothing.
+    #[cfg(feature = "net-tailcat")]
+    fn block_differing(&self, dir: &Path, source: &RelaySource, life: &ProfileLife) {
+        let Some(_life) = life.hold() else {
+            return;
+        };
+        let differing: Vec<DeviceId> = saved_peers(dir)
+            .into_iter()
+            .filter(|(_, file)| {
+                check_offer(&file.peer_token, source) == Err(OfferFault::RelayDiffers)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let Ok(mut causes) = self.causes.lock() else {
+            return;
+        };
+        for id in differing {
+            // The line names no token and no key.
+            tracing::debug!(
+                "the saved path offer of {} is blocked: {}",
+                id.short(),
+                CAUSE_RELAY_DIFFERS
+            );
+            causes.insert(id, CAUSE_RELAY_DIFFERS);
+        }
+    }
+
     /// Forget the state of each peer outside `kept`.
     ///
     /// The trust store changed: a removed Point keeps no client key and
@@ -1325,7 +1376,9 @@ impl PathOffers {
     ///
     /// A failed check takes nothing, and it writes one line with the
     /// cause and no token. Check two sets the cause `relay_differs` for
-    /// the peer. A taken or kept offer clears the cause.
+    /// the peer, and so blocks its saved offer. A taken offer clears the
+    /// cause. An offer with a number that is not higher takes nothing, so
+    /// it clears no cause.
     ///
     /// `mark` is the mark of the own offer of an opener. The opener sets it
     /// in its peer file, also when it takes no value of the answer. A
@@ -1374,7 +1427,7 @@ impl PathOffers {
             Ok(mut book) => self.save(&mut book, own, peer, &offer, checked, mark, session),
             Err(_) => ExchangeEnd::WriteFailed,
         };
-        if matches!(end, ExchangeEnd::Saved | ExchangeEnd::Kept)
+        if end == ExchangeEnd::Saved
             && let Ok(mut causes) = self.causes.lock()
         {
             causes.remove(peer);
@@ -1389,8 +1442,10 @@ impl PathOffers {
     /// The save takes the values of the offer on three conditions. The
     /// check passed, the Session is open, and the number is higher than
     /// the record. Equal values move the record. The file is then written
-    /// only for a new mark or for a repair of its modes. An opener sets its mark in the
-    /// file in each case, when a file exists.
+    /// only for a new mark, for a repair of its modes, or for a blocked
+    /// Point. So the end of a block is a save, and the node gets the list
+    /// again. An opener sets its mark in the file in each case, when a
+    /// file exists.
     #[allow(clippy::too_many_arguments)]
     fn save(
         &self,
@@ -1427,7 +1482,8 @@ impl PathOffers {
                 let write = !holds
                     || old.as_ref().and_then(|file| file.confirmed_offer.as_ref())
                         != confirmed.as_ref()
-                    || !private_modes(&own.dir, peer);
+                    || !private_modes(&own.dir, peer)
+                    || self.blocked(peer);
                 if write {
                     let file = PeerFile {
                         v: PEER_VERSION,
@@ -1766,7 +1822,8 @@ impl TailcatPaths {
     ///
     /// The call ends the life of an old node first. It clears the client
     /// keys and the causes of that life. Only then does the new node enter
-    /// the slot. So only one life is live at a time. A message of the new
+    /// the slot. The call then blocks each saved offer that fails check
+    /// two against the relay source of the new node. So only one life is live at a time. A message of the new
     /// node always takes a higher number than each message of the old
     /// node.
     #[cfg(feature = "net-tailcat")]
@@ -1798,16 +1855,18 @@ impl TailcatPaths {
             old.life.end();
             self.offers.forget_profile(&old.dir);
         }
+        let life = ProfileLife::new();
         if let Ok(mut node) = self.node.lock() {
             *node = Some(NodeSlot {
                 profile_id: profile_id.to_string(),
                 dir: dir.to_path_buf(),
-                source,
-                life: ProfileLife::new(),
+                source: source.clone(),
+                life: Arc::clone(&life),
                 stack: Arc::downgrade(stack),
                 sent: Arc::new(Mutex::new(None)),
             });
         }
+        self.offers.block_differing(dir, &source, &life);
     }
 
     /// Forget the node of the profile `profile_id`.
@@ -2072,8 +2131,10 @@ impl TailcatPaths {
             .filter(|(id, _)| !names.contains_key(id))
             .map(|(id, _)| id.clone())
             .collect();
+        // A blocked Point gets no entry. Its peer file stays.
         let list = saved
             .into_iter()
+            .filter(|(id, _)| !self.offers.blocked(id))
             .filter_map(|(id, file)| {
                 let name = names.get(&id)?.clone();
                 Some(SentPeer {
@@ -2345,12 +2406,19 @@ impl TailcatPaths {
     }
 
     /// Give the outcome of one exchange to the node and to the log.
-    async fn settle(self: &Arc<Self>, peer: &DeviceId, end: ExchangeEnd) {
+    ///
+    /// A save gives the node a new list. A refusal by check two blocks the
+    /// saved offer of the peer, so the node gets a list without its entry.
+    pub(crate) async fn settle(self: &Arc<Self>, peer: &DeviceId, end: ExchangeEnd) {
         match end {
             ExchangeEnd::Saved => {
                 #[cfg(feature = "net-tailcat")]
                 self.submit_peers().await;
                 tracing::debug!("the path offer of {} is saved", peer.short());
+            }
+            ExchangeEnd::Refused(OfferFault::RelayDiffers) => {
+                #[cfg(feature = "net-tailcat")]
+                self.submit_peers().await;
             }
             ExchangeEnd::Broken => {
                 tracing::debug!(
