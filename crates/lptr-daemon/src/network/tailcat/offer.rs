@@ -1046,7 +1046,7 @@ impl PathOffers {
     }
 
     /// Block the saved offer of `peer` (test hook).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "net-tailcat"))]
     pub(crate) fn block_for_test(&self, peer: &DeviceId) {
         if let Ok(mut causes) = self.causes.lock() {
             causes.insert(peer.clone(), CAUSE_RELAY_DIFFERS);
