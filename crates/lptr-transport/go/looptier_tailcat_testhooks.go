@@ -357,8 +357,8 @@ func TailcatTestRelaySetDown(port C.int, down C.int) C.int {
 	return 0
 }
 
-// testRelayOf gives the test relay server on the relay port port, or
-// nil for a port that names no test relay server.
+// testRelayOf gives the test relay server on the relay port port. It
+// gives nil for a port that names no test relay server.
 func testRelayOf(port C.int) *testRelay {
 	tailcatTable.mu.Lock()
 	defer tailcatTable.mu.Unlock()
@@ -384,8 +384,8 @@ func TailcatTestRelayStop(port C.int) C.int {
 }
 
 // TailcatTestRelayRestart starts the stopped test relay server on the
-// relay port port again, on the same address and with the same
-// certificate and key.
+// relay port port again. The server keeps its address, its certificate,
+// and its key.
 //
 // It returns 0 on success, and EBADF for a port that names no test
 // relay server. It returns -1 for a failed start, with the error text

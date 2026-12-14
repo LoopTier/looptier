@@ -4474,8 +4474,9 @@ struct SetFields {
 /// profile and print the changed fields, the restart, and the Session
 /// count.
 ///
-/// No field, a duplicate peer URL, and a relay value that is not
-/// `public` and not a DNS name are usage errors before any IPC call. The
+/// No field and a duplicate peer URL are usage errors before any IPC
+/// call. A relay value that is not `public` and not a DNS name is also a
+/// usage error before any IPC call. The
 /// secret comes from stdin, as `network add` reads it. A new relay
 /// source prints the warning of the changed token on stderr.
 fn cmd_network_set(
