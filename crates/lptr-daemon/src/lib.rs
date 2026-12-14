@@ -3829,6 +3829,10 @@ impl Daemon {
 
         let sem = Arc::clone(&self.overlay_semaphore);
         let overlay_profile_id = profile_id;
+        #[cfg(feature = "net-tailcat")]
+        let tailcat = stack.as_tailcat().is_some();
+        #[cfg(not(feature = "net-tailcat"))]
+        let tailcat = false;
         let handle = tokio::spawn(async move {
             let mut retry = OVERLAY_LISTEN_RETRY_FIRST;
             loop {
@@ -3893,6 +3897,16 @@ impl Daemon {
                         }
                     };
                     let peer_id = outcome.peer_device_id().clone();
+                    // A block can start after the node admitted the
+                    // tunnel client and before the drop of its entry. The
+                    // drop of the stream closes the connection.
+                    if !overlay_admits(admission_daemon.tailcat_paths(), tailcat, &peer_id) {
+                        tracing::debug!(
+                            "the Tailcat connection of {} is refused: its saved offer is blocked",
+                            peer_id.short()
+                        );
+                        return;
+                    }
 
                     match outcome.mode() {
                         lptr_secure::SessionMode::Linked => {
@@ -8937,6 +8951,16 @@ fn tailcat_candidates(
         .collect()
 }
 
+/// Whether the overlay accept loop admits a connection of `peer`.
+///
+/// `tailcat` tells that the connection came in on a Tailcat node. Such a
+/// node admits no Point whose saved offer is blocked. The drop of the
+/// peer entry of that Point can still wait, so its tunnel client can
+/// still reach the node. The other overlay types admit each Point here.
+fn overlay_admits(paths: &network::tailcat::TailcatPaths, tailcat: bool, peer: &DeviceId) -> bool {
+    !(tailcat && paths.offers().blocked(peer))
+}
+
 /// Dial the node of the Tailcat candidate of `peer` through `stack`.
 ///
 /// Two linked Points can hold one token, so one tunnel address can name
@@ -8944,13 +8968,25 @@ fn tailcat_candidates(
 /// `peer` by two values of its peer file in the profile folder `dir`.
 /// These are the saved token and the own client key. A stack of another type dials the address
 /// `addr`. A failed dial gives `None`.
+///
+/// The saved offer of `peer` can become blocked while the walk tries an
+/// earlier candidate. So the call reads the current block of `paths`
+/// right before the dial. A blocked Point gets no dial.
 async fn dial_tailcat(
     stack: &dyn lptr_transport::stack::NetworkStack,
     dir: Option<&std::path::Path>,
+    paths: &network::tailcat::TailcatPaths,
     peer: &DeviceId,
     addr: &str,
     port: u16,
 ) -> Option<Box<dyn lptr_transport::Connection>> {
+    if paths.offers().blocked(peer) {
+        tracing::debug!(
+            "the Tailcat candidate of {} gets no dial: its saved offer is blocked",
+            peer.short()
+        );
+        return None;
+    }
     #[cfg(feature = "net-tailcat")]
     if let Some(node) = stack.as_tailcat() {
         let file = network::tailcat::load_peer(dir?, peer)?;
@@ -9684,8 +9720,15 @@ pub async fn dial_session_on(
                     // the saved token and the own client key. The bound
                     // covers the dial and the handshake.
                     let attempt = async {
-                        let conn =
-                            dial_tailcat(&*stack, dir.as_deref(), peer_id, &addr, port).await?;
+                        let conn = dial_tailcat(
+                            &*stack,
+                            dir.as_deref(),
+                            daemon.tailcat_paths(),
+                            peer_id,
+                            &addr,
+                            port,
+                        )
+                        .await?;
                         lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
                             .await
                             .ok()
@@ -10705,6 +10748,118 @@ mod tests {
             tailcat_candidates(&profiles, tmp.path(), &open, &peer).len(),
             1,
             "the same file with no block gives the candidate"
+        );
+    }
+
+    /// A stack double that counts its dials. Each dial fails.
+    #[cfg(feature = "net-tailcat")]
+    struct DialCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "net-tailcat")]
+    impl lptr_transport::stack::NetworkStack for DialCount {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn is_closed(&self) -> bool {
+            true
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The walk takes the Tailcat candidate of a Point, and the saved
+    /// offer of that Point then becomes blocked. The dial of that queued
+    /// candidate reads the block and dials nothing. The same candidate
+    /// with no block dials.
+    ///
+    /// Falsification: drop the read of the block in `dial_tailcat`. The
+    /// queued candidate then dials, and the first count assertion goes
+    /// RED.
+    #[cfg(feature = "net-tailcat")]
+    #[tokio::test]
+    async fn a_queued_tailcat_candidate_of_a_blocked_point_gets_no_dial() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let profiles = [PeerListProfile {
+            profile_id: "cat".to_string(),
+            added_utc: 100,
+            enabled: true,
+            tailcat: true,
+            stack: Arc::new(IdleStack),
+        }];
+        save_tailcat_peer(tmp.path(), "cat", &peer);
+        let paths = idle_paths(tmp.path());
+        let queued = tailcat_candidates(&profiles, tmp.path(), &paths, &peer);
+        let Some((_, Candidate::Tailcat(_, addr, port))) = queued.first() else {
+            panic!("the walk takes one Tailcat candidate: {queued:?}");
+        };
+        paths.offers().block_for_test(&peer);
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stack = DialCount(Arc::clone(&dials));
+        let dir = tmp.path().join("net").join("cat");
+        let dialed = dial_tailcat(&stack, Some(&dir), &paths, &peer, addr, *port).await;
+        assert!(dialed.is_none(), "a blocked Point gets no connection");
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a blocked Point gets no dial"
+        );
+        let open = idle_paths(tmp.path());
+        let _ = dial_tailcat(&stack, Some(&dir), &open, &peer, addr, *port).await;
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the same candidate with no block dials"
+        );
+    }
+
+    /// An inbound connection on a Tailcat node from a Point whose saved
+    /// offer is blocked is refused. The same Point with no block is
+    /// admitted. A connection on another overlay type is admitted too.
+    ///
+    /// Falsification: let `overlay_admits` admit each Point. The blocked
+    /// Point is then admitted, and the first assertion goes RED.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn an_inbound_tailcat_connection_of_a_blocked_point_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        save_tailcat_peer(tmp.path(), "cat", &peer);
+        let paths = idle_paths(tmp.path());
+        paths.offers().block_for_test(&peer);
+        assert!(
+            !overlay_admits(&paths, true, &peer),
+            "a Tailcat node refuses a blocked Point"
+        );
+        assert!(
+            overlay_admits(&paths, false, &peer),
+            "another overlay type admits the Point"
+        );
+        let open = idle_paths(tmp.path());
+        assert!(
+            overlay_admits(&open, true, &peer),
+            "a Tailcat node admits a Point with no block"
         );
     }
 
