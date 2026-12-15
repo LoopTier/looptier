@@ -4150,7 +4150,8 @@ fn lan_tailscale_tunnel_a_held_tunnel_reads_the_relay_and_a_lifted_one_reads_dir
 }
 
 /// The row of a tunnel out ends within 25 s after the close of its
-/// server node, after three failed reads. Two failed reads keep the row.
+/// server node. The end comes after three failed reads, and two failed
+/// reads keep the row.
 ///
 /// B dials A, so B has a tunnel out and no tunnel in. The test reads
 /// each report of B. Each report follows one path read. The close of A

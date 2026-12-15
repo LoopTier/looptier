@@ -2624,8 +2624,8 @@ mod tests {
     /// failed reads in sequence remove the row. A failed read with no row
     /// adds none.
     ///
-    /// The reads are passed direct, failed, failed, and passed relay, as
-    /// at a move from a direct path to a relay. The row stays after the
+    /// The reads are passed direct, failed, failed, and passed relay. That
+    /// order comes at a move from a direct path to a relay. The row stays after the
     /// second failed read, and the relay read then sets it.
     ///
     /// Falsification: let `take_read` remove the row at the second
