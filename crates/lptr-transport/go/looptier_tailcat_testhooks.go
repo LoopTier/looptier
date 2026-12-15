@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -281,6 +282,8 @@ func TailcatTestRelayAcceptHoldRelease() C.int {
 //
 // It returns 0 on success. It returns -1 for a failed start or for an
 // input that is no IPv4 address. The error text then goes into errOut.
+// The text of a bad input does not repeat the input, so it fits a short
+// buffer.
 // It returns ERANGE when regionOut is too short.
 //
 //export TailcatTestRelayStart
@@ -288,7 +291,7 @@ func TailcatTestRelayStart(listen *C.char, regionOut *C.char, regionLen C.int, e
 	defer recoverTailcat(&rc, errOut, errLen)
 	ip, err := netip.ParseAddr(C.GoString(listen))
 	if err != nil || !ip.Is4() || ip.IsUnspecified() {
-		return failTailcat(errOut, errLen, fmt.Errorf("the listen address %q is no IPv4 address of a host", C.GoString(listen)))
+		return failTailcat(errOut, errLen, errors.New("the listen address is no IPv4 address of a host"))
 	}
 	live, err := net.Listen("tcp4", netip.AddrPortFrom(ip, 0).String())
 	if err != nil {

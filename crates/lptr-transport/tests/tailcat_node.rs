@@ -1446,6 +1446,38 @@ fn tunnel_keys_are_new_and_give_one_public_key() {
     assert_eq!(rc, ERANGE, "a short key buffer must fail");
 }
 
+/// The test relay refuses a listen address that is no IPv4 address,
+/// with the code -1. Its error text is not empty, and it does not repeat
+/// the input. So the text fits the error buffer also for a long input.
+/// The refusal comes before each socket.
+///
+/// Falsification: let the error text quote the input. The text of the
+/// long input then does not fit the buffer, the call leaves the buffer
+/// empty, and the test goes RED.
+#[test]
+fn the_test_relay_refuses_a_bad_listen_address_with_a_short_text() {
+    for listen in ["a".repeat(5000), "host.example".to_owned()] {
+        let address = c_text(&listen);
+        // SAFETY: the address ends with a NUL byte. Both buffers are
+        // writable and carry their true length.
+        let refused = text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
+            TailcatTestRelayStart(address.as_ptr(), out, len, err, err_len)
+        });
+        let (rc, text) = refused.expect_err("a bad listen address must fail the start");
+        assert_eq!(
+            rc,
+            -1,
+            "the code of a bad address of {} bytes",
+            listen.len()
+        );
+        assert!(!text.is_empty(), "the error text of {} bytes", listen.len());
+        assert!(
+            !text.contains(&listen),
+            "the text repeats the input: {text}"
+        );
+    }
+}
+
 /// A server start gives a stable token, an address, and the facts of
 /// the token. A close ends the server and its log route.
 ///
