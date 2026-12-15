@@ -1452,7 +1452,7 @@ fn tunnel_keys_are_new_and_give_one_public_key() {
 /// The refusal comes before each socket.
 ///
 /// Falsification: let the error text quote the input. The text of the
-/// long input then does not fit the buffer, the call leaves the buffer
+/// long input then does not fit the buffer. The call leaves the buffer
 /// empty, and the test goes RED.
 #[test]
 fn the_test_relay_refuses_a_bad_listen_address_with_a_short_text() {

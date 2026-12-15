@@ -120,8 +120,8 @@ fn other_address() -> Ipv4Addr {
     })
 }
 
-/// The end of a run: the exit code, the stdout lines that the test did
-/// not take before, and the stderr lines.
+/// The end of a run. It holds the exit code and the stderr lines. It
+/// also holds the stdout lines that the test did not take before.
 struct Ended {
     code: Option<i32>,
     stdout: Vec<String>,
@@ -253,8 +253,8 @@ fn check_relay_on(line: &str) {
     }
 }
 
-/// Run the program on `addr`, and check the line, both ports, the
-/// relay check through the line, and the stop after TERM.
+/// Run the program on `addr`. Check the line, both ports, and the relay
+/// check through the line. Then check the stop after TERM.
 fn check_program_on(addr: Ipv4Addr) {
     let running = Running::start(addr);
     let line = running
