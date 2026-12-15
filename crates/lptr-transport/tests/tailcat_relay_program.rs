@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,9 @@ const END_BOUND: Duration = Duration::from_secs(30);
 
 /// The bound of the stop after TERM.
 const STOP_BOUND: Duration = Duration::from_secs(5);
+
+/// The bound of the reap after the guard kills the program.
+const REAP_BOUND: Duration = Duration::from_secs(5);
 
 /// The bound of one connection and of one STUN answer.
 const NET_BOUND: Duration = Duration::from_secs(5);
@@ -64,33 +67,70 @@ fn run_to_end<S: AsRef<OsStr>>(args: &[S]) -> Ended {
     Running::spawn(args).wait_end(END_BOUND, "a run that ends by itself")
 }
 
-/// Send each line of `pipe` to the receiver that the call gives.
-fn line_reader(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
+/// One message of the reader of a pipe.
+#[derive(Debug)]
+enum Piped {
+    /// One line of text.
+    Line(String),
+    /// A read error, or a line that is not valid text. The reader stops.
+    Failed(std::io::Error),
+    /// The normal end of the pipe.
+    End,
+}
+
+/// Start a thread that sends each line of `pipe` to `tx`. The thread
+/// sends [`Piped::End`] at the end of the pipe, or [`Piped::Failed`] at
+/// the first read error.
+fn read_lines(pipe: impl Read + Send + 'static, tx: mpsc::Sender<Piped>) {
     std::thread::spawn(move || {
         for line in BufReader::new(pipe).lines() {
-            let Ok(line) = line else { return };
-            if tx.send(line).is_err() {
+            let message = match line {
+                Ok(line) => Piped::Line(line),
+                Err(e) => Piped::Failed(e),
+            };
+            let failed = matches!(message, Piped::Failed(_));
+            if tx.send(message).is_err() || failed {
                 return;
             }
         }
+        let _ = tx.send(Piped::End);
     });
-    rx
 }
 
 /// Take each line of `lines` up to the end of its pipe. The pipe ends
-/// inside `bound`, or the call panics.
-fn drain(lines: &mpsc::Receiver<String>, bound: Duration) -> Vec<String> {
+/// inside `bound`, or the call panics. A read error, a line that is not
+/// valid text, or a reader that stops with no end also panics.
+fn drain(lines: &mpsc::Receiver<Piped>, bound: Duration) -> Vec<String> {
     let deadline = Instant::now() + bound;
     let mut taken = Vec::new();
     loop {
         match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) => taken.push(line),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return taken,
+            Ok(Piped::Line(line)) => taken.push(line),
+            Ok(Piped::End) => return taken,
+            Ok(Piped::Failed(e)) => {
+                panic!("a pipe of the program failed after {taken:?}: {e}")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the reader of a pipe stopped with no end after {taken:?}")
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 panic!("a pipe of the program did not end within {bound:?}")
             }
         }
+    }
+}
+
+/// Wait for the end of `child` inside `bound`. Give `None` at the bound.
+fn reap_within(child: &mut Child, bound: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if start.elapsed() > bound {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -135,27 +175,36 @@ struct Ended {
 /// panic. So no test leaves a relay process.
 struct Running {
     child: Child,
-    stdout: mpsc::Receiver<String>,
-    stderr: mpsc::Receiver<String>,
+    stdout: mpsc::Receiver<Piped>,
+    stderr: mpsc::Receiver<Piped>,
 }
 
 impl Running {
     /// Start the program with `args`.
+    ///
+    /// The guard owns the child right after the spawn. Each later step
+    /// that can panic, such as the start of a reader thread, comes after.
+    /// So the drop of the guard kills and reaps the child at such a panic.
     fn spawn<S: AsRef<OsStr>>(args: &[S]) -> Self {
-        let mut child = Command::new(program())
+        let (out_tx, stdout) = mpsc::channel();
+        let (err_tx, stderr) = mpsc::channel();
+        let child = Command::new(program())
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("the program must start");
-        let out = child.stdout.take().expect("the stdout pipe");
-        let err = child.stderr.take().expect("the stderr pipe");
-        Self {
+        let mut running = Self {
             child,
-            stdout: line_reader(out),
-            stderr: line_reader(err),
-        }
+            stdout,
+            stderr,
+        };
+        let out = running.child.stdout.take().expect("the stdout pipe");
+        let err = running.child.stderr.take().expect("the stderr pipe");
+        read_lines(out, out_tx);
+        read_lines(err, err_tx);
+        running
     }
 
     /// Start the program on `addr`.
@@ -167,19 +216,11 @@ impl Running {
     /// lines of both pipes. At the bound, the call panics, and the drop
     /// kills and reaps the program.
     fn wait_end(mut self, bound: Duration, what: &str) -> Ended {
-        let start = Instant::now();
-        let code = loop {
-            if let Some(status) = self.child.try_wait().expect("the wait of the program") {
-                break status.code();
-            }
-            assert!(
-                start.elapsed() <= bound,
-                "the program did not end within {bound:?}: {what}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = reap_within(&mut self.child, bound)
+            .expect("the wait of the program")
+            .unwrap_or_else(|| panic!("the program did not end within {bound:?}: {what}"));
         Ended {
-            code,
+            code: status.code(),
             stdout: drain(&self.stdout, bound),
             stderr: drain(&self.stderr, bound),
         }
@@ -189,8 +230,9 @@ impl Running {
     /// end and the time of the stop.
     fn terminate(self) -> (Ended, Duration) {
         let pid = libc::pid_t::try_from(self.child.id()).expect("the PID of the program");
-        // SAFETY: the PID names the child of this test. The guard reaps
-        // the child only at its drop, so the PID names no other process.
+        // SAFETY: the PID names the child of this test. Only `wait_end`
+        // and the drop reap the child, and both come after this call. So
+        // the PID names no other process, also when the child has ended.
         let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
         assert_eq!(rc, 0, "TERM must reach the program");
         let sent = Instant::now();
@@ -200,10 +242,28 @@ impl Running {
 }
 
 impl Drop for Running {
+    /// Kill and reap a program that still runs. A step that fails writes
+    /// the PID to stderr, and the drop does not block past
+    /// [`REAP_BOUND`]. The drop does not panic, because it can run inside
+    /// a panic.
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let pid = self.child.id();
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("the guard cannot read the state of the program {pid}: {e}");
+                return;
+            }
+        }
+        if let Err(e) = self.child.kill() {
+            eprintln!("the guard cannot kill the program {pid}: {e}");
+            return;
+        }
+        match reap_within(&mut self.child, REAP_BOUND) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!("the guard did not reap the program {pid} within {REAP_BOUND:?}"),
+            Err(e) => eprintln!("the guard cannot reap the program {pid}: {e}"),
         }
     }
 }
@@ -257,10 +317,10 @@ fn check_relay_on(line: &str) {
 /// check through the line. Then check the stop after TERM.
 fn check_program_on(addr: Ipv4Addr) {
     let running = Running::start(addr);
-    let line = running
-        .stdout
-        .recv_timeout(START_BOUND)
-        .unwrap_or_else(|_| panic!("the program on {addr} wrote no line"));
+    let line = match running.stdout.recv_timeout(START_BOUND) {
+        Ok(Piped::Line(line)) => line,
+        other => panic!("the program on {addr} wrote no line: {other:?}"),
+    };
     let region: serde_json::Value = serde_json::from_str(&line)
         .unwrap_or_else(|e| panic!("the first stdout line is the region text: {e}: {line}"));
     let node = &region["Nodes"][0];
@@ -332,7 +392,9 @@ fn lan_tailcat_the_relay_program_serves_on_the_given_address() {
 /// Falsification: let the program start a relay for a missing address.
 /// The first run then waits for a signal, and the test goes RED at its
 /// bound. Let the program read its arguments as text. The run with the
-/// byte 0xff then panics, and the exit code check goes RED.
+/// byte 0xff then panics, and the exit code check goes RED. Let the
+/// program write the byte 0xff and a new line to stdout before its usage
+/// exit. The reader then sends a read error, and the drain goes RED.
 #[test]
 fn the_relay_program_refuses_a_missing_or_bad_address() {
     let cases: [&[&str]; 7] = [
