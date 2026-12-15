@@ -15,7 +15,7 @@
 //! Exit codes: 0 after TERM or INT, 1 for a failed start, and 2 for a
 //! missing or bad address.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::raw::{c_char, c_int};
@@ -63,10 +63,12 @@ fn text_of(buf: &[u8]) -> String {
 }
 
 /// The listen address of the arguments, or `None` for a missing or bad
-/// value. The address must be one dotted IPv4 address of a host.
-fn listen_address(args: &[String]) -> Option<Ipv4Addr> {
+/// value. The address must be one dotted IPv4 address of a host. An
+/// argument that is not valid text is a bad value.
+fn listen_address(args: &[OsString]) -> Option<Ipv4Addr> {
     match args {
         [flag, value] if flag == "--listen" => value
+            .to_str()?
             .parse::<Ipv4Addr>()
             .ok()
             .filter(|addr| !addr.is_unspecified()),
@@ -138,7 +140,7 @@ fn run(addr: Ipv4Addr) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some(addr) = listen_address(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_USAGE);

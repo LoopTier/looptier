@@ -8,15 +8,22 @@
 //! region on stdout, and it reaches both ports on the address of the
 //! line. No test reaches a public relay server.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use lptr_transport::tailcat::{TailcatConfig, TailcatNode, TailcatRelay, new_keys};
+
 /// The bound of the start of the program, up to its line.
 const START_BOUND: Duration = Duration::from_secs(30);
+
+/// The bound of a run of the program that ends by itself.
+const END_BOUND: Duration = Duration::from_secs(30);
 
 /// The bound of the stop after TERM.
 const STOP_BOUND: Duration = Duration::from_secs(5);
@@ -52,20 +59,39 @@ fn program() -> PathBuf {
     path
 }
 
-/// Run the program with `args` to its end. Give its output.
-fn run_to_end(args: &[&str]) -> Output {
-    Command::new(program())
-        .args(args)
-        .output()
-        .expect("the program must start")
+/// Run the program with `args` to its end, inside [`END_BOUND`].
+fn run_to_end<S: AsRef<OsStr>>(args: &[S]) -> Ended {
+    Running::spawn(args).wait_end(END_BOUND, "a run that ends by itself")
 }
 
-/// The lines of a text.
-fn lines_of(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_string)
-        .collect()
+/// Send each line of `pipe` to the receiver that the call gives.
+fn line_reader(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { return };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Take each line of `lines` up to the end of its pipe. The pipe ends
+/// inside `bound`, or the call panics.
+fn drain(lines: &mpsc::Receiver<String>, bound: Duration) -> Vec<String> {
+    let deadline = Instant::now() + bound;
+    let mut taken = Vec::new();
+    loop {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => taken.push(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return taken,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("a pipe of the program did not end within {bound:?}")
+            }
+        }
+    }
 }
 
 /// One address of this host that is not a loopback address.
@@ -94,74 +120,82 @@ fn other_address() -> Ipv4Addr {
     })
 }
 
-/// A running program, its stdout lines, and its stderr text.
+/// The end of a run: the exit code, the stdout lines that the test did
+/// not take before, and the stderr lines.
+struct Ended {
+    code: Option<i32>,
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+}
+
+/// A running program and the lines of its two pipes.
+///
+/// The value is the guard of the program. Its drop kills and reaps a
+/// program that still runs: after a bound, a failed assertion, or a
+/// panic. So no test leaves a relay process.
 struct Running {
     child: Child,
     stdout: mpsc::Receiver<String>,
-    stderr: Option<std::thread::JoinHandle<String>>,
+    stderr: mpsc::Receiver<String>,
 }
 
 impl Running {
-    /// Start the program on `addr`.
-    fn start(addr: Ipv4Addr) -> Self {
+    /// Start the program with `args`.
+    fn spawn<S: AsRef<OsStr>>(args: &[S]) -> Self {
         let mut child = Command::new(program())
-            .args(["--listen", &addr.to_string()])
+            .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("the program must start");
         let out = child.stdout.take().expect("the stdout pipe");
-        let mut err = child.stderr.take().expect("the stderr pipe");
-        let (tx, stdout) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { return };
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        let stderr = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err.read_to_string(&mut text);
-            text
-        });
+        let err = child.stderr.take().expect("the stderr pipe");
         Self {
             child,
-            stdout,
-            stderr: Some(stderr),
+            stdout: line_reader(out),
+            stderr: line_reader(err),
         }
     }
 
-    /// Send TERM, and wait for the end inside [`STOP_BOUND`]. Give the
-    /// exit code, the time of the stop, the stdout lines after the
-    /// first one, and the stderr text.
-    fn terminate(mut self) -> (Option<i32>, Duration, Vec<String>, String) {
-        let pid = libc::pid_t::try_from(self.child.id()).expect("the PID of the program");
-        // SAFETY: the PID names the child of this test, and the child
-        // runs until the wait below collects it.
-        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-        assert_eq!(rc, 0, "TERM must reach the program");
-        let sent = Instant::now();
+    /// Start the program on `addr`.
+    fn start(addr: Ipv4Addr) -> Self {
+        Self::spawn(&["--listen", &addr.to_string()])
+    }
+
+    /// Wait for the end of the program inside `bound`, and take the
+    /// lines of both pipes. At the bound, the call panics, and the drop
+    /// kills and reaps the program.
+    fn wait_end(mut self, bound: Duration, what: &str) -> Ended {
+        let start = Instant::now();
         let code = loop {
             if let Some(status) = self.child.try_wait().expect("the wait of the program") {
                 break status.code();
             }
-            if sent.elapsed() > STOP_BOUND {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("the program did not stop within {STOP_BOUND:?} after TERM");
-            }
+            assert!(
+                start.elapsed() <= bound,
+                "the program did not end within {bound:?}: {what}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
-        let took = sent.elapsed();
-        let rest: Vec<String> = self.stdout.iter().collect();
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|reader| reader.join().ok())
-            .unwrap_or_default();
-        (code, took, rest, stderr)
+        Ended {
+            code,
+            stdout: drain(&self.stdout, bound),
+            stderr: drain(&self.stderr, bound),
+        }
+    }
+
+    /// Send TERM, and wait for the end inside [`STOP_BOUND`]. Give the
+    /// end and the time of the stop.
+    fn terminate(self) -> (Ended, Duration) {
+        let pid = libc::pid_t::try_from(self.child.id()).expect("the PID of the program");
+        // SAFETY: the PID names the child of this test. The guard reaps
+        // the child only at its drop, so the PID names no other process.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(rc, 0, "TERM must reach the program");
+        let sent = Instant::now();
+        let ended = self.wait_end(STOP_BOUND, "the stop after TERM");
+        (ended, sent.elapsed())
     }
 }
 
@@ -197,8 +231,30 @@ fn stun_answers(addr: SocketAddr) -> bool {
     }
 }
 
-/// Run the program on `addr`, and check the line, both ports, and the
-/// stop after TERM.
+/// Start a node on the region `line`, and run its relay check.
+///
+/// The check client of the node dials the server of the node through
+/// the relay of the region. The relay client trusts the relay server
+/// only by the certificate pin of the region. So the check passes only
+/// when the pin of the line is the pin of the running server.
+fn check_relay_on(line: &str) {
+    let (node_key, psk) = new_keys().expect("the keys of the node");
+    let (check_key, _) = new_keys().expect("the check key");
+    let config = TailcatConfig {
+        node_key,
+        psk,
+        check_key,
+        relay: TailcatRelay::Region(line.to_owned()),
+    };
+    let node = TailcatNode::start(&config)
+        .unwrap_or_else(|e| panic!("a node on the region must start: {e}: {line}"));
+    if let Err(e) = node.check_relay() {
+        panic!("the relay check through the region must pass: {e}: {line}");
+    }
+}
+
+/// Run the program on `addr`, and check the line, both ports, the
+/// relay check through the line, and the stop after TERM.
 fn check_program_on(addr: Ipv4Addr) {
     let running = Running::start(addr);
     let line = running
@@ -232,10 +288,17 @@ fn check_program_on(addr: Ipv4Addr) {
         "the relay port on {relay} takes a connection"
     );
     assert!(stun_answers(stun), "the STUN port on {stun} answers");
+    check_relay_on(&line);
 
-    let (code, took, rest, stderr) = running.terminate();
-    assert_eq!(code, Some(0), "the exit after TERM; stderr: {stderr}");
+    let (ended, took) = running.terminate();
+    assert_eq!(
+        ended.code,
+        Some(0),
+        "the exit after TERM: {:?}",
+        ended.stderr
+    );
     assert!(took <= STOP_BOUND, "the stop took {took:?}");
+    let rest = ended.stdout;
     assert!(rest.is_empty(), "stdout holds exactly one line: {rest:?}");
     assert!(
         TcpStream::connect_timeout(&relay, NET_BOUND).is_err(),
@@ -253,6 +316,7 @@ fn check_program_on(addr: Ipv4Addr) {
 /// RED. Let the region name 127.0.0.1 whatever the input is. The host
 /// name check of the second run goes RED. Let the program write a log
 /// line on stdout before the region. The parse of the first line goes
+/// RED. Let the hook write a zero hash as the pin. The relay check goes
 /// RED.
 #[test]
 fn lan_tailcat_the_relay_program_serves_on_the_given_address() {
@@ -261,7 +325,14 @@ fn lan_tailcat_the_relay_program_serves_on_the_given_address() {
 }
 
 /// A missing or bad address is a usage error: exit 2, one line on
-/// stderr, and no line on stdout.
+/// stderr, and no line on stdout. An argument that is not valid text is
+/// a bad address too. Each run ends inside its bound, or the guard
+/// kills it.
+///
+/// Falsification: let the program start a relay for a missing address.
+/// The first run then waits for a signal, and the test goes RED at its
+/// bound. Let the program read its arguments as text. The run with the
+/// byte 0xff then panics, and the exit code check goes RED.
 #[test]
 fn the_relay_program_refuses_a_missing_or_bad_address() {
     let cases: [&[&str]; 7] = [
@@ -273,12 +344,16 @@ fn the_relay_program_refuses_a_missing_or_bad_address() {
         &["--listen", "127.0.0.1", "extra"],
         &["--port", "127.0.0.1"],
     ];
-    for args in cases {
-        let output = run_to_end(args);
-        let stderr = lines_of(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr:?}");
-        assert_eq!(stderr.len(), 1, "{args:?}: one stderr line: {stderr:?}");
-        assert!(output.stdout.is_empty(), "{args:?}: no stdout");
+    let not_text = [OsStr::new("--listen"), OsStr::from_bytes(b"127.0.0.\xff")];
+    let runs = cases
+        .into_iter()
+        .map(|args| (format!("{args:?}"), run_to_end(args)))
+        .chain([(format!("{not_text:?}"), run_to_end(&not_text))]);
+    for (args, ended) in runs {
+        let stderr = ended.stderr;
+        assert_eq!(ended.code, Some(2), "{args}: {stderr:?}");
+        assert_eq!(stderr.len(), 1, "{args}: one stderr line: {stderr:?}");
+        assert!(ended.stdout.is_empty(), "{args}: no stdout");
     }
 }
 
@@ -287,9 +362,9 @@ fn the_relay_program_refuses_a_missing_or_bad_address() {
 /// host, so the bind fails.
 #[test]
 fn lan_tailcat_the_relay_program_exits_1_when_the_start_fails() {
-    let output = run_to_end(&["--listen", "192.0.2.1"]);
-    let stderr = lines_of(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr:?}");
+    let ended = run_to_end(&["--listen", "192.0.2.1"]);
+    let stderr = ended.stderr;
+    assert_eq!(ended.code, Some(1), "{stderr:?}");
     assert_eq!(stderr.len(), 1, "one stderr line: {stderr:?}");
-    assert!(output.stdout.is_empty(), "no stdout");
+    assert!(ended.stdout.is_empty(), "no stdout");
 }
