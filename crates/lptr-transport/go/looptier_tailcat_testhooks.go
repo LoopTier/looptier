@@ -280,8 +280,8 @@ func TailcatTestRelayAcceptHoldRelease() C.int {
 // the node.
 //
 // It returns 0 on success. It returns -1 for a failed start or for an
-// input that is no IPv4 address, with the error text in errOut. It
-// returns ERANGE when regionOut is too short.
+// input that is no IPv4 address. The error text then goes into errOut.
+// It returns ERANGE when regionOut is too short.
 //
 //export TailcatTestRelayStart
 func TailcatTestRelayStart(listen *C.char, regionOut *C.char, regionLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
