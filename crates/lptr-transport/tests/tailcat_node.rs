@@ -4055,6 +4055,12 @@ fn lan_tailscale_tunnel_a_node_reads_its_paths_and_its_relay_state() {
 /// with some margin.
 const PATH_CHANGE_WAIT: Duration = Duration::from_secs(20);
 
+/// The wait for the end of a gone tunnel out: three failed path reads.
+/// In the worst case the loss comes right after a passed read. The three
+/// failed reads then end 7 s, 12 s, and 17 s after it. The wait adds a
+/// margin.
+const TUNNEL_OUT_END_WAIT: Duration = Duration::from_secs(25);
+
 /// The code of the relay region of the test relay server.
 fn region_code(region: &str) -> String {
     let region: serde_json::Value = serde_json::from_str(region).expect("the region is JSON");
@@ -4086,7 +4092,7 @@ fn on_path(node: &TailcatNode, path: PathKind, relay: Option<&str>) -> bool {
 /// two reads. Two more reads keep that path. The lift of the hold gives
 /// `direct` with no relay at each end, so the read runs again. B has
 /// the latency of its tunnel out. The close of A then ends the tunnel.
-/// B lists A as `unknown` with no path within two reads.
+/// B lists A as `unknown` with no path after three failed reads.
 ///
 /// Falsification: let `read_client_path` give `direct` for a relayed
 /// path. The relay wait of B then goes RED. Let the watch thread read
@@ -4132,7 +4138,7 @@ fn lan_tailscale_tunnel_a_held_tunnel_reads_the_relay_and_a_lifted_one_reads_dir
         assert!(only_peer(&b).latency_ms.is_some(), "b has the latency");
         a.close().await;
         assert!(
-            wait_until(PATH_CHANGE_WAIT, || {
+            wait_until(TUNNEL_OUT_END_WAIT, || {
                 let peer = only_peer(&b);
                 peer.presence == "unknown" && peer.path.is_none()
             }),
@@ -4143,17 +4149,18 @@ fn lan_tailscale_tunnel_a_held_tunnel_reads_the_relay_and_a_lifted_one_reads_dir
     });
 }
 
-/// The row of a tunnel out ends within 20 s after the close of its
-/// server node. One failed read keeps the row.
+/// The row of a tunnel out ends within 25 s after the close of its
+/// server node, after three failed reads. Two failed reads keep the row.
 ///
 /// B dials A, so B has a tunnel out and no tunnel in. The test reads
-/// each report of B. After the close of A, a report first keeps the row
-/// `online` with its last path. Then the row reads `unknown` with no
-/// path within 20 s.
+/// each report of B. Each report follows one path read. The close of A
+/// starts right after a report, so the next read of B fails. After the
+/// close, two reports keep the row `online` with its last path. Then
+/// the row reads `unknown` with no path within 25 s.
 ///
-/// Falsification: let `take_read` remove the row at the first failed
-/// read. The first report after the close then reads `unknown`, and
-/// the check of the kept row goes RED.
+/// Falsification: let `take_read` remove the row at the second failed
+/// read in sequence. The second report after the close then reads
+/// `unknown`, and the check of the two kept rows goes RED.
 #[test]
 fn lan_tailscale_tunnel_a_tunnel_out_ends_after_the_close_of_its_server() {
     use lptr_transport::stack::{PeerSink, PeerUpdate};
@@ -4178,31 +4185,44 @@ fn lan_tailscale_tunnel_a_tunnel_out_ends_after_the_close_of_its_server() {
             let _ = sender.lock().map(|s| s.send(update));
         })));
         while reports.try_recv().is_ok() {}
-        let before = only_peer(&b);
+        // A report comes right after a path read. The next read starts
+        // one interval later.
+        let fresh = reports
+            .recv_timeout(PATH_INTERVAL * 2)
+            .expect("a report after a path read");
+        let before = fresh.peers.first().cloned().expect("one peer");
+        assert_eq!(before.presence, "online", "the last read passed");
+        let closing = Instant::now();
         a.close().await;
-        let closed = Instant::now();
+        println!("the close of a took {:?}", closing.elapsed());
         let mut seen = Vec::new();
         while let Ok(update) =
-            reports.recv_timeout(PATH_CHANGE_WAIT.saturating_sub(closed.elapsed()))
+            reports.recv_timeout(TUNNEL_OUT_END_WAIT.saturating_sub(closing.elapsed()))
         {
             let peer = update.peers.first().cloned().expect("one peer");
             let gone = peer.presence == "unknown";
-            seen.push(peer);
+            seen.push((closing.elapsed(), peer));
             if gone {
                 break;
             }
         }
-        let gone = seen.last().expect("a report after the close");
+        let (at, gone) = seen.last().expect("a report after the close");
         assert!(
             gone.presence == "unknown" && gone.path.is_none(),
-            "the row reads unknown within 20 s: {seen:?}"
+            "the row reads unknown within 25 s: {seen:?}"
         );
+        let kept: Vec<_> = seen[..seen.len() - 1]
+            .iter()
+            .map(|(_, peer)| peer)
+            .collect();
         assert!(
-            seen.first().is_some_and(|first| first.presence == "online"
-                && first.path == before.path
-                && first.relay == before.relay),
-            "the first failed read keeps the row: {seen:?}"
+            kept.len() >= 2
+                && kept.iter().all(|peer| peer.presence == "online"
+                    && peer.path == before.path
+                    && peer.relay == before.relay),
+            "two failed reads keep the row with its last values: {seen:?}"
         );
+        println!("the row ended {at:?} after the close start: {seen:?}");
         b.close().await;
     });
 }

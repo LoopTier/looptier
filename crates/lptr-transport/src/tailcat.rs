@@ -477,9 +477,12 @@ struct PathRow {
 struct OutPath {
     /// The values of the last passed read.
     row: PathRow,
-    /// True after one failed read that followed the last passed read.
-    missed: bool,
+    /// The count of failed reads in sequence after the last passed read.
+    misses: u8,
 }
+
+/// The count of failed path reads in sequence that ends a tunnel out.
+const OUT_READ_MISSES: u8 = 3;
 
 /// The state of the node behind one lock.
 struct Inner {
@@ -2288,20 +2291,23 @@ fn read_paths(shared: &Shared, end: Instant, first: usize) -> usize {
 
 /// Apply one path read of the tunnel out to `address`.
 ///
-/// A passed read sets the row. A tunnel out is up until two reads in
-/// sequence fail. After one failed read, the row keeps the values of
-/// the last passed read. The second failed read in sequence removes it.
+/// A passed read sets the row. A tunnel out is up until three reads in
+/// sequence fail. After one or two failed reads, the row keeps the
+/// values of the last passed read. The third failed read in sequence
+/// removes it.
 fn take_read(paths: &mut HashMap<String, OutPath>, address: String, read: Option<PathRow>) {
     match read {
         Some(row) => {
-            paths.insert(address, OutPath { row, missed: false });
+            paths.insert(address, OutPath { row, misses: 0 });
         }
-        None => match paths.get_mut(&address) {
-            Some(out) if !out.missed => out.missed = true,
-            _ => {
-                paths.remove(&address);
+        None => {
+            if let Some(out) = paths.get_mut(&address) {
+                out.misses = out.misses.saturating_add(1);
+                if out.misses >= OUT_READ_MISSES {
+                    paths.remove(&address);
+                }
             }
-        },
+        }
     }
 }
 
@@ -2533,7 +2539,7 @@ impl Drop for TailcatNode {
 mod tests {
     use super::{CAUSE_REFUSED, CAUSE_UNREACHABLE, LOG_LINE_BYTES, LineCut};
     use super::{MapRegion, RelayNode, handshake_is_fresh, in_paths_of, map_region_of, relay_text};
-    use super::{OutPath, PATH_BOUND, PathKind, PathRow, StatusRow, sweep, take_read};
+    use super::{PATH_BOUND, PathKind, PathRow, StatusRow, sweep, take_read};
     use super::{RESOLVING, cause_within, read_log_lines, resolve_on_thread};
     use std::collections::HashMap;
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -2613,15 +2619,20 @@ mod tests {
         assert_eq!(later.first().map(|(key, _)| *key), Some(next));
     }
 
-    /// One failed read keeps the row of a tunnel out with its last
-    /// values. A passed read after it starts the count again. Two failed
-    /// reads in sequence remove the row. A failed read with no row adds
-    /// none.
+    /// One or two failed reads keep the row of a tunnel out with its last
+    /// values. A passed read after them starts the count again. Three
+    /// failed reads in sequence remove the row. A failed read with no row
+    /// adds none.
     ///
-    /// Falsification: let `take_read` remove the row at the first failed
-    /// read. The first check then goes RED.
+    /// The reads are passed direct, failed, failed, and passed relay, as
+    /// at a move from a direct path to a relay. The row stays after the
+    /// second failed read, and the relay read then sets it.
+    ///
+    /// Falsification: let `take_read` remove the row at the second
+    /// failed read in sequence. The check after the second failed read
+    /// then goes RED.
     #[test]
-    fn a_tunnel_out_leaves_after_two_failed_reads_in_sequence() {
+    fn a_tunnel_out_leaves_after_three_failed_reads_in_sequence() {
         let address = "100.64.0.2".to_string();
         let relayed = PathRow {
             path: PathKind::Relay,
@@ -2634,25 +2645,34 @@ mod tests {
             latency_ms: Some(3),
         };
         let mut paths = HashMap::new();
+        take_read(&mut paths, address.clone(), Some(direct.clone()));
+        take_read(&mut paths, address.clone(), None);
+        assert_eq!(
+            paths.get(&address).map(|out| &out.row),
+            Some(&direct),
+            "one failed read keeps the last values"
+        );
+        take_read(&mut paths, address.clone(), None);
+        assert_eq!(
+            paths.get(&address).map(|out| &out.row),
+            Some(&direct),
+            "two failed reads in sequence keep the last values"
+        );
         take_read(&mut paths, address.clone(), Some(relayed.clone()));
+        assert_eq!(
+            paths.get(&address).map(|out| &out.row),
+            Some(&relayed),
+            "a passed read sets the row"
+        );
+        take_read(&mut paths, address.clone(), None);
         take_read(&mut paths, address.clone(), None);
         assert_eq!(
             paths.get(&address).map(|out| &out.row),
             Some(&relayed),
-            "one failed read keeps the last values"
-        );
-        take_read(&mut paths, address.clone(), Some(direct.clone()));
-        take_read(&mut paths, address.clone(), None);
-        assert_eq!(
-            paths.get(&address),
-            Some(&OutPath {
-                row: direct,
-                missed: true
-            }),
-            "a passed read starts the count again"
+            "the count started again at the passed read"
         );
         take_read(&mut paths, address.clone(), None);
-        assert!(paths.is_empty(), "two failed reads remove the row");
+        assert!(paths.is_empty(), "three failed reads remove the row");
         take_read(&mut paths, address, None);
         assert!(paths.is_empty(), "a failed read adds no row");
     }
