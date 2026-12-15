@@ -19,11 +19,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // SAFETY: these functions are exports of the overlay file
 // `go/looptier_tailcat_testhooks.go` of the transport crate. Each one
-// takes buffers with their length, and it writes at most that length
-// into a buffer. The tests of this crate turn the test hooks of the
+// takes C strings that end with a NUL byte, and buffers with their
+// length. It writes at most that length into a buffer. The tests of this crate turn the test hooks of the
 // transport crate on, so the archive holds each export.
 unsafe extern "C" {
     fn TailcatTestRelayStart(
+        listen: *const c_char,
         region_out: *mut c_char,
         region_len: c_int,
         err_out: *mut c_char,
@@ -94,9 +95,11 @@ impl TestRelay {
     fn start_with(two: bool) -> Self {
         let mut out = vec![0u8; TEXT_BUFFER];
         let mut err = vec![0u8; TEXT_BUFFER];
-        // SAFETY: both buffers are writable and carry their true length.
+        // SAFETY: the address ends with a NUL byte. Both buffers are
+        // writable and carry their true length.
         let rc = unsafe {
             TailcatTestRelayStart(
+                c"127.0.0.1".as_ptr(),
                 out.as_mut_ptr().cast(),
                 TEXT_BUFFER as c_int,
                 err.as_mut_ptr().cast(),

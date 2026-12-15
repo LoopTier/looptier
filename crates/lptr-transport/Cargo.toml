@@ -52,6 +52,14 @@ easytier-test-hooks = []
 [lints]
 workspace = true
 
+# Test only. The test relay server for a live run on hosts. Its tests
+# run the built program. The dev dependency below turns both features
+# on for the examples and the tests of this crate. A plain build of the
+# crate builds no example.
+[[example]]
+name = "tailcat_test_relay"
+required-features = ["tsnet-test-hooks", "net-tailcat"]
+
 [dependencies]
 # The line catalog and the emit macro of the service log.
 lptr-log = { path = "../lptr-log" }

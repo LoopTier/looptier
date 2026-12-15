@@ -47,6 +47,7 @@ use control::ControlFixture;
 // into a buffer.
 unsafe extern "C" {
     fn TailcatTestRelayStart(
+        listen: *const c_char,
         region_out: *mut c_char,
         region_len: c_int,
         err_out: *mut c_char,
@@ -355,9 +356,10 @@ fn plain_call(call: impl FnOnce(*mut c_char, c_int) -> c_int) -> Result<(), (c_i
 
 /// Start the test relay server, and give the JSON text of its region.
 fn start_test_relay() -> String {
-    // SAFETY: both buffers are writable and carry their true length.
+    // SAFETY: the address ends with a NUL byte. Both buffers are
+    // writable and carry their true length.
     text_call(TEXT_BUFFER, |out, len, err, err_len| unsafe {
-        TailcatTestRelayStart(out, len, err, err_len)
+        TailcatTestRelayStart(c"127.0.0.1".as_ptr(), out, len, err, err_len)
     })
     .unwrap_or_else(|(rc, e)| panic!("the test relay must start: code {rc}: {e}"))
 }

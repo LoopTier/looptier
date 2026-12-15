@@ -270,29 +270,39 @@ func TailcatTestRelayAcceptHoldRelease() C.int {
 }
 
 // TailcatTestRelayStart starts one relay server and one STUN server on
-// the loopback address.
+// the IPv4 address in listen. A test passes the loopback address
+// 127.0.0.1. The program of a live run passes an address of its host.
 //
 // Both take a free port. The JSON text of the relay region goes into
 // regionOut, a buffer of regionLen bytes. The region names the relay
 // server by its address, its two ports, and the hash of its
-// certificate.
+// certificate. The address is the host name and the IPv4 address of
+// the node.
 //
-// It returns 0 on success. It returns -1 for a failed start, with the
-// error text in errOut. It returns ERANGE when regionOut is too short.
+// It returns 0 on success. It returns -1 for a failed start or for an
+// input that is no IPv4 address, with the error text in errOut. It
+// returns ERANGE when regionOut is too short.
 //
 //export TailcatTestRelayStart
-func TailcatTestRelayStart(regionOut *C.char, regionLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
+func TailcatTestRelayStart(listen *C.char, regionOut *C.char, regionLen C.int, errOut *C.char, errLen C.int) (rc C.int) {
 	defer recoverTailcat(&rc, errOut, errLen)
+	ip, err := netip.ParseAddr(C.GoString(listen))
+	if err != nil || !ip.Is4() || ip.IsUnspecified() {
+		return failTailcat(errOut, errLen, fmt.Errorf("the listen address %q is no IPv4 address of a host", C.GoString(listen)))
+	}
+	live, err := net.Listen("tcp4", netip.AddrPortFrom(ip, 0).String())
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
 	d := derpserver.New(key.NewNode(), logger.Discard)
-	hs := httptest.NewUnstartedServer(derpserver.Handler(d))
-	ln := &relayListener{live: hs.Listener, addr: hs.Listener.Addr()}
-	hs.Listener = ln
+	ln := &relayListener{live: live, addr: live.Addr()}
+	hs := &httptest.Server{Listener: ln, Config: &http.Server{Handler: derpserver.Handler(d)}}
 	// The relay protocol upgrades an HTTP/1.1 connection. HTTP/2 stays
 	// off, as on a relay server of the library.
 	hs.Config.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
 	hs.Config.ErrorLog = logger.StdLogger(logger.Discard)
 	hs.StartTLS()
-	stunConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	stunConn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
 	if err != nil {
 		hs.Close()
 		d.Close()
@@ -307,12 +317,12 @@ func TailcatTestRelayStart(regionOut *C.char, regionLen C.int, errOut *C.char, e
 		Nodes: []*tailcfg.DERPNode{{
 			Name:       "test1",
 			RegionID:   testRelayRegionID,
-			HostName:   "127.0.0.1",
-			IPv4:       "127.0.0.1",
+			HostName:   ip.String(),
+			IPv4:       ip.String(),
 			IPv6:       "none",
 			DERPPort:   hs.Listener.Addr().(*net.TCPAddr).Port,
 			STUNPort:   stunConn.LocalAddr().(*net.UDPAddr).Port,
-			STUNTestIP: "127.0.0.1",
+			STUNTestIP: ip.String(),
 			CertName:   fmt.Sprintf("sha256-raw:%02x", hash),
 		}},
 	}
