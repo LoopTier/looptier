@@ -889,7 +889,7 @@ async fn ping_over_cat_passes(dir: &Path, peer: &str, bound: Duration) -> bool {
 /// one time, in English. B keeps its tunnel address.
 ///
 /// B checks the saved offer of A against its new relay source and
-/// blocks it, so the node of B lists no peer. A gets the new offer of B
+/// blocks it. So the node of B lists no peer. A gets the new offer of B
 /// and refuses it with `relay_differs`. The old token of B passed the
 /// same check, so the refused offer holds a new token. A keeps the old
 /// token of B. That saved offer still passes the check of A, so A does
