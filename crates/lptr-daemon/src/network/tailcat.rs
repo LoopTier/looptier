@@ -3473,6 +3473,105 @@ mod tests {
         case.end();
     }
 
+    /// The saved offer of a Point is blocked. The node then opens an
+    /// exchange with that Point, and the Point answers with a token on
+    /// another relay server. Check two refuses the answer. After the
+    /// exchange, the block and its cause stay. A list that the node gets
+    /// after the exchange holds no entry of that Point.
+    ///
+    /// Falsification: let `PathOffers::take_offer` remove the cause on
+    /// each refused end too. The cause is then gone after the exchange,
+    /// and the cause assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_refused_answer_to_an_opener_keeps_the_block_and_its_cause() {
+        let case = FollowCase::start();
+        let kept = case.kept.device_id.clone();
+        let other = other_relay_token(&case);
+        set_saved_token(&case, &kept, &other);
+        let end = answer_and_settle(&case, &kept, offer_body("tailcat", &other));
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(case.paths.offers().blocked(&kept), "the Point is blocked");
+        assert!(
+            wait_for_list(&case, &["gone"]),
+            "the node holds no entry of the blocked Point: {:?}",
+            case.names()
+        );
+
+        let own = case.paths.own_side().expect("the node runs");
+        let mut stream = FakeStream::new(vec![offer_body("tailcat", &other)]);
+        let end = case.runtime.block_on(async {
+            let end = case
+                .paths
+                .offers()
+                .open(&mut stream, &own, &kept, &live())
+                .await;
+            case.paths.settle(&kept, end).await;
+            end
+        });
+        assert_eq!(stream.sent.len(), 1, "the opener sent its offer");
+        assert_eq!(end, ExchangeEnd::Refused(OfferFault::RelayDiffers));
+        assert!(
+            case.paths.offers().blocked(&kept),
+            "the refused answer keeps the block"
+        );
+        assert_eq!(
+            case.paths.offers().cause_of(&kept),
+            Some(CAUSE_RELAY_DIFFERS),
+            "the refused answer keeps the cause"
+        );
+        case.submit();
+        assert_eq!(
+            case.names(),
+            ["gone"],
+            "the submitted list holds no entry of the blocked Point"
+        );
+        let file = load_peer(case.tmp.path(), &kept).expect("the peer file stays");
+        assert_eq!(**file.peer_token(), other, "the saved offer stays");
+        case.end();
+    }
+
+    /// The dial of a Tailcat candidate runs on the closed Tailcat node.
+    /// The saved offer of the Point is blocked, and its peer file does
+    /// not parse. The dial reads no saved offer, so the file stays. The
+    /// same dial with no block reads the file, and the read deletes it.
+    ///
+    /// Falsification: move the read of the block in `dial_tailcat` below
+    /// its Tailcat arm. The blocked dial then reads the file, and the
+    /// first file assertion goes RED.
+    #[test]
+    fn lan_tailcat_a_dial_of_a_blocked_point_reads_no_saved_offer() {
+        let case = FollowCase::start();
+        assert!(case.stack.as_tailcat().is_some(), "the stack is a node");
+        let kept = case.kept.device_id.clone();
+        let path = peer_path(case.tmp.path(), &kept);
+        std::fs::write(&path, b"not a peer file").unwrap();
+        case.paths.offers().block_for_test(&kept);
+        let dial = |paths: &TailcatPaths| {
+            case.runtime.block_on(crate::dial_tailcat(
+                &*case.stack,
+                Some(case.tmp.path()),
+                paths,
+                &kept,
+                "127.0.0.1",
+                lptr_transport::DEFAULT_PORT,
+            ))
+        };
+        assert!(dial(&case.paths).is_none(), "a blocked Point gets no dial");
+        assert!(
+            path.exists(),
+            "the dial of a blocked Point reads no saved offer"
+        );
+
+        let open_dir = tempfile::TempDir::new().unwrap();
+        let open = TailcatPaths::new(Arc::clone(&case.store), open_dir.path());
+        assert!(dial(&open).is_none(), "a peer file that does not parse");
+        assert!(
+            !path.exists(),
+            "the dial with no block reads the saved offer"
+        );
+        case.end();
+    }
+
     /// The node of the profile starts again on another relay server. Each
     /// saved offer of the old relay server then fails check two, so the
     /// start blocks it. The new node holds no entry, and each peer file
