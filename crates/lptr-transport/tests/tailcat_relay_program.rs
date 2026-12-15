@@ -87,7 +87,9 @@ fn other_address() -> Ipv4Addr {
             _ => None,
         });
     routed.unwrap_or_else(|| {
-        eprintln!("this host has no address that is not a loopback address: the test uses 127.0.0.2");
+        eprintln!(
+            "this host has no address that is not a loopback address: the test uses 127.0.0.2"
+        );
         Ipv4Addr::new(127, 0, 0, 2)
     })
 }
@@ -186,7 +188,10 @@ fn stun_answers(addr: SocketAddr) -> bool {
     let mut answer = [0u8; 512];
     match socket.recv_from(&mut answer) {
         Ok((n, from)) => {
-            from == addr && n >= 20 && answer[..2] == [0x01, 0x01] && answer[8..20] == STUN_REQUEST[8..20]
+            from == addr
+                && n >= 20
+                && answer[..2] == [0x01, 0x01]
+                && answer[8..20] == STUN_REQUEST[8..20]
         }
         Err(_) => false,
     }
