@@ -2347,6 +2347,181 @@ mod tests {
         (Arc::new(stack), node)
     }
 
+    /// A stack double for the overlay accept loop. It holds a real node,
+    /// so the loop takes the double as a Tailcat node. Each listen gives
+    /// the next connection that the test sent. A listen fails after the
+    /// test drops its sender, and the loop then ends.
+    struct AcceptDouble {
+        /// The node that the double names.
+        node: Arc<dyn lptr_transport::stack::NetworkStack>,
+        /// The connections of the test, in order.
+        conns: tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<lptr_transport::stack::OverlayAccept>,
+        >,
+    }
+
+    impl lptr_transport::stack::NetworkStack for AcceptDouble {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async move {
+                self.conns
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(lptr_transport::TransportError::AllAddressesUnreachable)
+            })
+        }
+        fn is_closed(&self) -> bool {
+            true
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+        fn as_tailcat(&self) -> Option<&lptr_transport::tailcat::TailcatNode> {
+            self.node.as_tailcat()
+        }
+    }
+
+    /// The bound of each wait of the accept loop test.
+    const ACCEPT_WAIT: Duration = Duration::from_secs(10);
+
+    /// Give the accept loop one connection, and dial over it as `signer`
+    /// with a linked handshake. Give the end of the dialer.
+    async fn dial_accept_loop(
+        conns: &tokio::sync::mpsc::UnboundedSender<lptr_transport::stack::OverlayAccept>,
+        daemon: &crate::Daemon,
+        signer: Arc<dyn lptr_identity::DeviceSigner>,
+    ) -> tokio_rustls::client::TlsStream<tokio::io::DuplexStream> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        conns
+            .send(lptr_transport::stack::OverlayAccept {
+                conn: Box::new(server_io),
+                peer_address: Some("100.64.0.9".to_string()),
+            })
+            .expect("the accept loop takes the connection");
+        let policy = lptr_secure::ClientPolicy::Target(daemon.identity().device_id().clone());
+        let config = lptr_secure::client_config(signer, policy).expect("the dial configuration");
+        let dialed = tokio::time::timeout(
+            ACCEPT_WAIT,
+            lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+        )
+        .await
+        .expect("the handshake ends inside its bound")
+        .expect("the handshake passes");
+        dialed.0
+    }
+
+    /// The overlay accept loop of a Tailcat node refuses a linked Point
+    /// whose saved offer is blocked. It admits a linked Point with no
+    /// block.
+    ///
+    /// The loop runs on a stack double that names a real node. Both
+    /// Points are linked, so each handshake passes. The loop then closes
+    /// the connection of the blocked Point, and that Point has no
+    /// Session. The Point with no block gets a Session.
+    ///
+    /// Falsification: remove the call of `overlay_admits` from the accept
+    /// loop. The connection of the blocked Point then stays open, and
+    /// the check of the close goes RED.
+    #[test]
+    fn lan_tailcat_the_accept_loop_refuses_a_blocked_point() {
+        use lptr_identity::DeviceSigner as _;
+        use tokio::io::AsyncReadExt as _;
+        let (node, _) = start_closed_node();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let daemon = Arc::new(crate::Daemon::start(tmp.path().to_path_buf()).unwrap());
+            let blocked = Arc::new(lptr_identity::SoftwareSigner::generate().unwrap());
+            let open = Arc::new(lptr_identity::SoftwareSigner::generate().unwrap());
+            let mut ids = Vec::new();
+            for (signer, name) in [(&blocked, "blocked"), (&open, "open")] {
+                let spki = signer.public_key();
+                let id = lptr_identity::DeviceId::from_spki(spki.as_bytes());
+                daemon
+                    .trust_store()
+                    .lock()
+                    .unwrap()
+                    .insert(lptr_trust::store::PeerRecord {
+                        device_id: id.clone(),
+                        public_key_spki: spki,
+                        display_name: name.to_string(),
+                        linked_at: 1000,
+                        last_seen: 1000,
+                        control_grant: None,
+                        control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+                    })
+                    .unwrap();
+                ids.push(id);
+            }
+            daemon.tailcat_paths().offers().block_for_test(&ids[0]);
+            let configs = lptr_secure::ServerConfigs::new(
+                daemon.identity().signer(),
+                Arc::new(crate::TrustPeerLookup::new(Arc::clone(
+                    daemon.trust_store(),
+                ))),
+                Arc::new(crate::TrustLinkGate::new(Arc::clone(daemon.link_manager()))),
+            )
+            .unwrap();
+            daemon.set_handshake_materials(lptr_transport::DEFAULT_PORT, Arc::new(configs));
+            let (conns, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let stack = Arc::new(AcceptDouble {
+                node: Arc::clone(&node),
+                conns: tokio::sync::Mutex::new(receiver),
+            });
+            let task = daemon
+                .spawn_overlay_accept(stack, "cat".to_string())
+                .expect("the accept loop starts");
+            let has_session =
+                |id: &lptr_identity::DeviceId| daemon.sessions().lock().unwrap().get(id).is_some();
+
+            let mut refused = dial_accept_loop(&conns, &daemon, blocked).await;
+            let mut byte = [0u8; 1];
+            let end = tokio::time::timeout(ACCEPT_WAIT, refused.read(&mut byte)).await;
+            assert!(
+                matches!(end, Ok(Ok(0) | Err(_))),
+                "the loop closes the connection of the blocked Point: {end:?}"
+            );
+            assert!(!has_session(&ids[0]), "the blocked Point has no Session");
+
+            let _admitted = dial_accept_loop(&conns, &daemon, open).await;
+            let started = std::time::Instant::now();
+            while !has_session(&ids[1]) && started.elapsed() < ACCEPT_WAIT {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(has_session(&ids[1]), "a Point with no block gets a Session");
+            assert!(
+                !has_session(&ids[0]),
+                "the blocked Point still has no Session"
+            );
+            drop(conns);
+            task.abort();
+        });
+    }
+
     /// Two calls of the peer list run at one time. The first one stops
     /// after its read of the saved peers, with one peer. A second peer is
     /// then saved, and its call of the peer list runs. The first call
