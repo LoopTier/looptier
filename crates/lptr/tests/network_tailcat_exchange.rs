@@ -24,6 +24,7 @@ use lptr_daemon::network::hints::HintStore;
 use lptr_daemon::network::tailcat::{
     PathStop, PeerFile, load_peer, offer_mark, read_keys, save_region,
 };
+use lptr_daemon::watch::Source;
 use lptr_daemon::{StreamEvent, StreamHandle};
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
 use lptr_proto::{PATH_BODY_MAX_BYTES, PATH_NETWORK_TAILCAT, PathMsg, encode_path_msg};
@@ -31,7 +32,8 @@ use lptr_secure::{ClientPolicy, DialKind};
 use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::{ConnResult, NetworkStack};
 use lptr_transport::tailcat::{
-    DIAL_BOUND, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay, client_public_key, new_keys,
+    DIAL_BOUND, PATH_INTERVAL, TailcatConfig, TailcatNode, TailcatPeer, TailcatRelay,
+    client_public_key, new_keys,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2886,17 +2888,23 @@ fn one_row_in(
 /// Within 10 s, the watch prints one `updated` row with the `direct`
 /// path. Until 30 s after the lift, only the latency of the tunnel
 /// changes, and the watch prints no other row. The test then sets the
-/// knob again. Within
+/// knob again, 100 ms before the start of a path read of A. Within
 /// 15 s, the watch prints one `updated` row with the `relay` path and
 /// the code of the test region. In 20 s, it prints no other row, so no
 /// row with `unknown`. The watch still runs at the end.
 ///
+/// The time of the knob is the worst time. After the last answer on a
+/// direct path, the library tries only that path for some seconds. So
+/// the next two reads of A can fail. A runs in the test process, and its
+/// Service publishes one peer change after each path read. The test
+/// reads that change, and then it waits one read interval less 100 ms.
+///
 /// Falsification: let the watch view count the latency as a change.
 /// The read of the direct step goes RED. Let the node send no report
 /// after a path read. The wait for the first `updated` row goes RED.
-/// Let a tunnel out leave at the first failed read. The move back to
-/// the relay can then print an `unknown` row, and the last step goes
-/// RED.
+/// Let a tunnel out leave at the second failed read in sequence. The
+/// move back to the relay then prints an `unknown` row in most runs,
+/// and the last step goes RED.
 #[test]
 fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
     run_case(|relay| async move {
@@ -2909,6 +2917,8 @@ fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
         );
         let dir = two.a.dir().to_path_buf();
         let relay_code = code.clone();
+        let hub = Arc::clone(two.a.daemon().changes());
+        let runtime = tokio::runtime::Handle::current();
         let (snapshot, direct, relayed, running) = tokio::task::spawn_blocking(move || {
             let mut watch = common::watch::WatchChild::spawn(
                 &dir,
@@ -2929,7 +2939,14 @@ fn lan_tailcat_the_watch_prints_a_move_from_relay_to_direct() {
                         && row["row"]["path"] == "direct"
                 },
             );
-            // Step 4: the knob again, then 20 s with one row.
+            // Step 4: the knob again, 100 ms before a read start, then
+            // 20 s with one row.
+            let mut reports = hub.subscribe(&[Source::Peers]);
+            runtime
+                .block_on(tokio::time::timeout(PATH_INTERVAL * 2, reports.next()))
+                .expect("A reports a path read inside two intervals")
+                .expect("the hub gives the report");
+            std::thread::sleep(PATH_INTERVAL - Duration::from_millis(100));
             let _again = ForceRelay::on();
             let relayed = one_row_in(
                 &mut watch,
