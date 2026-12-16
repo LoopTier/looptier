@@ -129,6 +129,17 @@ max-threads = 1
 filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover) | binary_id(=lptr::network_late_join)"
 test-group = "easytier-seed"
 
+# Quarantine list. A listed test fails at times, and its fix is not in
+# yet. nextest runs a listed test again up to 2 times. No other test
+# gets a retry. Each listed test has one override of the form below,
+# with the full name of the test. The evidence profile and the fast
+# profile inherit it. The commit of the fix removes the override. The
+# list is empty now.
+#
+# [[profile.default.overrides]]
+# filter = "test(=<full name of the test>)"
+# retries = 2
+
 [profile.evidence]
 fail-fast = false
 failure-output = "immediate-final"
@@ -153,3 +164,21 @@ test-group = "easytier-seed"
 
 [profile.evidence.junit]
 path = "junit.xml"
+
+# The fast profile runs every test outside the three serial test
+# groups: tsnet-node, dnssd, and easytier-seed. It inherits every
+# override of the default profile. Each test therefore keeps its
+# group, its test slots, and its stop time.
+#
+# The `group()` predicate works only on the command line. The default
+# filter therefore holds the filters of the three group overrides
+# above, in the same order. Keep each part equal to its override. A
+# change of a group filter changes its part here in the same commit.
+#
+# The serial tests of one binary run with this default filter turned
+# off for one call. `default()` still means this default filter:
+#
+#   cargo nextest run <crates> --profile fast --ignore-default-filter \
+#     -E 'binary_id(=<crate>::<binary>) & not default()'
+[profile.fast]
+default-filter = "not ((binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login) | binary_id(=lptr::network_tailscale_manage) | binary_id(=lptr::network_tailcat_exchange) | binary_id(=lptr::network_tailcat_relay) | test(/^lan_tailscale_/) | test(/^lan_tailcat_/) | test(/::lan_tailcat_/)) | (test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(/::lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))) | (binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover) | binary_id(=lptr::network_late_join)))"
