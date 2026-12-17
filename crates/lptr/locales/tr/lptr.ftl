@@ -707,6 +707,21 @@ error-service-busy = hizmet bağlantıyı kabul etmedi. Şununla yeniden başlat
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = eş URL'si { $url } iki kez görünüyor
+error-network-type-exists = bu noktada zaten { $type } türünde bir ağ var. Bir nokta bu türde yalnızca bir ağ barındırabilir.
+error-network-type-unsupported = { $name } ağı bir Tailcat ağıdır ve bu ağ üzerinden bağlantı kurulamaz. Noktaları Local, Tailscale veya EasyTier üzerinden bağlayın.
+usage-network-relay = "{ $value }" aktarma değeri "public" veya bir DNS adı değil
+msg-network-add-tailcat-help = Bir Tailcat ağı ekleyin. Hesap veya kontrol sunucusu gerektirmez.
+msg-network-add-relay-help = Aktarma kaynağı: Tailscale'in ücretsiz aktarma sunucuları için "public" veya kendi aktarma sunucunuzun DNS adı. Varsayılan değer "public" olarak ayarlanır.
+msg-network-tailcat-notice =
+    notice: bu ağ Tailscale'in ücretsiz aktarma sunucularını (tailcat.dev) kullanır.
+      Bu sunucular veri hızını sınırlar ve kesintisiz çalışma garantisi vermez. Tailscale erişimi istediği zaman sonlandırabilir.
+      Bir aktarma sunucusu, noktalarınızın tünel anahtarlarını, ağ adreslerini ve veri aktarım zamanlarını görür.
+      Verilerinizi okuyamaz: LoopTier tüm verileri uçtan uca şifreler.
+      Kendi aktarma sunucunuz için: lptr network set <name> --relay <host>
+label-cause = Neden
+label-tunnel-address = Tünel adresi
+label-relay = Aktarma
+label-relay-region = Aktarma bölgesi
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = "{ $name }" yeniden başlatıldı ({ $state })
 msg-network-sessions-closed = sonlandırılan oturum sayısı: { $count }
@@ -752,3 +767,10 @@ error-logout-failed = oturum kapatılamadı: { $detail }. Düğüm anahtarı kon
 error-needs-auth = "{ $name }" ağı { $state } durumunda. Oturum açmak için `lptr network login { $name }` komutunu çalıştırın.
 error-control-server-change = bir ağın kontrol sunucusu değiştirilemez. `lptr network logout` ve ardından `lptr network login` komutunu veya `lptr network remove` ve ardından `lptr network add` komutunu çalıştırın.
 msg-network-set-hostname-help = Bir Tailscale düğümünün yeni ana makine adı. Düğüm bu adı çalışırken uygular ve oturumları devam eder.
+msg-network-set-relay-help = Bir Tailcat ağının yeni aktarma kaynağı: Tailscale'in ücretsiz aktarma sunucuları için "public" veya kendi aktarma sunucunuzun DNS adı. Tünel sunucusu yeniden başlar.
+msg-network-relay-changed =
+    warning: bu ağın belirteci değişti. Yalnızca eski belirteci olan bir noktada Tailcat yolu bulunmaz.
+      Bağlı her nokta aynı aktarma kaynağını gerektirir. O zamana kadar her nokta diğerinin teklifini "relay_differs" nedeniyle reddeder.
+error-join-failed-relay-saved =
+    katılma başarısız oldu: { $detail }. Yeni aktarma kaynağı kaydedildi ve sonraki başlatmada kullanılır.
+    { msg-network-relay-changed }

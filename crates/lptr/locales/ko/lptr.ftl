@@ -713,6 +713,21 @@ error-service-busy = 서비스가 연결을 수락하지 않았습니다. 다음
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = 상대방 URL { $url }이(가) 두 번 나타납니다
+error-network-type-exists = 이 포인트에는 이미 { $type } 네트워크가 있습니다. 포인트는 이 유형의 네트워크를 하나만 가질 수 있습니다.
+error-network-type-unsupported = 네트워크 { $name }은(는) Tailcat 네트워크이며 이 네트워크에서는 링크를 설정할 수 없습니다. Local, Tailscale 또는 EasyTier를 통해 포인트를 링크하세요.
+usage-network-relay = 릴레이 값 "{ $value }"은(는) "public"도 DNS 이름도 아닙니다
+msg-network-add-tailcat-help = Tailcat 네트워크를 추가합니다. 계정이나 제어 서버가 필요하지 않습니다.
+msg-network-add-relay-help = 릴레이 소스입니다. Tailscale의 무료 릴레이 서버를 사용하려면 "public"을, 자체 릴레이 서버를 사용하려면 해당 DNS 이름을 지정합니다. 기본값은 "public"입니다.
+msg-network-tailcat-notice =
+    notice: 이 네트워크는 Tailscale의 무료 릴레이 서버(tailcat.dev)를 사용합니다.
+      이 서버는 데이터 전송 속도를 제한하며 가동 시간을 보장하지 않습니다. Tailscale은 언제든지 접근을 종료할 수 있습니다.
+      릴레이 서버는 포인트의 터널 키, 네트워크 주소 및 통신 시점을 볼 수 있습니다.
+      데이터를 읽을 수는 없습니다. LoopTier는 모든 데이터를 종단 간 암호화합니다.
+      자체 릴레이 서버 사용: lptr network set <name> --relay <host>
+label-cause = 원인
+label-tunnel-address = 터널 주소
+label-relay = 릴레이
+label-relay-region = 릴레이 지역
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = "{ $name }"을(를) 다시 시작했습니다 ({ $state })
 msg-network-sessions-closed = 종료한 세션: { $count }개
@@ -758,3 +773,10 @@ error-logout-failed = 로그아웃 실패: { $detail }. 노드 키는 제어 서
 error-needs-auth = 네트워크 "{ $name }"이(가) { $state } 상태입니다. 로그인하려면 `lptr network login { $name }`를 실행하세요.
 error-control-server-change = 네트워크의 제어 서버는 변경할 수 없습니다. `lptr network logout`을 실행한 후 `lptr network login`을 실행하거나, `lptr network remove`를 실행한 후 `lptr network add`를 실행하세요.
 msg-network-set-hostname-help = Tailscale 노드의 새 호스트 이름입니다. 노드에 즉시 적용되며 해당 세션은 유지됩니다.
+msg-network-set-relay-help = Tailcat 네트워크의 새 릴레이 소스입니다. Tailscale의 무료 릴레이 서버를 사용하려면 "public"을, 자체 릴레이 서버를 사용하려면 해당 DNS 이름을 지정합니다. 터널 서버가 다시 시작됩니다.
+msg-network-relay-changed =
+    warning: 이 네트워크의 토큰이 변경되었습니다. 이전 토큰만 가진 포인트에는 Tailcat 경로가 없습니다.
+      링크된 각 포인트에는 동일한 릴레이 소스가 필요합니다. 그때까지 각 포인트는 상대방의 제안을 "relay_differs" 원인으로 거부합니다.
+error-join-failed-relay-saved =
+    참여에 실패했습니다: { $detail }. 새 릴레이 소스가 저장되었으며 다음 시작 시 사용됩니다.
+    { msg-network-relay-changed }

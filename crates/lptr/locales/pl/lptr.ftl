@@ -718,6 +718,21 @@ error-service-busy = usługa nie przyjęła połączenia. Uruchom ją ponownie z
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = adres URL węzła { $url } występuje dwukrotnie
+error-network-type-exists = ten punkt ma już sieć typu { $type }. Punkt może mieć tylko jedną sieć tego typu.
+error-network-type-unsupported = sieć { $name } jest siecią Tailcat i nie pozwala na utworzenie powiązania. Utwórz powiązanie między punktami przez Local, Tailscale lub EasyTier.
+usage-network-relay = wartość przekaźnika „{ $value }” nie jest ani "public", ani nazwą DNS
+msg-network-add-tailcat-help = dodaj sieć Tailcat. Nie wymaga ona konta ani serwera sterowania.
+msg-network-add-relay-help = źródło przekaźników: "public" oznacza bezpłatne serwery przekaźnikowe Tailscale; można też podać nazwę DNS własnego serwera przekaźnikowego. Wartość domyślna to "public".
+msg-network-tailcat-notice =
+    notice: ta sieć używa bezpłatnych serwerów przekaźnikowych Tailscale (tailcat.dev).
+      Ograniczają one szybkość transmisji danych i nie gwarantują dostępności. Tailscale może zakończyć dostęp w dowolnej chwili.
+      Serwer przekaźnikowy widzi klucze tunelu, adresy sieciowe i czas transmisji danych punktów użytkownika.
+      Nie może odczytać danych: LoopTier szyfruje wszystkie dane od końca do końca.
+      Własny serwer przekaźnikowy: lptr network set <name> --relay <host>
+label-cause = Przyczyna
+label-tunnel-address = Adres tunelu
+label-relay = Przekaźnik
+label-relay-region = Region przekaźnika
 msg-network-state = „{ $name }”: { $state }
 msg-network-restarted = uruchomiono ponownie „{ $name }” ({ $state })
 msg-network-sessions-closed = zamknięte sesje: { $count }
@@ -763,3 +778,10 @@ error-logout-failed = wylogowanie nie powiodło się: { $detail }. Klucz węzła
 error-needs-auth = sieć „{ $name }” ma stan { $state }. Aby się zalogować, uruchom `lptr network login { $name }`.
 error-control-server-change = nie można zmienić serwera sterowania sieci. Uruchom `lptr network logout`, a następnie `lptr network login`, albo uruchom `lptr network remove`, a następnie `lptr network add`.
 msg-network-set-hostname-help = nowa nazwa hosta węzła Tailscale. Węzeł zastosuje ją natychmiast, a jego sesje pozostaną aktywne.
+msg-network-set-relay-help = nowe źródło przekaźników sieci Tailcat: "public" oznacza bezpłatne serwery przekaźnikowe Tailscale; można też podać nazwę DNS własnego serwera przekaźnikowego. Serwer tunelu zostanie uruchomiony ponownie.
+msg-network-relay-changed =
+    warning: token tej sieci zmienił się. Punkt, który ma tylko stary token, nie ma ścieżki Tailcat.
+      Każdy powiązany punkt wymaga tego samego źródła przekaźników. Do tego czasu każdy punkt odrzuca ofertę drugiego z przyczyną "relay_differs".
+error-join-failed-relay-saved =
+    dołączenie nie powiodło się: { $detail }. Nowe źródło przekaźników jest zapisane i zostanie użyte przy następnym uruchomieniu.
+    { msg-network-relay-changed }

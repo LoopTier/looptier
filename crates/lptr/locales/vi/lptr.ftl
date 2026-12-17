@@ -714,6 +714,21 @@ error-service-busy = dịch vụ không chấp nhận kết nối. Hãy khởi �
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = URL thiết bị ngang hàng { $url } xuất hiện hai lần
+error-network-type-exists = điểm này đã có một mạng loại { $type }. Một điểm chỉ có thể có một mạng thuộc loại này.
+error-network-type-unsupported = mạng { $name } là mạng Tailcat và không cho phép thiết lập liên kết qua mạng này. Hãy liên kết các điểm qua Local, Tailscale hoặc EasyTier.
+usage-network-relay = giá trị chuyển tiếp "{ $value }" không phải là "public" hay tên DNS
+msg-network-add-tailcat-help = Thêm mạng Tailcat. Mạng này không cần tài khoản hay máy chủ điều khiển.
+msg-network-add-relay-help = Nguồn chuyển tiếp: "public" cho các máy chủ chuyển tiếp miễn phí của Tailscale, hoặc tên DNS của máy chủ chuyển tiếp riêng. Mặc định là "public".
+msg-network-tailcat-notice =
+    notice: mạng này dùng các máy chủ chuyển tiếp miễn phí của Tailscale (tailcat.dev).
+      Các máy chủ này giới hạn tốc độ dữ liệu và không bảo đảm thời gian hoạt động. Tailscale có thể ngừng cho phép truy cập bất cứ lúc nào.
+      Máy chủ chuyển tiếp thấy khóa đường hầm, địa chỉ mạng và thời điểm truyền dữ liệu của các điểm của bạn.
+      Máy chủ không thể đọc dữ liệu của bạn: LoopTier mã hóa đầu cuối tất cả dữ liệu.
+      Máy chủ chuyển tiếp riêng: lptr network set <name> --relay <host>
+label-cause = Nguyên nhân
+label-tunnel-address = Địa chỉ đường hầm
+label-relay = Chuyển tiếp
+label-relay-region = Vùng chuyển tiếp
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = đã khởi động lại "{ $name }" ({ $state })
 msg-network-sessions-closed = số phiên đã kết thúc: { $count }
@@ -759,3 +774,10 @@ error-logout-failed = đăng xuất thất bại: { $detail }. Khóa của nút 
 error-needs-auth = mạng "{ $name }" đang ở trạng thái { $state }. Hãy chạy `lptr network login { $name }` để đăng nhập.
 error-control-server-change = không thể thay đổi máy chủ điều khiển của mạng. Hãy chạy `lptr network logout` rồi chạy `lptr network login`, hoặc chạy `lptr network remove` rồi chạy `lptr network add`.
 msg-network-set-hostname-help = Tên máy chủ mới của nút Tailscale. Nút áp dụng tên này khi đang chạy và các phiên của nút vẫn tiếp tục.
+msg-network-set-relay-help = Nguồn chuyển tiếp mới của mạng Tailcat: "public" cho các máy chủ chuyển tiếp miễn phí của Tailscale, hoặc tên DNS của máy chủ chuyển tiếp riêng. Máy chủ đường hầm khởi động lại.
+msg-network-relay-changed =
+    warning: token của mạng này đã thay đổi. Điểm chỉ có token cũ sẽ không có đường dẫn Tailcat.
+      Mỗi điểm đã liên kết cần có cùng nguồn chuyển tiếp. Cho đến lúc đó, mỗi điểm từ chối đề nghị của điểm kia với nguyên nhân "relay_differs".
+error-join-failed-relay-saved =
+    tham gia thất bại: { $detail }. Nguồn chuyển tiếp mới đã được lưu và sẽ được dùng trong lần khởi động tiếp theo.
+    { msg-network-relay-changed }

@@ -714,6 +714,21 @@ error-service-busy = le service n'a pas accepté la connexion. Redémarrez-le av
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = l'URL du pair { $url } apparaît deux fois
+error-network-type-exists = ce point possède déjà un réseau de type { $type }. Un point ne peut avoir qu'un réseau de ce type.
+error-network-type-unsupported = le réseau { $name } est un réseau Tailcat et ne permet pas d'établir un lien. Établissez le lien entre les points via Local, Tailscale ou EasyTier.
+usage-network-relay = la valeur de relais "{ $value }" n'est ni "public" ni un nom DNS
+msg-network-add-tailcat-help = Ajoutez un réseau Tailcat. Il ne nécessite ni compte ni serveur de contrôle.
+msg-network-add-relay-help = La source de relais : "public" pour les serveurs de relais gratuits de Tailscale, ou le nom DNS de votre serveur de relais. La valeur par défaut est "public".
+msg-network-tailcat-notice =
+    notice: ce réseau utilise les serveurs de relais gratuits de Tailscale (tailcat.dev).
+      Ils limitent le débit et ne garantissent pas la disponibilité. Tailscale peut mettre fin à l'accès à tout moment.
+      Un serveur de relais voit les clés de tunnel, les adresses réseau et les moments de transmission de vos points.
+      Il ne peut pas lire vos données : LoopTier chiffre toutes les données de bout en bout.
+      Votre propre serveur de relais : lptr network set <name> --relay <host>
+label-cause = Cause
+label-tunnel-address = Adresse du tunnel
+label-relay = Relais
+label-relay-region = Région du relais
 msg-network-state = "{ $name }" : { $state }
 msg-network-restarted = réseau "{ $name }" redémarré ({ $state })
 msg-network-sessions-closed = sessions fermées : { $count }
@@ -759,3 +774,10 @@ error-logout-failed = échec de la déconnexion : { $detail }. La clé du nœud 
 error-needs-auth = le réseau "{ $name }" est à l'état { $state }. Exécutez `lptr network login { $name }` pour vous connecter.
 error-control-server-change = le serveur de contrôle d'un réseau ne peut pas être modifié. Exécutez `lptr network logout`, puis `lptr network login`, ou exécutez `lptr network remove`, puis `lptr network add`.
 msg-network-set-hostname-help = Le nouveau nom d'hôte d'un nœud Tailscale. Le nœud l'applique sans s'arrêter et ses sessions restent actives.
+msg-network-set-relay-help = La nouvelle source de relais d'un réseau Tailcat : "public" pour les serveurs de relais gratuits de Tailscale, ou le nom DNS de votre serveur de relais. Le serveur de tunnel redémarre.
+msg-network-relay-changed =
+    warning: le jeton de ce réseau a changé. Un point qui possède uniquement l'ancien jeton n'a aucun chemin Tailcat.
+      Chaque point lié doit utiliser la même source de relais. Jusque-là, chaque point refuse l'offre de l'autre avec la cause "relay_differs".
+error-join-failed-relay-saved =
+    échec de la connexion au réseau : { $detail }. La nouvelle source de relais est enregistrée et sera utilisée au prochain démarrage.
+    { msg-network-relay-changed }

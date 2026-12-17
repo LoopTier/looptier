@@ -706,6 +706,21 @@ error-service-busy = 服務未接受連線。請使用以下命令重新啟動�
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = 對方 URL { $url } 出現兩次
+error-network-type-exists = 此節點已有一個 { $type } 網路。每個節點只能有一個此類型的網路。
+error-network-type-unsupported = 網路 { $name } 是 Tailcat 網路，無法透過此網路建立連結。請透過 Local、Tailscale 或 EasyTier 連結節點。
+usage-network-relay = 中繼值「{ $value }」既不是 "public"，也不是 DNS 名稱
+msg-network-add-tailcat-help = 新增 Tailcat 網路。它不需要帳戶或控制伺服器。
+msg-network-add-relay-help = 中繼來源："public" 表示使用 Tailscale 的免費中繼伺服器，也可以指定自有中繼伺服器的 DNS 名稱。預設值為 "public"。
+msg-network-tailcat-notice =
+    notice: 此網路使用 Tailscale 的免費中繼伺服器（tailcat.dev）。
+      這些伺服器會限制資料速率，且不保證持續可用。Tailscale 可以隨時終止存取。
+      中繼伺服器可以看到各節點的隧道密鑰、網路位址和通訊時間。
+      它無法讀取你的資料：LoopTier 對所有資料進行端對端加密。
+      使用自有中繼伺服器：lptr network set <name> --relay <host>
+label-cause = 原因
+label-tunnel-address = 隧道位址
+label-relay = 中繼
+label-relay-region = 中繼區域
 msg-network-state = 「{ $name }」：{ $state }
 msg-network-restarted = 已重新啟動「{ $name }」（{ $state }）
 msg-network-sessions-closed = 已關閉的工作階段數：{ $count }
@@ -751,3 +766,10 @@ error-logout-failed = 登出失敗：{ $detail }。節點金鑰在控制伺服�
 error-needs-auth = 網路 "{ $name }" 處於 { $state } 狀態。請執行 `lptr network login { $name }` 以登入。
 error-control-server-change = 無法變更網路的控制伺服器。請執行 `lptr network logout`，然後執行 `lptr network login`；或執行 `lptr network remove`，然後執行 `lptr network add`。
 msg-network-set-hostname-help = Tailscale 節點的新主機名稱。節點會在執行時套用該名稱，且其工作階段會繼續。
+msg-network-set-relay-help = Tailcat 網路的新中繼來源："public" 表示使用 Tailscale 的免費中繼伺服器，也可以指定自有中繼伺服器的 DNS 名稱。隧道服務端將重新啟動。
+msg-network-relay-changed =
+    warning: 此網路的連線令牌已變更。僅持有舊連線令牌的節點將沒有 Tailcat 連線路徑。
+      每個已連結的節點都需要使用相同的中繼來源。在此之前，各節點會拒絕對方的提議，原因為 "relay_differs"。
+error-join-failed-relay-saved =
+    加入失敗: { $detail }。新的中繼來源已儲存，下次啟動時將使用它。
+    { msg-network-relay-changed }

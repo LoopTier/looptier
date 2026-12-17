@@ -705,6 +705,21 @@ error-service-busy = サービスは接続を受け付けませんでした。�
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = 相手の URL { $url } が 2 回指定されています
+error-network-type-exists = このポイントにはすでに { $type } ネットワークがあります。ポイントが持てるこの種類のネットワークは 1 つだけです。
+error-network-type-unsupported = ネットワーク { $name } は Tailcat ネットワークであり、このネットワークではリンクを確立できません。Local、Tailscale、または EasyTier でポイントをリンクしてください。
+usage-network-relay = リレーの値「{ $value }」は "public" でも DNS 名でもありません
+msg-network-add-tailcat-help = Tailcat ネットワークを追加します。アカウントもコントロールサーバーも必要ありません。
+msg-network-add-relay-help = リレーソースです。Tailscale の無料リレーサーバーを使う場合は "public"、独自のリレーサーバーを使う場合はその DNS 名を指定します。既定値は "public" です。
+msg-network-tailcat-notice =
+    notice: このネットワークは Tailscale の無料リレーサーバー（tailcat.dev）を使用します。
+      これらのサーバーはデータ転送速度を制限し、稼働時間を保証しません。Tailscale はいつでもアクセスを終了できます。
+      リレーサーバーは、ポイントのトンネルキー、ネットワークアドレス、通信のタイミングを確認できます。
+      データを読むことはできません。LoopTier はすべてのデータをエンドツーエンドで暗号化します。
+      独自のリレーサーバーを使うには: lptr network set <name> --relay <host>
+label-cause = 原因
+label-tunnel-address = トンネルアドレス
+label-relay = リレー
+label-relay-region = リレーリージョン
 msg-network-state = 「{ $name }」: { $state }
 msg-network-restarted = 「{ $name }」を再起動しました（{ $state }）
 msg-network-sessions-closed = 終了したセッション: { $count }
@@ -750,3 +765,10 @@ error-logout-failed = ログアウトに失敗しました: { $detail }。ノー
 error-needs-auth = ネットワーク「{ $name }」は { $state } 状態です。ログインするには `lptr network login { $name }` を実行してください。
 error-control-server-change = ネットワークのコントロールサーバーは変更できません。`lptr network logout` を実行してから `lptr network login` を実行するか、`lptr network remove` を実行してから `lptr network add` を実行してください。
 msg-network-set-hostname-help = Tailscale ノードの新しいホスト名です。このホスト名はすぐに適用され、ノードのセッションは継続します。
+msg-network-set-relay-help = Tailcat ネットワークの新しいリレーソースです。Tailscale の無料リレーサーバーを使う場合は "public"、独自のリレーサーバーを使う場合はその DNS 名を指定します。トンネルサーバーは再起動します。
+msg-network-relay-changed =
+    warning: このネットワークのトークンが変わりました。古いトークンしか持たないポイントには Tailcat パスがありません。
+      リンク済みの各ポイントには同じリレーソースが必要です。それまでは、各ポイントが相手のオファーを原因 "relay_differs" で拒否します。
+error-join-failed-relay-saved =
+    参加に失敗しました: { $detail }。新しいリレーソースは保存されており、次回の起動時に使用します。
+    { msg-network-relay-changed }

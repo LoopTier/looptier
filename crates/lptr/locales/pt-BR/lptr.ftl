@@ -716,6 +716,21 @@ error-service-busy = o serviço não aceitou a conexão. Reinicie-o com: lptr se
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = a URL do peer { $url } aparece duas vezes
+error-network-type-exists = este ponto já tem uma rede do tipo { $type }. Um ponto pode ter apenas uma rede desse tipo.
+error-network-type-unsupported = a rede { $name } é uma rede Tailcat e não permite estabelecer um vínculo. Crie o vínculo entre os pontos por Local, Tailscale ou EasyTier.
+usage-network-relay = o valor de retransmissão "{ $value }" não é "public" nem um nome DNS
+msg-network-add-tailcat-help = adicione uma rede Tailcat. Ela não precisa de uma conta nem de um servidor de controle.
+msg-network-add-relay-help = a fonte de retransmissão: "public" para os servidores de retransmissão gratuitos da Tailscale, ou o nome DNS do seu servidor de retransmissão. O padrão é "public".
+msg-network-tailcat-notice =
+    notice: esta rede usa os servidores de retransmissão gratuitos da Tailscale (tailcat.dev).
+      Eles limitam a taxa de dados e não garantem disponibilidade. A Tailscale pode encerrar o acesso a qualquer momento.
+      Um servidor de retransmissão vê as chaves do túnel, os endereços de rede e os horários de transmissão dos seus pontos.
+      Ele não pode ler seus dados: o LoopTier criptografa todos os dados de ponta a ponta.
+      Um servidor de retransmissão próprio: lptr network set <name> --relay <host>
+label-cause = Causa
+label-tunnel-address = Endereço do túnel
+label-relay = Retransmissão
+label-relay-region = Região de retransmissão
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = rede "{ $name }" reiniciada ({ $state })
 msg-network-sessions-closed = sessões encerradas: { $count }
@@ -761,3 +776,10 @@ error-logout-failed = falha no logout: { $detail }. A chave do nó permanece vá
 error-needs-auth = a rede "{ $name }" está no estado { $state }. Execute `lptr network login { $name }` para fazer login.
 error-control-server-change = o servidor de controle de uma rede não pode ser alterado. Execute `lptr network logout` e depois `lptr network login`, ou execute `lptr network remove` e depois `lptr network add`.
 msg-network-set-hostname-help = o novo nome do host de um nó Tailscale. O nó aplica a alteração imediatamente, e suas sessões continuam.
+msg-network-set-relay-help = a nova fonte de retransmissão de uma rede Tailcat: "public" para os servidores de retransmissão gratuitos da Tailscale, ou o nome DNS do seu servidor de retransmissão. O servidor do túnel reinicia.
+msg-network-relay-changed =
+    warning: o token desta rede mudou. Um ponto que tenha apenas o token antigo não tem caminho Tailcat.
+      Cada ponto vinculado precisa da mesma fonte de retransmissão. Até lá, cada ponto recusa a oferta do outro com a causa "relay_differs".
+error-join-failed-relay-saved =
+    falha ao ingressar: { $detail }. A nova fonte de retransmissão está salva e será usada na próxima inicialização.
+    { msg-network-relay-changed }

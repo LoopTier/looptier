@@ -720,6 +720,21 @@ error-service-busy = служба не прийняла з'єднання. Пе�
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = URL вузла { $url } указано двічі
+error-network-type-exists = ця точка вже має мережу типу { $type }. Точка може мати лише одну мережу цього типу.
+error-network-type-unsupported = мережа { $name } є мережею Tailcat і не дає змоги встановити зв’язок. Встановіть зв’язок між точками через Local, Tailscale або EasyTier.
+usage-network-relay = значення ретрансляції "{ $value }" не є ні "public", ні DNS-іменем
+msg-network-add-tailcat-help = Додати мережу Tailcat. Вона не потребує облікового запису чи сервера керування.
+msg-network-add-relay-help = Джерело ретрансляції: "public" для безкоштовних серверів ретрансляції Tailscale або DNS-ім’я вашого сервера ретрансляції. Типове значення — "public".
+msg-network-tailcat-notice =
+    notice: ця мережа використовує безкоштовні сервери ретрансляції Tailscale (tailcat.dev).
+      Вони обмежують швидкість передавання даних і не гарантують доступності. Tailscale може припинити доступ у будь-який час.
+      Сервер ретрансляції бачить ключі тунелю, мережеві адреси та час передавання даних ваших точок.
+      Він не може читати ваші дані: LoopTier шифрує всі дані наскрізно.
+      Власний сервер ретрансляції: lptr network set <name> --relay <host>
+label-cause = Причина
+label-tunnel-address = Адреса тунелю
+label-relay = Ретрансляція
+label-relay-region = Регіон ретрансляції
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = перезапущено "{ $name }" ({ $state })
 msg-network-sessions-closed = закрито сеансів: { $count }
@@ -765,3 +780,10 @@ error-logout-failed = не вдалося виконати вихід: { $detail
 error-needs-auth = мережа "{ $name }" має стан { $state }. Виконайте `lptr network login { $name }`, щоб увійти.
 error-control-server-change = сервер керування мережі змінити не можна. Виконайте `lptr network logout`, а потім `lptr network login`, або виконайте `lptr network remove`, а потім `lptr network add`.
 msg-network-set-hostname-help = Нове ім'я хоста вузла Tailscale. Вузол застосує його без перезапуску, а його сеанси не завершаться.
+msg-network-set-relay-help = Нове джерело ретрансляції мережі Tailcat: "public" для безкоштовних серверів ретрансляції Tailscale або DNS-ім’я вашого сервера ретрансляції. Сервер тунелю перезапускається.
+msg-network-relay-changed =
+    warning: токен цієї мережі змінився. Точка, яка має лише старий токен, не має шляху Tailcat.
+      Кожна зв’язана точка потребує того самого джерела ретрансляції. До того часу кожна точка відхиляє пропозицію іншої з причиною "relay_differs".
+error-join-failed-relay-saved =
+    не вдалося приєднатися: { $detail }. Нове джерело ретрансляції збережено, і наступний запуск використає його.
+    { msg-network-relay-changed }

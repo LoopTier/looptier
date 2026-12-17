@@ -706,6 +706,21 @@ error-service-busy = layanan tidak menerima koneksi. Mulai ulang dengan: lptr se
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = URL rekan { $url } muncul dua kali
+error-network-type-exists = titik ini sudah memiliki jaringan bertipe { $type }. Satu titik hanya dapat memiliki satu jaringan bertipe ini.
+error-network-type-unsupported = jaringan { $name } adalah jaringan Tailcat dan tidak dapat digunakan untuk membuat tautan. Tautkan titik melalui Local, Tailscale, atau EasyTier.
+usage-network-relay = nilai relai "{ $value }" bukan "public" dan bukan nama DNS
+msg-network-add-tailcat-help = Tambahkan jaringan Tailcat. Jaringan ini tidak memerlukan akun atau server kontrol.
+msg-network-add-relay-help = Sumber relai: "public" untuk server relai gratis Tailscale, atau nama DNS server relai Anda. Nilai defaultnya adalah "public".
+msg-network-tailcat-notice =
+    notice: jaringan ini menggunakan server relai gratis Tailscale (tailcat.dev).
+      Server tersebut membatasi laju data dan tidak menjamin ketersediaan. Tailscale dapat menghentikan akses kapan saja.
+      Server relai dapat melihat kunci terowongan, alamat jaringan, dan waktu transmisi titik Anda.
+      Server tersebut tidak dapat membaca data Anda: LoopTier mengenkripsi semua data dari ujung ke ujung.
+      Server relai milik Anda sendiri: lptr network set <name> --relay <host>
+label-cause = Penyebab
+label-tunnel-address = Alamat terowongan
+label-relay = Relai
+label-relay-region = Wilayah relai
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = "{ $name }" dimulai ulang ({ $state })
 msg-network-sessions-closed = sesi ditutup: { $count }
@@ -751,3 +766,10 @@ error-logout-failed = gagal keluar: { $detail }. Kunci simpul tetap valid di ser
 error-needs-auth = jaringan "{ $name }" berstatus { $state }. Jalankan `lptr network login { $name }` untuk masuk.
 error-control-server-change = server kontrol jaringan tidak dapat diubah. Jalankan `lptr network logout` lalu `lptr network login`, atau jalankan `lptr network remove` lalu `lptr network add`.
 msg-network-set-hostname-help = Nama host baru untuk simpul Tailscale. Simpul menerapkannya saat tetap berjalan, dan sesinya tetap aktif.
+msg-network-set-relay-help = Sumber relai baru untuk jaringan Tailcat: "public" untuk server relai gratis Tailscale, atau nama DNS server relai Anda. Server terowongan dimulai ulang.
+msg-network-relay-changed =
+    warning: token jaringan ini berubah. Titik yang hanya memiliki token lama tidak memiliki jalur Tailcat.
+      Setiap titik yang ditautkan memerlukan sumber relai yang sama. Sampai saat itu, setiap titik menolak tawaran titik lainnya dengan penyebab "relay_differs".
+error-join-failed-relay-saved =
+    gagal bergabung: { $detail }. Sumber relai baru sudah disimpan dan akan digunakan saat jaringan dimulai berikutnya.
+    { msg-network-relay-changed }

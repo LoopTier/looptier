@@ -714,6 +714,21 @@ error-service-busy = il servizio non ha accettato la connessione. Riavviarlo con
 
 # The management of an EasyTier network
 usage-network-duplicate-peer = l'URL del peer { $url } compare due volte
+error-network-type-exists = questo punto ha già una rete di tipo { $type }. Un punto può avere una sola rete di questo tipo.
+error-network-type-unsupported = la rete { $name } è una rete Tailcat e non consente di stabilire un collegamento. Collegare i punti tramite Local, Tailscale o EasyTier.
+usage-network-relay = il valore di inoltro "{ $value }" non è "public" né un nome DNS
+msg-network-add-tailcat-help = Aggiungere una rete Tailcat. Non richiede un account né un server di controllo.
+msg-network-add-relay-help = La fonte di inoltro: "public" per i server di inoltro gratuiti di Tailscale, oppure il nome DNS del proprio server di inoltro. Il valore predefinito è "public".
+msg-network-tailcat-notice =
+    notice: questa rete usa i server di inoltro gratuiti di Tailscale (tailcat.dev).
+      Limitano la velocità dei dati e non garantiscono la disponibilità. Tailscale può interrompere l'accesso in qualsiasi momento.
+      Un server di inoltro vede le chiavi del tunnel, gli indirizzi di rete e gli orari di trasmissione dei punti dell'utente.
+      Non può leggere i dati: LoopTier cifra tutti i dati da un'estremità all'altra.
+      Per usare un proprio server di inoltro: lptr network set <name> --relay <host>
+label-cause = Causa
+label-tunnel-address = Indirizzo del tunnel
+label-relay = Inoltro
+label-relay-region = Regione di inoltro
 msg-network-state = "{ $name }": { $state }
 msg-network-restarted = rete "{ $name }" riavviata ({ $state })
 msg-network-sessions-closed = sessioni chiuse: { $count }
@@ -759,3 +774,10 @@ error-logout-failed = disconnessione non riuscita: { $detail }. La chiave del no
 error-needs-auth = la rete "{ $name }" è nello stato { $state }. Eseguire `lptr network login { $name }` per accedere.
 error-control-server-change = il server di controllo di una rete non può essere modificato. Eseguire `lptr network logout` e poi `lptr network login`, oppure eseguire `lptr network remove` e poi `lptr network add`.
 msg-network-set-hostname-help = Il nuovo nome host di un nodo Tailscale. Il nodo lo applica mentre è in esecuzione e le sue sessioni rimangono attive.
+msg-network-set-relay-help = La nuova fonte di inoltro di una rete Tailcat: "public" per i server di inoltro gratuiti di Tailscale, oppure il nome DNS del proprio server di inoltro. Il server del tunnel viene riavviato.
+msg-network-relay-changed =
+    warning: il token di questa rete è cambiato. Un punto che ha solo il vecchio token non ha alcun percorso Tailcat.
+      Ogni punto collegato richiede la stessa fonte di inoltro. Fino ad allora, ogni punto rifiuta l'offerta dell'altro con la causa "relay_differs".
+error-join-failed-relay-saved =
+    adesione non riuscita: { $detail }. La nuova fonte di inoltro è salvata e verrà usata al prossimo avvio.
+    { msg-network-relay-changed }
