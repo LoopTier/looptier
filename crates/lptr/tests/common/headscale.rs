@@ -83,7 +83,12 @@ impl HeadscaleFixture {
     ///
     /// The call panics when the headscale binary is absent. See
     /// [`super::headscale_bin`] for the lookup rule.
+    ///
+    /// A test of the fixture can join a node in its own process. The
+    /// call therefore first prepares the signal handlers of the process
+    /// ([`super::cover_signal_handlers`]).
     pub fn start() -> Self {
+        super::cover_signal_handlers();
         let hs_bin = super::headscale_bin();
 
         let dir = tempfile::TempDir::new().expect("the fixture directory must exist");

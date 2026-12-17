@@ -326,6 +326,24 @@ pub fn write_identity(data_dir: &Path) {
         .expect("the identity file must exist");
 }
 
+/// Prepare the signal handlers of a test process that runs a node.
+///
+/// A command with a bound (`timeout`) waits through the `wait-timeout`
+/// crate. That crate installs a child signal handler at its first wait,
+/// without `SA_ONSTACK`. Such a handler on a thread of the Go runtime
+/// can break the stack of a goroutine. The call therefore runs one
+/// command with a bound, so the handler is in place. It then adds the
+/// flag to each handler of the process. Call it before the first Go
+/// call of the test process. A later wait reuses the same handler.
+#[allow(dead_code)]
+pub fn cover_signal_handlers() {
+    Command::new("true")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("the command with a bound must run");
+    lptr_transport::signal_stack::add_onstack_flag();
+}
+
 /// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
 #[allow(dead_code)]
 pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
@@ -772,6 +790,8 @@ impl ServiceProcess {
             let bus = format!("unix:path=/nonexistent-{}", std::process::id());
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
         }
+        // A fatal error of the Go runtime then prints each goroutine.
+        cmd.env("GOTRACEBACK", "all");
         for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }

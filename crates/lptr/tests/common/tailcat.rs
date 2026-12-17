@@ -92,7 +92,12 @@ impl TestRelay {
 
     /// Start the test relay server and the server of its relay map, with
     /// a second region when `two` is set.
+    ///
+    /// The server runs in the Go runtime of the test process. The call
+    /// therefore first prepares the signal handlers of the process
+    /// ([`super::cover_signal_handlers`]).
     fn start_with(two: bool) -> Self {
+        super::cover_signal_handlers();
         let mut out = vec![0u8; TEXT_BUFFER];
         let mut err = vec![0u8; TEXT_BUFFER];
         // SAFETY: the address ends with a NUL byte. Both buffers are
