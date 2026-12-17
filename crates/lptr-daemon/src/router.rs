@@ -3216,7 +3216,7 @@ async fn tailcat_show(
 /// A Point holds one Tailcat profile, so each cause belongs to it. The
 /// list reads the record of the exchange and the names of the trust
 /// store. A Point outside the trust store has no name, so it gives no
-/// entry: the removal of a Point clears its cause. Two equal names keep
+/// entry. The removal of a Point clears its cause. Two equal names keep
 /// the order of the Point IDs.
 fn refused_points(daemon: &Daemon) -> Vec<lptr_ipc::NetworkRefusedPoint> {
     let causes = daemon.tailcat_paths().offers().causes();
@@ -9326,7 +9326,7 @@ mod tests {
     }
 
     /// The show of a Tailcat profile lists each Point with a recorded
-    /// cause by its name, in the order of the names. A Point with no
+    /// cause by its name. The names come in their order. A Point with no
     /// cause and a Point outside the trust store give no entry.
     ///
     /// Falsification: drop the sort in `refused_points`. The order then

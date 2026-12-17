@@ -1010,7 +1010,7 @@ async fn show_lines(dir: &Path) -> Vec<String> {
 /// Point. A ping over the Tailcat network then passes in each
 /// direction.
 ///
-/// While A refuses the offers of B, `network show cat` on A prints the
+/// A refuses the offers of B. Then `network show cat` on A prints the
 /// six fields and one line with the cause and the name of B. The JSON
 /// lists B with the cause. After A takes a later offer of B, the line is
 /// gone and the list is empty.

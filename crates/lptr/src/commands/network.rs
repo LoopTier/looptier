@@ -244,8 +244,8 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// come the tunnel address, the relay source, and the relay region. An
 /// `error` state adds the line of its cause after the state. A field
 /// without a value reads `-`. The state words and the causes stay
-/// English. Each refused Point adds one line after the six fields:
-/// the cause and the name of the Point, in the order of the reply.
+/// English. Each refused Point adds one line after the six fields,
+/// in the order of the reply. The line holds the cause and the name.
 pub fn tailcat_show_lines(cat: &Catalog, tc: &lptr_ipc::NetworkShowTailcat) -> Vec<String> {
     let mut lines = vec![
         format!("{}: {}", cat.get("label-type"), tc.network_type),
