@@ -1949,8 +1949,8 @@ extern "C" fn count_child_signal(_: std::os::raw::c_int) {
 fn child_signal_action() -> libc::sigaction {
     // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    // SAFETY: the new action is null, so the call only writes the
-    // current action into `action`, which lives past the call.
+    // SAFETY: the new action is null, so the call changes nothing.
+    // It writes the current action into `action`, which lives past it.
     let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) };
     assert_eq!(rc, 0, "the read of the child signal action must pass");
     action
@@ -1983,16 +1983,16 @@ fn signal_storm(stop: &std::sync::atomic::AtomicBool) -> u64 {
 }
 
 /// A child signal handler without the alternate stack flag does not
-/// break a node that joins under a storm of child signals.
+/// break a joining node. A storm of child signals hits the join.
 ///
 /// The test installs such a handler, as the child wait of the
 /// `wait-timeout` crate does. A thread then sends the child signal to
 /// each thread of the process each millisecond while a bare node
 /// joins. A handler without the flag runs on the small stack of a
-/// goroutine, and its frame overwrites the memory below it. The
-/// process then aborts in the Go runtime. The node start adds the flag
-/// before its first Go call, so the handler runs on the alternate
-/// signal stack of each thread.
+/// goroutine. Its frame then overwrites the memory below that stack.
+/// The process then aborts in the Go runtime. The node start adds the
+/// flag before its first Go call. The handler then runs on the
+/// alternate signal stack of each thread.
 ///
 /// Falsification: drop the call of `add_onstack_flag` in
 /// `NodeGuard::new`. The process aborts during the join.

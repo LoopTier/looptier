@@ -1146,8 +1146,8 @@ impl TailcatNode {
     /// The allow list of a new node holds the check key only.
     ///
     /// The start first adds the alternate stack flag to each signal
-    /// handler of the process, before its first Go call (see
-    /// [`crate::signal_stack`]).
+    /// handler of the process (see [`crate::signal_stack`]). This
+    /// comes before its first Go call.
     pub fn start(config: &TailcatConfig) -> Result<Self, TransportError> {
         crate::signal_stack::add_onstack_flag();
         let node_key = key_buffer(&config.node_key, "the node key")?;

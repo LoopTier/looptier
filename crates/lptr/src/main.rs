@@ -3506,9 +3506,9 @@ struct ServiceSignals {
 /// part must carry `SA_ONSTACK` (see `lptr_transport::signal_stack`).
 /// tokio installs one handler for each signal at its first
 /// registration, without the flag. The call therefore registers each
-/// signal that the process uses: the two stop signals, and the child
-/// signal of the process code of tokio. It then adds the flag to each
-/// handler. A later registration of the same signal reuses the
+/// signal that the process uses. These are the two stop signals and the
+/// child signal of the process code of tokio. It then adds the flag to
+/// each handler. A later registration of the same signal reuses the
 /// installed handler, so the flag stays. A node start adds the flag
 /// again before its first Go call.
 fn register_service_signals() -> std::io::Result<ServiceSignals> {
@@ -4754,8 +4754,8 @@ mod tests {
         // SAFETY: an all-zero `sigaction` is a valid value of the C
         // struct.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        // SAFETY: the new action is null, so the call only writes the
-        // current action into `action`, which lives past the call.
+        // SAFETY: the new action is null, so the call changes nothing.
+        // It writes the current action into `action`, which lives past it.
         let rc = unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
         assert_eq!(rc, 0, "the read of signal {signal} must pass");
         action

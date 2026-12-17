@@ -94,8 +94,9 @@ mod imp {
         // SAFETY: an all-zero `sigaction` is a valid value of the C
         // struct.
         let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-        // SAFETY: the new action is null, so the call only writes the
-        // current action into `current`, which lives past the call.
+        // SAFETY: the new action is null, so the call changes nothing.
+        // It writes the current action into `current`, which lives past
+        // it.
         let rc = unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) };
         (rc == 0).then_some(current)
     }
@@ -107,8 +108,8 @@ mod imp {
         // struct.
         let mut replaced: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: the only caller is `add_flag`. It passes an action
-        // that the system gave out for this signal (a read action or a
-        // replaced action), with at most `SA_ONSTACK` added. The handler
+        // that the system gave out for this signal: a read action or a
+        // replaced action. It adds at most `SA_ONSTACK`. The handler
         // address is thus one that the process installed before, so the
         // call installs no new code. The kernel copies the action.
         // `replaced` lives past the call.
@@ -125,8 +126,8 @@ mod imp {
 
         /// Install an action, and return it as the system holds it.
         ///
-        /// The system can add a flag of its own on the install, so the
-        /// test compares with the read action, not with the input.
+        /// The system can add a flag of its own on the install. The test
+        /// therefore compares with the read action, not with the input.
         fn install(
             signal: c_int,
             handler: libc::sighandler_t,
