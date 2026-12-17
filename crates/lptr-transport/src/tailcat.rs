@@ -1144,7 +1144,12 @@ impl TailcatNode {
     /// gives an error whose text carries [`CAUSE_MAP_FAILED`].
     ///
     /// The allow list of a new node holds the check key only.
+    ///
+    /// The start first adds the alternate stack flag to each signal
+    /// handler of the process, before its first Go call (see
+    /// [`crate::signal_stack`]).
     pub fn start(config: &TailcatConfig) -> Result<Self, TransportError> {
+        crate::signal_stack::add_onstack_flag();
         let node_key = key_buffer(&config.node_key, "the node key")?;
         let psk = key_buffer(&config.psk, "the pre-shared key")?;
         let (region, region_id) = match &config.relay {

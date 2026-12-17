@@ -2936,7 +2936,12 @@ struct NodeGuard {
 
 impl NodeGuard {
     /// Take one new node handle from the Go package.
+    ///
+    /// The call is the first Go call of each node start. It first adds
+    /// the alternate stack flag to each signal handler of the process
+    /// (see [`crate::signal_stack`]).
     fn new() -> Self {
+        crate::signal_stack::add_onstack_flag();
         // SAFETY: the call takes no argument. It returns a handle of
         // the node table of the Go package.
         let sd = unsafe { tailscale_new() };

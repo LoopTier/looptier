@@ -34,6 +34,7 @@ pub mod tailscale;
 pub mod easytier;
 
 pub mod overlay;
+pub mod signal_stack;
 
 use lptr_identity::DeviceId;
 use std::net::IpAddr;
