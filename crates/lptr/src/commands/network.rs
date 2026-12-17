@@ -244,7 +244,8 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// come the tunnel address, the relay source, and the relay region. An
 /// `error` state adds the line of its cause after the state. A field
 /// without a value reads `-`. The state words and the causes stay
-/// English.
+/// English. Each refused Point adds one line after the six fields:
+/// the cause and the name of the Point, in the order of the reply.
 pub fn tailcat_show_lines(cat: &Catalog, tc: &lptr_ipc::NetworkShowTailcat) -> Vec<String> {
     let mut lines = vec![
         format!("{}: {}", cat.get("label-type"), tc.network_type),
@@ -280,6 +281,14 @@ pub fn tailcat_show_lines(cat: &Catalog, tc: &lptr_ipc::NetworkShowTailcat) -> V
             region.as_deref().unwrap_or("-")
         ),
     ]);
+    for refused in &tc.refused {
+        lines.push(format!(
+            "{}: {} ({})",
+            cat.get("label-cause"),
+            visible_one_line(&refused.cause),
+            visible_one_line(&refused.point)
+        ));
+    }
     lines
 }
 
@@ -682,6 +691,7 @@ mod tests {
             address: Some("fd7a:115c:a1e0::1".to_string()),
             relay: "relay.example.org".to_string(),
             region: Some(900),
+            refused: Vec::new(),
         };
         assert_eq!(
             tailcat_show_lines(&cat, &tc),
@@ -702,6 +712,48 @@ mod tests {
         assert_eq!(lines[1..3], ["State: error", "Cause: relay_unreachable"]);
         assert_eq!(lines[4], "Tunnel address: -");
         assert_eq!(lines[6], "Relay region: -");
+    }
+
+    /// Each refused Point adds one cause line after the six fields, in
+    /// the order of the list. A control character of a name takes its
+    /// escape. An empty list adds no line.
+    ///
+    /// Falsification: drop the loop over the refused Points in
+    /// `tailcat_show_lines`. The first assertion then goes RED.
+    #[test]
+    fn tailcat_show_lines_list_each_refused_point() {
+        let cat = Catalog::english();
+        let refused = |point: &str| lptr_ipc::NetworkRefusedPoint {
+            point: point.to_string(),
+            cause: "relay_differs".to_string(),
+        };
+        let mut tc = lptr_ipc::NetworkShowTailcat {
+            id: "tailcat-01".to_string(),
+            name: "cat".to_string(),
+            network_type: "tailcat".to_string(),
+            state: "joined".to_string(),
+            cause: None,
+            enabled: true,
+            address: None,
+            relay: "relay.example.org".to_string(),
+            region: Some(900),
+            refused: vec![refused("alpha"), refused("be\u{1b}[2Jta")],
+        };
+        let lines = tailcat_show_lines(&cat, &tc);
+        assert_eq!(
+            lines[6..],
+            [
+                "Cause: relay_differs (alpha)",
+                "Cause: relay_differs (be\\x1b[2Jta)",
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(lines[5], "Relay region: 900", "the six fields come first");
+
+        tc.refused.clear();
+        let lines = tailcat_show_lines(&cat, &tc);
+        assert_eq!(lines.len(), 6, "no cause line: {lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("relay_differs")));
     }
 
     /// Build a login result for the network "home" in the state joined.

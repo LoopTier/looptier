@@ -2363,6 +2363,20 @@ pub struct NetworkShowTailcat {
     /// before the first start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<i32>,
+    /// One entry for each Point with a recorded cause, in the order of
+    /// the names. The list is empty when no Point has a cause. An older
+    /// Service sends no list, and the list then reads as empty.
+    #[serde(default)]
+    pub refused: Vec<NetworkRefusedPoint>,
+}
+
+/// One Point whose offer the Tailcat profile refused, with the cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRefusedPoint {
+    /// The name of the Point.
+    pub point: String,
+    /// The cause code, for example `relay_differs`.
+    pub cause: String,
 }
 
 /// The value of an absent `enabled` field.
@@ -4810,6 +4824,7 @@ mod tests {
             address: None,
             relay: "public".to_string(),
             region: None,
+            refused: Vec::new(),
         });
         let body = encode_body(&result).unwrap();
         let value: ciborium::value::Value = ciborium::from_reader(body.as_slice()).unwrap();
@@ -4830,6 +4845,46 @@ mod tests {
         }
         match decode_body::<NetworkShowResult>(&body).unwrap() {
             NetworkShowResult::Tailcat(back) => assert_eq!(back.relay, "public"),
+            other => panic!("the variant must stay: {other:?}"),
+        }
+    }
+
+    /// The show result of a Tailcat profile carries the list of the
+    /// refused Points. A reply of an older Service has no list, and it
+    /// still parses with an empty list.
+    #[test]
+    fn the_tailcat_show_result_carries_the_refused_points() {
+        let shown = NetworkShowTailcat {
+            id: "tailcat-01".to_string(),
+            name: "cat".to_string(),
+            network_type: "tailcat".to_string(),
+            state: "joined".to_string(),
+            cause: None,
+            enabled: true,
+            address: None,
+            relay: "relay.example.org".to_string(),
+            region: Some(900),
+            refused: vec![NetworkRefusedPoint {
+                point: "beta".to_string(),
+                cause: "relay_differs".to_string(),
+            }],
+        };
+        let body = encode_body(&NetworkShowResult::Tailcat(shown.clone())).unwrap();
+        match decode_body::<NetworkShowResult>(&body).unwrap() {
+            NetworkShowResult::Tailcat(back) => assert_eq!(back, shown),
+            other => panic!("the variant must stay: {other:?}"),
+        }
+
+        let mut value: ciborium::value::Value = ciborium::from_reader(body.as_slice()).unwrap();
+        if let Some(map) = value.as_map_mut() {
+            map.retain(|(key, _)| key.as_text() != Some("refused"));
+        }
+        let older = encode_body(&value).unwrap();
+        match decode_body::<NetworkShowResult>(&older).unwrap() {
+            NetworkShowResult::Tailcat(back) => {
+                assert!(back.refused.is_empty(), "an absent list reads as empty");
+                assert_eq!(back.region, Some(900));
+            }
             other => panic!("the variant must stay: {other:?}"),
         }
     }

@@ -1062,6 +1062,22 @@ impl PathOffers {
             .and_then(|causes| causes.get(peer).map(|state| state.cause))
     }
 
+    /// Each peer with a recorded cause, and the cause.
+    ///
+    /// The call reads the record as it stands, and it changes nothing.
+    /// The list has no order.
+    pub fn causes(&self) -> Vec<(DeviceId, &'static str)> {
+        self.causes
+            .lock()
+            .map(|causes| {
+                causes
+                    .iter()
+                    .map(|(peer, state)| (peer.clone(), state.cause))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether the saved offer of `peer` is blocked.
     ///
     /// A saved offer that fails check two against the own relay source is

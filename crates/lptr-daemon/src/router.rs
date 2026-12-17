@@ -3206,7 +3206,42 @@ async fn tailcat_show(
         address,
         relay,
         region,
+        refused: refused_points(daemon),
     }
+}
+
+/// The Points with a recorded cause of the path exchange, in the order
+/// of the names.
+///
+/// A Point holds one Tailcat profile, so each cause belongs to it. The
+/// list reads the record of the exchange and the names of the trust
+/// store. A Point outside the trust store has no name, so it gives no
+/// entry: the removal of a Point clears its cause. Two equal names keep
+/// the order of the Point IDs.
+fn refused_points(daemon: &Daemon) -> Vec<lptr_ipc::NetworkRefusedPoint> {
+    let causes = daemon.tailcat_paths().offers().causes();
+    if causes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(store) = daemon.trust_store().lock() else {
+        return Vec::new();
+    };
+    let mut named: Vec<(String, String, &str)> = causes
+        .iter()
+        .filter_map(|(peer, cause)| {
+            store
+                .get(peer)
+                .map(|record| (record.display_name.clone(), peer.full(), *cause))
+        })
+        .collect();
+    named.sort();
+    named
+        .into_iter()
+        .map(|(point, _, cause)| lptr_ipc::NetworkRefusedPoint {
+            point,
+            cause: cause.to_string(),
+        })
+        .collect()
 }
 
 /// The facts of a Tailscale profile from its file entry.
@@ -9288,6 +9323,64 @@ mod tests {
                 control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
             })
             .expect("the record must go in");
+    }
+
+    /// The show of a Tailcat profile lists each Point with a recorded
+    /// cause by its name, in the order of the names. A Point with no
+    /// cause and a Point outside the trust store give no entry.
+    ///
+    /// Falsification: drop the sort in `refused_points`. The order then
+    /// follows the map. Only 1 of the 24 orders of the four names passes,
+    /// so the assertion goes RED in most runs.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn the_refused_points_come_in_the_order_of_the_names() {
+        let (daemon, _tmp) = test_daemon();
+        assert!(refused_points(&daemon).is_empty(), "no cause, no entry");
+        let named = |seed: u8, name: &str| {
+            let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
+            let id = DeviceId::from_spki(key.as_bytes());
+            daemon
+                .trust_store()
+                .lock()
+                .expect("the store lock must hold")
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: id.clone(),
+                    public_key_spki: key,
+                    display_name: name.to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: None,
+                    control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+                })
+                .expect("the record must go in");
+            id
+        };
+        let offers = daemon.tailcat_paths().offers();
+        for (seed, name) in [
+            (51u8, "delta"),
+            (52, "alpha"),
+            (53, "charlie"),
+            (54, "bravo"),
+        ] {
+            offers.block_for_test(&named(seed, name));
+        }
+        named(55, "no cause");
+        offers.block_for_test(&DeviceId::from_spki(&[56u8; 91]));
+        let points: Vec<(String, String)> = refused_points(&daemon)
+            .into_iter()
+            .map(|entry| (entry.point, entry.cause))
+            .collect();
+        let differs = |name: &str| (name.to_string(), "relay_differs".to_string());
+        assert_eq!(
+            points,
+            [
+                differs("alpha"),
+                differs("bravo"),
+                differs("charlie"),
+                differs("delta"),
+            ]
+        );
     }
 
     /// Return the error code of a resolution failure.

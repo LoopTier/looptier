@@ -982,14 +982,43 @@ fn lan_tailcat_a_new_relay_source_changes_the_token_and_warns() {
     });
 }
 
+/// The labels of the six fields of `network show` of a Tailcat profile,
+/// in English and in their order.
+const SIX_LABELS: [&str; 6] = [
+    "Type:",
+    "State:",
+    "Enabled:",
+    "Tunnel address:",
+    "Relay:",
+    "Relay region:",
+];
+
+/// The lines of `network show cat` on the Service of `dir`. The command
+/// must pass.
+async fn show_lines(dir: &Path) -> Vec<String> {
+    let output = lptr(dir, &["network", "show", NETWORK]).await;
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        output.status.success(),
+        "the network show must pass: {stderr}"
+    );
+    stdout.lines().map(str::to_string).collect()
+}
+
 /// B and then A run `network set cat --relay <second host>`. Within
 /// 60 s of the second set, each peer file holds a new token of the other
 /// Point. A ping over the Tailcat network then passes in each
 /// direction.
 ///
+/// While A refuses the offers of B, `network show cat` on A prints the
+/// six fields and one line with the cause and the name of B. The JSON
+/// lists B with the cause. After A takes a later offer of B, the line is
+/// gone and the list is empty.
+///
 /// Falsification: let `check_offer` of `lptr-daemon` refuse each offer
 /// with `relay_differs`. No new token is saved, and the assertion goes
-/// RED.
+/// RED. Let `refused_points` of `lptr-daemon` give an empty list. The
+/// show assertions then go RED.
 #[test]
 fn lan_tailcat_both_points_on_the_new_relay_get_the_path_again() {
     run_case(|relay| async move {
@@ -997,10 +1026,27 @@ fn lan_tailcat_both_points_on_the_new_relay_get_the_path_again() {
         let a_id = two.a.device_id();
         let a_held = held_token(&two.a_profile(), &two.b_id);
         let b_held = held_token(&two.b_profile(), &a_id);
+        let lines = show_lines(two.a.dir()).await;
+        assert_eq!(lines.len(), 6, "no cause line before the set: {lines:?}");
+        assert_eq!(shown(two.a.dir()).await["refused"], serde_json::json!([]));
         set_second_relay(two.b_dir.path()).await;
         assert!(
             wait_for(EXCHANGE_WAIT, || a_refused_b(&two)).await,
             "A refuses the offer of B first"
+        );
+
+        let lines = show_lines(two.a.dir()).await;
+        assert_eq!(lines.len(), 7, "six fields and one cause line: {lines:?}");
+        for (line, label) in lines.iter().zip(SIX_LABELS) {
+            assert!(line.starts_with(label), "{label} in its place: {lines:?}");
+        }
+        assert_eq!(lines[1], "State: joined", "{lines:?}");
+        assert_eq!(lines[6], "Cause: relay_differs (b)", "{lines:?}");
+        let a_show = shown(two.a.dir()).await;
+        assert_eq!(
+            a_show["refused"],
+            serde_json::json!([{ "point": "b", "cause": "relay_differs" }]),
+            "the JSON lists B: {a_show}"
         );
 
         set_second_relay(two.a.dir()).await;
@@ -1015,6 +1061,18 @@ fn lan_tailcat_both_points_on_the_new_relay_get_the_path_again() {
             "both Points hold a new token within 60 s"
         );
         assert!(!a_refused_b(&two), "A no longer blocks B");
+        let lines = show_lines(two.a.dir()).await;
+        assert_eq!(lines.len(), 6, "the cause line is gone: {lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("relay_differs")),
+            "{lines:?}"
+        );
+        let a_show = shown(two.a.dir()).await;
+        assert_eq!(
+            a_show["refused"],
+            serde_json::json!([]),
+            "the list is empty: {a_show}"
+        );
         assert!(
             ping_over_cat_passes(two.a.dir(), &two.b_id.full(), EXCHANGE_WAIT).await,
             "the ping of A to B over the Tailcat network passes again"
