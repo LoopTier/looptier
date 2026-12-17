@@ -1921,3 +1921,143 @@ fn lan_a_status_read_keeps_the_refusal_without_the_key() {
     drop(node);
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
 }
+
+/// The bound of the join under the signal storm.
+///
+/// A quiet join of the fixture takes about 10 s. The storm slows the
+/// threads of the process. The bound stays under the stop time of the
+/// runner for the prefix, 180 s.
+#[cfg(target_os = "linux")]
+const STORM_JOIN_WAIT: Duration = Duration::from_secs(120);
+
+/// The pause between two rounds of the signal storm.
+#[cfg(target_os = "linux")]
+const STORM_PERIOD: Duration = Duration::from_millis(1);
+
+/// The count of child signals that the handler of the storm test saw.
+#[cfg(target_os = "linux")]
+static STORM_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The child signal handler of the storm test. It only counts.
+#[cfg(target_os = "linux")]
+extern "C" fn count_child_signal(_: std::os::raw::c_int) {
+    STORM_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Read the action of the child signal of this process.
+#[cfg(target_os = "linux")]
+fn child_signal_action() -> libc::sigaction {
+    // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: the new action is null, so the call only writes the
+    // current action into `action`, which lives past the call.
+    let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) };
+    assert_eq!(rc, 0, "the read of the child signal action must pass");
+    action
+}
+
+/// Send the child signal to each thread of this process, about each
+/// millisecond, until `stop` is set. Return the count of sent signals.
+#[cfg(target_os = "linux")]
+fn signal_storm(stop: &std::sync::atomic::AtomicBool) -> u64 {
+    // SAFETY: the call takes no argument and reads the process ID.
+    let pid = unsafe { libc::getpid() };
+    let mut sent = 0u64;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+            for tid in tasks
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::pid_t>().ok())
+            {
+                // SAFETY: the call sends one signal to one thread of
+                // this process. A thread that ended gives ESRCH, and
+                // the storm goes on.
+                if unsafe { libc::tgkill(pid, tid, libc::SIGCHLD) } == 0 {
+                    sent += 1;
+                }
+            }
+        }
+        std::thread::sleep(STORM_PERIOD);
+    }
+    sent
+}
+
+/// A child signal handler without the alternate stack flag does not
+/// break a node that joins under a storm of child signals.
+///
+/// The test installs such a handler, as the child wait of the
+/// `wait-timeout` crate does. A thread then sends the child signal to
+/// each thread of the process each millisecond while a bare node
+/// joins. A handler without the flag runs on the small stack of a
+/// goroutine, and its frame overwrites the memory below it. The
+/// process then aborts in the Go runtime. The node start adds the flag
+/// before its first Go call, so the handler runs on the alternate
+/// signal stack of each thread.
+///
+/// Falsification: drop the call of `add_onstack_flag` in
+/// `NodeGuard::new`. The process aborts during the join.
+#[cfg(target_os = "linux")]
+#[test]
+fn lan_tailscale_a_child_signal_storm_spares_a_joining_node() {
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+
+    // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = count_child_signal as extern "C" fn(std::os::raw::c_int) as usize;
+    action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+    // SAFETY: the handler is a function of this file that only touches
+    // an atomic counter. The kernel copies the action.
+    let rc = unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) };
+    assert_eq!(rc, 0, "the install of the child signal handler must pass");
+    assert_eq!(
+        child_signal_action().sa_flags & libc::SA_ONSTACK,
+        0,
+        "the handler starts without the alternate stack flag"
+    );
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let storm = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || signal_storm(&stop))
+    };
+    let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+    let url = control.url.clone();
+    let key = control.key1.clone();
+    let state_dir = dir.path().join("storm-node");
+    std::thread::spawn(move || {
+        let node = TailscaleNode::join(state_dir, &url, &key, "storm-node");
+        let _ = joined_tx.send(node);
+    });
+    let joined = joined_rx.recv_timeout(STORM_JOIN_WAIT);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let sent = storm.join().expect("the storm thread must end");
+
+    let node = joined
+        .expect("the join must end inside its bound")
+        .expect("the node must join the fixture tailnet under the storm");
+    let after = child_signal_action();
+    assert_eq!(
+        after.sa_sigaction, count_child_signal as extern "C" fn(std::os::raw::c_int) as usize,
+        "the node start keeps the handler"
+    );
+    assert_ne!(
+        after.sa_flags & libc::SA_ONSTACK,
+        0,
+        "the node start adds the alternate stack flag"
+    );
+    assert!(
+        sent > 1000,
+        "the storm must reach the threads: {sent} signals"
+    );
+    assert!(
+        STORM_SEEN.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the handler must run under the storm"
+    );
+    println!("the storm sent {sent} child signals during the join");
+
+    let runtime = test_runtime();
+    runtime.block_on(node.close());
+    drop(node);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+}
