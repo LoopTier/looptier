@@ -3491,6 +3491,39 @@ fn log_service_error(data_dir: &Path, error: &CliError) -> CliError {
     CliError::Reported
 }
 
+/// The stop signals of the Service process.
+struct ServiceSignals {
+    /// SIGTERM, from the service manager.
+    terminate: tokio::signal::unix::Signal,
+    /// SIGINT, from a terminal.
+    interrupt: tokio::signal::unix::Signal,
+}
+
+/// Register the signal handlers of the Service process, before its
+/// first node start.
+///
+/// The process hosts the embedded Go nodes. Each handler of a non-Go
+/// part must carry `SA_ONSTACK` (see `lptr_transport::signal_stack`).
+/// tokio installs one handler for each signal at its first
+/// registration, without the flag. The call therefore registers each
+/// signal that the process uses: the two stop signals, and the child
+/// signal of the process code of tokio. It then adds the flag to each
+/// handler. A later registration of the same signal reuses the
+/// installed handler, so the flag stays. A node start adds the flag
+/// again before its first Go call.
+fn register_service_signals() -> std::io::Result<ServiceSignals> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let terminate = signal(SignalKind::terminate())?;
+    let interrupt = signal(SignalKind::interrupt())?;
+    // tokio never takes a handler away, so the stream can end here.
+    drop(signal(SignalKind::child())?);
+    lptr_transport::signal_stack::add_onstack_flag();
+    Ok(ServiceSignals {
+        terminate,
+        interrupt,
+    })
+}
+
 /// The body of `service run` after the install of the log sink.
 fn run_service(data_dir: &Path) -> Result<(), CliError> {
     use lptr_daemon::ipc_server;
@@ -3545,11 +3578,10 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
         // started by `network add` can use them.
         daemon.set_handshake_materials(port, Arc::clone(&server_configs));
 
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm =
-            signal(SignalKind::terminate()).map_err(|e| CliError::Client(ClientError::Io(e)))?;
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
+        // The registration comes before the first node start of the
+        // Service: the rejoin below and each IPC call start nodes.
+        let mut signals =
+            register_service_signals().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
         emit!(log_lines::SERVICE_READY, short_id = short_id, port = port);
 
@@ -3700,8 +3732,8 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
                         emit!(log_lines::HANDSHAKE_REJECTIONS, count = n);
                     }
                 }
-                _ = &mut ctrl_c => break,
-                _ = sigterm.recv() => break,
+                _ = signals.interrupt.recv() => break,
+                _ = signals.terminate.recv() => break,
             }
         }
 
@@ -4716,6 +4748,60 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// Read the action of one signal of this process.
+    fn signal_action(signal: libc::c_int) -> libc::sigaction {
+        // SAFETY: an all-zero `sigaction` is a valid value of the C
+        // struct.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: the new action is null, so the call only writes the
+        // current action into `action`, which lives past the call.
+        let rc = unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
+        assert_eq!(rc, 0, "the read of signal {signal} must pass");
+        action
+    }
+
+    /// The signal handlers of the Service carry the alternate stack
+    /// flag. A later registration of the child signal keeps the
+    /// handler and the flag.
+    ///
+    /// The process code of tokio registers the child signal through the
+    /// same call as the last step of the test. The test therefore stands
+    /// for a child process that the Service starts after a node start.
+    ///
+    /// Falsification: drop the registration of the child signal in
+    /// `register_service_signals`. The later registration then installs
+    /// a handler without the flag. Drop the call of `add_onstack_flag`,
+    /// and no handler gets the flag.
+    #[test]
+    fn the_service_signal_handlers_run_on_the_alternate_stack() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the runtime must start");
+        runtime.block_on(async {
+            let _signals = register_service_signals().expect("the registration must pass");
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD] {
+                let action = signal_action(signal);
+                assert_ne!(
+                    action.sa_sigaction,
+                    libc::SIG_DFL,
+                    "signal {signal} has a handler"
+                );
+                assert_ne!(
+                    action.sa_flags & libc::SA_ONSTACK,
+                    0,
+                    "signal {signal} runs on the alternate stack"
+                );
+            }
+            let before = signal_action(libc::SIGCHLD);
+            let _later = signal(SignalKind::child()).expect("the later registration must pass");
+            let after = signal_action(libc::SIGCHLD);
+            assert_eq!(after.sa_sigaction, before.sa_sigaction, "the handler stays");
+            assert_eq!(after.sa_flags, before.sa_flags, "the flags stay");
+        });
+    }
 
     /// Discovery handles that report the thread of their drop.
     struct Handles(mpsc::Sender<Option<String>>);
