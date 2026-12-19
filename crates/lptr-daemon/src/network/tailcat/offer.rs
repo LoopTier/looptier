@@ -1976,6 +1976,40 @@ impl TailcatPaths {
         let _ = profile_id;
     }
 
+    /// Each peer with a recorded cause of the profile `profile_id`, and
+    /// the cause.
+    ///
+    /// The causes belong to the life of the node in the slot. The call
+    /// therefore reads them only when the slot holds the node of
+    /// `profile_id`, and it holds the life of that node over the read. A
+    /// profile with no node, a node of another profile, and a life that
+    /// ended give an empty list. So the list never holds a cause of
+    /// another profile. The list has no order.
+    pub fn causes_of_profile(&self, profile_id: &str) -> Vec<(DeviceId, &'static str)> {
+        #[cfg(feature = "net-tailcat")]
+        {
+            // The slot is a short lock: the call ends it before the wait
+            // for the life.
+            let life = self.node.lock().ok().and_then(|node| {
+                node.as_ref()
+                    .filter(|slot| slot.profile_id == profile_id)
+                    .map(|slot| Arc::clone(&slot.life))
+            });
+            let Some(life) = life else {
+                return Vec::new();
+            };
+            let Some(_live) = life.hold() else {
+                return Vec::new();
+            };
+            self.offers.causes()
+        }
+        #[cfg(not(feature = "net-tailcat"))]
+        {
+            let _ = profile_id;
+            Vec::new()
+        }
+    }
+
     /// The own side of an exchange, while a node runs.
     ///
     /// The own side reads the token of the node at each compose. It holds

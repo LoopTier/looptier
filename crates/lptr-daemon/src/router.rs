@@ -3196,6 +3196,14 @@ async fn tailcat_show(
     let region = dir
         .as_deref()
         .and_then(crate::network::tailcat::read_region);
+    // The read of the causes can wait for a step of the path exchange
+    // that holds the life of the node, so it runs off the async workers.
+    let paths = Arc::clone(daemon.tailcat_paths());
+    let store = Arc::clone(daemon.trust_store());
+    let profile_id = profile.id.clone();
+    let refused = tokio::task::spawn_blocking(move || refused_points(&paths, &store, &profile_id))
+        .await
+        .unwrap_or_default();
     lptr_ipc::NetworkShowTailcat {
         id: profile.id.clone(),
         name: profile.display_name.clone(),
@@ -3206,24 +3214,29 @@ async fn tailcat_show(
         address,
         relay,
         region,
-        refused: refused_points(daemon),
+        refused,
     }
 }
 
-/// The Points with a recorded cause of the path exchange, in the order
-/// of the names.
+/// The Points with a recorded cause of the profile `profile_id`, in the
+/// order of the names.
 ///
-/// A Point holds one Tailcat profile, so each cause belongs to it. The
-/// list reads the record of the exchange and the names of the trust
-/// store. A Point outside the trust store has no name, so it gives no
-/// entry. The removal of a Point clears its cause. Two equal names keep
-/// the order of the Point IDs.
-fn refused_points(daemon: &Daemon) -> Vec<lptr_ipc::NetworkRefusedPoint> {
-    let causes = daemon.tailcat_paths().offers().causes();
+/// A Point holds one Tailcat profile at a time. The causes come from
+/// the life of the node of `profile_id` only, so a profile that took the
+/// slot later adds no cause. The list reads the record of the exchange
+/// and the names of the trust store. A Point outside the trust store has
+/// no name, so it gives no entry. The removal of a Point clears its
+/// cause. Two equal names keep the order of the Point IDs.
+fn refused_points(
+    paths: &crate::network::tailcat::TailcatPaths,
+    store: &std::sync::Mutex<lptr_trust::store::TrustStore>,
+    profile_id: &str,
+) -> Vec<lptr_ipc::NetworkRefusedPoint> {
+    let causes = paths.causes_of_profile(profile_id);
     if causes.is_empty() {
         return Vec::new();
     }
-    let Ok(store) = daemon.trust_store().lock() else {
+    let Ok(store) = store.lock() else {
         return Vec::new();
     };
     let mut named: Vec<(String, String, &str)> = causes
@@ -9325,6 +9338,47 @@ mod tests {
             .expect("the record must go in");
     }
 
+    /// Put a linked Point with the name `name` in the trust store.
+    #[cfg(feature = "net-tailcat")]
+    fn named_point(daemon: &crate::Daemon, seed: u8, name: &str) -> DeviceId {
+        let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
+        let id = DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: id.clone(),
+                public_key_spki: key,
+                display_name: name.to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        id
+    }
+
+    /// Put a node of the profile `profile_id` in the slot of the path
+    /// exchange. The node is a stack double, so no Go node starts.
+    #[cfg(feature = "net-tailcat")]
+    fn run_node(daemon: &crate::Daemon, profile_id: &str, data_dir: &std::path::Path) {
+        let dir = data_dir.join("net").join(profile_id);
+        std::fs::create_dir_all(&dir).expect("the profile folder must exist");
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(crate::tests::IdleStack);
+        daemon.tailcat_paths().set_node(profile_id, &dir, &stack);
+    }
+
+    /// The refused Points of `profile_id`, as pairs of name and cause.
+    #[cfg(feature = "net-tailcat")]
+    fn refused_pairs(daemon: &crate::Daemon, profile_id: &str) -> Vec<(String, String)> {
+        refused_points(daemon.tailcat_paths(), daemon.trust_store(), profile_id)
+            .into_iter()
+            .map(|entry| (entry.point, entry.cause))
+            .collect()
+    }
+
     /// The show of a Tailcat profile lists each Point with a recorded
     /// cause by its name. The names come in their order. A Point with no
     /// cause and a Point outside the trust store give no entry.
@@ -9335,27 +9389,12 @@ mod tests {
     #[cfg(feature = "net-tailcat")]
     #[test]
     fn the_refused_points_come_in_the_order_of_the_names() {
-        let (daemon, _tmp) = test_daemon();
-        assert!(refused_points(&daemon).is_empty(), "no cause, no entry");
-        let named = |seed: u8, name: &str| {
-            let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
-            let id = DeviceId::from_spki(key.as_bytes());
-            daemon
-                .trust_store()
-                .lock()
-                .expect("the store lock must hold")
-                .insert(lptr_trust::store::PeerRecord {
-                    device_id: id.clone(),
-                    public_key_spki: key,
-                    display_name: name.to_string(),
-                    linked_at: 1000,
-                    last_seen: 1000,
-                    control_grant: None,
-                    control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
-                })
-                .expect("the record must go in");
-            id
-        };
+        let (daemon, tmp) = test_daemon();
+        run_node(&daemon, "cat", tmp.path());
+        assert!(
+            refused_pairs(&daemon, "cat").is_empty(),
+            "no cause, no entry"
+        );
         let offers = daemon.tailcat_paths().offers();
         for (seed, name) in [
             (51u8, "delta"),
@@ -9363,23 +9402,58 @@ mod tests {
             (53, "charlie"),
             (54, "bravo"),
         ] {
-            offers.block_for_test(&named(seed, name));
+            offers.block_for_test(&named_point(&daemon, seed, name));
         }
-        named(55, "no cause");
+        named_point(&daemon, 55, "no cause");
         offers.block_for_test(&DeviceId::from_spki(&[56u8; 91]));
-        let points: Vec<(String, String)> = refused_points(&daemon)
-            .into_iter()
-            .map(|entry| (entry.point, entry.cause))
-            .collect();
         let differs = |name: &str| (name.to_string(), "relay_differs".to_string());
         assert_eq!(
-            points,
+            refused_pairs(&daemon, "cat"),
             [
                 differs("alpha"),
                 differs("bravo"),
                 differs("charlie"),
                 differs("delta"),
             ]
+        );
+    }
+
+    /// A profile that is removed and added again under the same name
+    /// gets a new ID. The show of each of the two profiles lists only the
+    /// causes of its own node.
+    ///
+    /// A reply for the old profile can read its causes after the new
+    /// profile took the slot. The reply then reads them with the ID of
+    /// the old profile, as the last step of this test does.
+    ///
+    /// Falsification: read the causes in `causes_of_profile` with no
+    /// check of the profile ID. The old profile then lists the cause of
+    /// the new one.
+    #[cfg(feature = "net-tailcat")]
+    #[test]
+    fn a_profile_added_again_under_its_name_shows_no_cause_of_the_old_profile() {
+        let (daemon, tmp) = test_daemon();
+        let old_peer = named_point(&daemon, 61, "old peer");
+        let new_peer = named_point(&daemon, 62, "new peer");
+        let offers = daemon.tailcat_paths().offers();
+        let differs = |name: &str| vec![(name.to_string(), "relay_differs".to_string())];
+
+        run_node(&daemon, "cat-first", tmp.path());
+        offers.block_for_test(&old_peer);
+        assert_eq!(refused_pairs(&daemon, "cat-first"), differs("old peer"));
+
+        daemon.tailcat_paths().clear_node("cat-first");
+        run_node(&daemon, "cat-second", tmp.path());
+        offers.block_for_test(&new_peer);
+
+        assert_eq!(
+            refused_pairs(&daemon, "cat-second"),
+            differs("new peer"),
+            "the new profile lists no cause of the old profile"
+        );
+        assert!(
+            refused_pairs(&daemon, "cat-first").is_empty(),
+            "the old profile lists no cause of the new profile"
         );
     }
 
