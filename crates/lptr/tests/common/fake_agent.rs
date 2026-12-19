@@ -366,6 +366,9 @@ const BENCH_BOUND: Duration = Duration::from_secs(20);
 /// The variable of the CLI config folder.
 const CONFIG_DIR_VAR: &str = "LPTR_CONFIG_DIR";
 
+/// The folder of the root that holds the attach hold files of the bench.
+const ATTACH_HOLDS: &str = "attach-holds";
+
 /// The session holder of the Target, started by the test.
 ///
 /// The drop ends the holder and its panes: SIGTERM, then SIGKILL after
@@ -384,6 +387,19 @@ impl HomeHolder {
     ///
     /// `range` sets the holder protocol range of a test build.
     pub fn start(data_dir: &Path, home: &Path, range: Option<&str>) -> Self {
+        Self::start_with_holds(data_dir, home, range, None)
+    }
+
+    /// Start the holder as [`HomeHolder::start`] does.
+    ///
+    /// `holds` names the folder of the attach holds of a test build. A
+    /// file of a session name in it holds the next attach of that session.
+    pub fn start_with_holds(
+        data_dir: &Path,
+        home: &Path,
+        range: Option<&str>,
+        holds: Option<&Path>,
+    ) -> Self {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
         super::with_test_history(&mut command)
             .env("HOME", home)
@@ -395,6 +411,9 @@ impl HomeHolder {
             .stderr(Stdio::null());
         if let Some(range) = range {
             command.env(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR, range);
+        }
+        if let Some(holds) = holds {
+            command.env(lptr_cap_terminal::holder::ATTACH_HOLD_VAR, holds);
         }
         let child = command.spawn().expect("the holder must start");
         let tracked = super::fixture_log::Tracked::child(&command, &child);
@@ -472,7 +491,8 @@ impl AgentBench {
         let root = tempfile::TempDir::new().expect("the fixture root");
         let home = root.path().join("home");
         std::fs::create_dir(&home).expect("the home");
-        let holder = HomeHolder::start(fixture.target.dir(), &home, range);
+        let holds = root.path().join(ATTACH_HOLDS);
+        let holder = HomeHolder::start_with_holds(fixture.target.dir(), &home, range, Some(&holds));
         Self {
             fakes: FakeAgent::new(),
             holder: Some(holder),
@@ -487,6 +507,18 @@ impl AgentBench {
     pub fn folder(&self, name: &str) -> PathBuf {
         let path = self.root.path().join(name);
         std::fs::create_dir_all(&path).expect("the folder");
+        path
+    }
+
+    /// Arm the hold of the next attach of the session `name`, and answer
+    /// the path of its hold file.
+    ///
+    /// The holder writes the ID selector of the session into the file at
+    /// its start, and `held` when the attach of that selector arrives. The
+    /// attach then waits until the test removes the file.
+    pub fn arm_attach_hold(&self, name: &str) -> PathBuf {
+        let path = self.folder(ATTACH_HOLDS).join(name);
+        std::fs::write(&path, b"").expect("the hold file");
         path
     }
 

@@ -1921,6 +1921,65 @@ async fn exec_hold() {
     }
 }
 
+/// The variable that names the folder of the attach holds.
+///
+/// A test build reads it. A test arms the hold of a session with an empty
+/// file of the session name in that folder. At the start of that session,
+/// the holder writes the ID selector of the session into the file. Before
+/// an attach of that selector looks its session up, the holder writes
+/// `held` into the file. It then waits until the file is gone, at most
+/// [`ATTACH_HOLD_BOUND`], and goes on to the lookup. A test thus ends a
+/// session between the attach request and its lookup, also when the
+/// session ended before the attach came. An attach of a session with no
+/// file runs with no hold. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const ATTACH_HOLD_VAR: &str = "LPTR_TEST_HOLDER_ATTACH_HOLD";
+
+/// The longest wait of the hold of [`ATTACH_HOLD_VAR`].
+///
+/// The bound is longer than the waits of a test that holds an attach, so
+/// the test meets its own bound first.
+#[cfg(feature = "test-util")]
+const ATTACH_HOLD_BOUND: Duration = Duration::from_secs(30);
+
+/// Write the ID selector of the new session `session` into the hold file
+/// of its name `name`, when a test armed that file.
+#[cfg(feature = "test-util")]
+fn note_attach_hold(name: &str, session: &str) {
+    let Some(folder) = std::env::var_os(ATTACH_HOLD_VAR).map(PathBuf::from) else {
+        return;
+    };
+    let path = folder.join(name);
+    if path.is_file() {
+        let _ = std::fs::write(&path, crate::session_msg::id_selector(session));
+    }
+}
+
+/// Run the hold of [`ATTACH_HOLD_VAR`] for the attach of `selector`.
+#[cfg(feature = "test-util")]
+async fn attach_hold(selector: &str) {
+    let Some(folder) = std::env::var_os(ATTACH_HOLD_VAR).map(PathBuf::from) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return;
+    };
+    let Some(path) = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| std::fs::read(path).is_ok_and(|text| text == selector.as_bytes()))
+    else {
+        return;
+    };
+    if std::fs::write(&path, b"held").is_err() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + ATTACH_HOLD_BOUND;
+    while path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Run the test hooks of a new image at the start of its load.
 #[cfg(feature = "test-util")]
 fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
@@ -2660,6 +2719,8 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                     return;
                 }
             };
+            #[cfg(feature = "test-util")]
+            note_attach_hold(&started.name, &started.session);
             let answer = SessionMsg::SessionStarted {
                 session: started.session,
                 name: started.name,
@@ -2700,6 +2761,8 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 ClientKind::Interactive
             };
             let controller = controller.unwrap_or_else(unknown_controller);
+            #[cfg(feature = "test-util")]
+            attach_hold(&session).await;
             match holder.register(&session, controller, kind, rejoin) {
                 Ok(client) => attach_client(client, stream, control, rejoin.is_some(), size).await,
                 Err(code) => {

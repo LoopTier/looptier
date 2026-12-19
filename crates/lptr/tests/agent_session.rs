@@ -1277,51 +1277,61 @@ async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
     );
 }
 
-/// The number of `new` runs that a case of an early end tries.
+/// Start the session `name` of the Agent `agent` under a pty, and let
+/// its agent end before the client joins. Answer the name and the output
+/// of the run.
 ///
-/// The agent of the case ends before the client joins, or just after.
-/// A run of the second order prints the end line, and the case tries
-/// again with a new name.
-const EARLY_END_TRIES: usize = 3;
-
-/// Start sessions of the Agent `agent` under a pty until the agent of
-/// one ends before the client joins. Answer the name and the output of
-/// that run.
-///
-/// Each run must exit with code 0, with no error prefix and no line of a
-/// terminal session. A run of the other order prints the end line with
-/// code 0, and the next run starts. The names are `base` and the number
-/// of the run. Every try past [`EARLY_END_TRIES`] fails the case.
-async fn new_until_an_early_end(bench: &Bench, agent: &str, base: &str) -> (String, String) {
-    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
-    let exited = english.getn1("msg-agent-session-ended-code", "code", 0);
+/// The case arms the hold of the attach of `name` in the holder of the
+/// Target. The holder holds that attach before it looks the session up.
+/// The case waits until the record of the session reads `ended`, and then
+/// frees the attach. The lookup thus fails in each run. The run must exit
+/// with code 0, with no error prefix, no line of a terminal session, and
+/// the line of an early end.
+async fn new_until_an_early_end(bench: &Bench, agent: &str, name: &str) -> (String, String) {
     let prefix = bench.prefix();
     let cwd = bench.folder("work").display().to_string();
-    let mut outputs = Vec::new();
-    for run in 1..=EARLY_END_TRIES {
-        let name = format!("{base}{run}");
-        let mut client = bench.pty(&[
-            "agent", "session", "new", &prefix, "--agent", agent, "--cwd", &cwd, "--name", &name,
-        ]);
-        let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
-        let raw = client.raw_text();
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "the end of the agent exits 0: {raw}"
-        );
-        assert!(!raw.contains("error:"), "no error prefix: {raw}");
-        assert!(
-            !raw.contains("terminal session"),
-            "no line names a terminal session: {raw}"
-        );
-        if raw.contains("ended before the attach") {
-            return (name, raw);
-        }
-        assert!(raw.contains(&exited), "the end line of code 0: {raw}");
-        outputs.push(raw);
-    }
-    panic!("no run ended before the join: {outputs:#?}");
+    let hold = bench.arm_attach_hold(name);
+    let mut client = bench.pty(&[
+        "agent", "session", "new", &prefix, "--agent", agent, "--cwd", &cwd, "--name", name,
+    ]);
+    let held = eventually(WAIT_BOUND, || async {
+        std::fs::read(&hold).is_ok_and(|text| text == b"held")
+    })
+    .await;
+    assert!(
+        held,
+        "the holder did not hold the attach of {name}: {}",
+        client.raw_text()
+    );
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row(name)
+                .await
+                .is_some_and(|row| row["state"] == "ended")
+        })
+        .await,
+        "the agent of {name} did not end while its attach waited: {}",
+        client.raw_text()
+    );
+    std::fs::remove_file(&hold).expect("the hold file goes");
+    let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
+    let raw = client.raw_text();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the end of the agent exits 0: {raw}"
+    );
+    assert!(!raw.contains("error:"), "no error prefix: {raw}");
+    assert!(
+        !raw.contains("terminal session"),
+        "no line names a terminal session: {raw}"
+    );
+    assert!(
+        raw.contains("ended before the attach"),
+        "the run ended before the join: {raw}"
+    );
+    (name.to_string(), raw)
 }
 
 /// The record of the session `name` reads `ended` with no process.
@@ -1348,8 +1358,8 @@ async fn assert_ended_record(bench: &Bench, name: &str) {
 /// names `show` alone.
 ///
 /// The custom Agent `ends-1` runs `/usr/bin/true`. The Controller starts its
-/// session on the Target under a pty, without `-d`, until the agent ends
-/// before the client joins (see [`new_until_an_early_end`]). That run exits
+/// session on the Target under a pty, without `-d`. The holder holds the
+/// attach until the agent ended (see [`new_until_an_early_end`]). The run exits
 /// with code 0. Its line names the session and `agent session show` with
 /// the Point of the command line, for the exit status. A custom Agent has
 /// no resume form, so no line names `agent session attach`. The record
