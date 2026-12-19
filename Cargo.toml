@@ -16,7 +16,7 @@ members = [
     "crates/lptr-transport",
     "crates/lptr-trust",
 ]
-exclude = ["vendor/zeroconf", "vendor/easytier-core"]
+exclude = ["vendor/zeroconf", "vendor/easytier-core", "vendor/signal-hook-registry"]
 
 [workspace.package]
 edition = "2024"
@@ -40,3 +40,7 @@ aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-
 
 [patch."https://github.com/EasyTier/EasyTier"]
 easytier-core = { path = "vendor/easytier-core" }
+
+# The signal registry of tokio, with one local patch (see its PATCHES.md).
+[patch.crates-io]
+signal-hook-registry = { path = "vendor/signal-hook-registry" }

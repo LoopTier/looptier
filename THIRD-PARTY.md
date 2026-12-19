@@ -36,3 +36,12 @@ This file lists the third-party components that `lptr` links or embeds.
 - Local patch: `easytier-core` is vendored from the same pin.
   Its network identity and handshake diagnostics redact credential values.
   Operational values and serialization remain unchanged.
+
+## signal-hook-registry
+
+- Source: https://github.com/vorner/signal-hook (crate `signal-hook-registry`)
+- License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE` in the copy)
+- Version: 1.4.8, from crates.io
+- Usage: the signal registry of tokio. It installs each process signal handler.
+- Local patch: `vendor/signal-hook-registry` adds `SA_ONSTACK` to the flags of
+  each handler install. `vendor/signal-hook-registry/PATCHES.md` gives the reason.
