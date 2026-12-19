@@ -235,6 +235,90 @@ fn lan_tailcat_a_refusal_reads_relay_refused() {
     println!("joined {:?} after the relay came back", back.elapsed());
 }
 
+/// Run one `lptr network` command in the German locale.
+fn network_in_german(dir: &Path, args: &[&str]) -> std::process::Output {
+    lptr_cmd(dir)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANG", "de_DE.UTF-8")
+        .arg("network")
+        .args(args)
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the network command must run")
+}
+
+/// Run one `lptr network` command in the German locale until `ready`
+/// accepts its stdout, or until [`ERROR_WAIT`] passes. Give the last
+/// stdout.
+fn wait_in_german(dir: &Path, args: &[&str], ready: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + ERROR_WAIT;
+    loop {
+        let (stdout, _) = texts(&network_in_german(dir, args));
+        if ready(&stdout) || Instant::now() >= deadline {
+            return stdout;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The keys of one JSON document, in their order.
+fn json_keys(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The show of a Tailcat profile in the `error` state, in the German
+/// locale. The labels of the text form are German. The JSON keys, the
+/// state word, and the cause code stay English, in both forms.
+#[test]
+fn lan_tailcat_a_german_show_keeps_the_english_keys_states_and_causes() {
+    let relay = TestRelay::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = relay.service(tmp.path()).start();
+    add_joined(tmp.path(), "cat", Some(OWN_RELAY_HOST));
+    let down = network(tmp.path(), &["down", "cat"]);
+    assert!(down.status.success(), "the down must pass");
+    relay.set_relay_down(true);
+    let up = network(tmp.path(), &["up", "cat"]);
+    println!("up: {:?}", up.status.code());
+    let english = wait_for_show(tmp.path(), "cat", ERROR_WAIT, |s| {
+        is_error_with(s, "relay_refused")
+    });
+    assert!(
+        is_error_with(&english, "relay_refused"),
+        "the English show reads the cause: {english}"
+    );
+
+    let stdout = wait_in_german(tmp.path(), &["show", "cat", "--json"], |out| {
+        serde_json::from_str::<serde_json::Value>(out)
+            .is_ok_and(|shown| is_error_with(&shown, "relay_refused"))
+    });
+    let german: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(german["state"], "error", "the state word: {german}");
+    assert_eq!(german["cause"], "relay_refused", "the cause code: {german}");
+    assert_eq!(
+        json_keys(&german),
+        json_keys(&english),
+        "the JSON keys stay English"
+    );
+
+    let stdout = wait_in_german(tmp.path(), &["show", "cat"], |out| {
+        detail_field(out, "Zustand").as_deref() == Some("error")
+    });
+    assert_eq!(
+        detail_field(&stdout, "Zustand").as_deref(),
+        Some("error"),
+        "the German label and the English state word: {stdout}"
+    );
+    assert_eq!(
+        detail_field(&stdout, "Ursache").as_deref(),
+        Some("relay_refused"),
+        "the German label and the English cause code: {stdout}"
+    );
+}
+
 /// A relay map that takes the connection and never answers holds the
 /// start of a saved Tailcat profile. The Service answers while the start
 /// waits. The profile reads `error` with `relay_map_failed` inside the

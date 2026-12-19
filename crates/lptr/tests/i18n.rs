@@ -1087,6 +1087,74 @@ fn network_management_keys_in_every_locale() {
     );
 }
 
+/// The catalog keys of the Tailcat network type: the help of the type
+/// and of the relay option, the notice of the public relay servers, the
+/// warning of a relay change, the labels of `network show`, and the
+/// error lines.
+const TAILCAT_KEYS: &[&str] = &[
+    "error-network-type-exists",
+    "error-network-type-unsupported",
+    "usage-network-relay",
+    "msg-network-add-tailcat-help",
+    "msg-network-add-relay-help",
+    "msg-network-tailcat-notice",
+    "label-cause",
+    "label-tunnel-address",
+    "label-relay",
+    "label-relay-region",
+    "msg-network-set-relay-help",
+    "msg-network-relay-changed",
+    "error-join-failed-relay-saved",
+];
+
+/// Return the whole value of one key in the text of a catalog.
+///
+/// A value can go on over the indented lines below its key. The result
+/// joins those lines with a line break.
+fn catalog_entry(content: &str, key: &str) -> Option<String> {
+    let mut lines = content.lines();
+    let first = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(" ="))?;
+    let mut value = first.trim().to_string();
+    for line in lines.take_while(|line| line.starts_with(' ')) {
+        value.push('\n');
+        value.push_str(line.trim());
+    }
+    Some(value)
+}
+
+/// Each key of the Tailcat texts is in each of the 16 catalogs. Its
+/// value is not empty, and it has the placeholders of the English value.
+///
+/// Falsification: drop the placeholder `{ $detail }` from the German
+/// value of `error-join-failed-relay-saved`. The placeholder assertion
+/// goes RED.
+#[test]
+fn every_key_of_the_tailcat_texts_is_in_each_locale() {
+    use std::collections::BTreeSet;
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let read = |locale: &str| {
+        std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"))
+    };
+    let english = read("en");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        let content = read(locale);
+        for key in TAILCAT_KEYS {
+            let english_value =
+                catalog_entry(&english, key).unwrap_or_else(|| panic!("English misses {key}"));
+            let value =
+                catalog_entry(&content, key).unwrap_or_else(|| panic!("{locale} misses {key}"));
+            assert!(!value.trim().is_empty(), "{locale}: {key} is empty");
+            let expected: BTreeSet<String> = placeholders(&english_value).into_iter().collect();
+            let found: BTreeSet<String> = placeholders(&value).into_iter().collect();
+            assert_eq!(found, expected, "{locale}: the placeholders of {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 16, "the 16 launch locales must be checked");
+}
+
 /// The help output names the link commands and no retired command.
 ///
 /// The top-level help names `control` and `grant`. No help line of the
