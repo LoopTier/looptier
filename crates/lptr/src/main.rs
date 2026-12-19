@@ -3505,19 +3505,17 @@ struct ServiceSignals {
 /// The process hosts the embedded Go nodes. Each handler of a non-Go
 /// part must carry `SA_ONSTACK` (see `lptr_transport::signal_stack`).
 /// tokio installs one handler for each signal at its first
-/// registration, without the flag. The call therefore registers each
-/// signal that the process uses. These are the two stop signals and the
-/// child signal of the process code of tokio. It then adds the flag to
-/// each handler. A later registration of the same signal reuses the
-/// installed handler, so the flag stays. A node start adds the flag
-/// again before its first Go call.
+/// registration. The patched signal registry of the workspace gives it
+/// the flag. The call registers each signal that the process uses, early
+/// and from one thread. These are the two stop signals and the child
+/// signal of the process code of tokio. A later registration of the
+/// same signal reuses the installed handler.
 fn register_service_signals() -> std::io::Result<ServiceSignals> {
     use tokio::signal::unix::{SignalKind, signal};
     let terminate = signal(SignalKind::terminate())?;
     let interrupt = signal(SignalKind::interrupt())?;
     // tokio never takes a handler away, so the stream can end here.
     drop(signal(SignalKind::child())?);
-    lptr_transport::signal_stack::add_onstack_flag();
     Ok(ServiceSignals {
         terminate,
         interrupt,
@@ -4770,9 +4768,9 @@ mod tests {
     /// for a child process that the Service starts after a node start.
     ///
     /// Falsification: drop the registration of the child signal in
-    /// `register_service_signals`. The later registration then installs
-    /// a handler without the flag. Drop the call of `add_onstack_flag`,
-    /// and no handler gets the flag.
+    /// `register_service_signals`, and the child signal has no handler. Drop
+    /// `SA_ONSTACK` from the install flags of the patched signal
+    /// registry, and no handler gets the flag.
     #[test]
     fn the_service_signal_handlers_run_on_the_alternate_stack() {
         use tokio::signal::unix::{SignalKind, signal};
