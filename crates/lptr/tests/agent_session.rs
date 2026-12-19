@@ -1367,7 +1367,7 @@ async fn assert_ended_record(bench: &Bench, name: &str) {
 ///
 /// Falsification: let `early_end_line` of `attach/mod.rs` name `attach`
 /// for each type. The custom line then names `attach`, and the case goes
-/// RED. A `has_resume_form` that answers true is not enough: a custom
+/// RED. A `has_resume_form` that answers true is not enough. A custom
 /// record holds no native ID, so the line keeps its form.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_of_an_agent_that_ends_at_once_exits_0() {
