@@ -979,10 +979,10 @@ struct PeerBook {
 /// also holds the highest number of each peer and the source of the own
 /// numbers.
 ///
-/// The order of the locks of the path exchange is: the life of a
-/// profile, then the book, then the number source, then `causes`. The
-/// node slot and the map of open exchanges of [`TailcatPaths`] are short
-/// locks. No step takes another lock while it holds one of them. No step
+/// The path exchange takes its locks in this order. The life of a
+/// profile comes first, then the book, then the number source, then
+/// `causes`. The node slot and the map of open exchanges of
+/// [`TailcatPaths`] are short locks. No step takes another lock while it holds one of them. No step
 /// holds one of them while it waits for the life of a profile.
 pub struct PathOffers {
     /// The own client keys and the records of the peers.
@@ -1521,9 +1521,9 @@ impl PathOffers {
     ///
     /// The save takes the values of the offer on three conditions. The
     /// check passed, the Session is open, and the number is higher than
-    /// the record. Equal values move the record. The file is then written
-    /// only for a new mark, for a repair of its modes, or for a blocked
-    /// Point. So the end of a block is a save, and the node gets the list
+    /// the record. Equal values move the record. Three events then write
+    /// the file: a new mark, a repair of its modes, and a blocked Point.
+    /// So the end of a block is a save, and the node gets the list
     /// again. An opener sets its mark in the file in each case, when a
     /// file exists.
     #[allow(clippy::too_many_arguments)]
@@ -1981,7 +1981,7 @@ impl TailcatPaths {
     ///
     /// The causes belong to the life of the node in the slot. The call
     /// therefore reads them only when the slot holds the node of
-    /// `profile_id`, and it holds the life of that node over the read. A
+    /// `profile_id`. It holds the life of that node over the read. A
     /// profile with no node, a node of another profile, and a life that
     /// ended give an empty list. So the list never holds a cause of
     /// another profile. The list has no order.

@@ -3150,8 +3150,8 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 ///
 /// The state and the tunnel address come from the live node. A node in
 /// the `error` state gives its cause apart from the state word. A
-/// profile without a node gives the state of the registry, the cause of
-/// its last failed start, and no address. The region comes from the key
+/// profile without a node gives the state of the registry and no
+/// address. It also gives the cause of its last failed start. The region comes from the key
 /// file. No field holds a key or a token.
 async fn tailcat_show(
     daemon: &Daemon,
@@ -3197,7 +3197,7 @@ async fn tailcat_show(
         .as_deref()
         .and_then(crate::network::tailcat::read_region);
     // The read of the causes can wait for a step of the path exchange
-    // that holds the life of the node, so it runs off the async workers.
+    // that holds the life of the node. So it runs off the async workers.
     let paths = Arc::clone(daemon.tailcat_paths());
     let store = Arc::clone(daemon.trust_store());
     let profile_id = profile.id.clone();
@@ -3222,8 +3222,8 @@ async fn tailcat_show(
 /// order of the names.
 ///
 /// A Point holds one Tailcat profile at a time. The causes come from
-/// the life of the node of `profile_id` only, so a profile that took the
-/// slot later adds no cause. The list reads the record of the exchange
+/// the life of the node of `profile_id` only. So a profile that took
+/// the slot later adds no cause. The list reads the record of the exchange
 /// and the names of the trust store. A Point outside the trust store has
 /// no name, so it gives no entry. The removal of a Point clears its
 /// cause. Two equal names keep the order of the Point IDs.

@@ -1386,9 +1386,9 @@ impl TailcatNode {
             if inner.closed {
                 return Err(closed_error("set the peers"));
             }
-            // An entry with the same address and the same client key
-            // keeps the direction of its last connection and of its
-            // last Session.
+            // An entry can have the same address and the same client
+            // key as an old entry. It then keeps the direction of the
+            // last connection and of the last Session of that entry.
             for new in &mut peers {
                 if let Some(old) = inner
                     .peers

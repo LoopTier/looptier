@@ -1087,10 +1087,10 @@ fn network_management_keys_in_every_locale() {
     );
 }
 
-/// The catalog keys of the Tailcat network type: the help of the type
-/// and of the relay option, the notice of the public relay servers, the
-/// warning of a relay change, the labels of `network show`, and the
-/// error lines.
+/// The catalog keys of the Tailcat network type. They hold the help of
+/// the type and of the relay option, and the notice of the public relay
+/// servers. They also hold the warning of a relay change, the labels of
+/// `network show`, and the error lines.
 const TAILCAT_KEYS: &[&str] = &[
     "error-network-type-exists",
     "error-network-type-unsupported",

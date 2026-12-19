@@ -801,7 +801,7 @@ func TailcatServerAddr(h C.int, out *C.char, outLen C.int, errOut *C.char, errLe
 // that is connected stays: TailcatServerDrop ends it.
 //
 // The call adds each key of the new list to the scrub list of the log
-// bridge, and it removes each key of the old list. The scrub list counts
+// bridge. It removes each key of the old list. The scrub list counts
 // the owners of a key, so a key in both lists stays. The close of the
 // server removes the keys of the last list. The scrub drops each line
 // with a node key in its text form, with or without a list. The order of

@@ -552,8 +552,9 @@ fn lan_tailcat_a_restart_on_an_own_relay_reads_joined() {
     assert_eq!(relay.map_fetches(), fetches, "no fetch of the relay map");
 }
 
-/// A saved profile whose key file holds a value that is no key starts
-/// on new keys and reads `joined` with a new tunnel address. This holds
+/// The key file of a saved profile can hold a value that is no key.
+/// The profile then starts on new keys. It reads `joined` with a new
+/// tunnel address. This holds
 /// for the node key, the pre-shared key, and the check key.
 ///
 /// Falsification: let the read of the key file in

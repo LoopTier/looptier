@@ -19,4 +19,4 @@ of Go states the rule.
 
 Tokio, `tokio::process`, and every other user of this crate install
 their handlers through `Slot::new`. With the patch, each such handler has
-the flag from its install, so no time window without the flag stays open.
+the flag from its install. So no time window without the flag stays open.
