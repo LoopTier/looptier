@@ -1285,8 +1285,8 @@ async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
 /// Target. The holder holds that attach before it looks the session up.
 /// The case waits until the record of the session reads `ended`, and then
 /// frees the attach. The lookup thus fails in each run. The run must exit
-/// with code 0, with no error prefix, no line of a terminal session, and
-/// the line of an early end.
+/// with code 0. Its output must hold the line of an early end, and no
+/// error prefix and no line of a terminal session.
 async fn new_until_an_early_end(bench: &Bench, agent: &str, name: &str) -> (String, String) {
     let prefix = bench.prefix();
     let cwd = bench.folder("work").display().to_string();

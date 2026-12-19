@@ -513,9 +513,10 @@ impl AgentBench {
     /// Arm the hold of the next attach of the session `name`, and answer
     /// the path of its hold file.
     ///
-    /// The holder writes the ID selector of the session into the file at
-    /// its start, and `held` when the attach of that selector arrives. The
-    /// attach then waits until the test removes the file.
+    /// At the start of the session, the holder writes its ID selector into
+    /// the file. When the attach of that selector arrives, the holder
+    /// writes `held` into the file. The attach then waits until the test
+    /// removes the file.
     pub fn arm_attach_hold(&self, name: &str) -> PathBuf {
         let path = self.folder(ATTACH_HOLDS).join(name);
         std::fs::write(&path, b"").expect("the hold file");

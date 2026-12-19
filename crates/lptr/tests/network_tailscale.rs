@@ -297,8 +297,8 @@ fn lan_rejoin_and_errors() {
 ///
 /// The test needs no control server: it holds a loopback port with a
 /// socket that never listens. No other process can take the port while
-/// the test runs. No connection to that port succeeds: Linux refuses it
-/// at once, and macOS gives no answer, so the connect times out.
+/// the test runs. No connection to that port succeeds. Linux refuses it
+/// at once. macOS gives no answer, so the connect times out.
 ///
 /// Falsification: drop the cause append from the join deadline arm of
 /// the daemon router -> the message names the deadline only, and the
@@ -441,8 +441,8 @@ fn lan_unreachable_control_names_cause() {
 ///
 /// The test needs no control server: it holds a loopback port with a
 /// socket that never listens. No other process can take the port while
-/// the test runs. No connection to that port succeeds: Linux refuses it
-/// at once, and macOS gives no answer, so the connect times out.
+/// the test runs. No connection to that port succeeds. Linux refuses it
+/// at once. macOS gives no answer, so the connect times out.
 ///
 /// Falsification: drop the close of the abandoned rejoin from the
 /// deadline arm of `rejoin_saved_profiles` -> the node log threads stay

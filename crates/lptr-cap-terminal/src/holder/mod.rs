@@ -1929,21 +1929,23 @@ async fn exec_hold() {
 /// an attach of that selector looks its session up, the holder writes
 /// `held` into the file. It then waits until the file is gone, at most
 /// [`ATTACH_HOLD_BOUND`], and goes on to the lookup. A test thus ends a
-/// session between the attach request and its lookup, also when the
-/// session ended before the attach came. An attach of a session with no
-/// file runs with no hold. A release build never reads it.
+/// session between the attach request and its lookup. The hold also runs
+/// when the session ended before the attach came. An attach of a session
+/// with no file runs with no hold. A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const ATTACH_HOLD_VAR: &str = "LPTR_TEST_HOLDER_ATTACH_HOLD";
 
 /// The longest wait of the hold of [`ATTACH_HOLD_VAR`].
 ///
-/// The bound is longer than the waits of a test that holds an attach, so
-/// the test meets its own bound first.
+/// The bound is longer than the waits of a test that holds an attach.
+/// The test thus meets its own bound first.
 #[cfg(feature = "test-util")]
 const ATTACH_HOLD_BOUND: Duration = Duration::from_secs(30);
 
-/// Write the ID selector of the new session `session` into the hold file
-/// of its name `name`, when a test armed that file.
+/// Arm the hold of the new session `session` of the name `name`.
+///
+/// When a test armed the hold file of `name`, write the ID selector of
+/// `session` into it.
 #[cfg(feature = "test-util")]
 fn note_attach_hold(name: &str, session: &str) {
     let Some(folder) = std::env::var_os(ATTACH_HOLD_VAR).map(PathBuf::from) else {
