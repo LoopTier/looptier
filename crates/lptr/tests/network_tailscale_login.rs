@@ -710,8 +710,10 @@ fn lan_logout_of_a_stopped_node_expires_the_key() {
 
 /// A login with the control server unreachable fails with the cause.
 ///
-/// The planted profile names a closed loopback port. The rejoin of the
-/// Service fails first. The login then starts the node, and it ends
+/// The planted profile names port 1 of the loopback, where no program
+/// listens. Linux and macOS refuse a connect to it at once. A guard
+/// connect checks that fact of the host before the Service starts. The
+/// rejoin of the Service fails first. The login then starts the node, and it ends
 /// with exit 1 within 30 s. The line names the control endpoint and the
 /// dial failure. `show` reads `error` with the cause and no URL.
 ///
@@ -720,20 +722,15 @@ fn lan_logout_of_a_stopped_node_expires_the_key() {
 /// assertion goes RED.
 #[test]
 fn lan_login_with_an_unreachable_control_fails_with_the_cause() {
-    let closed = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )
-    .expect("the socket must open");
-    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-    closed.bind(&bind.into()).expect("the bind must work");
-    let port = closed
-        .local_addr()
-        .expect("the socket must carry an address")
-        .as_socket_ipv4()
-        .expect("the address must be IPv4")
-        .port();
+    let port: u16 = 1;
+    let refused: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    match std::net::TcpStream::connect_timeout(&refused, Duration::from_secs(2)) {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+        other => panic!(
+            "the host must refuse a connect to {refused} at once, \
+             but the guard connect gave: {other:?}"
+        ),
+    }
     let control = format!("http://127.0.0.1:{port}");
     let tmp = tempfile::TempDir::new().unwrap();
     let registry = serde_json::json!({
@@ -794,7 +791,6 @@ fn lan_login_with_an_unreachable_control_fails_with_the_cause() {
         "show carries the cause: {show}"
     );
     assert!(show.get("auth_url").is_none(), "no login URL: {show}");
-    drop(closed);
 }
 
 /// After a logout the browser login gets a new URL and joins again. The
