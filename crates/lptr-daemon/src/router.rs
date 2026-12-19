@@ -3196,8 +3196,9 @@ async fn tailcat_show(
     let region = dir
         .as_deref()
         .and_then(crate::network::tailcat::read_region);
-    // The read of the causes can wait for a step of the path exchange
-    // that holds the life of the node. So it runs off the async workers.
+    // A step of the path exchange can hold the life of the node. The
+    // read of the causes then waits for that step. So it runs off the
+    // async workers.
     let paths = Arc::clone(daemon.tailcat_paths());
     let store = Arc::clone(daemon.trust_store());
     let profile_id = profile.id.clone();
