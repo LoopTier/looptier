@@ -4713,12 +4713,26 @@ const RELAY_CAUSE_WAIT: Duration = Duration::from_secs(90);
 /// The count of relay checks of the leak test.
 const CHECK_CYCLES: usize = 500;
 
-/// 500 relay checks leave no descriptor, no goroutine, and no thread.
+/// The room of the Go thread pool above a base thread count.
+///
+/// The Go runtime keeps each OS thread that it made, and it never ends
+/// an idle one. The thread count can therefore rise by a few threads
+/// after a base, and stay there. A thread for each check or each ping
+/// makes the count rise by the number of checks or pings. That number
+/// is far above this room.
+const GO_THREAD_POOL_ROOM: usize = 16;
+
+/// 500 relay checks leave no descriptor, no goroutine, and no thread for
+/// each check.
 ///
 /// The test reads the three counts after the first check, runs 500
-/// checks, and waits until each count falls back.
+/// checks, and waits until each count falls back. The descriptor and
+/// goroutine counts must fall to their base. The thread count must fall
+/// to its base plus [`GO_THREAD_POOL_ROOM`], because the Go runtime
+/// keeps its idle threads.
 #[test]
-#[ignore = "open: each check in a row waits 5 s for the second handshake of the check key"]
+#[ignore = "long: 500 checks take about 44 minutes; each check in a row waits about 5 s \
+            for the second handshake of the check key"]
 fn lan_tailscale_tunnel_five_hundred_relay_checks_leave_nothing() {
     let region = start_test_relay();
     let node = start_node(&region);
@@ -4735,7 +4749,9 @@ fn lan_tailscale_tunnel_five_hundred_relay_checks_leave_nothing() {
     }
     let took = started.elapsed();
     let fell = wait_until(CLOSE_WAIT, || {
-        open_fds() <= fds && go_routines() <= goroutines && os_threads() <= threads
+        open_fds() <= fds
+            && go_routines() <= goroutines
+            && os_threads() <= threads + GO_THREAD_POOL_ROOM
     });
     assert!(
         fell,
@@ -4872,7 +4888,8 @@ const PING_CYCLES: usize = 500;
 /// which shows that the relay carries nothing. A ping of the live
 /// client still passes. The relay comes back, and a new client dials
 /// again. 500 pings of the live client then leave no descriptor, no
-/// goroutine, and no thread.
+/// goroutine, and no thread for each ping. The thread count has the
+/// room of [`GO_THREAD_POOL_ROOM`].
 #[test]
 fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
     let region = start_test_relay();
@@ -4951,7 +4968,9 @@ fn lan_tailscale_tunnel_a_ping_of_a_live_client_does_not_read_the_relay() {
     }
     let took = started.elapsed();
     let fell = wait_until(CLOSE_WAIT, || {
-        open_fds() <= fds && go_routines() <= goroutines && os_threads() <= threads
+        open_fds() <= fds
+            && go_routines() <= goroutines
+            && os_threads() <= threads + GO_THREAD_POOL_ROOM
     });
     println!(
         "{PING_CYCLES} pings took {took:?}, {failed} failed; descriptors {} of {fds}, \
