@@ -98,7 +98,7 @@ impl PathNumbers {
             Ok(number) => Some(number),
             Err(cause) => {
                 state.stopped = true;
-                tracing::warn!("the path exchange of the Service stops: {cause}");
+                lptr_log::emit!(lptr_log::catalog::PATH_EXCHANGE_STOPPED, cause = cause);
                 None
             }
         }
@@ -294,6 +294,7 @@ mod tests {
         let (first, lines) = lptr_log::capture::lines(|| numbers.take());
         assert_eq!(first, None, "no number with no save");
         assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::WARN, "{lines:?}");
         assert!(lines[0].1.contains("stops"), "{lines:?}");
         assert!(!lines[0].1.contains("1000"), "no value: {lines:?}");
         std::fs::create_dir(&gone).unwrap();

@@ -475,6 +475,12 @@ pub const HOLDER_RESTART_FAILED: Line = Line::new(
 /// answer names no step.
 pub const HOLDER_RESTART_ANSWER_FAILED: Line =
     Line::new(Level::WARN, "session holder restart failed: {code}");
+/// The number source of the path exchange stopped for the rest of the
+/// Service run. The cause names the failed step and holds no number.
+pub const PATH_EXCHANGE_STOPPED: Line = Line::new(
+    Level::WARN,
+    "the path exchange of the Service stops: {cause}",
+);
 
 // -- The lines of the client --
 
@@ -706,6 +712,7 @@ pub const LINES: &[&Line] = &[
     &HOLDER_RESTARTED,
     &HOLDER_RESTART_FAILED,
     &HOLDER_RESTART_ANSWER_FAILED,
+    &PATH_EXCHANGE_STOPPED,
     &NODE_CLOSE_STOPPED,
     &NODE_SERVER_STARTED,
     &NODE_SERVER_CLOSED,
