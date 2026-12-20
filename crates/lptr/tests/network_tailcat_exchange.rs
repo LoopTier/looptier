@@ -2853,7 +2853,7 @@ fn lan_tailcat_after_a_dual_dial_the_rows_show_the_tunnel_of_the_session() {
 /// The bound of the wait until both held dials reach their hold.
 ///
 /// A dial reaches its tunnel within a few seconds. The bound stays below
-/// the bound of one command, so a dial that never holds fails the test
+/// the bound of one command. A dial that never holds thus fails the test
 /// with its own line.
 const HOLD_WAIT: Duration = Duration::from_secs(30);
 
@@ -2881,13 +2881,13 @@ async fn path_rows(dir: &Path, peer: &str) -> Vec<serde_json::Value> {
     value["paths"].as_array().cloned().unwrap_or_default()
 }
 
-/// Two linked Points with the Tailcat Path as the only Path and no open
-/// Session ping each other at the same moment. The hold of the test
+/// Two linked Points have the Tailcat Path as the only Path and no open
+/// Session. They ping each other at the same moment. The hold of the test
 /// stops each dial after its tunnel is up and before its handshake.
 ///
 /// The test reads that both dials wait in the hold at one moment. The
-/// hold file of A then names the tunnel address of B, and the hold file
-/// of B names the tunnel address of A. So each direction has its own
+/// hold file of A then names the tunnel address of B. The hold file of B
+/// names the tunnel address of A. So each direction has its own
 /// tunnel. The test then lets both dials go. A ping on the losing
 /// Session can fail. 5 s after the release, each Service holds one
 /// active Session with the other and no draining Session. A ping on
@@ -4300,8 +4300,8 @@ fn lan_tailcat_down_and_up_keep_the_token_of_the_point() {
 ///
 /// The key file, the peer files, and the profile folder of A are gone,
 /// and A lists no overlay network. B keeps the old token of A. A
-/// `point ping` of B over the Tailcat network fails in under 20 s, and
-/// neither Service holds a Session after it. B logs no dial of a
+/// `point ping` of B over the Tailcat network fails in under 20 s.
+/// Neither Service holds a Session after it. B logs no dial of a
 /// Session. A new Tailcat network of A has a new tunnel address, so its
 /// keys are new.
 ///

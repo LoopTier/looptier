@@ -9007,8 +9007,8 @@ async fn dial_tailcat(
 /// takes it from [`VAR`](tailcat_dial_hold::VAR) in the environment of its
 /// command. The test arms the hold with an empty file at that path.
 ///
-/// A Tailcat dial of the walk that reached its tunnel then writes the
-/// tunnel address of the dial into the file. It waits until the file is
+/// A Tailcat dial of the walk can reach its tunnel. The dial then writes
+/// its tunnel address into the file. It waits until the file is
 /// gone, at most [`HOLD_BOUND`](tailcat_dial_hold::HOLD_BOUND), and goes
 /// on to the handshake. At the bound, the dial deletes the file itself.
 /// A file with an address thus names a dial that waits in the hold now.
