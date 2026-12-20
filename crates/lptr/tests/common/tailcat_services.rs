@@ -316,9 +316,26 @@ pub async fn wait_until(bound: Duration, mut condition: impl FnMut() -> bool) ->
     }
 }
 
+/// The name of the hold file of a Tailcat dial in a data folder.
+const DIAL_HOLD_FILE: &str = "dial-hold";
+
+/// The hold file of the Tailcat dials of the Service of `dir`.
+///
+/// The file does not exist until a test arms the hold. Each other dial
+/// therefore runs with no hold.
+pub fn dial_hold_file(dir: &Path) -> PathBuf {
+    dir.join(DIAL_HOLD_FILE)
+}
+
 /// Start B with the region of the test relay server.
+///
+/// B takes the name of its hold file from the environment of its
+/// command.
 pub fn start_b(relay: &TestRelay, dir: &Path, older: bool, filter: &str) -> ServiceProcess {
-    let mut builder = relay.service(dir).env("RUST_LOG", filter);
+    let mut builder = relay.service(dir).env("RUST_LOG", filter).env(
+        lptr_daemon::tailcat_dial_hold::VAR,
+        &dial_hold_file(dir).display().to_string(),
+    );
     if older {
         builder = builder.env(NO_PATH_PURPOSE_VAR, "1");
     }

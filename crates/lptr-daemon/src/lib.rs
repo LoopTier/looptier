@@ -9000,6 +9000,75 @@ async fn dial_tailcat(
     stack.dial(addr, port).await.ok()
 }
 
+/// The test hold of a Tailcat dial between the tunnel and the handshake.
+///
+/// A test names a hold file. A Service in the test process takes the
+/// file from [`set_file`](tailcat_dial_hold::set_file). A Service process
+/// takes it from [`VAR`](tailcat_dial_hold::VAR) in the environment of its
+/// command. The test arms the hold with an empty file at that path.
+///
+/// A Tailcat dial of the walk that reached its tunnel then writes the
+/// tunnel address of the dial into the file. It waits until the file is
+/// gone, at most [`HOLD_BOUND`](tailcat_dial_hold::HOLD_BOUND), and goes
+/// on to the handshake. At the bound, the dial deletes the file itself.
+/// A file with an address thus names a dial that waits in the hold now.
+/// A dial with no armed file runs with no hold. A build without the
+/// test feature has no hold.
+#[cfg(feature = "test-util")]
+pub mod tailcat_dial_hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// The variable that names the hold file of a Service process.
+    pub const VAR: &str = "LPTR_TEST_TAILCAT_DIAL_HOLD";
+
+    /// The longest wait of one held dial.
+    ///
+    /// The bound stays below the bound of one Tailcat attempt. A held
+    /// dial thus still has time for its handshake.
+    pub const HOLD_BOUND: Duration = Duration::from_secs(10);
+
+    /// The hold file of the Service of the test process.
+    static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    /// Name the hold file of the Service of the test process.
+    ///
+    /// The call writes nothing into the environment of the process.
+    pub fn set_file(path: &Path) {
+        if let Ok(mut slot) = FILE.lock() {
+            *slot = Some(path.to_path_buf());
+        }
+    }
+
+    /// The hold file of this process, if a test named one.
+    fn file() -> Option<PathBuf> {
+        if let Some(path) = FILE.lock().ok().and_then(|slot| slot.clone()) {
+            return Some(path);
+        }
+        std::env::var_os(VAR).map(PathBuf::from)
+    }
+
+    /// Hold a dial of the tunnel address `address` while the test
+    /// armed the hold file.
+    pub(crate) async fn hold(address: &str) {
+        let Some(path) = file() else {
+            return;
+        };
+        let armed = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+        if !armed || std::fs::write(&path, address).is_err() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + HOLD_BOUND;
+        while path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The test released the hold, or the bound passed. A file that
+        // stays now names no held dial.
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// The peer-list read of one profile.
 ///
 /// The read runs on a blocking thread beside the walk. Its result is
@@ -9729,6 +9798,8 @@ pub async fn dial_session_on(
                             port,
                         )
                         .await?;
+                        #[cfg(feature = "test-util")]
+                        tailcat_dial_hold::hold(&addr).await;
                         lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
                             .await
                             .ok()

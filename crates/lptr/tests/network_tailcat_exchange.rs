@@ -2850,6 +2850,153 @@ fn lan_tailcat_after_a_dual_dial_the_rows_show_the_tunnel_of_the_session() {
     });
 }
 
+/// The bound of the wait until both held dials reach their hold.
+///
+/// A dial reaches its tunnel within a few seconds. The bound stays below
+/// the bound of one command, so a dial that never holds fails the test
+/// with its own line.
+const HOLD_WAIT: Duration = Duration::from_secs(30);
+
+/// The time after the release at which each Service holds one Session.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// The tunnel address in the hold file `path`, while a dial waits in
+/// the hold.
+fn held_address(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
+/// The rows of `point paths <peer> --json` on the Service of `dir`.
+async fn path_rows(dir: &Path, peer: &str) -> Vec<serde_json::Value> {
+    let output = lptr(dir, &["point", "paths", peer, "--json"]).await;
+    assert!(
+        output.status.success(),
+        "the path list must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the path list is JSON");
+    value["paths"].as_array().cloned().unwrap_or_default()
+}
+
+/// Two linked Points with the Tailcat Path as the only Path and no open
+/// Session ping each other at the same moment. The hold of the test
+/// stops each dial after its tunnel is up and before its handshake.
+///
+/// The test reads that both dials wait in the hold at one moment. The
+/// hold file of A then names the tunnel address of B, and the hold file
+/// of B names the tunnel address of A. So each direction has its own
+/// tunnel. The test then lets both dials go. A ping on the losing
+/// Session can fail. 5 s after the release, each Service holds one
+/// active Session with the other and no draining Session. A ping on
+/// each Service then passes.
+///
+/// Falsification: let the tie-break keep the Session of each dialer at
+/// its own end. Each end then closes the Session that the other end
+/// keeps, and the Session count goes RED. Remove the hold call from the
+/// dial walk. No hold file then names an address, and the hold wait
+/// goes RED within its bound.
+#[test]
+fn lan_tailcat_two_dials_at_one_moment_end_with_one_session() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let (a_address, b_address) = (
+            own_tunnel_address(two.a.dir()).await,
+            own_tunnel_address(two.b_dir.path()).await,
+        );
+        assert_ne!(a_address, b_address, "each node has its own address");
+        let (b_full, a_full) = (two.b_id.full(), two.a.device_id().full());
+        let a_args = ["point", "ping", "--network", NETWORK, b_full.as_str()];
+        let b_args = ["point", "ping", "--network", NETWORK, a_full.as_str()];
+        let (a_hold, b_hold) = (
+            dial_hold_file(two.a.dir()),
+            dial_hold_file(two.b_dir.path()),
+        );
+        lptr_daemon::tailcat_dial_hold::set_file(&a_hold);
+        std::fs::write(&a_hold, b"").expect("the hold file of A must exist");
+        std::fs::write(&b_hold, b"").expect("the hold file of B must exist");
+
+        let release = async {
+            // A hold file holds an address only while its dial waits.
+            // The second read of A shows that the dial of A still
+            // waited when the read of B ran.
+            let held = wait_until(HOLD_WAIT, || {
+                held_address(&a_hold).is_some()
+                    && held_address(&b_hold).is_some()
+                    && held_address(&a_hold).is_some()
+            })
+            .await;
+            let addresses = (held_address(&a_hold), held_address(&b_hold));
+            for path in [&a_hold, &b_hold] {
+                let _ = std::fs::remove_file(path);
+            }
+            (held, addresses, Instant::now())
+        };
+        let (a_pinged, b_pinged, (held, (a_held, b_held), released)) = async {
+            let ((a_pinged, b_pinged), release) = tokio::join!(
+                async { tokio::join!(lptr(two.a.dir(), &a_args), lptr(two.b_dir.path(), &b_args)) },
+                release
+            );
+            (a_pinged, b_pinged, release)
+        }
+        .await;
+        assert!(
+            held,
+            "both dials wait in the hold at one moment within {HOLD_WAIT:?}: \
+             A {a_held:?}, B {b_held:?}"
+        );
+        assert_eq!(
+            a_held.as_deref(),
+            Some(b_address.as_str()),
+            "the dial of A uses the tunnel to B"
+        );
+        assert_eq!(
+            b_held.as_deref(),
+            Some(a_address.as_str()),
+            "the dial of B uses the tunnel to A"
+        );
+        eprintln!(
+            "the pings of the dual dial: A {:?}, B {:?}",
+            a_pinged.status.code(),
+            b_pinged.status.code()
+        );
+
+        tokio::time::sleep_until((released + SETTLE).into()).await;
+        for (side, dir, peer) in [
+            ("A", two.a.dir(), b_full.as_str()),
+            ("B", two.b_dir.path(), a_full.as_str()),
+        ] {
+            assert_eq!(
+                session_count(dir).await,
+                Some(1),
+                "{side} holds one active Session after 5 s"
+            );
+            let rows = path_rows(dir, peer).await;
+            let active = rows.iter().filter(|row| row["active"] == true).count();
+            let draining = rows.iter().filter(|row| row["draining"] == true).count();
+            assert_eq!(
+                (active, draining),
+                (1, 0),
+                "{side} has one active Session and no draining Session: {rows:?}"
+            );
+        }
+        assert!(two.session_id().is_some(), "A holds a Session with B");
+        for (side, dir, args) in [
+            ("A", two.a.dir(), &a_args),
+            ("B", two.b_dir.path(), &b_args),
+        ] {
+            let pinged = lptr(dir, args).await;
+            assert!(
+                pinged.status.success(),
+                "a ping of {side} after 5 s passes: {}",
+                String::from_utf8_lossy(&pinged.stderr)
+            );
+        }
+    });
+}
+
 /// Read the watch from `start` to `start + window`. The watch must print
 /// exactly one row in that time, inside `within` after `start`, and the
 /// row must meet `expected`. Any other row fails the test at once.
@@ -4030,5 +4177,200 @@ fn lan_tailcat_a_silent_tunnel_of_the_old_key_of_a_kept_point_holds_the_list_unt
         new.close().await;
         assert!(old_refused, "the node of A refuses the old client key of B");
         assert!(new_admitted, "the node of A admits the new client key of B");
+    });
+}
+
+/// Two linked Points hold the token of each other, and a Session over
+/// the Local Path is open. A runs `network down` and then `network up`
+/// on its Tailcat network.
+///
+/// The down reads `stopped` and closes no Session, because the open
+/// Session runs over the Local Path. The peer file of A keeps its bytes
+/// while the node is down. The up reads `joined`. The key file of A and
+/// the peer file of A on B keep their bytes. The Local Path of A to B
+/// then goes away, and the open Session closes. A `point ping` of B
+/// passes over the Tailcat Path with the saved token of A.
+///
+/// Falsification: let `stop_profile` delete the peer files of the
+/// profile. The peer file assertion after the down then goes RED.
+#[test]
+fn lan_tailcat_down_and_up_keep_the_token_of_the_point() {
+    run_case(|relay| async move {
+        let two = exchanged(&relay).await;
+        let b_net = profile_id(&two.b_profile());
+        let keys = two.a_profile().join("keys.json");
+        let (a_file, b_file) = (two.a_file(), two.b_file());
+        let keys_before = std::fs::read(&keys).expect("the key file of A");
+        let a_file_before = std::fs::read(&a_file).expect("the peer file of B on A");
+        let b_file_before = std::fs::read(&b_file).expect("the peer file of A on B");
+        let session = two.session_id().expect("the Session over the Local Path");
+
+        let down = lptr(two.a.dir(), &["network", "down", NETWORK]).await;
+        assert!(
+            down.status.success(),
+            "the down must pass: {}",
+            String::from_utf8_lossy(&down.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&down.stdout),
+            "\"cat\": stopped\nsessions closed: 0\n",
+            "the down reads stopped and the sessions closed line"
+        );
+        assert_eq!(shown(two.a.dir()).await["state"], "stopped");
+        assert_eq!(
+            std::fs::read(&a_file).ok(),
+            Some(a_file_before),
+            "the down keeps the peer file of B on A"
+        );
+        assert_eq!(
+            two.session_id(),
+            Some(session),
+            "the Session over the Local Path stays"
+        );
+
+        let up = lptr(two.a.dir(), &["network", "up", NETWORK]).await;
+        assert!(
+            up.status.success(),
+            "the up must pass: {}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&up.stdout), "\"cat\": joined\n");
+        assert_eq!(wait_shown_joined(two.a.dir()).await["state"], "joined");
+        assert_eq!(
+            std::fs::read(&keys).ok(),
+            Some(keys_before),
+            "the key file of A keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read(&b_file).ok(),
+            Some(b_file_before.clone()),
+            "the peer file of A on B keeps its bytes"
+        );
+        assert!(
+            node_lists_a_peer(two.a.dir()).await,
+            "the node of A lists B after the up"
+        );
+
+        // The Local Path goes away, and the open Session closes.
+        two.a
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock")
+            .remove(&two.b_id);
+        let a_closed = || two.log.lines_with("linked session closed").len();
+        let b_closed = || two.b_lines_with("linked session closed");
+        let (a_before, b_before) = (a_closed(), b_closed());
+        close_session(&two);
+        assert!(
+            wait_until(EXCHANGE_WAIT, || a_closed() > a_before
+                && b_closed() > b_before)
+            .await,
+            "both ends remove the Session before the ping of B"
+        );
+        let a_full = two.a.device_id().full();
+        let pinged = lptr(
+            two.b_dir.path(),
+            &["point", "ping", "--network", NETWORK, &a_full],
+        )
+        .await;
+        assert!(
+            pinged.status.success(),
+            "the ping of B passes over the Tailcat Path: {}",
+            String::from_utf8_lossy(&pinged.stderr)
+        );
+        let b_tailcat_line = format!(
+            "session dialed (peer {}, network {b_net})",
+            two.a.short_id()
+        );
+        assert!(
+            wait_until(EXCHANGE_WAIT, || two.b_lines_with(&b_tailcat_line) >= 1).await,
+            "B dialed over its Tailcat profile"
+        );
+        assert_eq!(
+            std::fs::read(&b_file).ok(),
+            Some(b_file_before),
+            "the dial of B used the saved token: the peer file of A on B is the same"
+        );
+    });
+}
+
+/// Two linked Points A and B have the Tailcat Path as the only Path. A
+/// runs `network remove` on its Tailcat network.
+///
+/// The key file, the peer files, and the profile folder of A are gone,
+/// and A lists no overlay network. B keeps the old token of A. A
+/// `point ping` of B over the Tailcat network fails in under 20 s, and
+/// neither Service holds a Session after it. B logs no dial of a
+/// Session. A new Tailcat network of A has a new tunnel address, so its
+/// keys are new.
+///
+/// Falsification: let `remove_profile` keep the peer files of the
+/// profile. The peer file assertion after the removal then goes RED.
+#[test]
+fn lan_tailcat_remove_deletes_the_keys_and_an_old_token_opens_nothing() {
+    run_case(|relay| async move {
+        let two = tailcat_only(&relay).await;
+        let a_profile = two.a_profile();
+        let (keys, a_file) = (a_profile.join("keys.json"), two.a_file());
+        assert!(keys.is_file(), "A holds its key file");
+        assert!(a_file.is_file(), "A holds the peer file of B");
+        assert!(two.b_file().is_file(), "B holds the token of A");
+        let old_address = own_tunnel_address(two.a.dir()).await;
+
+        let removed = lptr(two.a.dir(), &["network", "remove", NETWORK]).await;
+        assert!(
+            removed.status.success(),
+            "the remove must pass: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        assert!(!keys.exists(), "the key file of A is gone");
+        assert!(
+            !a_file.exists() && !lptr_daemon::network::tailcat::peers_dir(&a_profile).exists(),
+            "the peer files of A are gone"
+        );
+        assert!(!a_profile.exists(), "the profile folder of A is gone");
+        assert_eq!(overlay_count(two.a.dir()).await, 0, "A lists no overlay");
+
+        let b_dials = two.b_lines_with("session dialed");
+        let a_full = two.a.device_id().full();
+        let started = Instant::now();
+        let pinged = lptr(
+            two.b_dir.path(),
+            &["point", "ping", "--network", NETWORK, &a_full],
+        )
+        .await;
+        let took = started.elapsed();
+        assert!(
+            !pinged.status.success(),
+            "the ping of B with the old token fails"
+        );
+        assert!(
+            took < Duration::from_secs(20),
+            "the ping of B fails in under 20 s: {took:?}"
+        );
+        assert_eq!(
+            session_count(two.a.dir()).await,
+            Some(0),
+            "A holds no Session"
+        );
+        assert_eq!(
+            session_count(two.b_dir.path()).await,
+            Some(0),
+            "B holds no Session"
+        );
+        assert_eq!(two.session_id(), None, "A holds no Session with B");
+        assert_eq!(
+            two.b_lines_with("session dialed"),
+            b_dials,
+            "B dialed no Session"
+        );
+
+        add_tailcat(two.a.dir()).await;
+        let new_address = own_tunnel_address(two.a.dir()).await;
+        assert_ne!(
+            new_address, old_address,
+            "the new network of A has new keys and a new tunnel address"
+        );
     });
 }
