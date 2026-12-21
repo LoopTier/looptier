@@ -1160,3 +1160,66 @@ async fn a_version_answer_changes_no_state() {
         "a version answer publishes no change"
     );
 }
+
+/// The walk ends at the version answer of a Tailcat peer.
+///
+/// The Tailcat profile holds the token of the peer. Its node answers
+/// with the wire version 4. An older EasyTier profile holds a hint of
+/// the peer, and a live listener of this release stands behind it. The
+/// dial must end with the version answer and both wire versions. The
+/// walk dials the Tailcat node once and never dials the hint. The
+/// answer changes no hint and publishes no change.
+///
+/// Falsification: let the walk go on after a version answer of the
+/// Tailcat attempt in `dial_session_on`. The hint then gives a Session,
+/// and the error assertion goes RED.
+#[cfg(feature = "net-tailcat")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_walk_ends_at_the_version_answer_of_a_tailcat_peer() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (cat, hinted) = ("tailcat-00112233445566e4", "easytier-00112233445566e5");
+    write_typed_profiles(
+        tmp.path(),
+        &[(hinted, "easytier", 100), (cat, "tailcat", 200)],
+    );
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    save_tailcat_peer(tmp.path(), cat, &id_b);
+    let local_key = daemon.identity().public_key().clone();
+
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_node = Arc::new(LoopbackStack::new(old.local_addr().unwrap().port()));
+    assert!(daemon.insert_test_stack(cat.to_string(), Arc::clone(&old_node) as _));
+    let old_task = spawn_old_listener(old, Arc::clone(&peer), 4);
+
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_node = Arc::new(LoopbackStack::new(live.local_addr().unwrap().port()));
+    assert!(daemon.insert_test_stack(hinted.to_string(), Arc::clone(&live_node) as _));
+    let responder = spawn_responder(live, Arc::clone(&peer), vec![local_key]);
+    let mut hints = lptr_daemon::network::hints::HintStore::load(tmp.path());
+    hints.put(&id_b.full(), hinted, "10.99.0.5", 47100, 1000, 100);
+    hints.save().unwrap();
+
+    let hints_before = hint_values(&daemon, &id_b);
+    assert_eq!(hints_before.len(), 1, "the live candidate has a hint");
+    let changes_before = daemon.changes().sequence();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let changes_after = daemon.changes().sequence();
+    let hints_after = hint_values(&daemon, &id_b);
+    old_task.abort();
+    responder.abort();
+
+    match result {
+        Err(lptr_daemon::DialError::PeerVersion { ours, theirs }) => {
+            assert_eq!(ours, lptr_proto::PROTOCOL_VERSION, "ours is this release");
+            assert_eq!(theirs, 4, "theirs is the version of the answer");
+        }
+        other => panic!("the dial must end at the version answer, got: {other:?}"),
+    }
+    assert_eq!(old_node.dials(), 1, "the walk dials the Tailcat node once");
+    assert_eq!(live_node.dials(), 0, "the walk must not dial the hint");
+    assert_eq!(hints_after, hints_before, "a version answer writes no hint");
+    assert_eq!(
+        changes_after, changes_before,
+        "a version answer publishes no change"
+    );
+}

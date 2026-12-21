@@ -9180,9 +9180,9 @@ struct WalkPlan {
 enum WalkHit<T> {
     /// A connection that still needs its handshake.
     Raw(Box<dyn lptr_transport::Connection>),
-    /// A peer-list connection whose handshake already passed.
+    /// A peer-list or Tailcat connection whose handshake already passed.
     Secured(T, lptr_secure::HandshakeOutcome),
-    /// A peer-list node answered with another wire version.
+    /// A peer-list or Tailcat node answered with another wire version.
     ///
     /// The walk ends here. Each node of the peer runs one build, so no
     /// other candidate gives a Session.
@@ -9837,18 +9837,28 @@ pub async fn dial_session_on(
                         .await?;
                         #[cfg(feature = "test-util")]
                         tailcat_dial_hold::hold(&addr).await;
-                        lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
-                            .await
-                            .ok()
+                        let handshake = lptr_secure::connect(
+                            conn,
+                            config.clone(),
+                            lptr_secure::DialKind::Linked,
+                        );
+                        Some(handshake.await)
                     };
-                    if let Ok(Some((tls, outcome))) =
-                        tokio::time::timeout(TAILCAT_ATTEMPT, attempt).await
-                    {
-                        return Some((
-                            WalkHit::Secured(tls, outcome),
-                            Some(profile_id),
-                            Some((addr, port)),
-                        ));
+                    match tokio::time::timeout(TAILCAT_ATTEMPT, attempt).await {
+                        Ok(Some(Ok((tls, outcome)))) => {
+                            return Some((
+                                WalkHit::Secured(tls, outcome),
+                                Some(profile_id),
+                                Some((addr, port)),
+                            ));
+                        }
+                        // A version answer ends the walk.
+                        Ok(Some(Err(answer @ lptr_secure::SecureError::PeerVersion { .. }))) => {
+                            return Some((WalkHit::VersionAnswer(answer), None, None));
+                        }
+                        // A failed dial, another handshake error, or the
+                        // end of the bound leaves the next candidate.
+                        Ok(_) | Err(_) => {}
                     }
                 }
                 Candidate::PeerList(profile_id, addr, port) => {
