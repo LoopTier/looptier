@@ -1473,26 +1473,24 @@ impl PathOffers {
         session: &StreamSession,
     ) -> ExchangeEnd {
         let checked = check_offer(offer.token, &own.source);
-        match checked {
-            Err(fault) => {
-                tracing::debug!(
-                    "the path offer of {} is not saved: {}",
-                    peer.short(),
-                    fault.cause()
-                );
-                if fault == OfferFault::RelayDiffers
-                    && let Some(_life) = own.life.hold()
-                {
-                    self.record_relay_differs(own, peer);
-                }
-                if mark.is_none() {
-                    return ExchangeEnd::Refused(fault);
-                }
+        if let Err(fault) = checked {
+            tracing::debug!(
+                "the path offer of {} is not saved: {}",
+                peer.short(),
+                fault.cause()
+            );
+            if fault == OfferFault::RelayDiffers
+                && let Some(_life) = own.life.hold()
+            {
+                self.record_relay_differs(own, peer);
             }
-            Ok(()) => {
-                #[cfg(any(test, feature = "test-util"))]
-                self.holds.wait_in_task_at(PathStop::Save).await;
+            if mark.is_none() {
+                return ExchangeEnd::Refused(fault);
             }
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        if checked.is_ok() {
+            self.holds.wait_in_task_at(PathStop::Save).await;
         }
         // The profile stays alive while the save runs. A profile that
         // ended takes no file and sets no mark.
