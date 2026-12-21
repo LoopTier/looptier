@@ -1842,8 +1842,8 @@ pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 /// the load.
 ///
 /// A test build reads it. The new image writes the four lines of
-/// [`FD_LIST_VAR`] into the file as the first step of [`resume`], before
-/// any other work. The line `kept` is empty. A test thus reads the open
+/// [`FD_LIST_VAR`] into the file. It does this as the first step of
+/// [`resume`], before any other work. The line `kept` is empty. A test thus reads the open
 /// descriptors that a new image holds before its load starts. A release
 /// build never reads it.
 #[cfg(feature = "test-util")]
@@ -2032,8 +2032,8 @@ fn list_descriptors(kept: &[RawFd], resume_fd: RawFd) {
     write_descriptor_list(FD_LIST_VAR, kept, resume_fd);
 }
 
-/// Write the descriptor list into the file that the variable `var` names,
-/// with the kept numbers `kept` and the state pipe `resume_fd`.
+/// Write the descriptor list into the file that the variable `var` names.
+/// The list holds the kept numbers `kept` and the state pipe `resume_fd`.
 ///
 /// The call writes nothing when the variable is not set.
 #[cfg(feature = "test-util")]
@@ -2291,7 +2291,7 @@ pub unsafe fn resume(
     resume_fd: RawFd,
     keeper_pid: i32,
 ) -> Result<(), HolderError> {
-    // The list of the entry comes first, so it shows the descriptors that
+    // The list of the entry comes first. It thus shows the descriptors that
     // this image holds before any work of the load.
     #[cfg(feature = "test-util")]
     write_descriptor_list(ENTRY_FD_LIST_VAR, &[], resume_fd);
