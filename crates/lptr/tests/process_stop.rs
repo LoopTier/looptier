@@ -822,9 +822,9 @@ fn process_rows(output: &Output) -> Vec<serde_json::Value> {
 /// stop of each names how its shell ended.
 ///
 /// The Target is a real `lptr service run` process without local discovery.
-/// The Controller starts three sessions. The first runs a normal shell, and
-/// the second a shell that exits with code 7 on SIGHUP. The third runs a
-/// shell that ignores SIGHUP. `process list` on the Target shows one entry of
+/// The Controller starts three sessions. Each one runs a script shell that
+/// never reads the terminal. The first sets no trap, so SIGHUP ends it. The
+/// second exits with code 7 on SIGHUP. The third ignores SIGHUP. `process list` on the Target shows one entry of
 /// the terminal kind per session. Its ID is the session ID. It names the
 /// creator, the shell PID, the shell as the command, and the start directory.
 /// It holds no `session` field. An asynchronous exec child of the first
@@ -851,7 +851,7 @@ fn process_rows(output: &Output) -> Vec<serde_json::Value> {
 /// `ProcessRegistry::stop` send a child to the session stop of the holder.
 /// The child stop then names no process, and its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn session_entry_results() {
+async fn lan_session_entry_results() {
     use common::holders::{HolderGuard, alive, send_signal, wait_until};
     use common::seeded::{Markers, identity_id, write_trust_named};
 
@@ -900,6 +900,11 @@ async fn session_entry_results() {
             .expect("the script must run");
         path.display().to_string()
     };
+    // The plain shell keeps the default action of SIGHUP. An interactive
+    // shell could read the end of its input first and exit with code 0.
+    // The exec children of the session run as `<shell> -c <command>`, so
+    // the script gives such a call to `/bin/sh`.
+    let plain = shell("plain-shell", r#"[ "$1" = -c ] && exec /bin/sh -c "$2""#);
     let coded = shell("coded-shell", "trap 'exit 7' HUP");
     // The shell that ignores SIGHUP outlives its stop. It writes its
     // process ID at its start, and the guard ends it with the case.
@@ -909,7 +914,11 @@ async fn session_entry_results() {
         "deaf-shell",
         &format!("trap '' HUP\necho $$ > '{}'", deaf_pid_file.display()),
     );
-    let sessions = [("plain", "/bin/sh"), ("coded", &coded), ("deaf", &deaf)];
+    let sessions = [
+        ("plain", plain.as_str()),
+        ("coded", &coded),
+        ("deaf", &deaf),
+    ];
     for (name, shell) in sessions {
         let started = run_in(
             controller.dir(),
