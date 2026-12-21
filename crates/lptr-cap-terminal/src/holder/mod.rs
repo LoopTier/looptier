@@ -154,6 +154,15 @@ pub const PADDING_SESSIONS_VAR: &str = "LPTR_TEST_HOLDER_PADDING_SESSIONS";
 #[cfg(feature = "test-util")]
 pub const CHILD_STOP_LATE_VAR: &str = "LPTR_TEST_HOLDER_CHILD_STOP_LATE";
 
+/// The variable that names the marker file of a late reap notice.
+///
+/// A test build reads it. While the file exists, a pane task learns the
+/// end of its shell 20 ms after the reap. The task takes and writes keys
+/// in that time. A test then meets a pane between the hangup of its pty
+/// and the reap notice. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const REAP_LATE_VAR: &str = "LPTR_TEST_HOLDER_REAP_LATE";
+
 /// The bound of the wait of a new watch for the earlier watch feeds.
 ///
 /// A feed that ended can still hold confirmations that the holder did not
@@ -1706,7 +1715,8 @@ impl Holder {
     ///
     /// The bytes go to the pane unchanged, behind the keys that wait
     /// there. The answer is the session ID. No session gives
-    /// [`ERR_SESSION_NOT_FOUND`]. A pane that takes no keys within
+    /// [`ERR_SESSION_NOT_FOUND`]. So does a pane whose pty hung up: its
+    /// key channel is closed. A pane that takes no keys within
     /// [`INPUT_BOUND`] gives [`ERR_INPUT_STALLED`], and the bytes do not
     /// go.
     pub(crate) async fn input(
@@ -1721,7 +1731,8 @@ impl Holder {
         };
         match tokio::time::timeout(INPUT_BOUND, keys.send(data)).await {
             Ok(Ok(())) => Ok(session),
-            // The pane ended, and the session leaves the table.
+            // The pty of the pane hung up, or the pane ended and the
+            // session leaves the table.
             Ok(Err(_)) => Err(ERR_SESSION_NOT_FOUND),
             Err(_) => Err(ERR_INPUT_STALLED),
         }

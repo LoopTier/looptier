@@ -717,17 +717,25 @@ const ENDED_LINE: &str =
 /// The agent of `task-1` reads one byte and exits. A prompt of 900 000
 /// bytes comes from the standard input. The pane cannot hold that many
 /// bytes, so a part of the prompt still waits when the agent exits. The
-/// holder then answers `session_not_found` for that part. `send` exits 1
-/// with the `session_ended` line, well inside 5 s. The row reads `ended`.
-/// A new session of the same Agent starts, so the holder serves on. The
-/// holder ends within 5 s of a SIGTERM.
+/// first pty write after the hangup fails, and the pane takes no keys
+/// again. The holder then answers `session_not_found` for that part.
+/// `send` exits 1 with the `session_ended` line, well inside 5 s. The row
+/// reads `ended`. A new session of the same Agent starts, so the holder
+/// serves on. The holder ends within 5 s of a SIGTERM.
+///
+/// The test hook of the holder holds back the reap notice by 20 ms. The
+/// pane thus stays between the hangup and the reap for that time.
 ///
 /// Falsification: drop the `slave_closed` arm of `write_some` in
 /// `holder/pane.rs`. The pane then loops on a pty that takes no byte. The
-/// send gets no `session_ended`, and the case goes RED.
+/// send gets no `session_ended`, and the case goes RED. Or let the failed
+/// write of `run_task` keep the key channel open. The pane then takes the
+/// rest of the prompt within the 20 ms. The send prints the sent line
+/// with code 0, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_large_send_to_an_agent_that_exits_reads_session_ended() {
+async fn lan_a_large_send_to_an_agent_that_exits_reads_session_ended() {
     let bench = Bench::start().await;
+    bench.arm_reap_late();
     let _left = common::holders::PidFileGuard(vec![bench.fakes.pid_file("shot")]);
     start_plain(
         &bench,

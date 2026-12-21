@@ -918,6 +918,52 @@ pub(crate) async fn run_restored(
     run_task(task, child, inbox, on_end).await;
 }
 
+/// Tell if a pty write failed because the pty hung up.
+///
+/// On Linux a full pty whose slave ends are all closed gives a broken
+/// pipe error (see [`PaneIo::write_some`]). macOS gives EIO.
+fn hung_up(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe || error.raw_os_error() == Some(libc::EIO)
+}
+
+/// The wait of a pane task for the end of its shell.
+///
+/// A test build can hold back the answer (see
+/// [`super::REAP_LATE_VAR`]). A release build answers at the reap.
+#[derive(Debug, Default)]
+struct ReapNotice {
+    /// The time of the first reap, and the hold of the test hook.
+    #[cfg(feature = "test-util")]
+    seen: Option<(Instant, bool)>,
+}
+
+impl ReapNotice {
+    /// Wait until the shell ends, as [`PaneShell::wait`] does.
+    ///
+    /// The call is cancel safe. A test build with the marker file of
+    /// [`super::REAP_LATE_VAR`] answers [`REAP_LATE`] after the first reap.
+    /// The loop of the pane runs on in that time.
+    async fn wait(&mut self, child: &mut PaneShell) -> io::Result<ExitStatus> {
+        let status = child.wait().await;
+        #[cfg(feature = "test-util")]
+        {
+            let (at, late) = *self.seen.get_or_insert_with(|| {
+                let late = std::env::var_os(super::REAP_LATE_VAR)
+                    .is_some_and(|marker| Path::new(&marker).exists());
+                (Instant::now(), late)
+            });
+            if late {
+                tokio::time::sleep_until(at + REAP_LATE).await;
+            }
+        }
+        status
+    }
+}
+
+/// The hold of the reap notice of [`super::REAP_LATE_VAR`].
+#[cfg(feature = "test-util")]
+const REAP_LATE: Duration = Duration::from_millis(20);
+
 /// The loop of one pane task.
 async fn run_task(
     mut task: PaneTask,
@@ -937,6 +983,7 @@ async fn run_task(
     let mut output_open = true;
     let mut keys_open = true;
     let mut check = tokio::time::interval(PAUSE_CHECK);
+    let mut reap = ReapNotice::default();
     let end = loop {
         let mut had_output = false;
         // At the bound the shell must read first. Commands never wait.
@@ -965,14 +1012,24 @@ async fn run_task(
                         task.input.drain(..count.min(task.input.len()));
                     }
                     // A pty that takes no keys drops them.
-                    Err(_) => task.input.clear(),
+                    Err(error) => {
+                        task.input.clear();
+                        // A pty that hung up takes no keys again. The key
+                        // channel closes at once. Each later block of the
+                        // session then gets `session_not_found`. A block
+                        // that the channel took before keeps its answer.
+                        if hung_up(&error) {
+                            keys.close();
+                            keys_open = false;
+                        }
+                    }
                 }
             }
             // A quiesced pane leaves its shell unreaped. A shell that ends
             // in a restart thus waits as a zombie. The holder state
             // document then names no reaped shell. The new image reaps it, or
             // this image after the undo.
-            status = child.wait(), if !quiesced => {
+            status = reap.wait(&mut child), if !quiesced => {
                 break match status {
                     Ok(status) => {
                         shell_end.send_replace(shell_end_of(status));

@@ -369,6 +369,9 @@ const CONFIG_DIR_VAR: &str = "LPTR_CONFIG_DIR";
 /// The folder of the root that holds the attach hold files of the bench.
 const ATTACH_HOLDS: &str = "attach-holds";
 
+/// The name of the marker file of a late reap notice in the bench root.
+const REAP_LATE: &str = "reap-late";
+
 /// The session holder of the Target, started by the test.
 ///
 /// The drop ends the holder and its panes: SIGTERM, then SIGKILL after
@@ -387,18 +390,21 @@ impl HomeHolder {
     ///
     /// `range` sets the holder protocol range of a test build.
     pub fn start(data_dir: &Path, home: &Path, range: Option<&str>) -> Self {
-        Self::start_with_holds(data_dir, home, range, None)
+        Self::start_with_holds(data_dir, home, range, None, None)
     }
 
     /// Start the holder as [`HomeHolder::start`] does.
     ///
     /// `holds` names the folder of the attach holds of a test build. A
     /// file of a session name in it holds the next attach of that session.
+    /// `reap_late` names the marker file of a late reap notice. While the
+    /// file exists, a pane learns the end of its shell 20 ms late.
     pub fn start_with_holds(
         data_dir: &Path,
         home: &Path,
         range: Option<&str>,
         holds: Option<&Path>,
+        reap_late: Option<&Path>,
     ) -> Self {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
         super::with_test_history(&mut command)
@@ -414,6 +420,9 @@ impl HomeHolder {
         }
         if let Some(holds) = holds {
             command.env(lptr_cap_terminal::holder::ATTACH_HOLD_VAR, holds);
+        }
+        if let Some(marker) = reap_late {
+            command.env(lptr_cap_terminal::holder::REAP_LATE_VAR, marker);
         }
         let child = command.spawn().expect("the holder must start");
         let tracked = super::fixture_log::Tracked::child(&command, &child);
@@ -492,7 +501,14 @@ impl AgentBench {
         let home = root.path().join("home");
         std::fs::create_dir(&home).expect("the home");
         let holds = root.path().join(ATTACH_HOLDS);
-        let holder = HomeHolder::start_with_holds(fixture.target.dir(), &home, range, Some(&holds));
+        let reap_late = root.path().join(REAP_LATE);
+        let holder = HomeHolder::start_with_holds(
+            fixture.target.dir(),
+            &home,
+            range,
+            Some(&holds),
+            Some(&reap_late),
+        );
         Self {
             fakes: FakeAgent::new(),
             holder: Some(holder),
@@ -521,6 +537,14 @@ impl AgentBench {
         let path = self.folder(ATTACH_HOLDS).join(name);
         std::fs::write(&path, b"").expect("the hold file");
         path
+    }
+
+    /// Arm the late reap notice of the holder.
+    ///
+    /// From now on, each pane of the holder learns the end of its shell
+    /// 20 ms after the reap. The pane takes and writes keys in that time.
+    pub fn arm_reap_late(&self) {
+        std::fs::write(self.root.path().join(REAP_LATE), b"").expect("the marker file");
     }
 
     /// The empty CLI config folder.
