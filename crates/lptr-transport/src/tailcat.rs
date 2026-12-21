@@ -2947,7 +2947,7 @@ mod tests {
     }
 
     /// The handle table refuses a new handle after the largest number of
-    /// its type, so a handle never wraps to a number in use.
+    /// its type. A handle thus never wraps to a number in use.
     ///
     /// The test sets the last handle one below that number. The first new
     /// client takes the largest number, and the second new client gets a
