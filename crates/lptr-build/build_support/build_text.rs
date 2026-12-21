@@ -52,8 +52,8 @@ pub struct BuildStamp {
 ///
 /// `variable` is the value of [`COMMIT_VAR`], when it is set. It wins
 /// over `git`, and the build then reads no git data. A value that is not
-/// 9 to 40 hex digits is an error that names the variable, and not the
-/// value. With neither
+/// 9 to 40 hex digits is an error. The error names the variable, and not
+/// the value. With neither
 /// input, the commit word is [`UNKNOWN_COMMIT`]. A text that is longer
 /// than [`MAX_BUILD_BYTES`], or that holds a byte outside the holder
 /// rule, is an error too.

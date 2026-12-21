@@ -170,7 +170,7 @@ impl UpgradeReason {
 ///
 /// One read of the Service holds the whole proof, see
 /// [`service_manager::managed_sessions`]. It runs before any change. The
-/// checks then run in this order, and the first that holds ends the
+/// checks then run in this order. The first check that holds ends the
 /// command with exit 0 and no change:
 ///
 /// 1. No unit file or plist exists. This check runs before each probe,

@@ -970,8 +970,8 @@ fn lan_status_reads_the_version_from_the_unit_binary() {
 
 /// A unit path that names no file gives the missing word on the
 /// `binary:` line, and `binary.missing: true` in the JSON. The exit code
-/// stays the code of the Service state: 0 with a running Service, 3
-/// with none, and 1 with a Service that does not answer.
+/// stays the code of the Service state. It is 0 with a running Service,
+/// 3 with none, and 1 with a Service that does not answer.
 ///
 /// Falsification: let `BinaryInfo::read` set `missing` to false. The
 /// line then names an unknown version on disk, and the line assertion
