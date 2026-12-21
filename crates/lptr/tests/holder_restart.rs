@@ -2923,13 +2923,17 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
 /// its runtime.
 ///
 /// A probe start gives the open descriptors of a new image at its load.
-/// The Go runtime of the embedded overlay can hold low numbers there. The
-/// document names the first number from 3 up that the probe found closed,
-/// then 61 and 62. The runtime of the holder would take the low number
-/// first. The descriptor list of the load shows the three closed. The new
-/// image refuses the load with one error line: the low number is not
-/// open, with `restart_failed`. It exits 1, and no holder serves the
-/// folder.
+/// The Go runtime of the embedded overlay can hold low numbers there. Its
+/// start runs on a thread of its own, beside short opens of the main
+/// thread. So the numbers of the Go runtime can differ between two
+/// starts, but their count stays. The probe counts the open numbers from
+/// 3 up. The document names the number two above that count, then 61 and
+/// 62. That number is closed with up to two gaps below the Go runtime.
+/// It is one of the three lowest closed numbers. The runtime of the holder
+/// opens more than three descriptors, so it would take the low number.
+/// The descriptor list of the load shows the three closed. The new image
+/// refuses the load with one error line: the low number is not open, with
+/// `restart_failed`. It exits 1, and no holder serves the folder.
 ///
 /// Falsification: let the resume build its runtime before the take. The
 /// runtime then holds the low number with close-on-exec, and the take
@@ -2937,9 +2941,12 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     let open_at_probe = open_descriptors_at_the_load().await;
-    let low = (3..)
-        .find(|fd| *fd != RESUME_FD && !open_at_probe.contains(fd))
-        .expect("a closed number exists");
+    let held = open_at_probe.iter().filter(|fd| **fd >= 3).count();
+    let low = 3 + i32::try_from(held).expect("a small count") + 2;
+    assert!(
+        low < RESUME_FD,
+        "the probe holds few numbers: {open_at_probe:?}"
+    );
     let data = TempDir::new().expect("the data folder must exist");
     let list = data.path().join("fds.txt");
     let document = bare_document(data.path(), low, 61, 62);
