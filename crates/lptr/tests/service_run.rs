@@ -495,7 +495,9 @@ fn lan_rejects_version_two_preamble_and_stays_up() {
 #[test]
 fn rejects_bad_tls_probe_stays_up() {
     let tmp = TempDir::new().unwrap();
-    let svc = ServiceProcess::start(tmp.path());
+    let svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
 
     let mut probe =
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
