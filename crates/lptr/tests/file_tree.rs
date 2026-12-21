@@ -1005,8 +1005,14 @@ async fn sparse_and_large() {
     file.write_all(&vec![0x5a; MIB as usize]).expect("write");
     drop(file);
     let expected = sha_of(&path);
+    // Under 8 busy processes, this get took up to 60 s. The bound is
+    // three times that.
     let output = tree
-        .file(&["get", &tree.remote("sparse.bin"), "copy.bin", "--json"])
+        .file_within(
+            Duration::from_secs(180),
+            &[],
+            &["get", &tree.remote("sparse.bin"), "copy.bin", "--json"],
+        )
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     let copy = tree.local().join("copy.bin");
