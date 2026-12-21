@@ -3072,4 +3072,22 @@ mod tests {
         }
         ready()
     }
+
+    /// Only a hangup of the pty counts as a hangup.
+    ///
+    /// A broken pipe is the hangup of Linux, and EIO is the hangup of
+    /// macOS. Both give true on each platform. A full pty gives
+    /// `WouldBlock`, and that is no hangup.
+    ///
+    /// Falsification: let `hung_up` answer true for each error. The
+    /// assertion on `WouldBlock` then goes RED.
+    #[test]
+    fn only_a_hangup_of_the_pty_is_a_hangup() {
+        assert!(hung_up(&io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(hung_up(&io::Error::from_raw_os_error(libc::EIO)));
+        assert!(
+            !hung_up(&io::Error::from(io::ErrorKind::WouldBlock)),
+            "a full pty is no hangup"
+        );
+    }
 }
