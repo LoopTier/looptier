@@ -689,10 +689,12 @@ async fn latest_interactive_sets_size() {
 /// Client A attaches on the pty harness and logs its events. A control
 /// client attaches. A `continue` before any pause gets an `error` line with
 /// `not_paused` and its ID. The reader of the control client then stops. A runs `seq 1 2000000` and
-/// a marker. A shows the marker before the reader of the control client
-/// resumes, 10 seconds later. The output reaches A without a gap of 3
-/// seconds. A wait for the paused client would take the 5 seconds of the
-/// pause bound. When the reader resumes, the control client prints
+/// a marker. A shows the marker while the reader of the control client
+/// stays stopped. The output reaches A without a gap of 3 seconds. A wait
+/// for the paused client would take the 5 seconds of the pause bound. The
+/// reader resumes after the marker, and not earlier than 10 seconds after
+/// its stop. The wait for the marker has the bound of a line, so a slow
+/// host only makes the stop longer. When the reader resumes, the control client prints
 /// `pause`. It still runs, `terminal show` still lists it, and it prints
 /// no output until `continue`. A `continue` request gives a snapshot that
 /// echoes its ID and shows the marker, and output follows it.
@@ -731,9 +733,8 @@ async fn paused_control_client() {
     let held = Instant::now();
     interactive.type_bytes(b"seq 1 2000000; echo end-$((6*7))\r");
     interactive.reset_gap();
-    let resume = held + Duration::from_secs(10);
     assert!(
-        interactive.wait_text("end-42", resume.saturating_duration_since(Instant::now())),
+        interactive.wait_text("end-42", LINE_BOUND),
         "A must end the output while the control client is paused: {}",
         interactive.screen_text()
     );
@@ -742,6 +743,8 @@ async fn paused_control_client() {
         gap < Duration::from_secs(3),
         "A never waits for the paused client: a gap of {gap:?}"
     );
+    // The reader stays stopped for twice the pause bound at least.
+    let resume = held + Duration::from_secs(10);
     std::thread::sleep(resume.saturating_duration_since(Instant::now()));
 
     control.hold_reads(false);
