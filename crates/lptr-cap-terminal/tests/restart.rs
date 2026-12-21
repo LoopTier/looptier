@@ -876,26 +876,29 @@ async fn the_reaper_drops_an_id_of_no_child() {
     use lptr_cap_terminal::holder::adopt::Reaper;
     let reaper = Reaper::new();
     let mut gone = reaper.adopt(1);
-    let mut running = Command::new("/bin/sh")
-        .args(["-c", "sleep 5"])
+    // The child is the sleep itself. A shell can fork the sleep, and the
+    // kill of the shell then leaves the sleep with the output pipes.
+    let mut running = Command::new("sleep")
+        .arg("5")
         .spawn()
         .expect("the running child must start");
     let live = reaper.adopt(running.id());
     reaper.pass();
-    assert_eq!(reaper.waiting(), 1, "only the running child stays");
-    let closed = tokio::time::timeout(STEP, gone.changed())
-        .await
-        .expect("the watch must close at once");
+    // The test reads the values of the pass and ends its child before
+    // the assertions. A failed assertion thus leaves no child.
+    let waiting = reaper.waiting();
+    let live_status = *live.borrow();
+    let killed = running.kill();
+    let reaped = running.wait();
+    let closed = tokio::time::timeout(STEP, gone.changed()).await;
+    let gone_status = *gone.borrow();
+    assert_eq!(waiting, 1, "only the running child stays");
+    let closed = closed.expect("the watch must close at once");
     assert!(closed.is_err(), "the watch of the ID closes");
-    assert!(gone.borrow().is_none(), "the closed watch holds no status");
-    assert!(
-        live.borrow().is_none(),
-        "the running child has no status yet"
-    );
-    running
-        .kill()
-        .expect("the running child must take the kill");
-    running.wait().expect("the test reaps its own child");
+    assert!(gone_status.is_none(), "the closed watch holds no status");
+    assert!(live_status.is_none(), "the running child has no status yet");
+    killed.expect("the running child must take the kill");
+    reaped.expect("the test reaps its own child");
 }
 
 /// The restart flag of the holder refuses a second restart.
