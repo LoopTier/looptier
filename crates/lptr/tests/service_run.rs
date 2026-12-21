@@ -303,15 +303,19 @@ fn no_private_key_in_service_output() {
 ///
 /// The listener reads the preamble before any TLS byte. A version 1
 /// preamble closes the connection at once, and the service counts the
-/// refusal.
+/// refusal. The test waits for the summary line with a bound of 5
+/// seconds.
 ///
 /// Falsification: drop the `parse_preamble` check in `accept`
-/// (lptr-secure). The listener then waits for TLS bytes that never come,
-/// no refusal is counted, and the summary assertion goes RED.
+/// (lptr-secure). The listener then waits for TLS bytes that never come.
+/// The read of the probe meets its bound, and the assertion on the close
+/// goes RED.
 #[test]
 fn rejects_version_one_preamble_and_stays_up() {
     let tmp = TempDir::new().unwrap();
-    let svc = ServiceProcess::start(tmp.path());
+    let svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
 
     // Connect and send the version 1 preamble of the retired channel.
     let mut probe =
@@ -322,35 +326,37 @@ fn rejects_version_one_preamble_and_stays_up() {
     use std::io::Write;
     probe.write_all(&v1_preamble).unwrap();
 
-    // The listener must send no byte before it closes the connection.
+    // The listener must close the connection before any TLS byte. The
+    // bound stays under the handshake deadline of 10 seconds. A listener
+    // that waits for a ClientHello holds the connection open past it.
     use std::io::Read;
     probe
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();
     let mut answer = [0u8; 1];
     let read = probe.read(&mut answer);
     assert!(
-        matches!(read, Ok(0)) || read.is_err(),
-        "the listener must send no TLS byte, got: {read:?}"
+        matches!(read, Ok(0)),
+        "the listener must close before any TLS byte, got: {read:?}"
     );
     drop(probe);
 
-    // Wait for the 1-second rejection summary interval to fire.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The summary line comes once each second. Wait for it with a bound.
+    let summary = svc.wait_for_log_line(
+        "rejected in the last second",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(
+        summary.is_some(),
+        "stderr must log the rejection summary, got: {}",
+        svc.captured_stderr().join("\n")
+    );
 
     // The service must still be alive after the rejection.
     let mut svc = svc;
     assert!(
         svc.is_alive(),
         "the service must stay up after rejecting a version 1 preamble"
-    );
-
-    // The stderr must contain the rate-limited rejection summary.
-    let stderr = svc.captured_stderr();
-    let joined = stderr.join("\n");
-    assert!(
-        joined.contains("rejected in the last second"),
-        "stderr must log the rejection summary, got: {joined}"
     );
 
     drop(svc);
