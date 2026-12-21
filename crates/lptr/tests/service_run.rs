@@ -492,7 +492,8 @@ fn lan_rejects_version_two_preamble_and_stays_up() {
 /// The probe sends a valid preamble of the current version and then
 /// bytes that are no ClientHello. The listener passes the preamble
 /// check, fails the TLS handshake, counts the refusal, and keeps
-/// serving.
+/// serving. The test waits for the summary line with a bound of 5
+/// seconds.
 ///
 /// A dial from an unknown key is no refusal by itself. The link gate
 /// admits an unknown key while no cooldown runs. The link flow then asks
@@ -517,22 +518,23 @@ fn rejects_bad_tls_probe_stays_up() {
         .expect("the junk must go out");
     drop(probe);
 
-    // Wait for the 1-second rejection summary interval to fire.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The summary line comes once each second and shows the counted
+    // refusal. Wait for it with a bound.
+    let summary = svc.wait_for_log_line(
+        "rejected in the last second",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(
+        summary.is_some(),
+        "stderr must log the rejection summary, got: {}",
+        svc.captured_stderr().join("\n")
+    );
 
     // The service must still be alive.
     let mut svc = svc;
     assert!(
         svc.is_alive(),
         "the service must stay up after a broken handshake"
-    );
-
-    // The stderr must show the rejection was counted.
-    let stderr = svc.captured_stderr();
-    let joined = stderr.join("\n");
-    assert!(
-        joined.contains("rejected in the last second"),
-        "stderr must log the rejection summary, got: {joined}"
     );
 
     drop(svc);
