@@ -691,6 +691,7 @@ async fn own_point_texts() {
         en.get("msg-terminal-list-empty")
     );
     let help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .args(["terminal", "list", "--help"])

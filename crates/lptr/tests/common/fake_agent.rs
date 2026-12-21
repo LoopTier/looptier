@@ -407,6 +407,7 @@ impl HomeHolder {
         reap_late: Option<&Path>,
     ) -> Self {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         super::with_test_history(&mut command)
             .env("HOME", home)
             .arg("--data-dir")
@@ -721,6 +722,7 @@ impl ControlClient {
             None => Stdio::null(),
         };
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         command
             .args(["agent", "session", "attach", "--control"])
             .arg(bench.prefix())

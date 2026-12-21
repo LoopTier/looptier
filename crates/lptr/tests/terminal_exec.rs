@@ -304,6 +304,7 @@ impl Linked {
     /// Build one `lptr` command against the Controller.
     fn command(&self, locale: &str) -> std::process::Command {
         let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         command
             .env("LPTR_DATA_DIR", self.controller.dir())
             .env("LC_ALL", locale)
@@ -792,6 +793,7 @@ async fn empty_command_usage_exit_two() {
         vec!["terminal", "exec", "abcdefabcdef"],
     ] {
         let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", dir.path())
             .env("LC_ALL", "C")
             .args(&arguments)
@@ -813,6 +815,7 @@ async fn empty_command_usage_exit_two() {
 /// The help rows of one help page: the first word of each command row.
 fn help_rows(dir: &Path, arguments: &[&str]) -> Vec<String> {
     let help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", dir)
         .env("LC_ALL", "C")
         .args(arguments)
@@ -873,6 +876,7 @@ async fn public_form_runs_it005_cases() {
         );
     }
     let attach_help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", dir.path())
         .env("LC_ALL", "C")
         .args(["terminal", "attach", "--help"])
@@ -1090,6 +1094,7 @@ async fn lan_two_execs_at_once() {
             if seen >= 2 {
                 // The status screen of the Target names the same count.
                 let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+                    .env_remove("RUST_LOG")
                     .env("LPTR_DATA_DIR", linked.target.dir())
                     .env("LC_ALL", "C")
                     .env("LANG", "C")
@@ -1598,6 +1603,7 @@ async fn lan_reverse_link_exec_exits_one_names_authorization() {
         "the Target holds no entry after the refusal"
     );
     let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", linked.target.dir())
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -1866,6 +1872,7 @@ async fn lan_revoke_with_a_trapped_command_exits_137() {
     let controller_prefix = linked.controller.device_id().full()[..12].to_string();
     let asked = Instant::now();
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     command
         .env("LPTR_DATA_DIR", linked.target.dir())
         .env("LC_ALL", "C")
@@ -1929,6 +1936,7 @@ async fn lan_revoke_while_running_exits_143_with_message() {
 
     let controller_prefix = linked.controller.device_id().full()[..12].to_string();
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     command
         .env("LPTR_DATA_DIR", linked.target.dir())
         .env("LC_ALL", "C")
@@ -2055,6 +2063,7 @@ async fn lan_service_stop_on_target_ends_process() {
     let prefix = target_id[..12].to_string();
     let spawn = |command: String| {
         let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        cmd.env_remove("RUST_LOG");
         cmd.env("LPTR_DATA_DIR", controller.dir())
             .env("LC_ALL", "C")
             .env("LANG", "C")

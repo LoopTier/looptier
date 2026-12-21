@@ -348,6 +348,7 @@ fn link_ping_fixture_tailnet() {
 
     // Spawn B's `grant allow` with stdin and stdout piped.
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .env("LC_ALL", "C")
         .args(["grant", "allow", &req_id])
@@ -493,6 +494,7 @@ fn link_ping_fixture_tailnet() {
     // Ping B from A over the linked channel. Run in the background so
     // the session stays alive while we query `point paths` on both.
     let ping_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "ping", &short_b])
         .stdout(Stdio::piped())
@@ -1099,6 +1101,7 @@ fn spawn_control_request_network(
     network: &str,
 ) -> (Child, mpsc::Receiver<String>, mpsc::Receiver<String>) {
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
         .args(["control", "request", target, "--network", network])

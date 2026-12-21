@@ -62,6 +62,7 @@ fn run_ok(data_dir: &Path, args: &[&str]) -> String {
 /// answers. The caller kills the child at the end of the case.
 fn spawn_control_request(data_dir: &Path, peer: &str) -> Child {
     Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
         .args(["control", "request", peer])

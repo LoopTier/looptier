@@ -55,6 +55,7 @@ fn spawn_control_request(
     target: &str,
 ) -> (Child, mpsc::Receiver<String>) {
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", data_dir)
         .args(["control", "request", target])
         .stdout(Stdio::piped())
@@ -153,6 +154,7 @@ fn two_service_live_link() {
     // Read stdout in a background thread to avoid closing the pipe
     // before the process finishes.
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
@@ -385,6 +387,7 @@ fn two_service_wrong_pick_no_trust() {
     assert!(!req_id.is_empty(), "must find a request ID");
 
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
@@ -583,6 +586,7 @@ fn ping_paths_and_remove_recovery() {
     assert!(!req_id.is_empty(), "must find a request ID");
 
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())

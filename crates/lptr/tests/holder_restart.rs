@@ -2831,6 +2831,7 @@ async fn resume_with(
     // SAFETY: the test owns the write end and closes it once.
     unsafe { libc::close(write_end) };
     let mut command = std::process::Command::new(lptr());
+    command.env_remove("RUST_LOG");
     command
         .arg("--data-dir")
         .arg(data)
@@ -2896,6 +2897,7 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
     let probe = TempDir::new().expect("the probe folder must exist");
     let list = probe.path().join("probe-fds.txt");
     let child = std::process::Command::new(lptr())
+        .env_remove("RUST_LOG")
         .arg("--data-dir")
         .arg(probe.path())
         .args(["holder", "run", "--resume-fd", "21", "--keeper-pid", "1"])
@@ -3134,6 +3136,7 @@ async fn the_resume_refuses_a_state_pipe_that_the_new_image_opened() {
     let data = TempDir::new().expect("the data folder must exist");
     let list = data.path().join("fds.txt");
     let child = std::process::Command::new(lptr())
+        .env_remove("RUST_LOG")
         .arg("--data-dir")
         .arg(data.path())
         .args(["holder", "run", "--resume-fd", &HOOK_FD.to_string()])

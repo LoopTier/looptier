@@ -48,6 +48,7 @@ const PADDING: usize = 2000;
 /// of the holder for the fixture log.
 fn start_padded_holder(data_dir: &Path) -> (std::process::Child, common::fixture_log::Tracked) {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     common::with_test_history(&mut command)
         .arg("--data-dir")
         .arg(data_dir)
@@ -508,6 +509,7 @@ fn ordered_script() -> Script {
 fn run_control(data_dir: &Path) -> (Option<i32>, String, String) {
     use std::io::Read;
     let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     command
         .args(["terminal", "attach", "--control", "p0000000000", "s"])
         .env("LPTR_DATA_DIR", data_dir)
@@ -755,6 +757,7 @@ fn a_fetch_flood_waits_at_the_bound() {
     let tmp = tempfile::TempDir::new().expect("the data directory must exist");
     let service = withholding_service(tmp.path());
     let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     command
         .args(["terminal", "attach", "--control", "p0000000000", "s"])
         .env("LPTR_DATA_DIR", tmp.path())

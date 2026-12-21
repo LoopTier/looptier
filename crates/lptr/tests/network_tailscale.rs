@@ -907,6 +907,7 @@ fn lan_grant_add_over_headscale_then_ping() {
 
     let before_ids = request_ids(tmp_b.path());
     let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .env("LC_ALL", "C")
         .args(["grant", "add", "--network", "ts-a", &addr_b])
@@ -1393,6 +1394,7 @@ fn lan_one_gib_across_key_update_exact_count() {
     );
     let started = std::time::Instant::now();
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", linked.controller_dir())
         .env("LC_ALL", "C")
         .args([

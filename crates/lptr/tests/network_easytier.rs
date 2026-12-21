@@ -621,6 +621,7 @@ fn lan_grant_add_over_easytier_then_ping() {
 
     let before_ids = request_ids(tmp_b.path());
     let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .env("LC_ALL", "C")
         .args(["grant", "add", "--network", "et-a", JOIN_ADDR])

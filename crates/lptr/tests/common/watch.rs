@@ -31,6 +31,7 @@ impl WatchChild {
     /// Start `lptr <args>` against one data directory under a locale.
     pub fn spawn(data_dir: &Path, args: &[&str], locale: &str) -> Self {
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", data_dir)
             .env("LC_ALL", locale)
             .env("LANG", locale)

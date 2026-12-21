@@ -148,6 +148,7 @@ impl FirstLine {
     /// Start `lptr <args>` against one data directory.
     fn spawn(data_dir: &std::path::Path, args: &[&str]) -> Self {
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", data_dir)
             .env("LC_ALL", "C")
             .env("LANG", "C")

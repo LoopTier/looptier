@@ -410,6 +410,7 @@ impl Fixture {
     /// Build one `lptr` command against a data directory.
     pub fn command(dir: &Path, locale: &str) -> std::process::Command {
         let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         command
             .env("LPTR_DATA_DIR", dir)
             .env("LC_ALL", locale)

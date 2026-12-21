@@ -244,6 +244,7 @@ impl Service {
 
         let mut child = ChildGuard::new(
             std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+                .env_remove("RUST_LOG")
                 .env("LPTR_DATA_DIR", self.dir())
                 .env("LC_ALL", "C")
                 .env("LANG", "C")

@@ -42,6 +42,7 @@ impl HomeHolder {
     /// The Target then finds this holder and starts none.
     fn start(data_dir: &Path, home: &Path) -> Self {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         common::with_test_history(&mut command)
             .env("HOME", home)
             .arg("--data-dir")

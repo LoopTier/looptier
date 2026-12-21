@@ -56,6 +56,7 @@ fn kill_mid_request() {
     // Start a long-running command (discover takes 3 seconds).
     let bin = assert_cmd::cargo::cargo_bin("lptr");
     let mut cmd = std::process::Command::new(bin);
+    cmd.env_remove("RUST_LOG");
     cmd.env("LPTR_DATA_DIR", tmp.path())
         .args(["point", "discover"])
         .stdout(std::process::Stdio::piped())

@@ -63,6 +63,7 @@ fn wait_until_answering(data_dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let ok = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", data_dir)
             .arg("status")
             .output()
@@ -99,6 +100,7 @@ fn every_line_is_a_tracing_line_on_stderr() {
     // The display name and the full Point ID of this Point, for the
     // privacy clause below.
     let own = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp.path())
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -542,6 +544,7 @@ fn unknown_level_falls_back_to_info() {
     );
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp.path())
         // The Service panics before it uses the Tailscale control plane.
         .env(common::TAILSCALE_PANIC_VARIABLE, "1")

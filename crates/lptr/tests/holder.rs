@@ -195,6 +195,7 @@ fn racing_starts_give_one_holder() {
     // A manual second start loses the lock, exits with code 0, and
     // prints nothing.
     let second = Command::new(LPTR)
+        .env_remove("RUST_LOG")
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("holder")
@@ -643,6 +644,7 @@ fn starter_process() {
 #[test]
 fn holder_group_is_in_help() {
     let output = Command::new(LPTR)
+        .env_remove("RUST_LOG")
         .arg("--help")
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -669,6 +671,7 @@ fn holder_group_is_in_help() {
 fn formats_prints_the_state_and_holder_ranges() {
     let dir = TempDir::new().expect("a data directory");
     let output = Command::new(LPTR)
+        .env_remove("RUST_LOG")
         .arg("--data-dir")
         .arg(dir.path())
         .args(["holder", "formats"])
@@ -843,6 +846,7 @@ fn activation_child_entry() {
 /// systemd, and wait for its socket and its lock.
 fn start_unit_holder(data_dir: &Path) -> ChildGuard {
     let child = Command::new(LPTR)
+        .env_remove("RUST_LOG")
         .arg("--data-dir")
         .arg(data_dir)
         .arg("holder")

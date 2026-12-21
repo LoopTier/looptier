@@ -744,6 +744,7 @@ async fn closed_pipe_exit_zero() {
     let fixture = Fixture::start(0).await;
     let daemon = Arc::clone(fixture.target.daemon());
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", fixture.target.dir())
         .env("LC_ALL", "C")
         .args(["status", "--watch", "--json"])
@@ -805,6 +806,7 @@ impl ClosedWatch {
     /// line of the table.
     fn spawn(data_dir: &Path, args: &[&str], first: fn(&str) -> bool) -> Self {
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", data_dir)
             .env("LC_ALL", "C")
             .args(args)

@@ -382,6 +382,7 @@ fn lan_exec_one_gib_over_headscale() {
     let count = ONE_GIB_AND_ONE.to_string();
     let begun = Instant::now();
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", controller)
         .env("LC_ALL", "C")
         .args([

@@ -582,6 +582,7 @@ fn spawn_dialer(
     command: DialerCommand,
 ) -> RunningCommand {
     let mut process = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    process.env_remove("RUST_LOG");
     process.env("LPTR_DATA_DIR", data_dir).env("LC_ALL", "C");
     match (command, network) {
         (DialerCommand::ControlRequest, Some(name)) => {
@@ -667,6 +668,7 @@ fn request_id_of(line: &str) -> Option<String> {
 /// Start `lptr grant allow` on the target.
 fn spawn_access_allow(data_dir: &Path, request_id: &str) -> RunningCommand {
     let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
         .args(["grant", "allow", request_id])

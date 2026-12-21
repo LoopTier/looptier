@@ -764,6 +764,9 @@ impl ServiceProcess {
     fn start_inner(builder: &ServiceProcessBuilder) -> Self {
         let discovery = builder.discovery;
         let mut cmd = service_command(discovery);
+        // A case that wants a log filter sets `RUST_LOG` through the
+        // builder, after this line.
+        cmd.env_remove("RUST_LOG");
         with_test_history(&mut cmd);
         cmd.env("LPTR_DATA_DIR", &builder.data_dir)
             .args(["service", "run"])

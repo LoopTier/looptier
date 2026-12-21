@@ -229,6 +229,7 @@ impl ControlClient {
     /// Start a control client of the Controller on one session.
     fn spawn(fixture: &Fixture, name: &str) -> Self {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command.env_remove("RUST_LOG");
         command
             .args(["terminal", "attach", "--control"])
             .arg(fixture.target_prefix())

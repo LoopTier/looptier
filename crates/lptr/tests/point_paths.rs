@@ -191,6 +191,7 @@ impl Drop for ChildGuard {
 /// Build one `lptr` command against the service of a data directory.
 fn lptr(data_dir: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env_remove("RUST_LOG");
     command
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
