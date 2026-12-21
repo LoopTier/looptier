@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -339,9 +340,15 @@ var tailcatTable struct {
 }
 
 // newTailcatHandle gives the next handle. The caller holds the mutex.
-func newTailcatHandle() C.int {
+//
+// The call refuses a handle after the largest number of the type. A
+// handle thus never wraps to a negative number or to a number in use.
+func newTailcatHandle() (C.int, error) {
+	if tailcatTable.next >= math.MaxInt32 {
+		return 0, errors.New("looptier: no free handle is left")
+	}
 	tailcatTable.next++
-	return tailcatTable.next
+	return tailcatTable.next, nil
 }
 
 // tailcatServerOf gives the server of a handle, or nil.
@@ -691,7 +698,10 @@ func TailcatServerStart(nodeKey, psk, region *C.char, regionID C.int, mapURL *C.
 	if tailcatTable.servers == nil {
 		tailcatTable.servers = map[C.int]*tailcatServer{}
 	}
-	h := newTailcatHandle()
+	h, err := newTailcatHandle()
+	if err != nil {
+		return failTailcat(errOut, errLen, err)
+	}
 	tailcatTable.servers[h] = ts
 	started = true
 	return h
@@ -1218,7 +1228,11 @@ func TailcatClientNew(token, nodeKey *C.char, logServer C.int, clientOut *C.int,
 	if tailcatTable.clients == nil {
 		tailcatTable.clients = map[C.int]*tailcatClient{}
 	}
-	h := newTailcatHandle()
+	h, err := newTailcatHandle()
+	if err != nil {
+		cancel()
+		return failTailcat(errOut, errLen, err)
+	}
 	tailcatTable.clients[h] = c
 	*clientOut = h
 	done = true

@@ -2945,4 +2945,41 @@ mod tests {
         read_log_lines(&b"one\r\ntwo\n\nthree"[..], |line| lines.push(line));
         assert_eq!(lines, ["one", "two"]);
     }
+
+    /// The handle table refuses a new handle after the largest number of
+    /// its type, so a handle never wraps to a number in use.
+    ///
+    /// The test sets the last handle one below that number. The first new
+    /// client takes the largest number, and the second new client gets a
+    /// refusal. The test then puts the old number back.
+    ///
+    /// Falsification: drop the limit check of `newTailcatHandle`
+    /// (`go/looptier_tailcat.go`). The second client then takes a
+    /// negative handle, and the refusal assertion goes RED.
+    #[cfg(looptier_test_hooks)]
+    #[test]
+    fn the_handle_table_refuses_a_handle_past_the_largest_number() {
+        use std::os::raw::c_int;
+
+        // SAFETY: this function is an export of the overlay file
+        // `go/looptier_tailcat_testhooks.go`. It takes one number,
+        // gives one number, and keeps nothing of the caller.
+        unsafe extern "C" {
+            fn TailcatTestHandleLast(last: c_int) -> c_int;
+        }
+        let token = super::test_token(1, &serde_json::json!([])).expect("the token");
+        let (key, _) = super::new_keys().expect("the keys");
+        // SAFETY: the call takes one number.
+        let old = unsafe { TailcatTestHandleLast(c_int::MAX - 1) };
+        let last = super::new_client(&token, &key, 0);
+        let refused = super::new_client(&token, &key, 0);
+        for client in [&last, &refused].into_iter().flatten() {
+            super::close_client(*client);
+        }
+        // SAFETY: the call takes one number.
+        unsafe { TailcatTestHandleLast(old) };
+        assert_eq!(last.expect("the largest handle"), c_int::MAX);
+        let error = refused.expect_err("no handle after the largest number");
+        assert!(error.to_string().contains("no free handle"), "{error}");
+    }
 }

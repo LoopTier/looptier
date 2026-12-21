@@ -894,3 +894,16 @@ func TailcatTestForceRelay(on C.int) {
 	}
 	envknob.Setenv(neverDirectVar, value)
 }
+
+// TailcatTestHandleLast sets the last handle that the table gave, and
+// gives the number that it replaced. A test sets a number near the
+// limit to reach the refusal of a new handle.
+//
+//export TailcatTestHandleLast
+func TailcatTestHandleLast(last C.int) C.int {
+	tailcatTable.mu.Lock()
+	defer tailcatTable.mu.Unlock()
+	old := tailcatTable.next
+	tailcatTable.next = last
+	return old
+}
