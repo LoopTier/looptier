@@ -12,7 +12,7 @@ Its form follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A device identity with a P-256 device key and a Point ID (`lptr point`).
 - A secure channel: TLS 1.3 with raw public keys, after an 8-byte preamble.
 - Links between Points, and the rights that one Point gives to another (`lptr control` and `lptr grant`).
-- Network profiles for the embedded Tailscale and EasyTier networks, and a view of the local network (`lptr network`).
+- Network profiles for the embedded Tailscale, EasyTier, and Tailcat networks, and a view of the local network (`lptr network`).
 - Commands and terminal sessions on a Point (`lptr terminal`).
 - The clipboard of a Point: text and PNG images (`lptr clipboard`).
 - The files of a Point: list, read, copy, move, and remove (`lptr file`).
