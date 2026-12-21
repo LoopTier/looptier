@@ -1846,6 +1846,8 @@ async fn lan_network_cut_reports_lost_connection_and_ends_process() {
 async fn lan_revoke_with_a_trapped_command_exits_137() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
     let pid_file = dir.path().join("remote.pid");
+    // The guard ends the trapped command on every path, a panic too.
+    let _left = common::holders::PidFileGuard(vec![pid_file.clone()]);
     let mut linked = Linked::start().await;
     // The revoke runs on the Target, so that Point serves its own
     // local socket.

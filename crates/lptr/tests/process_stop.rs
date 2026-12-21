@@ -286,6 +286,8 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
 async fn lan_stop_trapped_controller_exits_137() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
     let pid_file = dir.path().join("trapped.pid");
+    // The guard ends the trapped group on every path, a panic too.
+    let _left = common::holders::PidFileGuard(vec![pid_file.clone()]);
     let fixture = Fixture::start(1).await;
     let english = catalog("en");
 
@@ -615,6 +617,7 @@ async fn lan_stop_lines_localized() {
     // Japanese catalog while the stop runs.
     let files = tempfile::TempDir::new().expect("the directory must exist");
     let pid_file = files.path().join("trapped.pid");
+    let _left = common::holders::PidFileGuard(vec![pid_file.clone()]);
     let trapped = fixture.start_exec(0, &["--", &trapped_command(&pid_file)]);
     fixture.wait_entries(1).await;
     wait_for_pid(&pid_file).await;
@@ -745,6 +748,7 @@ async fn lan_service_stop_leaves_no_child() {
     // Two commands of the Controller run on the Target.
     let quiet_file = files.path().join("quiet.pid");
     let trapped_file = files.path().join("trapped.pid");
+    let _left = common::holders::PidFileGuard(vec![quiet_file.clone(), trapped_file.clone()]);
     let prefix = target_id[..12].to_string();
     let spawn = |command: String| {
         let mut call = Fixture::command(controller.dir(), "C");
