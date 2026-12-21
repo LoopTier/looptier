@@ -1,6 +1,6 @@
 [package]
 name = "lptr"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -61,7 +61,13 @@ name = "lptr"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive", "env"] }
+# The `string` feature names a command with a runtime text. The copy of
+# the parser with no hidden item for the completion scripts needs it.
+clap = { version = "4", features = ["derive", "env", "string"] }
+# `lptr completions` writes the shell scripts from the parser.
+clap_complete = "4.6.9"
+# The hidden `lptr man` writes the manual page from the parser.
+clap_mangen = "0.3.4"
 # The control client of an attach prints bytes that are no UTF-8 as
 # base64. The identity crate already brings this encoder into the tree.
 data-encoding = "2.11.1"
@@ -78,6 +84,8 @@ lptr-cap-clipboard = { path = "../lptr-cap-clipboard" }
 lptr-cap-agent = { path = "../lptr-cap-agent" }
 # The time rule and the path text of the files capability.
 lptr-cap-files = { path = "../lptr-cap-files" }
+# `--version` and the status commands print the build text.
+lptr-build = { path = "../lptr-build" }
 # The hidden `holder` command runs the session holder of this crate.
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 # The attach client keeps a replica of the pane grid.

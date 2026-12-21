@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The bound of a change line after its event (PRD SC-6).
+/// The bound of a change line after its event.
 const LINE_BOUND: Duration = Duration::from_secs(1);
 
 /// The bound of a snapshot and of one command of a case.

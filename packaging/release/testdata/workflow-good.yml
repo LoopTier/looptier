@@ -1,0 +1,158 @@
+# A test input of the workflow readers of test-release-checks.sh, written
+# by hand on 2026-12-05. Each job other than check needs check: directly,
+# or through a job that does. The needs lists use the three forms that the
+# reader takes. Each outside action has a commit pin, also under a quoted
+# "uses" key with a space before its colon. A job-level if: of the job
+# build that calls no status function does not break the gate. The jobs
+# sign-macos, package, attest, and release have no if: and no
+# continue-on-error. The one exception is the if: always() of the cleanup
+# step. The run block that fetches a file with curl checks its SHA-256.
+# The build matrix names the five targets with their runners. One entry
+# has its keys in another order and with quotes. Only the jobs attest and
+# release have a write permission. The job sign-macos reads the five
+# signing secrets, each in the env of the step that uses it. Only the job
+# release makes a release. The job release reads the release list with
+# one gh api call. The job package needs sign-macos, and
+# sign-macos needs build. In sign-macos, the cleanup step comes directly
+# after the notarize step, and the check step comes after the cleanup
+# step. No line holds a YAML anchor or alias. The job update-tap needs
+# release. Only its checkout step of the tap names TAP_DEPLOY_KEY, in the
+# input ssh-key. Its one run block starts update-tap.sh only.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: true
+  build:
+    needs: [check]
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-22.04 # a cross build
+          - runner: "macos-15"
+            os: macos
+            target: 'aarch64-apple-darwin'
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./local-action
+      - "uses" : actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get a tool
+        env:
+          TOOL_SHA256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: |
+          curl --fail --location --output tool.zip https://example.invalid/tool.zip
+          # The check stops the step on a difference.
+          printf '%s  %s\n' "$TOOL_SHA256" tool.zip | sha256sum --check --strict
+          unzip tool.zip
+  sign-macos:
+    needs: [build]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Make the temporary keychain
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: packaging/release/sign-macos.sh keychain "$RUNNER_TEMP/sign.keychain"
+      - name: Send lptr to the notary service
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/release/sign-macos.sh notarize "$RUNNER_TEMP" signed/lptr
+      - name: Delete the keychain and the key files
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign.keychain"
+          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+      - run: packaging/release/sign-macos.sh check signed/lptr true
+  package:
+    needs:
+      - build
+      - sign-macos
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - run: true
+  attest:
+    needs: [package]
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+      "attestations": write
+      artifact-metadata: write # the storage record
+    steps:
+      - run: true
+  release:
+    needs: attest
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Make the release as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release create "$TAG" --draft --notes-file text.md \
+            "$@"
+      - name: Upload the release files
+        run: gh release upload "$TAG" release/*
+      - name: Publish the release
+        run: |
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release edit "$TAG" --draft=false "$@"
+  update-tap:
+    needs: [release]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LoopTier/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          persist-credentials: true
+          path: tap
+      - name: Write the formula into the tap
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/release/update-tap.sh "$TAG" release-files/formula/lptr.rb release-files/release/SHA256SUMS tap

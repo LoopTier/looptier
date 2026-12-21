@@ -1,0 +1,43 @@
+# The output of "readelf -V -W -- /usr/bin/xeyes", recorded on 2026-12-05.
+# readelf: GNU readelf (GNU Binutils for Debian) 2.44, Debian 13, x86_64.
+# /usr/bin/xeyes: x11-apps 7.7+11+b1 of Debian 13.
+# The test fake drops each line that starts with "#".
+
+Version symbols section '.gnu.version' contains 97 entries:
+ Addr: 0x000000000000141a  Offset: 0x0000141a  Link: 6 (.dynsym)
+  000:   0 (*local*)       1 (*global*)      1 (*global*)      1 (*global*)   
+  004:   2 (GLIBC_2.2.5)   1 (*global*)      1 (*global*)      1 (*global*)   
+  008:   1 (*global*)      1 (*global*)      1 (*global*)      3 (GLIBC_2.3.4)
+  00c:   1 (*global*)      1 (*global*)      4 (GLIBC_2.2.5)   1 (*global*)   
+  010:   4 (GLIBC_2.2.5)   1 (*global*)      4 (GLIBC_2.2.5)   1 (*global*)   
+  014:   1 (*global*)      4 (GLIBC_2.2.5)   1 (*global*)      1 (*global*)   
+  018:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  01c:   1 (*global*)      1 (*global*)      5 (GLIBC_2.35)    1 (*global*)   
+  020:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  024:   4 (GLIBC_2.2.5)   1 (*global*)      1 (*global*)      1 (*global*)   
+  028:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  02c:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  030:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  034:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  038:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  03c:   2 (GLIBC_2.2.5)   6 (GLIBC_2.4)     4 (GLIBC_2.2.5)   1 (*global*)   
+  040:   2 (GLIBC_2.2.5)   1 (*global*)      1 (*global*)      1 (*global*)   
+  044:   1 (*global*)      1 (*global*)      4 (GLIBC_2.2.5)   1 (*global*)   
+  048:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  04c:   1 (*global*)      1 (*global*)      4 (GLIBC_2.2.5)   1 (*global*)   
+  050:   1 (*global*)      1 (*global*)      1 (*global*)      7 (GLIBC_2.34) 
+  054:   1 (*global*)      1 (*global*)      1 (*global*)      4 (GLIBC_2.2.5)
+  058:   1 (*global*)      1 (*global*)      1 (*global*)      1 (*global*)   
+  05c:   1 (*global*)      1 (*global*)      1 (*global*)      4 (GLIBC_2.2.5)
+  060:   1 (*global*)   
+
+Version needs section '.gnu.version_r' contains 2 entries:
+ Addr: 0x00000000000014e0  Offset: 0x000014e0  Link: 7 (.dynstr)
+  000000: Version: 1  File: libc.so.6  Cnt: 4
+  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 7
+  0x0020:   Name: GLIBC_2.4  Flags: none  Version: 6
+  0x0030:   Name: GLIBC_2.2.5  Flags: none  Version: 4
+  0x0040:   Name: GLIBC_2.3.4  Flags: none  Version: 3
+  0x0050: Version: 1  File: libm.so.6  Cnt: 2
+  0x0060:   Name: GLIBC_2.35  Flags: none  Version: 5
+  0x0070:   Name: GLIBC_2.2.5  Flags: none  Version: 2

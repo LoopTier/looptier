@@ -1,0 +1,5 @@
+# The output of "otool -l p.c", recorded on 2026-12-05.
+# otool: llvm-otool-19 of Debian LLVM 19.1.7, on Debian 13, x86_64.
+# p.c: a C source file with one line, not a Mach-O file.
+# The test fake drops each line that starts with "#".
+p.c: is not an object file

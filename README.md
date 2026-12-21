@@ -9,10 +9,24 @@ layer.
 
 ## Status
 
-The identity layer is under development. Two commands exist:
+LoopTier is under development. The `lptr` command runs on Linux and macOS. It has
+these command groups:
 
-- `lptr service run` -- start the service and create or load the device identity.
-- `lptr point self` -- show the local device identity (read-only).
+- `lptr service` -- manage the Service.
+- `lptr point` -- the device identity and the operations of a Point.
+- `lptr control` -- the Points that this Point controls.
+- `lptr grant` -- the Points that control this Point.
+- `lptr network` -- the network profiles.
+- `lptr process` -- the processes that this Point runs for Controllers.
+- `lptr status` -- the status overview.
+- `lptr terminal` -- commands and terminal sessions on a Point.
+- `lptr clipboard` -- the clipboard of a Point.
+- `lptr file` -- the files of a Point.
+- `lptr agent` -- the coding agents of a Point.
+- `lptr holder` -- restart or stop the session holder of a Point.
+- `lptr completions` -- print the completion script of a shell.
+
+`lptr <group> --help` lists the commands or the options of a group.
 
 Build and test:
 
@@ -38,6 +52,12 @@ The integration tests need the headscale test fixture. The tests read the
 `~/.cache/looptier-test/net-env/headscale`. The pinned version is v0.29.3. An
 absent fixture fails the test suite. The failure is loud by design, because a
 skip hides the overlay tests on a broken host.
+
+## Versions
+
+A 0.x release gives no promise for the wire version. Two devices with
+different 0.x releases can fail to connect. Use the same release on each
+device. `CHANGELOG.md` lists the changes of each release.
 
 ## Secure channel
 

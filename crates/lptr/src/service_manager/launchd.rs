@@ -352,6 +352,10 @@ impl Manager for Launchd {
         self.plist.text()
     }
 
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
+        Ok(vec![(self.plist_path()?, self.plist.text())])
+    }
+
     fn preflight(&self) -> Result<Preflight, ManagerError> {
         let path = self.plist_path()?;
         let installed = path.is_file();
@@ -447,16 +451,19 @@ impl Manager for Launchd {
         }
         let Some(fields) = self.print()? else {
             status.active_state = Some(NOT_LOADED.to_string());
+            // launchd names no program of an agent that is not loaded. The
+            // installed plist names it, so a removed binary still shows.
+            status.binary = std::fs::read_to_string(self.plist_path()?)
+                .ok()
+                .and_then(|text| super::files::plist_program(&text))
+                .map(BinaryInfo::read);
             return Ok(status);
         };
         status.active_state = Some(LOADED.to_string());
         status.sub_state = fields.state;
         status.pid = fields.pid;
         status.last_exit = fields.last_exit;
-        status.binary = fields.program.map(|path| BinaryInfo {
-            version_on_disk: super::version_on_disk(&self.runner, &path),
-            path,
-        });
+        status.binary = fields.program.map(BinaryInfo::read);
         Ok(status)
     }
 }

@@ -187,6 +187,31 @@ fn lan_overview_links_requests_sessions_processes() {
     let _ = request.wait();
 }
 
+/// `lptr status --json` carries the package version and the commit of
+/// the Service as two keys. The commit is the commit part of the build
+/// text of the Service.
+///
+/// Falsification: drop the `commit` key from `status_json`. The key
+/// assertion goes RED.
+#[test]
+fn lan_status_json_carries_the_commit() {
+    let tmp = TempDir::new().unwrap();
+    write_identity(tmp.path());
+    let _svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+
+    let json = run_json(tmp.path(), &["status", "--json"]);
+    assert_eq!(
+        keys_of(&json["service"]),
+        ["commit", "state", "uptime_seconds", "version"],
+        "the service block holds the commit: {json}"
+    );
+    let own = lptr_build::parse(lptr_build::BUILD).expect("the own text parses");
+    assert_eq!(json["service"]["version"], lptr_build::VERSION);
+    assert_eq!(json["service"]["commit"].as_str(), own.commit);
+}
+
 /// `lptr status --json` prints valid JSON with the stable key set.
 ///
 /// The keys are `point`, `service`, `links`, `requests`, `sessions`,

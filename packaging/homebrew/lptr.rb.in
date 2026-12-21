@@ -1,0 +1,69 @@
+# The Homebrew formula of lptr.
+#
+# The release workflow writes the version and the SHA-256 value of each
+# archive into this template with packaging/release/render.sh. The result
+# goes into the tap as Formula/lptr.rb. Each archive holds one top folder
+# with the name of the archive. lptr, lptr.1, and the folder completions
+# are in it.
+#
+# The archive of each system and processor sits in an on_macos or on_linux
+# block, with an on_arm or on_intel block inside. Homebrew reads each block
+# for each platform, so "brew fetch --all-platforms" gets all four archives.
+#
+# The formula has no service block and runs no step after the install. The
+# sandbox of Homebrew denies a write below the home in such a step, so the
+# caveat text gives the commands of the Service to the person.
+class Lptr < Formula
+  desc "Cross-platform, decentralized device connection and remote control tool"
+  homepage "https://github.com/LoopTier/looptier"
+  version "@VERSION@"
+  on_macos do
+    on_arm do
+      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-aarch64-apple-darwin.tar.gz"
+      sha256 "@SHA256_aarch64-apple-darwin@"
+    end
+    on_intel do
+      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-x86_64-apple-darwin.tar.gz"
+      sha256 "@SHA256_x86_64-apple-darwin@"
+    end
+  end
+  on_linux do
+    on_arm do
+      # A 32-bit ARM system also takes the block on_arm. No archive of this
+      # formula runs there.
+      if Hardware::CPU.is_64_bit?
+        url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-aarch64-unknown-linux-gnu.tar.gz"
+        sha256 "@SHA256_aarch64-unknown-linux-gnu@"
+      end
+    end
+    on_intel do
+      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "@SHA256_x86_64-unknown-linux-gnu@"
+    end
+  end
+  license any_of: ["MIT", "Apache-2.0"]
+
+  def install
+    bin.install "lptr"
+    bash_completion.install "completions/lptr.bash"
+    zsh_completion.install "completions/_lptr"
+    fish_completion.install "completions/lptr.fish"
+    man1.install "lptr.1"
+  end
+
+  def caveats
+    <<~EOS
+      Homebrew does not start or move the lptr Service.
+      After the first install, run:
+        lptr service install
+      After each upgrade, run this command. It moves the Service to the new build:
+        lptr service upgrade
+      Before you run "brew uninstall lptr", run:
+        lptr service uninstall
+    EOS
+  end
+
+  test do
+    assert_match "lptr @VERSION@+", shell_output("#{bin}/lptr --version")
+  end
+end

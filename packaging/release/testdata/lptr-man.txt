@@ -1,0 +1,7 @@
+# The first six lines of "lptr man" of lptr 0.1.0+2b91de65d, recorded on 2026-12-05 with LC_ALL=C.
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH lptr 1  "lptr 0.1.0+2b91de65d" 
+.SH NAME
+lptr \- LoopTier: device connection and remote control
+.SH SYNOPSIS

@@ -758,6 +758,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "clap_mangen"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3b6a8907b1723f211693e27b9af5899b86a9512ef5b08bd4a15b6bceb30da6d"
+dependencies = [
+ "clap",
+ "roff",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3185,6 +3195,8 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "clap_complete",
+ "clap_mangen",
  "data-encoding",
  "dirs 6.0.0",
  "fluent-bundle",
@@ -3194,6 +3206,7 @@ dependencies = [
  "libc",
  "libproc",
  "lptr",
+ "lptr-build",
  "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
@@ -3225,6 +3238,14 @@ dependencies = [
  "vte",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "lptr-build"
+version = "0.1.0"
+dependencies = [
+ "lptr-cap-terminal",
+ "tempfile",
 ]
 
 [[package]]
@@ -3303,6 +3324,7 @@ dependencies = [
  "ciborium",
  "getrandom 0.4.3",
  "libc",
+ "lptr-build",
  "lptr-cap-terminal",
  "lptr-grid",
  "lptr-ipc",
@@ -3326,6 +3348,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "libc",
+ "lptr-build",
  "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
@@ -4715,6 +4738,12 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
 ]
+
+[[package]]
+name = "roff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
 
 [[package]]
 name = "rust-embed"

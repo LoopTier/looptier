@@ -30,7 +30,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
     }
     match cmd {
         CMD_STATUS => handle_status(daemon).await,
-        CMD_SERVICE_INFO => handle_service_info(daemon),
+        CMD_SERVICE_INFO => handle_service_info(daemon).await,
         CMD_SELF => handle_self(daemon),
         CMD_DISCOVER => handle_discover(daemon, params).await,
         CMD_PING => handle_ping(daemon, params).await,
@@ -127,8 +127,25 @@ async fn handle_status(daemon: &Daemon) -> ServerMsg {
     }
 }
 
+/// The bound of the mirror refresh before a `service_info` answer.
+///
+/// The probe of `service status` waits 2 s for the answer. A holder that
+/// does not answer in this bound thus leaves the answer in time.
+pub const SERVICE_INFO_REFRESH_BOUND: Duration = Duration::from_millis(500);
+
 /// Handle the `service_info` command.
-fn handle_service_info(daemon: &Daemon) -> ServerMsg {
+///
+/// The answer names the build of the running holder. After a restart of
+/// the Service, no feed runs yet. The handler thus brings the mirror up
+/// to date first, as `status` does. The refresh has the bound
+/// [`SERVICE_INFO_REFRESH_BOUND`]. The answer then names the build that
+/// the mirror holds. The refresh never starts a holder.
+async fn handle_service_info(daemon: &Daemon) -> ServerMsg {
+    let _ = tokio::time::timeout(
+        SERVICE_INFO_REFRESH_BOUND,
+        daemon.terminal().refresh_mirror(),
+    )
+    .await;
     let result = daemon.service_info_result();
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
@@ -1388,6 +1405,7 @@ pub(crate) fn process_list_marked(
         Some(None) => {
             return ProcessListResult {
                 processes: Vec::new(),
+                holder_state: Some(holder_state_word(daemon)),
             };
         }
     };
@@ -1398,7 +1416,19 @@ pub(crate) fn process_list_marked(
         .iter()
         .map(|row| daemon.row_info(row))
         .collect();
-    ProcessListResult { processes }
+    ProcessListResult {
+        processes,
+        holder_state: Some(holder_state_word(daemon)),
+    }
+}
+
+/// The word of the holder state that the mirror of the Service holds.
+///
+/// A holder whose `hello` failed on the protocol range reads as
+/// `needs_restart`. The install then knows that the empty list is no
+/// count of zero sessions.
+fn holder_state_word(daemon: &Daemon) -> String {
+    crate::ipc_server::holder_word(daemon.processes().holder_state()).to_string()
 }
 
 /// Convert a count of the Service to the width of the IPC body.
@@ -5235,6 +5265,48 @@ mod tests {
         let after = std::fs::read(tmp.path().join("networks.json")).unwrap();
         assert_eq!(after, before, "the registry file keeps its bytes");
         assert!(!tmp.path().join("net").exists(), "no state folder");
+    }
+
+    /// A holder that never sends its `hello` holds the `service_info`
+    /// answer for 500 ms of paused time, and no longer.
+    ///
+    /// The holder socket of the data directory takes the connect of the
+    /// mirror. No task accepts it, so no `hello` comes, and the connect
+    /// waits for its own bound of 5 s. The answer is not done 1 ms before
+    /// the bound. It comes at the bound exactly, with the build of the
+    /// Service.
+    ///
+    /// Wrong product: a bound of 1 500 ms. The answer then comes 1 500 ms
+    /// after the start, and the time assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn service_info_waits_500_ms_for_a_silent_holder() {
+        use lptr_cap_terminal::holder::socket;
+        let (daemon, tmp) = test_daemon();
+        socket::ensure_data_dir(tmp.path()).expect("the data directory must exist");
+        let _listener = std::os::unix::net::UnixListener::bind(socket::socket_path(tmp.path()))
+            .expect("the socket must bind");
+        let _lock = socket::take_lock(tmp.path())
+            .expect("the lock must open")
+            .expect("no other holder runs");
+        let daemon = Arc::new(daemon);
+        let start = tokio::time::Instant::now();
+        let answer = tokio::spawn(async move { handle_service_info(&daemon).await });
+
+        tokio::time::sleep(Duration::from_millis(499)).await;
+        assert!(!answer.is_finished(), "the answer waits before the bound");
+        let answer = answer.await.expect("the handler must not panic");
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        let result = match answer {
+            ServerMsg::Final {
+                ok: true,
+                result: Some(result),
+                ..
+            } => result,
+            other => panic!("the answer must pass: {other:?}"),
+        };
+        let info: lptr_ipc::ServiceInfoResult =
+            lptr_ipc::decode_body(&result).expect("the result must decode");
+        assert_eq!(info.build.as_deref(), Some(lptr_build::BUILD));
     }
 
     /// A duplicate peer URL over IPC is a parameter error.

@@ -5846,8 +5846,9 @@ impl Daemon {
             },
             service: StatusService {
                 state: "running".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                version: lptr_build::VERSION.to_string(),
                 uptime_seconds: uptime,
+                build: Some(lptr_build::BUILD.to_string()),
             },
             links: sets.links(),
             requests: StatusRequests {
@@ -5862,11 +5863,17 @@ impl Daemon {
     }
 
     /// Build the service info result.
+    ///
+    /// The holder build comes from the mirror of the holder, as the last
+    /// start of a feed found it. The call connects to no holder, so it
+    /// starts none.
     pub fn service_info_result(&self) -> ServiceInfoResult {
         ServiceInfoResult {
             state: "running".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: lptr_build::VERSION.to_string(),
             uptime_seconds: self.started_at.elapsed().as_secs(),
+            build: Some(lptr_build::BUILD.to_string()),
+            holder_build: self.processes().holder_build(),
         }
     }
 

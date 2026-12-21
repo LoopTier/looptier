@@ -461,7 +461,7 @@ async fn slow_client() {
 /// `end_error` (`lptr-daemon/src/clipboard.rs`). The revoke assertion
 /// goes RED as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ends() {
+async fn lan_ends() {
     let sink = LogSink::install();
     let fixture = Fixture::start(2).await;
     let fake = fake_clipboard(&fixture.target);
@@ -482,6 +482,12 @@ async fn ends() {
     assert_eq!(code, Some(1), "the watch exits with 1");
     let text = revoked.err_text();
     assert!(squash(&text).contains(&no_grant), "{text}");
+    // The final of the Target names the build of the Service. A final with
+    // no build reads as another build, and the client prints the notice.
+    assert!(
+        !text.contains("notice:"),
+        "the relayed final names the build: {text}"
+    );
     tokio::time::sleep(QUIET).await;
     no_new_session(&fixture, 0, before);
     assert_eq!(
@@ -519,6 +525,10 @@ async fn ends() {
     assert_eq!(code, Some(1), "the watch exits with 1");
     let text = lost.err_text();
     assert!(!squash(&text).contains(&no_grant), "{text}");
+    assert!(
+        !text.contains("notice:"),
+        "the final of the lost Session names the build: {text}"
+    );
     assert!(
         squash(&text).contains(&squash(&english().get(LOST_SESSION_KEY))),
         "the watch names the reason of its Session: {text}"

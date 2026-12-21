@@ -95,7 +95,11 @@ pub const WATCH_LAGGED_VERSION: u32 = 2;
 pub const WATCH_FAILED_VERSION: u32 = 2;
 
 /// The build text that this end sends in its `hello`.
-pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+///
+/// It is the build text of the build crate: the package version, the
+/// commit, and the changed-tree mark. Two builds of one version and two
+/// commits thus read as two builds.
+pub const BUILD: &str = lptr_build::BUILD;
 
 /// The bound of the `hello` exchange of one connection.
 ///

@@ -633,8 +633,11 @@ const NO_BONJOUR_PROFILE: &str = "(version 1)(allow default)\
 /// replaces itself with the Service, so the process keeps one
 /// identifier. Linux needs no wrapper here: the environment of the
 /// child holds the invalid bus address.
-fn service_command(discovery: LocalDiscovery) -> std::process::Command {
-    let bin = assert_cmd::cargo::cargo_bin("lptr");
+fn service_command(
+    discovery: LocalDiscovery,
+    program: Option<&std::path::Path>,
+) -> std::process::Command {
+    let bin = program.map_or_else(|| assert_cmd::cargo::cargo_bin("lptr"), Path::to_path_buf);
     match discovery {
         LocalDiscovery::Platform => std::process::Command::new(bin),
         LocalDiscovery::Blocked => {
@@ -666,6 +669,9 @@ pub const TAILSCALE_PANIC_VARIABLE: &str = "TS_PANIC_IF_HIT_MAIN_CONTROL";
 #[allow(dead_code)]
 pub struct ServiceProcessBuilder {
     data_dir: std::path::PathBuf,
+    /// The path that starts the service, such as a link to the `lptr`
+    /// binary of cargo. `None` means that binary itself.
+    program: Option<std::path::PathBuf>,
     env_vars: Vec<(String, String)>,
     discovery: LocalDiscovery,
     args: Vec<String>,
@@ -700,6 +706,13 @@ impl ServiceProcessBuilder {
     /// itself to none. A case with one overlay keeps one path.
     pub fn without_local_discovery(mut self) -> Self {
         self.discovery = LocalDiscovery::Blocked;
+        self
+    }
+
+    /// Start the service through `program`, such as a link to the
+    /// `lptr` binary. The path is the first argument word of the process.
+    pub fn program(mut self, program: &std::path::Path) -> Self {
+        self.program = Some(program.to_path_buf());
         self
     }
 
@@ -740,6 +753,7 @@ impl ServiceProcess {
     pub fn builder(data_dir: &std::path::Path) -> ServiceProcessBuilder {
         ServiceProcessBuilder {
             data_dir: data_dir.to_path_buf(),
+            program: None,
             env_vars: Vec::new(),
             discovery: LocalDiscovery::Platform,
             args: Vec::new(),
@@ -763,7 +777,7 @@ impl ServiceProcess {
     /// Internal constructor of the builder.
     fn start_inner(builder: &ServiceProcessBuilder) -> Self {
         let discovery = builder.discovery;
-        let mut cmd = service_command(discovery);
+        let mut cmd = service_command(discovery, builder.program.as_deref());
         // A case that wants a log filter sets `RUST_LOG` through the
         // builder, after this line.
         cmd.env_remove("RUST_LOG");
@@ -1245,8 +1259,13 @@ enum SilentMode {
     Hold,
     /// Close the connection at once.
     Close,
-    /// Read one request, write these bytes, and hold the connection.
-    Answer(Vec<u8>),
+    /// Read one request of connection `n`, write the frame `n` of the
+    /// list, and hold the connection. The last frame answers each later
+    /// connection.
+    Answer(Vec<Vec<u8>>),
+    /// Answer as [`SilentMode::Answer`] once for each frame. Then remove
+    /// the socket file and stop.
+    AnswerThenGone(Vec<Vec<u8>>),
 }
 
 #[allow(dead_code)]
@@ -1264,7 +1283,23 @@ impl SilentService {
     /// Bind the socket of `data_dir`, read one request of each
     /// connection, and answer with the frame `frame`.
     pub fn answering(data_dir: &Path, frame: Vec<u8>) -> Self {
-        Self::start(data_dir, SilentMode::Answer(frame))
+        Self::start(data_dir, SilentMode::Answer(vec![frame]))
+    }
+
+    /// Bind the socket of `data_dir` and read one request of each
+    /// connection. Connection `n` gets the frame `n` of `frames`, in the
+    /// order of the accepts. The last frame answers each later connection.
+    pub fn answering_each(data_dir: &Path, frames: Vec<Vec<u8>>) -> Self {
+        assert!(!frames.is_empty(), "one frame at least");
+        Self::start(data_dir, SilentMode::Answer(frames))
+    }
+
+    /// Bind the socket of `data_dir` and answer connection `n` with the
+    /// frame `n` of `frames`. After the last frame, remove the socket
+    /// file and stop. A later connect then finds no Service.
+    pub fn answering_then_gone(data_dir: &Path, frames: Vec<Vec<u8>>) -> Self {
+        assert!(!frames.is_empty(), "one frame at least");
+        Self::start(data_dir, SilentMode::AnswerThenGone(frames))
     }
 
     fn start(data_dir: &Path, mode: SilentMode) -> Self {
@@ -1275,8 +1310,10 @@ impl SilentService {
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let socket = path.clone();
         let thread = std::thread::spawn(move || {
             let mut held = Vec::new();
+            let mut accepted = 0usize;
             while !flag.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1285,7 +1322,9 @@ impl SilentService {
                 match &mode {
                     SilentMode::Hold => held.push(stream),
                     SilentMode::Close => drop(stream),
-                    SilentMode::Answer(frame) => {
+                    SilentMode::Answer(frames) | SilentMode::AnswerThenGone(frames) => {
+                        let frame = &frames[accepted.min(frames.len() - 1)];
+                        accepted += 1;
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                         let mut length = [0u8; 4];
@@ -1296,9 +1335,20 @@ impl SilentService {
                             }
                         }
                         held.push(stream);
+                        if matches!(mode, SilentMode::AnswerThenGone(_)) && accepted == frames.len()
+                        {
+                            let _ = std::fs::remove_file(&socket);
+                            break;
+                        }
                     }
                 }
             }
+            // The held connections stay open until the test drops the
+            // fixture.
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(held);
         });
         Self {
             stop,
@@ -1380,7 +1430,9 @@ impl Drop for FullBacklogService {
 /// joins its arguments with `|` and matches each complete list of the
 /// manager table. Each argument and the count of arguments must match.
 /// `show` permits two property sets: the active state of the foreground
-/// check and the full set of the status read. An argument list outside
+/// check and the full set of the status read. With
+/// [`FakeToolsBuilder::show_after_restart`], `restart lptr.service`
+/// replaces the `show` answer. An argument list outside
 /// the table fails with exit 2 and a stderr line, as the real tool
 /// would. The `journalctl` script prints two JSON lines and
 /// exits with the code of the builder. The `launchctl` script keeps the
@@ -1401,6 +1453,9 @@ pub struct FakeToolsBuilder {
     state: Option<String>,
     /// The output of `show`.
     show: String,
+    /// The output of `show` after `restart lptr.service`; `None` keeps
+    /// `show`.
+    restart_show: Option<String>,
     /// The answer of `show-user -p Linger`.
     linger: bool,
     /// The `systemctl` argument lists that fail, with the exit code and
@@ -1719,6 +1774,13 @@ impl FakeToolsBuilder {
         self
     }
 
+    /// The property lines of `show` after the first `restart
+    /// lptr.service`. A new main process of the unit then shows.
+    pub fn show_after_restart(mut self, properties: &str) -> Self {
+        self.restart_show = Some(properties.to_string());
+        self
+    }
+
     /// The answer of `loginctl`: `--no-ask-password enable-linger`
     /// fails with the polkit refusal text and the readback prints
     /// `Linger=no` when `linger` is false. The script accepts the linger
@@ -1841,7 +1903,12 @@ impl FakeToolsBuilder {
         let record_text = record.display();
         if let Some(state) = &self.state {
             let state_exit = if state == "running" { 0 } else { 1 };
-            let show = self.show.replace('\'', "'\\''");
+            let show = show_path(dir.path());
+            std::fs::write(&show, format!("{}\n", self.show)).expect("write the show answer");
+            let after = show_path(dir.path()).with_extension("after");
+            if let Some(text) = &self.restart_show {
+                std::fs::write(&after, format!("{text}\n")).expect("write the second answer");
+            }
             let failing: String = self
                 .failing
                 .iter()
@@ -1865,6 +1932,10 @@ impl FakeToolsBuilder {
                     "#!/bin/sh\n\
                      echo \"systemctl $*\" >> '{record_text}'\n\
                      {watch}\
+                     holder_word() {{ if [ -e '{holder_active}' ]; then cat '{holder_active}'; else echo inactive; fi; }}\n\
+                     socket_word() {{ if [ -e '{socket_active}' ]; then cat '{socket_active}'; else echo inactive; fi; }}\n\
+                     refuse() {{ echo 'Job for lptr-holder.socket failed: its service is active.' >&2; exit 1; }}\n\
+                     holder_running() {{ word=$(holder_word); [ \"$word\" != inactive ] && [ \"$word\" != failed ]; }}\n\
                      IFS='|'\n\
                      case \"$*\" in\n\
                      {failing}\
@@ -1872,22 +1943,34 @@ impl FakeToolsBuilder {
                      \"--user|is-active|lptr-holder.service\") word=inactive; \
                      if [ -e '{holder_active}' ]; then word=$(cat '{holder_active}'); fi; \
                      echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
-                     \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"--user|is-active|lptr-holder.socket\") word=inactive; \
+                     if [ -e '{socket_active}' ]; then word=$(cat '{socket_active}'); fi; \
+                     echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
+                     \"{show_active}\"|\"{show_status}\") cat '{show}'; exit 0 ;;\n\
+                     \"--user|restart|lptr.service\") \
+                     if [ -e '{after}' ]; then mv '{after}' '{show}'; fi; exit 0 ;;\n\
+                     \"--user|stop|lptr-holder.service\") printf inactive > '{holder_active}'; exit 0 ;;\n\
+                     \"--user|stop|lptr-holder.socket\") printf inactive > '{socket_active}'; exit 0 ;;\n\
+                     \"--user|enable|--now|lptr-holder.socket\"|\"--user|start|lptr-holder.socket\") \
+                     if holder_running && [ \"$(socket_word)\" != active ]; then refuse; fi; \
+                     printf active > '{socket_active}'; exit 0 ;;\n\
+                     \"--user|restart|lptr-holder.socket\") \
+                     if holder_running; then refuse; fi; \
+                     printf active > '{socket_active}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
-                     \"--user|enable|--now|lptr-holder.socket\"|\
                      \"--user|enable|lptr.service\"|\
-                     \"--user|restart|lptr.service\"|\
-                     \"--user|restart|lptr-holder.socket\"|\
                      \"--user|stop|lptr.service\"|\
-                     \"--user|stop|lptr-holder.service\"|\
                      \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
                      *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
                      esac\n",
                     show_active = SHOW_FORMS[0],
                     show_status = SHOW_FORMS[1],
+                    show = show.display(),
+                    after = after.display(),
                     holder_active = holder_active_path(dir.path()).display(),
+                    socket_active = holder_socket_active_path(dir.path()).display(),
                 ),
             );
         }
@@ -1937,6 +2020,11 @@ impl FakeToolsBuilder {
     }
 }
 
+/// The file of the `show` answer of the fake `systemctl` in `dir`.
+fn show_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("show")
+}
+
 /// The file of the presence records of [`FakeToolsBuilder::watch_file`].
 fn presence_path(dir: &Path) -> std::path::PathBuf {
     dir.join("presence.log")
@@ -1946,6 +2034,12 @@ fn presence_path(dir: &Path) -> std::path::PathBuf {
 /// word of `is-active lptr-holder.service`.
 fn holder_active_path(dir: &Path) -> std::path::PathBuf {
     dir.join("holder-active")
+}
+
+/// The state file of the fake `systemctl`. It holds the answer word of
+/// `is-active lptr-holder.socket`.
+fn holder_socket_active_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("holder-socket-active")
 }
 
 /// The state file of the fake `launchctl` in `dir`. It exists while the
@@ -2105,6 +2199,7 @@ impl FakeTools {
                    SubState=running\nMainPID=4242\nNRestarts=0\nExecMainCode=0\n\
                    ExecMainStatus=0\n"
                 .to_string(),
+            restart_show: None,
             linger: true,
             failing: Vec::new(),
             journalctl_exit: Some(0),
@@ -2119,9 +2214,23 @@ impl FakeTools {
     ///
     /// The answer starts as `inactive`. The fake exits 0 for `active`
     /// alone, as the real tool does, and 3 for every other word.
+    ///
+    /// The fake keeps the states as systemd does. A stop of a holder unit
+    /// makes it `inactive`. A start of the socket unit makes it `active`.
+    /// The product reads each word but `inactive` and `failed` as active.
+    /// While the service reads such a word, the fake refuses each restart
+    /// of the socket unit. It also refuses a start of an inactive socket
+    /// unit. It then exits 1, as systemd refuses such a start.
     pub fn set_holder_active(&self, word: &str) {
         std::fs::write(holder_active_path(self.dir.path()), word)
             .expect("the state file of the holder service");
+    }
+
+    /// Set the answer word of the fake `systemctl --user is-active
+    /// lptr-holder.socket`. The answer starts as `inactive`.
+    pub fn set_holder_socket_active(&self, word: &str) {
+        std::fs::write(holder_socket_active_path(self.dir.path()), word)
+            .expect("the state file of the holder socket");
     }
 
     /// The presence records of [`FakeToolsBuilder::watch_file`], one line

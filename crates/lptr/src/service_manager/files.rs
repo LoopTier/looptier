@@ -161,6 +161,53 @@ impl HolderServiceUnit {
     }
 }
 
+/// The program path of a unit text. It is the first word of the one
+/// `ExecStart=` line, with the quote rule of [`UnitFile::text`] undone.
+///
+/// The reader knows only the form that [`UnitFile::text`] writes. That
+/// form has one `ExecStart=` line. The reader counts each assignment
+/// whose key is `ExecStart` with the spaces around it removed, as systemd
+/// does. A count other than one gives `None`. An empty value resets the
+/// list in systemd, and the reader does not follow a reset. A word with a `%` or a `$` that is not
+/// doubled is not of that form. It gives `None`, and so does a quote that
+/// does not close.
+pub fn unit_program(text: &str) -> Option<PathBuf> {
+    let mut values = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "ExecStart")
+        .map(|(_, value)| value.trim_start());
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let word = match value.strip_prefix('"') {
+        Some(rest) => {
+            let mut word = String::new();
+            let mut chars = rest.chars();
+            loop {
+                match chars.next()? {
+                    '\\' => word.push(chars.next()?),
+                    '"' => break,
+                    c => word.push(c),
+                }
+            }
+            word
+        }
+        None => value.split_whitespace().next()?.to_string(),
+    };
+    let mut path = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        // The writer doubles each `%` and each `$`.
+        if (c == '%' || c == '$') && chars.next() != Some(c) {
+            return None;
+        }
+        path.push(c);
+    }
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 /// The binary path as the first word of `ExecStart=`.
 ///
 /// systemd expands `%` specifiers and `$` variables in that line, so
@@ -219,7 +266,7 @@ impl Plist {
     /// `StandardErrorPath`.
     pub fn text(&self) -> String {
         let mut text = String::new();
-        text.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        text.push_str(PLIST_HEADER);
         text.push_str(
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
@@ -252,11 +299,59 @@ impl Plist {
     }
 }
 
+/// The first line of each plist that [`Plist::text`] writes.
+const PLIST_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+
 /// Escape the three characters that XML text cannot hold.
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// The program path of a plist text: the first `<string>` of the
+/// `ProgramArguments` array, with the escape of [`Plist::text`] undone.
+///
+/// The reader knows only the form that [`Plist::text`] writes. `None`
+/// means that the text holds no such entry, or that the text is not of
+/// that form. A text without the XML header of that form gives `None`.
+/// A binary plist gives `None` too. A value can hold an XML part that the
+/// form never writes. Such a value gives `None` too. The parts are a
+/// character reference, another entity, a comment, and a `CDATA` part.
+/// The form holds no comment, so a text with a comment anywhere gives
+/// `None`. A comment can hold the words of a false entry. The reader then
+/// names no path, and no status reads the wrong file.
+pub fn plist_program(text: &str) -> Option<PathBuf> {
+    let body = text.strip_prefix(PLIST_HEADER)?;
+    if body.contains("<!--") {
+        return None;
+    }
+    let (_, rest) = body.split_once("<key>ProgramArguments</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (value, _) = rest.split_once("</string>")?;
+    xml_unescape(value).map(PathBuf::from)
+}
+
+/// Undo [`xml_escape`]. `None` when `text` holds a `<`, or a `&` that
+/// does not start one of the three escapes.
+fn xml_unescape(text: &str) -> Option<String> {
+    if text.contains('<') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (byte, len) = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>')]
+            .iter()
+            .find(|(escape, _)| rest.starts_with(escape))
+            .map(|(escape, byte)| (*byte, escape.len()))?;
+        out.push(byte);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// The LaunchAgents folder of the user: `~/Library/LaunchAgents/`.
@@ -643,5 +738,227 @@ mod tests {
             assert!(!text.contains("StandardErrorPath"));
             assert!(!text.contains("StandardOutPath"));
         }
+    }
+
+    /// Make a link to a program in a new folder. Answer the folder, the
+    /// link path, and the resolved path of the program.
+    fn linked_program() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let root = fs::canonicalize(dir.path()).expect("the folder resolves");
+        fs::create_dir(root.join("Cellar")).expect("a folder");
+        fs::create_dir(root.join("bin")).expect("a folder");
+        let program = root.join("Cellar/lptr");
+        fs::write(&program, "#!/bin/sh\n").expect("a program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("an executable program");
+        let link = root.join("bin/lptr");
+        std::os::unix::fs::symlink(&program, &link).expect("a link");
+        (dir, link, program)
+    }
+
+    /// The plist names the stable path: the link by which the program
+    /// started, not the program behind it.
+    ///
+    /// Falsification: let `stable_path` resolve the links of its result.
+    /// The plist then names the program, and the assertion goes RED.
+    #[test]
+    fn plist_names_the_stable_path() {
+        let (_dir, link, program) = linked_program();
+        let binary = super::super::stable_path(link.as_os_str(), None, Path::new("/"), &program);
+        let text = Plist {
+            binary,
+            data_dir: None,
+        }
+        .text();
+        let expected = format!(
+            "  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n",
+            link.display()
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert!(
+            !text.contains(&program.display().to_string()),
+            "the plist names no resolved path: {text}"
+        );
+    }
+
+    /// The program path of a plist reads back as it went in, also with
+    /// the three escaped bytes. A text with no `ProgramArguments` gives
+    /// no path.
+    ///
+    /// Falsification: undo `&amp;` first in `plist_program`. The text
+    /// `&amp;lt;` then reads as `<`, and the first assertion goes RED.
+    #[test]
+    fn the_plist_program_reads_back() {
+        let binary = PathBuf::from("/opt/a&lt; <b> & c/lptr");
+        let text = Plist {
+            binary: binary.clone(),
+            data_dir: Some(PathBuf::from("/srv/data")),
+        }
+        .text();
+        assert_eq!(plist_program(&text), Some(binary));
+        assert_eq!(plist_program("<plist><dict></dict></plist>"), None);
+    }
+
+    /// A value with a character reference gives no path. The reader
+    /// knows only the three escapes that the install writes.
+    ///
+    /// Falsification: keep a `&` that starts no known escape in
+    /// `xml_unescape`. The reader then gives `/tmp/a&#38;b/lptr`, a path
+    /// that the plist does not name, and the first assertion goes RED.
+    #[test]
+    fn a_character_reference_gives_no_path() {
+        let text = Plist {
+            binary: PathBuf::from("/tmp/a&b/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace("&amp;", "&#38;");
+        assert!(
+            text.contains("<string>/tmp/a&#38;b/lptr</string>"),
+            "{text}"
+        );
+        assert_eq!(plist_program(&text), None);
+        let cdata = Plist {
+            binary: PathBuf::from("/tmp/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace("<string>/tmp/lptr", "<string><![CDATA[/tmp/x]]>");
+        assert_eq!(plist_program(&cdata), None, "a CDATA part");
+    }
+
+    /// The program path of a unit text undoes the quote rule of the
+    /// writer. A word that the writer cannot write gives no path.
+    ///
+    /// Falsification: keep the doubled `%` in `unit_program`. The second
+    /// path then reads `100%%`, and its assertion goes RED.
+    #[test]
+    fn the_unit_program_undoes_the_quote_rule() {
+        for binary in [
+            "/usr/local/bin/lptr",
+            "/home/a b/100%/$x/lptr",
+            "/tmp/q\"uote\\back/lptr",
+        ] {
+            let text = UnitFile {
+                binary: PathBuf::from(binary),
+                data_dir: Some(PathBuf::from("/srv/data")),
+            }
+            .text();
+            assert_eq!(unit_program(&text), Some(PathBuf::from(binary)), "{text}");
+        }
+        assert_eq!(unit_program("ExecStart=/a%b service run\n"), None);
+        assert_eq!(unit_program("ExecStart=\"/a b service run\n"), None);
+        assert_eq!(unit_program("[Service]\nType=exec\n"), None);
+    }
+
+    /// A unit text with more than one `ExecStart` assignment gives no path.
+    /// The inputs are a reset line, two paths, and an empty first line.
+    /// Three more inputs have spaces or a tab before the `=` sign of the
+    /// second assignment.
+    ///
+    /// Falsification: take the first `ExecStart=` line. The reset input
+    /// and the input of two paths then give `/this/lptr`, and their
+    /// assertions go RED. Match the key by its prefix `ExecStart=`. The
+    /// inputs with a space or a tab then give `/this/lptr`.
+    #[test]
+    fn more_than_one_start_line_gives_no_path() {
+        for text in [
+            "ExecStart=/this/lptr service run\nExecStart=\nExecStart=/other/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart=/other/lptr service run\n",
+            "ExecStart=\nExecStart=/this/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart =\n",
+            "ExecStart=/this/lptr service run\nExecStart = /other/lptr service run\n",
+            "ExecStart=/this/lptr service run\nExecStart\t=/other/lptr service run\n",
+        ] {
+            assert_eq!(unit_program(text), None, "{text}");
+        }
+        assert_eq!(
+            unit_program("ExecStart=/this/lptr service run\n"),
+            Some(PathBuf::from("/this/lptr")),
+            "one line gives its path"
+        );
+        assert_eq!(
+            unit_program("ExecStart = /this/lptr service run\n"),
+            Some(PathBuf::from("/this/lptr")),
+            "spaces around the sign keep the one assignment"
+        );
+    }
+
+    /// A plist with a comment gives no path. The comment holds a false
+    /// program entry before the real entry.
+    ///
+    /// Falsification: drop the comment check in `plist_program`. The
+    /// reader then gives `/tmp/wrong`, and the assertion goes RED.
+    #[test]
+    fn a_comment_gives_no_path() {
+        let text = Plist {
+            binary: PathBuf::from("/tmp/lptr"),
+            data_dir: None,
+        }
+        .text()
+        .replace(
+            "<dict>\n",
+            "<dict>\n<!-- <key>ProgramArguments</key><array><string>/tmp/wrong</string></array> -->\n",
+        );
+        assert!(text.contains("/tmp/wrong"), "{text}");
+        assert_eq!(plist_program(&text), None);
+    }
+
+    /// A binary plist gives no path, also when one of its strings holds
+    /// the XML words of a program entry.
+    ///
+    /// Falsification: drop the header check in `plist_program`. The
+    /// reader then finds the entry inside the string of the binary
+    /// plist, and the assertion goes RED.
+    #[test]
+    fn a_binary_plist_gives_no_path() {
+        let value = b"<key>ProgramArguments</key><array><string>/tmp/evil</string></array>";
+        // One string object at offset 8, a one-byte offset table, and the
+        // trailer of 32 bytes.
+        let mut bytes = b"bplist00".to_vec();
+        bytes.push(0x5f);
+        bytes.push(0x10);
+        bytes.push(u8::try_from(value.len()).expect("a short value"));
+        bytes.extend_from_slice(value);
+        let table = u64::try_from(bytes.len()).expect("a small offset");
+        bytes.push(8);
+        bytes.extend_from_slice(&[0; 6]);
+        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&1_u64.to_be_bytes());
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
+        bytes.extend_from_slice(&table.to_be_bytes());
+        let text = String::from_utf8(bytes).expect("the bytes are text");
+        assert_eq!(plist_program(&text), None);
+    }
+
+    /// Both Linux units name the stable path in `ExecStart=`.
+    ///
+    /// Falsification: let `stable_path` resolve the links of its result.
+    /// Both units then name the program, and the assertions go RED.
+    #[test]
+    fn both_units_name_the_stable_path() {
+        let (_dir, link, program) = linked_program();
+        let binary = super::super::stable_path(link.as_os_str(), None, Path::new("/"), &program);
+        let service = UnitFile {
+            binary: binary.clone(),
+            data_dir: None,
+        }
+        .text();
+        assert!(
+            service.contains(&format!("ExecStart={} service run\n", link.display())),
+            "{service}"
+        );
+        let holder = HolderServiceUnit {
+            binary,
+            data_dir: PathBuf::from("/srv/lptr-data"),
+        }
+        .text();
+        assert!(
+            holder.contains(&format!(
+                "ExecStart={} --data-dir /srv/lptr-data holder run\n",
+                link.display()
+            )),
+            "{holder}"
+        );
     }
 }

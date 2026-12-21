@@ -98,8 +98,9 @@ impl Systemd {
     /// before the write. A held lock then names such a holder. The call
     /// sends SIGTERM to the process ID of the peer of the holder socket.
     /// That ID must be greater than 1 (see
-    /// [`lptr_cap_terminal::holder::activation::signal_target`]). It makes
-    /// no query of the user manager for the signal. It then waits up to
+    /// [`lptr_cap_terminal::holder::activation::signal_target`]). Before
+    /// the signal it asks the user manager for the state of the socket
+    /// unit. An active socket unit gets no signal. It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
     /// unit folder. With the free lock, the call removes a stale
@@ -108,7 +109,11 @@ impl Systemd {
         use lptr_cap_terminal::holder::socket;
         let held = || super::holder_lock_held(&self.data_dir);
         if held() {
-            if let Some(pid) = old_holder_pid(&self.data_dir) {
+            // An active socket unit means that systemd is the peer of the
+            // socket. A signal to that peer would reach the manager, so
+            // the move sends none.
+            let manager_peer = self.unit_active(HOLDER_SOCKET_UNIT)?;
+            if !manager_peer && let Some(pid) = old_holder_pid(&self.data_dir) {
                 // SAFETY: `kill` only sends a signal and touches no memory.
                 // The pid is the peer of the holder socket, and the peer
                 // check found the user of this process.
@@ -137,16 +142,16 @@ impl Systemd {
         }
     }
 
-    /// Report whether `lptr-holder.service` is active, from `systemctl
+    /// Report whether the user unit `unit` is active, from `systemctl
     /// --user is-active`.
     ///
     /// The words `inactive` and `failed` mean not active. Every other
     /// answer counts as active, such as `activating`. systemd refuses the
-    /// start of the socket unit in those states too.
-    fn holder_service_active(&self) -> Result<bool, ManagerError> {
+    /// start of the socket unit while its service is in those states too.
+    fn unit_active(&self, unit: &str) -> Result<bool, ManagerError> {
         let output = self
             .runner
-            .run(SYSTEMCTL, &["--user", "is-active", HOLDER_SERVICE_UNIT])?
+            .run(SYSTEMCTL, &["--user", "is-active", unit])?
             .ok_or(ManagerError::NoUserManager(HostCondition::NoSystemctl))?;
         Ok(!matches!(output.stdout.trim(), "inactive" | "failed"))
     }
@@ -236,6 +241,20 @@ impl Manager for Systemd {
         self.unit.text()
     }
 
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
+        Ok(vec![
+            (self.unit_path()?, self.unit.text()),
+            (
+                self.holder_unit_path(HOLDER_SOCKET_UNIT)?,
+                self.holder_socket.text()?,
+            ),
+            (
+                self.holder_unit_path(HOLDER_SERVICE_UNIT)?,
+                self.holder_service.text(),
+            ),
+        ])
+    }
+
     fn preflight(&self) -> Result<Preflight, ManagerError> {
         self.check_manager()?;
         let path = self.unit_path()?;
@@ -277,7 +296,7 @@ impl Manager for Systemd {
         // systemd refuses to start a socket unit while its service is
         // active. A running holder thus keeps the old socket unit, unless
         // `force` ends the holder first.
-        let holder_active = socket_changed && self.holder_service_active()?;
+        let holder_active = socket_changed && self.unit_active(HOLDER_SERVICE_UNIT)?;
         let keep_socket = holder_active && !force;
         if migrated {
             if reinstalled {
@@ -293,16 +312,51 @@ impl Manager for Systemd {
         write_manager_file(&service_path, &self.holder_service.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
-        self.runner.run_ok(
-            SYSTEMCTL,
-            &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
-        )?;
-        if socket_changed && !keep_socket {
-            if holder_active {
-                // The stop ends the holder and its sessions.
-                self.runner
-                    .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SERVICE_UNIT])?;
+        // The socket unit stops first, so no connect starts a holder in
+        // the gap. The stop of the service then ends the holder and its
+        // sessions. Both stops come before any start of the socket unit:
+        // systemd refuses that start while the service is active.
+        let socket_stopped = socket_changed && holder_active && !keep_socket;
+        if socket_stopped {
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SOCKET_UNIT])?;
+        }
+        // The socket unit starts here, after a forced stop too.
+        let started = if socket_stopped {
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SERVICE_UNIT])
+                .map(drop)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            self.runner
+                .run_ok(
+                    SYSTEMCTL,
+                    &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
+                )
+                .map(drop)
+        });
+        if let Err(first) = started {
+            // A stopped socket unit takes one start try, so a connect can
+            // start a holder again. The error names a failed try too.
+            if !socket_stopped {
+                return Err(first);
             }
+            return Err(
+                match self
+                    .runner
+                    .run_ok(SYSTEMCTL, &["--user", "start", HOLDER_SOCKET_UNIT])
+                {
+                    Ok(_) => first,
+                    Err(start) => ManagerError::SocketNotStarted {
+                        first: Box::new(first),
+                        start: Box::new(start),
+                    },
+                },
+            );
+        }
+        if socket_changed && !holder_active {
             self.runner
                 .run_ok(SYSTEMCTL, &["--user", "restart", HOLDER_SOCKET_UNIT])?;
         }
@@ -419,10 +473,7 @@ impl Manager for Systemd {
         status.pid = get("MainPID").parse::<u32>().ok().filter(|pid| *pid != 0);
         status.restarts = get("NRestarts").parse::<u64>().ok();
         status.last_exit = parse_last_exit(get("ExecMainCode"), get("ExecMainStatus"));
-        status.binary = exec_start_path(get("ExecStart")).map(|path| BinaryInfo {
-            version_on_disk: super::version_on_disk(&self.runner, &path),
-            path,
-        });
+        status.binary = exec_start_path(get("ExecStart")).map(BinaryInfo::read);
         Ok(status)
     }
 }

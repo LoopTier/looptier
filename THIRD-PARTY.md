@@ -45,3 +45,27 @@ This file lists the third-party components that `lptr` links or embeds.
 - Usage: the signal registry of tokio. It installs each process signal handler.
 - Local patch: `vendor/signal-hook-registry` adds `SA_ONSTACK` to the flags of
   each handler install. `vendor/signal-hook-registry/PATCHES.md` gives the reason.
+
+## clap_complete
+
+- Source: https://github.com/clap-rs/clap
+- License: MIT OR Apache-2.0
+- Pin: version 4.6.9 (`Cargo.lock`)
+- Usage: `lptr completions` writes the bash, zsh, and fish scripts
+  from the command parser.
+
+## clap_mangen
+
+- Source: https://github.com/clap-rs/clap
+- License: MIT OR Apache-2.0
+- Pin: version 0.3.4 (`Cargo.lock`)
+- Usage: the hidden `lptr man` writes the manual page from the
+  command parser.
+
+## roff
+
+- Source: https://github.com/rust-cli/roff-rs
+- License: MIT OR Apache-2.0
+- Pin: version 1.1.1 (`Cargo.lock`)
+- Usage: `clap_mangen` writes the manual page in the roff form
+  through it.

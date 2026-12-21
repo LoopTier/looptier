@@ -1,6 +1,6 @@
 [package]
 name = "lptr-daemon"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -44,6 +44,8 @@ libc = "0.2"
 lptr-cap-clipboard = { path = "../lptr-cap-clipboard" }
 # The files capability: the files stream protocol and the file work.
 lptr-cap-files = { path = "../lptr-cap-files" }
+# The build text of the Service in `service_info` and `status`.
+lptr-build = { path = "../lptr-build" }
 # The terminal capability: the exec messages, the spawn, and the end of
 # a process group.
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }

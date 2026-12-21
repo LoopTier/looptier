@@ -1,0 +1,599 @@
+# Build and check the release files of a version tag.
+#
+# A push of a tag v* starts this workflow. No branch, no schedule, and no
+# manual start starts it. The job "check" compares the tag with the
+# workspace version and the change log, and it tests the check scripts.
+# The job "build" gets protoc and Rust at pinned versions. It builds lptr
+# for each of the five targets and checks the file. It keeps the file as
+# an artifact of the run. The job "sign-macos" signs each macOS file and
+# sends it to the notary service. It keeps the signed file as a new
+# artifact. The job "package" makes the five archives,
+# install.sh, the Homebrew formula, SHA256SUMS, and the release text. It
+# keeps these files as an artifact of the run. The job "attest" downloads that artifact.
+# It makes a build provenance attestation for each archive, and it
+# starts no file of the build. The job "release" makes the release as a
+# draft, uploads the files of the folder release, and then publishes it.
+# The job "update-tap" then writes the formula into the Homebrew tap.
+#
+# No step puts a value of the event into a shell line directly. A step
+# takes such a value through "env:" and quotes it. The test script
+# packaging/release/test-release-checks.sh reads this file.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tree and its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Compare the tag with the workspace version and the change log
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/release/check-tag.sh "$TAG" Cargo.toml CHANGELOG.md
+      - name: Test the check scripts
+        run: packaging/release/test-release-checks.sh
+      - name: Test the package script
+        run: packaging/release/test-package.sh
+      - name: Test the signing script
+        run: packaging/release/test-sign-macos.sh
+      - name: Test the tap script
+        run: packaging/release/test-update-tap.sh
+
+  build:
+    needs: [check]
+    strategy:
+      fail-fast: true
+      # One entry for each target. "os" selects the floor check. "starts"
+      # tells that the runner can start the file. "protoc_asset" names the
+      # protoc archive for the runner, and "protoc_sha256" is its SHA-256.
+      # protoc runs on the runner, so the armv7 build takes the protoc of
+      # the x86_64 runner. A macOS entry names its minimum macOS in
+      # "macos_floor" and the variable of the Go of its image in "go_root".
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            os: linux
+            starts: true
+            protoc_asset: protoc-28.3-linux-x86_64.zip
+            protoc_sha256: 0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            os: linux
+            starts: true
+            protoc_asset: protoc-28.3-linux-aarch_64.zip
+            protoc_sha256: 1de522032a8b194002fe35cab86d747848238b5e4de4f99648372079f5b46f9a
+          - target: armv7-unknown-linux-gnueabihf
+            runner: ubuntu-22.04
+            os: linux
+            starts: false
+            protoc_asset: protoc-28.3-linux-x86_64.zip
+            protoc_sha256: 0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+            starts: true
+            protoc_asset: protoc-28.3-osx-aarch_64.zip
+            protoc_sha256: 92ceefda6a7293ec014e6ecac82d64719357145cb6fc2865badadeb5e62c0431
+            macos_floor: "13.0"
+            go_root: GOROOT_1_26_ARM64
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+            starts: true
+            protoc_asset: protoc-28.3-osx-x86_64.zip
+            protoc_sha256: 97fe5d442090b4dbc23cd1384fb9b444fa1dc6e67d15bb5e1fe4de0da7638b20
+            macos_floor: "13.0"
+            go_root: GOROOT_1_26_X64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      # The Rust version of each build and test of the project.
+      RUST_VERSION: "1.99.0"
+    steps:
+      - name: Check out the tree and its submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Set the build commit to the commit of the tag
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          printf 'LPTR_BUILD_COMMIT=%s\n' "$commit" >>"$GITHUB_ENV"
+      # The archive holds bin/protoc and include/. protoc finds the include
+      # files beside its program, so bin/ and include/ stay together. The
+      # build reads the program from PROTOC. The SHA-256 check uses shasum
+      # of Perl. The Linux images and the macOS images have Perl, and
+      # macOS has no GNU sha256sum.
+      - name: Get protoc from its release archive
+        env:
+          PROTOC_ASSET: ${{ matrix.protoc_asset }}
+          PROTOC_SHA256: ${{ matrix.protoc_sha256 }}
+        run: |
+          version=${PROTOC_ASSET#protoc-}
+          version=${version%%-*}
+          dir=$RUNNER_TEMP/protoc
+          mkdir "$dir"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 300 --retry 3 \
+            --output "$dir/$PROTOC_ASSET" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$version/$PROTOC_ASSET"
+          printf '%s  %s\n' "$PROTOC_SHA256" "$dir/$PROTOC_ASSET" | shasum -a 256 --check --strict
+          unzip -q "$dir/$PROTOC_ASSET" 'bin/*' 'include/*' -d "$dir"
+          printf 'PROTOC=%s\n' "$dir/bin/protoc" >>"$GITHUB_ENV"
+      - name: Install Rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update --target "$TARGET"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUST_VERSION" >>"$GITHUB_ENV"
+      # The macOS images put no go on the PATH. Each image writes the line
+      # "export <variable>=<folder>" for each cached Go into ~/.bashrc, and
+      # a step reads no ~/.bashrc. So the step takes the folder from its
+      # environment, or else from that line. The build gets the minimum
+      # macOS in MACOSX_DEPLOYMENT_TARGET.
+      - name: Prepare the macOS build
+        if: matrix.os == 'macos'
+        env:
+          GO_ROOT_VARIABLE: ${{ matrix.go_root }}
+          MACOS_FLOOR: ${{ matrix.macos_floor }}
+        run: |
+          go_root=${!GO_ROOT_VARIABLE}
+          if [ -z "$go_root" ] && [ -f "$HOME/.bashrc" ]; then
+            go_root=$(sed -n "s/^export $GO_ROOT_VARIABLE=//p" "$HOME/.bashrc" | tail -n 1)
+          fi
+          if [ -z "$go_root" ] || [ ! -x "$go_root/bin/go" ]; then
+            printf 'the image has no Go in %s: "%s"\n' "$GO_ROOT_VARIABLE" "$go_root" >&2
+            exit 1
+          fi
+          printf '%s\n' "$go_root/bin" >>"$GITHUB_PATH"
+          printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$MACOS_FLOOR" >>"$GITHUB_ENV"
+      # The build script of lptr-transport sets GOTOOLCHAIN from the go.mod
+      # file of the libtailscale submodule. It takes the toolchain line, else
+      # the go line. This step reads the same lines and shows that Go version. It
+      # also checks the Rust version and protoc, and it shows the awk of
+      # the runner.
+      - name: Check the build tools
+        run: |
+          go_mod=third_party/libtailscale/go.mod
+          want=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$go_mod")
+          if [ -z "$want" ]; then
+            want=$(awk '$1 == "go" { print $2; exit }' "$go_mod")
+          fi
+          got=$(GOTOOLCHAIN="go$want" go env GOVERSION)
+          if [ "$got" != "go$want" ]; then
+            printf 'the Go version of the build is %s, not go%s\n' "$got" "$want" >&2
+            exit 1
+          fi
+          printf 'Go: %s\n' "$got"
+          cargo --version
+          rustc_line=$(rustc --version)
+          printf '%s\n' "$rustc_line"
+          case $rustc_line in
+            "rustc $RUST_VERSION "*) ;;
+            *)
+              printf 'rustc is not version %s\n' "$RUST_VERSION" >&2
+              exit 1
+              ;;
+          esac
+          "$PROTOC" --version
+          # Two proto files of the build import timestamp.proto, and
+          # several use proto3 optional. protoc must compile both forms.
+          check=$RUNNER_TEMP/protoc-check
+          mkdir "$check"
+          printf '%s\n' 'syntax = "proto3";' \
+            'import "google/protobuf/timestamp.proto";' \
+            'message Check { optional google.protobuf.Timestamp at = 1; }' >"$check/check.proto"
+          "$PROTOC" --proto_path="$check" --descriptor_set_out="$check/check.pb" "$check/check.proto"
+          printf 'protoc compiles a file that imports timestamp.proto\n'
+          # These lines only show the awk of the runner, and no line
+          # stops the step. When readlink has no -f, the step shows the
+          # path of the link itself. gawk and mawk print their version
+          # for "--version". An awk that refuses that option gets "-W
+          # version". BusyBox awk ignores -W and prints its usage, which
+          # starts with the BusyBox version.
+          awk_path=$(command -v awk)
+          awk_file=$(readlink -f "$awk_path" 2>/dev/null) || awk_file=$awk_path
+          awk_line=$(awk --version 2>/dev/null </dev/null | head -n 1) || true
+          if [ -z "$awk_line" ]; then
+            awk_line=$(awk -W version 2>&1 </dev/null | sed -e '/^awk: warning/d' | head -n 1) || true
+          fi
+          printf 'awk: %s: %s\n' "$awk_file" "$awk_line"
+      # The armv7 file is a cross build on an x86_64 runner. Rust and the
+      # C code of the build use the cross compiler. HOST_CC keeps the C code
+      # of the build scripts on the compiler of the runner. The build script
+      # of lptr-transport runs "go build" with the environment of cargo. So
+      # Go gets its target and its C compiler from these variables.
+      - name: Install the armv7 cross compiler
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-arm-linux-gnueabihf
+          printf '%s\n' \
+            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+            CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
+            HOST_CC=gcc \
+            CC=arm-linux-gnueabihf-gcc \
+            GOOS=linux GOARCH=arm GOARM=7 >>"$GITHUB_ENV"
+      - name: Build lptr
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --package lptr --target "$TARGET"
+      - name: Search the file for test hook names
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/hook-scan.sh "target/$TARGET/release/lptr"
+      - name: Check the glibc floor
+        if: matrix.os == 'linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/glibc-floor.sh 2.35 "target/$TARGET/release/lptr"
+      - name: Check the minimum macOS
+        if: matrix.os == 'macos'
+        env:
+          MACOS_FLOOR: ${{ matrix.macos_floor }}
+          TARGET: ${{ matrix.target }}
+        run: packaging/release/macos-floor.sh "$MACOS_FLOOR" "target/$TARGET/release/lptr"
+      - name: Compare the version line with the tag
+        if: matrix.starts
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          want="lptr ${TAG#v}+$(printf '%s' "$LPTR_BUILD_COMMIT" | cut -c 1-9)"
+          got=$("target/$TARGET/release/lptr" --version)
+          if [ "$got" != "$want" ]; then
+            printf 'the version line is "%s", not "%s"\n' "$got" "$want" >&2
+            exit 1
+          fi
+          printf 'the version line is "%s"\n' "$got"
+      # The artifact "lptr-<target>" holds the one file lptr. A zipped
+      # upload keeps no file mode, so the job "package" sets the mode of
+      # each member of an archive.
+      - name: Upload the lptr file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lptr-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/lptr
+          if-no-files-found: error
+
+  # The job signs the lptr file of each macOS target, sends it to the
+  # notary service, and checks the signature. It is the only job that
+  # reads the five signing secrets. Each secret reaches only the one step
+  # that uses it, through "env:". No step prints a secret, and no step
+  # runs "set -x". The script packaging/release/sign-macos.sh holds the
+  # commands. The keychain lives under RUNNER_TEMP. The step after the
+  # notarize step deletes the keychain and the key files, also after a
+  # failed step. The check and the upload come after it. So no file of
+  # the build starts while the job holds a credential. The check only
+  # reads the signature, so it needs no keychain. The arm64 runner cannot
+  # start the x86_64 file, so only the arm64 file starts in the check.
+  # The signed file goes into the artifact "signed-lptr-<target>".
+  sign-macos:
+    needs: [build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            starts: true
+          - target: x86_64-apple-darwin
+            starts: false
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A download by pattern puts the artifact into the folder
+      # unsigned/lptr-<target>.
+      - name: Download the lptr file of the target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lptr-${{ matrix.target }}
+          path: unsigned
+          merge-multiple: false
+      - name: Make the temporary keychain
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: packaging/release/sign-macos.sh keychain "$RUNNER_TEMP/sign.keychain"
+      - name: Sign lptr
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir signed
+          cp "unsigned/lptr-$TARGET/lptr" signed/lptr
+          packaging/release/sign-macos.sh sign "$RUNNER_TEMP/sign.keychain" signed/lptr
+      - name: Send lptr to the notary service
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/release/sign-macos.sh notarize "$RUNNER_TEMP" signed/lptr
+      # The step runs also after a failed or a cancelled step. It deletes
+      # the keychain first and then removes the key files. A failed
+      # delete fails the step after the rm. Then the check and the upload
+      # do not run.
+      - name: Delete the keychain and the key files
+        if: always()
+        run: |
+          status=0
+          security delete-keychain "$RUNNER_TEMP/sign.keychain" || status=1
+          rm -f -- "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary-key.p8"
+          exit "$status"
+      - name: Check the signature
+        env:
+          STARTS: ${{ matrix.starts }}
+        run: packaging/release/sign-macos.sh check signed/lptr "$STARTS"
+      - name: Upload the signed lptr file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-lptr-${{ matrix.target }}
+          path: signed/lptr
+          if-no-files-found: error
+
+  # The job starts the native lptr, which holds the code of each
+  # dependency. So it holds only a read of the tree, for the checkout. It
+  # takes the three Linux files from the build artifacts and the two
+  # macOS files from the signed artifacts. package.sh copies each file
+  # into its archive with no change of a byte. So the signature stays the
+  # last change of a macOS file.
+  package:
+    needs: [build, sign-macos]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Each artifact goes into its own folder build-files/lptr-<target>.
+      # The pattern takes the three Linux artifacts only.
+      - name: Download the lptr file of each Linux target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lptr-*-linux-*
+          path: build-files
+          merge-multiple: false
+      # Each artifact goes into its own folder signed-files/signed-lptr-<target>.
+      - name: Download the signed lptr file of each macOS target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: signed-lptr-*
+          path: signed-files
+          merge-multiple: false
+      # mv keeps the bytes of each file. The folder build-files must then
+      # hold the five folders of the targets and nothing else.
+      - name: Put the signed macOS files beside the Linux files
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir "build-files/lptr-$target"
+            mv "signed-files/signed-lptr-$target/lptr" "build-files/lptr-$target/lptr"
+          done
+          want=$(printf 'lptr-%s\n' aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf | LC_ALL=C sort)
+          got=$(find build-files -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort)
+          if [ "$got" != "$want" ]; then
+            printf 'the folder build-files holds other folders:\n%s\n' "$got" >&2
+            exit 1
+          fi
+      # The time of each archive member is the commit time of the tag
+      # commit. The native x86_64 Linux file writes the completion scripts
+      # and the manual page.
+      - name: Make the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          time=$(git log -1 --format=%ct)
+          packaging/release/package.sh "${TAG#v}" "$time" build-files . release-files \
+            build-files/lptr-x86_64-unknown-linux-gnu/lptr
+      # The release text starts with the section of the version in the
+      # change log. A missing section stops the job before any upload.
+      # The script measures the glibc floor of each Linux file of the
+      # archives. The file goes beside the folder release, so no upload
+      # of that folder takes it.
+      - name: Make the release text
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          packaging/release/release-text.sh "$TAG" Cargo.toml CHANGELOG.md 2.35 build-files \
+            >release-files/release-text.md
+      - name: Keep the release files for a later job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: release-files
+          if-no-files-found: error
+
+  # The attestation runs in its own job, so no file of the build can ask
+  # for the identity token. The job checks no source out and starts no
+  # file of the build. It holds the three permissions of the usage text
+  # of actions/attest. The action makes a storage record only with
+  # "push-to-registry: true", and this job leaves that input at false.
+  # So "artifact-metadata: write" can be unused. A run on a runner
+  # decides it.
+  attest:
+    needs: [package]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      # A wrong folder layout of the download stops the job here, before
+      # the attestation.
+      - name: Find the five archives
+        run: |
+          count=0
+          for archive in release-files/release/lptr-*.tar.gz; do
+            if [ -f "$archive" ]; then
+              count=$((count + 1))
+            fi
+          done
+          if [ "$count" -ne 5 ]; then
+            printf 'the release files hold %s archives, not 5\n' "$count" >&2
+            exit 1
+          fi
+      - name: Make the build attestation of each archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-files/release/lptr-*.tar.gz
+
+  # The job makes the release. It is the only job with a write of the
+  # tree, and it needs attest. It checks no source out, and it runs no
+  # script of the tree. gh reads the token from GH_TOKEN and the
+  # repository from GH_REPO. The order is draft, upload, and publish. So
+  # a failed step leaves a draft at most, and no published release.
+  release:
+    needs: [attest]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      # The folder release must hold the five archives, install.sh, and
+      # SHA256SUMS, and no other file. Each checksum must match. A wrong
+      # download stops the job before a release exists.
+      - name: Check the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          want=$(
+            for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
+              aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
+              printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"
+            done
+            printf '%s\n' install.sh SHA256SUMS
+          )
+          want=$(printf '%s\n' "$want" | LC_ALL=C sort)
+          got=$(find release-files/release -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort)
+          if [ "$got" != "$want" ]; then
+            printf 'the folder release holds other files:\n%s\n' "$got" >&2
+            exit 1
+          fi
+          (cd release-files/release && sha256sum --check --strict SHA256SUMS)
+          if [ ! -s release-files/release-text.md ]; then
+            echo "the release text is missing or empty" >&2
+            exit 1
+          fi
+      # A release of the tag can exist from an earlier run, also as a
+      # draft. The job then stops and changes no release. A person deletes
+      # a draft by hand. The step reads the tag name of each release of
+      # the list, with drafts. A failed read of the list stops the step at
+      # the assignment, because bash runs with -e. So the step makes no
+      # release when it cannot read the list.
+      - name: Make the release as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh --version
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          # The list goes to grep as a here-string, not through a pipe.
+          # With a pipe, grep -q can exit at the first match before
+          # printf ends. printf then gets SIGPIPE, and pipefail gives the
+          # status of printf. So a found tag would read as no release.
+          if grep -Fxq -- "$TAG" <<<"$tags"; then
+            printf 'a release of the tag %s exists; this job changes no release\n' "$TAG" >&2
+            exit 1
+          fi
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file release-files/release-text.md "$@"
+      - name: Upload the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" release-files/release/*
+      # A tag with "-rc." gives a pre-release that is not the latest
+      # release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          case $TAG in
+            *-rc.*) set -- --prerelease --latest=false ;;
+            *) set -- ;;
+          esac
+          gh release edit "$TAG" --draft=false "$@"
+
+  # The job writes Formula/lptr.rb of the tap after the release is
+  # public. So the formula never names an archive that is not public. A
+  # release tag writes the default branch of the tap. A tag with "-rc."
+  # writes the branch prerelease. The job holds the deploy key of the
+  # tap. So it starts no file of the build and no file of an artifact.
+  # It runs update-tap.sh of the tree. The script renders the template of
+  # the tree and compares the render with the formula of the artifact.
+  # Then it commits the render with git. The download needs no
+  # permission, and the checkout of the tree needs a read of the tree. The
+  # key reaches only the checkout step of the tap. That action keeps strict
+  # host key checking by default. With "persist-credentials: true", it sets
+  # the ssh command of the clone, so the push of the script uses the key.
+  # Its post step removes the key.
+  update-tap:
+    needs: [release]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release-files
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LoopTier/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          persist-credentials: true
+          path: tap
+      - name: Write the formula into the tap
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/release/update-tap.sh "$TAG" release-files/formula/lptr.rb release-files/release/SHA256SUMS tap

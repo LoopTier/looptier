@@ -647,7 +647,7 @@ async fn silent_stays_open() {
 /// no final, and the lost line assertion goes RED. Let the relay skip two
 /// adjacent events. The prefix assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn error_final_reasons() {
+async fn lan_error_final_reasons() {
     // The removal of the watched Point.
     let fixture = Fixture::start(1).await;
     let controller = fixture.controllers[0].dir();
@@ -713,6 +713,13 @@ async fn error_final_reasons() {
     };
     assert_eq!(end, "{\"event\":\"lost\",\"reason\":\"watch_lagged\"}\n");
     assert_eq!(held.wait(START_BOUND).code(), Some(1));
+    // The lag final names the build of the Service. A final with no build
+    // reads as another build, and the client prints the notice.
+    let stderr = held.stderr_text();
+    assert!(
+        !stderr.contains("notice:"),
+        "the lag final names the build: {stderr}"
+    );
     assert!(!received.is_empty(), "the watch read lines before the end");
     assert!(received.len() < changes, "the queue filled before the end");
     assert_eq!(

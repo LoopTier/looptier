@@ -4,7 +4,7 @@ mod common;
 
 #[cfg(target_os = "linux")]
 use common::FullBacklogService;
-use common::{ServiceProcess, lptr_cmd};
+use common::{ServiceProcess, SilentService, lptr_cmd};
 use tempfile::TempDir;
 
 /// Every command without a running service shows "lptr service run".
@@ -363,4 +363,218 @@ fn a_busy_service_prints_the_catalog_busy_line_on_attach() {
         "the attach exits with the error code: {output:?}"
     );
     assert_eq!(output, expected, "the catalog busy line on the terminal");
+}
+
+/// The frame of one `final` with the result `body` and the build text
+/// `build`.
+fn final_frame(body: Vec<u8>, build: Option<&str>) -> Vec<u8> {
+    lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: true,
+        result: Some(body),
+        error: None,
+        build: build.map(Box::from),
+    })
+    .expect("the final must encode")
+}
+
+/// The body of an empty `network list` result.
+fn network_list_body() -> Vec<u8> {
+    lptr_ipc::encode_body(&lptr_ipc::NetworkListResult {
+        networks: Vec::new(),
+    })
+    .expect("the list must encode")
+}
+
+/// Run `args` against a socket of the Service that answers `frame`.
+/// The answer is the stdout and the stderr text.
+fn run_against(frame: Vec<u8>, args: &[&str]) -> (String, String) {
+    let tmp = TempDir::new().unwrap();
+    let _service = SilentService::answering(tmp.path(), frame);
+    // An empty search list keeps each `service` command from a call of
+    // the service manager of this host.
+    let no_tools = tmp.path().join("no-tools");
+    std::fs::create_dir(&no_tools).expect("a folder");
+    let output = lptr_cmd(tmp.path())
+        .env("LC_ALL", "en_US.UTF-8")
+        .env("PATH", &no_tools)
+        .args(args)
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .expect("lptr runs");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The stderr lines that name `lptr service upgrade`.
+fn notice_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("lptr service upgrade"))
+        .collect()
+}
+
+/// A Service of another build gives one notice line on stderr after the
+/// command. The line names both builds and `lptr service upgrade`.
+/// Stdout holds the result alone, and the JSON parses. A Service that
+/// sends no build text counts as another build, and its build reads
+/// `unknown`.
+///
+/// Wrong product: a client that prints no notice. The first count
+/// assertion goes RED.
+#[test]
+fn another_build_prints_one_notice() {
+    let other = "0.1.0+aaaaaaaaa";
+    let (_, stderr) = run_against(
+        final_frame(network_list_body(), Some(other)),
+        &["network", "list"],
+    );
+    let lines = notice_lines(&stderr);
+    assert_eq!(lines.len(), 1, "one notice line: {stderr}");
+    assert!(lines[0].contains(other), "{stderr}");
+    assert!(lines[0].contains(lptr_build::BUILD), "{stderr}");
+    assert!(
+        stderr.ends_with(&format!("{}\n", lines[0])),
+        "the notice comes last: {stderr}"
+    );
+
+    let local = lptr_ipc::encode_body(&lptr_ipc::NetworkLocalResult {
+        state: "up".to_string(),
+        interface_type: None,
+        interface_name: None,
+        local_ip: None,
+        discovered_count: None,
+        permission_name: None,
+        settings_path: None,
+    })
+    .expect("the local result must encode");
+    let (stdout, stderr) = run_against(
+        final_frame(local, Some(other)),
+        &["network", "local", "--json"],
+    );
+    assert_eq!(notice_lines(&stderr).len(), 1, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is JSON alone");
+    assert_eq!(json["state"], "up", "{stdout}");
+
+    let (_, stderr) = run_against(final_frame(network_list_body(), None), &["network", "list"]);
+    let lines = notice_lines(&stderr);
+    assert_eq!(lines.len(), 1, "a Service with no build text: {stderr}");
+    assert!(lines[0].contains("build unknown"), "{stderr}");
+}
+
+/// A stream read keeps the build text of its `final` too. A Service of
+/// another build answers a stream command with an error `final`. The
+/// command prints one notice line that names that build. The three
+/// commands read the stream on the three paths of the client. The paths
+/// are the reply reader of a stream, the reader task, and the bounded
+/// reader.
+///
+/// Wrong product: a stream read that keeps no build text. The command
+/// then prints no notice, and the count assertion goes RED.
+#[test]
+fn a_stream_read_prints_one_notice() {
+    let other = "0.1.0+aaaaaaaaa";
+    let frame = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: false,
+        result: None,
+        error: Some(lptr_ipc::IpcError::simple("no_link", "error-no-link")),
+        build: Some(other.into()),
+    })
+    .expect("the final must encode");
+    for args in [
+        &["status", "--watch"][..],
+        &["grant", "add", "abcd1234"][..],
+        &["control", "request", "abcdabcd"][..],
+    ] {
+        let (_, stderr) = run_against(frame.clone(), args);
+        let lines = notice_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{args:?}: one notice line: {stderr}");
+        assert!(lines[0].contains(other), "{args:?}: {stderr}");
+    }
+}
+
+/// A real Service of another build gives one notice. The Service takes
+/// its build text from `LPTR_TEST_SERVICE_BUILD`. `status` and
+/// `network local --json` each exit 0. Stdout holds the result alone, and
+/// stderr holds one notice line with both builds. An empty variable sends
+/// no build text, and the notice names `unknown`.
+///
+/// Wrong product: a Service that ignores the variable. Its `final` then
+/// names this build, no notice comes, and the count assertion goes RED.
+#[test]
+fn lan_a_service_of_another_build_prints_one_notice() {
+    for (value, shown) in [("0.1.0+aaaaaaaaa", "0.1.0+aaaaaaaaa"), ("", "unknown")] {
+        let tmp = TempDir::new().unwrap();
+        let _svc = ServiceProcess::builder(tmp.path())
+            .without_local_discovery()
+            .env("LPTR_TEST_SERVICE_BUILD", value)
+            .start();
+        for args in [&["status"][..], &["network", "local", "--json"][..]] {
+            let output = lptr_cmd(tmp.path())
+                .env("LC_ALL", "en_US.UTF-8")
+                .args(args)
+                .timeout(std::time::Duration::from_secs(20))
+                .output()
+                .expect("lptr runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+            assert!(
+                !stdout.contains("lptr service upgrade"),
+                "{args:?}: no notice on stdout: {stdout}"
+            );
+            let lines = notice_lines(&stderr);
+            assert_eq!(lines.len(), 1, "{args:?}: one notice line: {stderr}");
+            assert!(
+                lines[0].contains(&format!("build {shown}")),
+                "{args:?}: {stderr}"
+            );
+            assert!(lines[0].contains(lptr_build::BUILD), "{args:?}: {stderr}");
+            if args.contains(&"--json") {
+                let json: serde_json::Value =
+                    serde_json::from_str(&stdout).expect("stdout is JSON alone");
+                assert!(json["state"].is_string(), "{stdout}");
+            }
+        }
+    }
+}
+
+/// A Service of the own build gives no notice.
+///
+/// Wrong product: a client that prints the notice for each `final`. The
+/// assertion goes RED.
+#[test]
+fn equal_builds_print_no_notice() {
+    let (_, stderr) = run_against(
+        final_frame(network_list_body(), Some(lptr_build::BUILD)),
+        &["network", "list"],
+    );
+    assert!(notice_lines(&stderr).is_empty(), "{stderr}");
+}
+
+/// A `service` command prints no notice, also with a Service of another
+/// build.
+///
+/// Wrong product: a client that prints the notice after each command.
+/// The assertion goes RED.
+#[test]
+fn a_service_command_prints_no_notice() {
+    let info = lptr_ipc::encode_body(&lptr_ipc::ServiceInfoResult {
+        state: "running".to_string(),
+        version: "0.1.0".to_string(),
+        uptime_seconds: 1,
+        build: Some("0.1.0+aaaaaaaaa".to_string()),
+        holder_build: None,
+    })
+    .expect("the info must encode");
+    let (stdout, stderr) = run_against(
+        final_frame(info, Some("0.1.0+aaaaaaaaa")),
+        &["service", "status"],
+    );
+    assert!(
+        stdout.contains("0.1.0+aaaaaaaaa"),
+        "the Service answered: {stdout}"
+    );
+    assert!(notice_lines(&stderr).is_empty(), "{stderr}");
 }

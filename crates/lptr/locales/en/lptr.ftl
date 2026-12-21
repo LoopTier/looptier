@@ -739,7 +739,35 @@ service-manager-restarts = restarts { $count }
 service-manager-last-exit = last exit { $code }
 service-manager-last-signal = last exit signal { $signal }
 service-binary-line = binary: { $path }, version on disk { $disk }, running { $running }
+service-binary-missing-line = binary: { $path } is missing, running { $running }
 service-value-unknown = unknown
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = Move the installed service and its session holder to the build at the unit path. Each session lives.
+msg-service-upgrade-json-help = Print the result as JSON.
+msg-service-upgrade-not-installed = no service is installed; nothing changed
+msg-service-upgrade-outside-manager = a service runs outside the service manager; no second service starts, and nothing changed
+msg-service-upgrade-other-binary = the unit names { $path }, which is not this program; nothing changed
+msg-service-upgrade-current = the build { $build } is current; nothing changed
+msg-service-upgraded =
+    { $count ->
+        [one] the service moved from { $before } to { $after }; { $count } session lives
+       *[other] the service moved from { $before } to { $after }; { $count } sessions live
+    }
+error-service-socket-not-started = { $error }; the start of lptr-holder.socket after its stop failed too: { $start }
+error-service-upgrade-count-unknown = the session count is not known: { $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+        [one] one session is open on this point, and this upgrade ends it; nothing changed
+       *[other] { $count } sessions are open on this point, and this upgrade ends them; nothing changed
+    }
+service-count-doubt-other-process = a process that is not the main process of the unit answered
+service-count-doubt-no-credential = the system named no process for the connection to the service
+service-count-doubt-no-answer = the service gave no usable answer
+service-count-doubt-holder-lock = a session holder runs, and no service answers
+service-count-doubt-holder-state = the service cannot list the sessions of its session holder
+msg-completions-help = Print the completion script of a shell. Tab then completes the commands, the subcommands, and the options of lptr.
+msg-completions-shell-help = The shell of the script.
+msg-service-other-build-notice = notice: the service runs build { $service }, and this lptr is build { $client }. To move the service to this build, run: lptr service upgrade
 service-manual-setup = { $reason }; the unit file text follows for a manual setup
 error-service-no-runtime-dir = XDG_RUNTIME_DIR is not set; no user service manager is reachable from this session
 error-service-no-user-manager = no systemd user manager on this host ({ $condition })

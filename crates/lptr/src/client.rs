@@ -354,6 +354,43 @@ pub async fn call_with_params(
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
+    bounded_exchange(stream, cmd, params).await
+}
+
+/// Send a command with CBOR-encoded parameters. Return the process ID of
+/// the Service that took the connection, and the result of the exchange.
+///
+/// The process ID comes from the kernel credentials of the connection,
+/// so a Service of any build gives it. The kernel keeps the credentials
+/// of the process that called `listen` on the socket. The ID is `None`
+/// when the kernel names no process. The ID stays known when the
+/// exchange fails or passes `bound`. A failed connect is the outer error.
+pub async fn call_with_peer(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    bound: Duration,
+) -> Result<(Option<u32>, Result<Option<Vec<u8>>, ClientError>), ClientError> {
+    let stream = connect(data_dir).await?;
+    let pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
+    let body = match tokio::time::timeout(bound, exchange(stream, cmd, params)).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientError::NoReply(bound.as_secs())),
+    };
+    Ok((pid, body))
+}
+
+/// Run one request/reply exchange under the reply deadline of `cmd`
+/// ([`first_reply_deadline`]).
+async fn bounded_exchange(
+    stream: UnixStream,
+    cmd: &str,
+    params: &[u8],
+) -> Result<Option<Vec<u8>>, ClientError> {
     let secs = first_reply_deadline(cmd).unwrap_or(CLIENT_REPLY_TIMEOUT_SECS);
     let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
@@ -388,7 +425,7 @@ async fn exchange(
 
     // Read the reply. Skip any updates; return the final.
     loop {
-        let msg: ServerMsg = read_msg(&mut reader).await.map_err(|e| match e {
+        let msg = read_server(&mut reader).await.map_err(|e| match e {
             CodecError::ConnectionClosed => ClientError::LostConnection,
             CodecError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                 ClientError::LostConnection
@@ -638,6 +675,40 @@ async fn send_stop_input(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Resul
     send_input(writer, body).await
 }
 
+/// The build text of the last `final` that this process read.
+///
+/// The outer `None` means that no `final` came. `Some(None)` is a `final`
+/// with no build text: a Service of an earlier build sent it.
+static LAST_FINAL_BUILD: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// Read one message of the Service, and keep the build text of a
+/// `final`.
+///
+/// Each read of a [`ServerMsg`] in this module passes here.
+async fn read_server(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<ServerMsg, CodecError> {
+    let msg: ServerMsg = read_msg(reader).await?;
+    if let ServerMsg::Final { build, .. } = &msg {
+        *LAST_FINAL_BUILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(build.as_deref().map(str::to_string));
+    }
+    Ok(msg)
+}
+
+/// The build text of the last `final` that this process read.
+///
+/// `None` means that no `final` came. `Some(None)` means that the last
+/// `final` named no build: a Service of an earlier build sent it.
+pub fn last_service_build() -> Option<Option<String>> {
+    LAST_FINAL_BUILD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Read one message of a reply stream.
 ///
 /// The first message carries the deadline `bound` in seconds. Every
@@ -647,9 +718,9 @@ async fn read_reply(
     bound: Option<u64>,
 ) -> Result<ServerMsg, ClientError> {
     let Some(secs) = bound else {
-        return read_msg(reader).await.map_err(stream_read_error);
+        return read_server(reader).await.map_err(stream_read_error);
     };
-    match tokio::time::timeout(Duration::from_secs(secs), read_msg(reader)).await {
+    match tokio::time::timeout(Duration::from_secs(secs), read_server(reader)).await {
         Ok(result) => result.map_err(stream_read_error),
         Err(_) => Err(ClientError::NoReply(secs)),
     }
@@ -898,7 +969,7 @@ pub fn spawn_server_reader(
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         loop {
-            let msg = read_msg(&mut reader).await.map_err(|e| match e {
+            let msg = read_server(&mut reader).await.map_err(|e| match e {
                 CodecError::ConnectionClosed => ClientError::LostConnection,
                 other => ClientError::Protocol(other.to_string()),
             });
@@ -934,7 +1005,7 @@ async fn read_bounded(
     deadline_secs: u64,
 ) -> Result<ServerMsg, ClientError> {
     let deadline = Duration::from_secs(deadline_secs);
-    match tokio::time::timeout(deadline, read_msg(reader)).await {
+    match tokio::time::timeout(deadline, read_server(reader)).await {
         Ok(result) => result.map_err(|e| match e {
             CodecError::ConnectionClosed => ClientError::LostConnection,
             other => ClientError::Protocol(other.to_string()),

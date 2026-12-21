@@ -1,0 +1,24 @@
+# The output of "readelf -V -W -- /usr/bin/getconf", recorded on 2026-12-05.
+# readelf: GNU readelf (GNU Binutils for Debian) 2.44, Debian 13, x86_64.
+# /usr/bin/getconf: libc-bin 2.41-12+deb13u5 of Debian 13.
+# The file needs GLIBC_ABI_DT_RELR, a name without a version number.
+# The test fake drops each line that starts with "#".
+
+Version symbols section '.gnu.version' contains 28 entries:
+ Addr: 0x0000000000000930  Offset: 0x00000930  Link: 6 (.dynsym)
+  000:   0 (*local*)       2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   3 (GLIBC_2.34) 
+  004:   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   1 (*global*)      2 (GLIBC_2.2.5)
+  008:   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)
+  00c:   2 (GLIBC_2.2.5)   1 (*global*)      2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)
+  010:   2 (GLIBC_2.2.5)   4 (GLIBC_2.3.4)   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)
+  014:   2 (GLIBC_2.2.5)   4 (GLIBC_2.3.4)   1 (*global*)      2 (GLIBC_2.2.5)
+  018:   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)   2 (GLIBC_2.2.5)
+
+Version needs section '.gnu.version_r' contains 1 entry:
+ Addr: 0x0000000000000968  Offset: 0x00000968  Link: 7 (.dynstr)
+  000000: Version: 1  File: libc.so.6  Cnt: 5
+  0x0010:   Name: GLIBC_2.36  Flags: none  Version: 6
+  0x0020:   Name: GLIBC_ABI_DT_RELR  Flags: none  Version: 5
+  0x0030:   Name: GLIBC_2.3.4  Flags: none  Version: 4
+  0x0040:   Name: GLIBC_2.34  Flags: none  Version: 3
+  0x0050:   Name: GLIBC_2.2.5  Flags: none  Version: 2

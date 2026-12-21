@@ -110,6 +110,16 @@ pub enum ManagerError {
         /// The cause.
         detail: HolderUnitsDetail,
     },
+    /// A call failed after the stop of the holder socket unit. The one
+    /// start try of that unit failed too. The code is the code of the
+    /// first failure.
+    #[error("{first}; the start of the holder socket unit failed too: {start}")]
+    SocketNotStarted {
+        /// The failure after the stop.
+        first: Box<ManagerError>,
+        /// The failure of the start try.
+        start: Box<ManagerError>,
+    },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
     Unsupported,
@@ -202,6 +212,7 @@ impl ManagerError {
             ManagerError::ManagerFailed { .. }
             | ManagerError::BootoutPastBound { .. }
             | ManagerError::HolderUnits { .. } => "manager_failed",
+            ManagerError::SocketNotStarted { first, .. } => first.code(),
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
             ManagerError::ToolMissing(_) => "tool_missing",
@@ -499,8 +510,31 @@ pub enum LastExit {
 pub struct BinaryInfo {
     /// The path from the unit file or the plist.
     pub path: PathBuf,
-    /// The version that `<path> --version` prints, without the name.
+    /// The build text that `<path> --version` prints, without the name.
+    /// An older build prints its package version alone. The status read
+    /// of a manager runs no program, so it leaves this field `None`. The
+    /// command `service status` reads it.
     pub version_on_disk: Option<String>,
+    /// True when the path names no file. A link whose target is gone
+    /// names no file too. The manager then cannot start the Service.
+    pub missing: bool,
+}
+
+impl BinaryInfo {
+    /// Read whether a file has the path `path`. The call runs no program.
+    ///
+    /// Only a path that names no file is missing. Another error of the
+    /// read, such as a folder without the search right, is no proof of a
+    /// missing file.
+    pub fn read(path: PathBuf) -> Self {
+        let missing = std::fs::metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        Self {
+            path,
+            version_on_disk: None,
+            missing,
+        }
+    }
 }
 
 /// The state of the managed Service as the manager reports it.
@@ -612,6 +646,11 @@ pub trait Manager {
     fn name(&self) -> &'static str;
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
+    /// The path and the text of each file that the install writes.
+    ///
+    /// On Linux these are the Service unit and the two holder units. On
+    /// macOS it is the plist alone.
+    fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError>;
     /// Run the manager check and look for the unit file or the plist.
     ///
     /// Every command except `status` starts here. A command applies its
@@ -703,12 +742,173 @@ pub(crate) fn custom_data_dir(data_dir: &Path) -> Option<PathBuf> {
     (default.as_deref() != Some(data_dir)).then(|| data_dir.to_path_buf())
 }
 
-/// The absolute path of the running binary.
+/// The path of the running binary that a unit names: its stable path.
+///
+/// The start word is the first argument word of this process, and the
+/// search list is `PATH`. [`stable_path`] holds the rule. A path that
+/// names another file gives the resolved path of the running binary.
 pub fn current_binary() -> Result<PathBuf, ManagerError> {
-    std::env::current_exe().map_err(|source| ManagerError::Io {
-        operation: IoOperation::BinaryPath,
-        source,
+    let facts = StartFacts::read()?;
+    Ok(match &facts.start_word {
+        Some(word) => stable_path(word, facts.path_var.as_deref(), &facts.cwd, &facts.running),
+        None => facts.running,
     })
+}
+
+/// The path of the holder binary of a Service that starts now.
+///
+/// [`holder_path`] holds the rule. It reads the same facts of the
+/// process as [`current_binary`].
+pub fn service_binary() -> Result<PathBuf, ManagerError> {
+    let facts = StartFacts::read()?;
+    Ok(match &facts.start_word {
+        Some(word) => holder_path(word, facts.path_var.as_deref(), &facts.cwd, &facts.running),
+        None => facts.running,
+    })
+}
+
+/// The facts of this process that give its stable path.
+struct StartFacts {
+    /// The first argument word, when the process has one.
+    start_word: Option<std::ffi::OsString>,
+    /// The search list `PATH`.
+    path_var: Option<std::ffi::OsString>,
+    /// The working directory.
+    cwd: PathBuf,
+    /// The resolved path of the running binary.
+    running: PathBuf,
+}
+
+impl StartFacts {
+    /// Read the facts of this process.
+    fn read() -> Result<Self, ManagerError> {
+        let running = std::env::current_exe().map_err(|source| ManagerError::Io {
+            operation: IoOperation::BinaryPath,
+            source,
+        })?;
+        // With no working directory, a relative start word names no file
+        // under the root. The identity check then gives the resolved path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Ok(Self {
+            start_word: std::env::args_os().next(),
+            path_var: std::env::var_os("PATH"),
+            cwd,
+            running,
+        })
+    }
+}
+
+/// The holder path of a Service whose first argument word is
+/// `start_word`.
+///
+/// An absolute start word that is UTF-8 text is the answer, with no
+/// change. A `..` part after a folder link names the parent of the link
+/// target. A lexical clean could thus name another file than the unit.
+/// The install already writes a clean path into the unit. The call runs no
+/// identity check. A link can
+/// move to a new build while the Service starts. The check would then
+/// give the resolved path of the old build. A later removal of that build
+/// would break the holder. The unit names the link, so the holder
+/// follows the link. Every other start word gets the rule of
+/// [`stable_path`].
+pub fn holder_path(
+    start_word: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    running: &Path,
+) -> PathBuf {
+    let word = Path::new(start_word);
+    if word.is_absolute() && start_word.to_str().is_some() {
+        return word.to_path_buf();
+    }
+    stable_path(start_word, path_var, cwd, running)
+}
+
+/// The stable path of the running program: the path by which a person
+/// started it.
+///
+/// A `start_word` with no `/` is searched in `path_var`. The first folder
+/// that holds an executable file of that name wins. A relative path joins
+/// `cwd`. The result is absolute and holds no `.` and no `..` part. The
+/// call resolves no symbolic link, so a link path stays a link path.
+///
+/// The result counts only when it names `running`: the device number and
+/// the file number of both files are equal. Else, and when no file has
+/// that path, the answer is `running`, the resolved path of the program.
+/// A result that is not UTF-8 text gets `running` too. A unit file and a
+/// plist hold text, so such a path would change its bytes there.
+pub fn stable_path(
+    start_word: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    running: &Path,
+) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let word = Path::new(start_word);
+    let candidate = if start_word.as_bytes().contains(&b'/') {
+        Some(word.to_path_buf())
+    } else {
+        path_var.and_then(|path_var| search_path(word, path_var, cwd))
+    };
+    let Some(candidate) = candidate else {
+        return running.to_path_buf();
+    };
+    let stable = lexical_absolute(&candidate, cwd);
+    if stable.to_str().is_none() {
+        return running.to_path_buf();
+    }
+    let same_file = match (std::fs::metadata(&stable), std::fs::metadata(running)) {
+        (Ok(stable), Ok(running)) => stable.dev() == running.dev() && stable.ino() == running.ino(),
+        _ => false,
+    };
+    if same_file {
+        stable
+    } else {
+        running.to_path_buf()
+    }
+}
+
+/// The first executable file `<folder>/<name>` of a search list.
+///
+/// An empty folder of the list is the working directory, as in a shell.
+fn search_path(name: &Path, path_var: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(path_var).find_map(|folder| {
+        let folder = if folder.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else {
+            folder
+        };
+        let path = folder.join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+    })
+}
+
+/// `path` joined to `cwd` when it is relative. Each `.` part goes, and
+/// each `..` part takes away the part before it. No link is resolved.
+fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The version that `<binary> --version` prints, without the program
@@ -758,32 +958,14 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     }
 }
 
-/// The number of open sessions of the Point of `data_dir`.
-///
-/// The count comes from the holder mirror of the Service, read with
-/// `process_list` for every kind. It takes the rows of the kinds
-/// `terminal` and `agent`. A terminal session and an Agent session are
-/// each one row without a `session` field. The hidden session of an
-/// ephemeral exec child is such a row as well. The count takes those
-/// rows. An exec child inside a session carries that session and is left
-/// out.
-///
-/// A Service that is not reachable has no sessions: no socket, or a
-/// refused connection, gives zero. [`answered_session_count`] tells that
-/// case apart from a count of zero. A reachable Service that gives no
-/// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
-/// an IPC error, or a decode error therefore gives
-/// [`ManagerError::SessionsUnknown`].
-pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
-    answered_session_count(data_dir).map(|count| count.unwrap_or(0))
-}
-
 /// The number of open sessions of the Point of `data_dir`, as the Service
 /// answered it.
 ///
 /// The answer is `None` when no Service is reachable: no socket, or a
-/// refused connection. Every other case reads as
-/// [`terminal_session_count`] describes.
+/// refused connection. A reachable Service that gives no usable count
+/// within [`SESSION_COUNT_WAIT`] is uncertain. A timeout, an IPC error,
+/// or a decode error therefore gives [`ManagerError::SessionsUnknown`].
+/// So does a list that `list_count` refuses.
 pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -794,16 +976,9 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
             .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
         match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
-            Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
-                .map(|list| {
-                    list.processes
-                        .iter()
-                        .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
-                        .filter(|process| process.session.is_none())
-                        .count()
-                })
+            Ok(Ok(Some(body))) => list_count(&body, data_dir)
                 .map(Some)
-                .map_err(|_| ManagerError::SessionsUnknown),
+                .ok_or(ManagerError::SessionsUnknown),
             Ok(Err(crate::client::ClientError::NoService)) => Ok(None),
             _ => Err(ManagerError::SessionsUnknown),
         }
@@ -811,6 +986,169 @@ pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerE
     runtime.shutdown_background();
     count
 }
+
+/// The count of open sessions in one `process_list` answer, or `None`
+/// when the answer permits no count.
+///
+/// The count takes the rows of the kinds `terminal` and `agent`. A
+/// terminal session and an Agent session are each one row without a
+/// `session` field. The hidden session of an ephemeral exec child is such
+/// a row as well. An exec child inside a session carries that session and
+/// is left out.
+///
+/// A body that does not decode permits no count. Nor does a list whose
+/// holder state reads `needs_restart`. That holder failed its `hello`, so
+/// the mirror cannot list its sessions. While a holder holds the holder
+/// lock, a list with another state than `running` permits no count. A
+/// Service of an older build sends no state. A mirror that did not reach
+/// the holder reads `absent`. Neither list counts the sessions of that
+/// holder.
+fn list_count(body: &[u8], data_dir: &Path) -> Option<usize> {
+    let list = lptr_ipc::decode_body::<ProcessListResult>(body).ok()?;
+    if list.holder_state.as_deref() == Some(HOLDER_NEEDS_RESTART) {
+        return None;
+    }
+    if list.holder_state.as_deref() != Some(HOLDER_RUNNING) && holder_lock_held(data_dir) {
+        return None;
+    }
+    Some(
+        list.processes
+            .iter()
+            .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
+            .filter(|process| process.session.is_none())
+            .count(),
+    )
+}
+
+/// What one read of the managed Service proves about its sessions.
+#[derive(Debug)]
+pub enum ManagedSessions {
+    /// The main process of the unit gave both answers, and the list
+    /// permits a count.
+    Counted {
+        /// The `service_info` answer.
+        info: ServiceInfoResult,
+        /// The count of open sessions in the list.
+        sessions: usize,
+    },
+    /// The manager names no main process, no Service is reachable, and
+    /// no holder holds the holder lock.
+    NoService,
+    /// The read proves no count. The doubt names the cause.
+    Unknown(CountDoubt),
+}
+
+/// Why a read of the managed Service proves no session count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountDoubt {
+    /// A process that is not the main process of the unit took the
+    /// connection. That Service runs outside the manager.
+    OtherProcess,
+    /// The kernel named no process for the connection.
+    NoCredential,
+    /// A read failed, gave no body that decodes, or passed its bound.
+    NoAnswer,
+    /// No Service is reachable, and a holder holds the holder lock.
+    HolderLock,
+    /// The list of the Service permits no count of the holder sessions.
+    HolderState,
+}
+
+/// Read the sessions of the managed Service of `data_dir`, with the proof
+/// that the answers came from its main process.
+///
+/// `main` is the main process that the manager names. The call reads
+/// `service_info`, then `process_list`, each on a connection of its own.
+/// Each connection must have a peer with the process ID `main`. A peer
+/// with another ID ends the read at once: no list of that Service is
+/// read. Each read has its bound: [`PROBE_TIMEOUT`] and
+/// [`SESSION_COUNT_WAIT`]. The answer is [`ManagedSessions::Counted`]
+/// only when both reads pass and the list permits a count. The answer is
+/// [`ManagedSessions::NoService`] only when `main` is `None`, nothing
+/// answers, and the holder lock is free.
+pub fn managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSessions {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ManagedSessions::Unknown(CountDoubt::NoAnswer);
+    };
+    let read = runtime.block_on(read_managed_sessions(data_dir, main));
+    runtime.shutdown_background();
+    read
+}
+
+/// The reads of [`managed_sessions`] on the current runtime.
+async fn read_managed_sessions(data_dir: &Path, main: Option<u32>) -> ManagedSessions {
+    let doubt = ManagedSessions::Unknown;
+    let info = match main_process_call(
+        data_dir,
+        main,
+        lptr_ipc::CMD_SERVICE_INFO,
+        &[],
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(body)) => body,
+        // A main process that gives no answer can serve another data
+        // directory. That is no proof of "no Service".
+        Ok(None) if main.is_some() => return doubt(CountDoubt::NoAnswer),
+        Ok(None) if holder_lock_held(data_dir) => return doubt(CountDoubt::HolderLock),
+        Ok(None) => return ManagedSessions::NoService,
+        Err(cause) => return doubt(cause),
+    };
+    let Ok(info) = lptr_ipc::decode_body::<ServiceInfoResult>(&info) else {
+        return doubt(CountDoubt::NoAnswer);
+    };
+    let Ok(params) = lptr_ipc::encode_body(&ProcessListParams { kind: None }) else {
+        return doubt(CountDoubt::NoAnswer);
+    };
+    let list = lptr_ipc::CMD_PROCESS_LIST;
+    match main_process_call(data_dir, main, list, &params, SESSION_COUNT_WAIT).await {
+        Ok(Some(body)) => match list_count(&body, data_dir) {
+            Some(sessions) => ManagedSessions::Counted { info, sessions },
+            None => doubt(CountDoubt::HolderState),
+        },
+        // The Service went away between the two reads.
+        Ok(None) => doubt(CountDoubt::NoAnswer),
+        Err(cause) => doubt(cause),
+    }
+}
+
+/// One call whose answer must come from the main process `main`.
+///
+/// The answer is the result body. `None` means that no Service is
+/// reachable: no socket, or a refused connection. The connect has the
+/// bound of the client, and the exchange has `bound`.
+async fn main_process_call(
+    data_dir: &Path,
+    main: Option<u32>,
+    cmd: &str,
+    params: &[u8],
+    bound: Duration,
+) -> Result<Option<Vec<u8>>, CountDoubt> {
+    use crate::client::ClientError;
+    let (pid, body) = match crate::client::call_with_peer(data_dir, cmd, params, bound).await {
+        Ok(answer) => answer,
+        Err(ClientError::NoService) => return Ok(None),
+        Err(_) => return Err(CountDoubt::NoAnswer),
+    };
+    let pid = pid.ok_or(CountDoubt::NoCredential)?;
+    if main != Some(pid) {
+        return Err(CountDoubt::OtherProcess);
+    }
+    match body {
+        Ok(Some(body)) => Ok(Some(body)),
+        _ => Err(CountDoubt::NoAnswer),
+    }
+}
+
+/// The holder state word of a holder whose `hello` failed.
+const HOLDER_NEEDS_RESTART: &str = "needs_restart";
+
+/// The holder state word of a holder that the mirror follows.
+const HOLDER_RUNNING: &str = "running";
 
 /// The process kinds whose rows the session count takes.
 const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];
@@ -885,6 +1223,241 @@ pub fn default_data_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The folders of the stable path cases.
+    ///
+    /// `real/lptr` is the program. `bin/lptr` is a link to it. `other/lptr`
+    /// is a second file with the same name.
+    struct LinkTree {
+        root: tempfile::TempDir,
+    }
+
+    impl LinkTree {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::TempDir::new().expect("a folder");
+            for folder in ["real", "bin", "other"] {
+                std::fs::create_dir(root.path().join(folder)).expect("a folder");
+            }
+            for file in ["real/lptr", "other/lptr"] {
+                let path = root.path().join(file);
+                std::fs::write(&path, format!("#!/bin/sh\n# {file}\n")).expect("a file");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("an executable file");
+            }
+            std::os::unix::fs::symlink("../real/lptr", root.path().join("bin/lptr"))
+                .expect("a link");
+            Self { root }
+        }
+
+        /// The root folder, with its links resolved.
+        fn root(&self) -> PathBuf {
+            std::fs::canonicalize(self.root.path()).expect("the root resolves")
+        }
+
+        /// The resolved path of the running program.
+        fn running(&self) -> PathBuf {
+            self.root().join("real/lptr")
+        }
+
+        /// The stable path of a start word, with no search list.
+        fn stable(&self, word: &str) -> PathBuf {
+            stable_path(
+                std::ffi::OsStr::new(word),
+                None,
+                &self.root(),
+                &self.running(),
+            )
+        }
+    }
+
+    /// A start word that names the link gives the link path, not its
+    /// target.
+    ///
+    /// Falsification: resolve the links of the result in `stable_path`.
+    /// The answer is then the target, and the assertion goes RED.
+    #[test]
+    fn a_link_gives_the_link_path() {
+        let tree = LinkTree::new();
+        let link = tree.root().join("bin/lptr");
+        assert_eq!(tree.stable(&link.to_string_lossy()), link);
+    }
+
+    /// A bare name is found in the search list. The first folder with an
+    /// executable file of that name wins, and the link stays a link.
+    ///
+    /// Falsification: let `search_path` take the last folder of the list.
+    /// The answer is then the second file, the identity check gives the
+    /// resolved path, and the assertion goes RED.
+    #[test]
+    fn a_bare_name_is_found_in_path() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let path_var =
+            std::env::join_paths([root.join("none"), root.join("bin"), root.join("other")])
+                .expect("a search list");
+        let stable = stable_path(
+            std::ffi::OsStr::new("lptr"),
+            Some(path_var.as_os_str()),
+            Path::new("/"),
+            &tree.running(),
+        );
+        assert_eq!(stable, root.join("bin/lptr"));
+    }
+
+    /// A relative path with `.` and `..` parts joins the working
+    /// directory. The result is absolute and holds neither part.
+    ///
+    /// Falsification: return the joined path in `lexical_absolute` with
+    /// its parts unchanged. The equality assertion goes RED.
+    #[test]
+    fn a_relative_path_becomes_absolute() {
+        let tree = LinkTree::new();
+        let stable = tree.stable("./bin/../bin/lptr");
+        assert_eq!(stable, tree.root().join("bin/lptr"));
+        assert!(stable.is_absolute());
+        assert!(
+            !stable.components().any(|part| matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "{}",
+            stable.display()
+        );
+    }
+
+    /// A start word that names another file, or no file, gives the
+    /// resolved path of the running program.
+    ///
+    /// Falsification: drop the identity check in `stable_path`. The
+    /// second file then wins, and the first assertion goes RED.
+    #[test]
+    fn another_file_gives_the_resolved_path() {
+        let tree = LinkTree::new();
+        let other = tree.root().join("other/lptr");
+        assert_eq!(tree.stable(&other.to_string_lossy()), tree.running());
+        let none = tree.root().join("none/lptr");
+        assert_eq!(tree.stable(&none.to_string_lossy()), tree.running());
+        assert_eq!(tree.stable("lptr"), tree.running(), "no search list");
+    }
+
+    /// The `.` and `..` parts of an absolute start word go. A `..` part
+    /// takes away the part before it, with no link resolved.
+    #[test]
+    fn dot_parts_are_removed() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let word = format!("{}/./other/../bin/./lptr", root.display());
+        assert_eq!(tree.stable(&word), root.join("bin/lptr"));
+        assert_eq!(
+            lexical_absolute(Path::new("../a/./b/.."), Path::new("/x/y")),
+            PathBuf::from("/x/a")
+        );
+    }
+
+    /// A Service with an absolute start word takes that path as the
+    /// holder path. This holds also when the link names another file now. The
+    /// install keeps the identity check, and so does a start word that is
+    /// not absolute.
+    ///
+    /// Falsification: let `holder_path` give the answer of `stable_path`
+    /// for each start word. The moved link then gives the resolved path,
+    /// and the first assertion goes RED.
+    #[test]
+    fn a_service_takes_its_absolute_start_word() {
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let link = root.join("bin/lptr");
+        std::fs::remove_file(&link).expect("the link goes");
+        std::os::unix::fs::symlink("../other/lptr", &link).expect("the link moves");
+        let holder =
+            |word: &str| holder_path(std::ffi::OsStr::new(word), None, &root, &tree.running());
+        assert_eq!(holder(&link.to_string_lossy()), link);
+        let word = format!("{}/./bin/../bin/lptr", root.display());
+        assert_eq!(holder(&word), PathBuf::from(&word), "the word stays");
+        assert_eq!(holder("bin/lptr"), tree.running(), "a relative word");
+        assert_eq!(
+            tree.stable(&link.to_string_lossy()),
+            tree.running(),
+            "the install keeps the check"
+        );
+    }
+
+    /// A `..` part after a folder link keeps its place in the holder
+    /// path. The kernel resolves the link first, so the holder gets the
+    /// same file as the unit.
+    ///
+    /// Falsification: remove the `.` and `..` parts of the word in
+    /// `holder_path`. The answer is then `<root>/srv/lptr`, which names no
+    /// file, and the first assertion goes RED.
+    #[test]
+    fn a_dot_dot_after_a_folder_link_keeps_the_unit_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = LinkTree::new();
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("opt/build/sub")).expect("the build folders");
+        std::fs::create_dir(root.join("srv")).expect("the link folder");
+        std::fs::copy(tree.running(), root.join("opt/build/lptr")).expect("the build file");
+        std::os::unix::fs::symlink(root.join("opt/build/sub"), root.join("srv/link"))
+            .expect("a folder link");
+        let word = format!("{}/srv/link/../lptr", root.display());
+        let holder = holder_path(std::ffi::OsStr::new(&word), None, &root, &tree.running());
+        assert_eq!(holder, PathBuf::from(&word));
+        let unit_file = std::fs::metadata(&word).expect("the unit file");
+        let holder_file = std::fs::metadata(&holder).expect("the holder file");
+        assert_eq!(
+            (holder_file.dev(), holder_file.ino()),
+            (unit_file.dev(), unit_file.ino()),
+            "the holder and the unit name one file"
+        );
+    }
+
+    /// A link path that is not UTF-8 text gives the resolved path. A unit
+    /// file holds text, so it cannot hold that path unchanged.
+    ///
+    /// Falsification: drop the text check in `stable_path`. The link path
+    /// then wins, and the first assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_that_is_not_text_gives_the_resolved_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = LinkTree::new();
+        let root = tree.root();
+        let folder = root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        std::fs::create_dir(&folder).expect("a folder with a byte name");
+        let link = folder.join("lptr");
+        std::os::unix::fs::symlink(tree.running(), &link).expect("a link");
+        assert_eq!(
+            stable_path(link.as_os_str(), None, &root, &tree.running()),
+            tree.running()
+        );
+        assert_eq!(
+            holder_path(link.as_os_str(), None, &root, &tree.running()),
+            tree.running(),
+            "the Service gets the same fallback"
+        );
+    }
+
+    /// Only a path that names no file reads as missing. A read error of
+    /// another kind is no missing file.
+    ///
+    /// Falsification: let every read error mark the file as missing. The
+    /// file behind the closed folder then reads as missing, and the first
+    /// assertion goes RED.
+    #[test]
+    fn only_an_absent_file_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = LinkTree::new();
+        let closed = tree.root().join("real");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+            .expect("the folder closes");
+        let behind = BinaryInfo::read(tree.running());
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
+            .expect("the folder opens");
+        assert!(!behind.missing, "a closed folder is no proof");
+        let absent = BinaryInfo::read(tree.root().join("none/lptr"));
+        assert!(absent.missing, "no file has the path");
+    }
 
     /// A paused-time runtime for the probe loop.
     fn paused_runtime() -> tokio::runtime::Runtime {

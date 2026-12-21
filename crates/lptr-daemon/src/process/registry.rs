@@ -235,6 +235,9 @@ pub struct ProcessRegistry {
     /// The state of the session holder at the last start of a feed.
     /// `None` means that no feed started yet: no holder is known.
     holder: Mutex<Option<HolderState>>,
+    /// The build text of the session holder at the last start of a feed.
+    /// `None` means that no feed found a holder.
+    holder_build: Mutex<Option<String>>,
     /// The change hub of the watches, once the Service sets it.
     changes: std::sync::OnceLock<Arc<ChangeHub>>,
 }
@@ -496,6 +499,30 @@ impl ProcessRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or(HolderState::Absent)
+    }
+
+    /// Set the build text of the session holder, as the start of a feed
+    /// found it. `None` clears the text.
+    ///
+    /// A text that is not a holder build text reads as no text. The IPC
+    /// answer thus carries no byte outside that form.
+    pub fn set_holder_build(&self, build: Option<&str>) {
+        let build = build
+            .filter(|build| lptr_cap_terminal::holder::state::is_build_text(build))
+            .map(str::to_string);
+        *self
+            .holder_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = build;
+    }
+
+    /// The build text of the session holder, as the last start of a feed
+    /// found it. The read starts no holder.
+    pub fn holder_build(&self) -> Option<String> {
+        self.holder_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The state of the session holder, when a feed found one.
@@ -1258,5 +1285,25 @@ mod tests {
             row_ids(&registry, None).is_empty(),
             "a clear empties the rows"
         );
+    }
+
+    /// The registry keeps a holder build text and clears it. A text that
+    /// is not a holder build text reads as no text.
+    ///
+    /// Falsification: drop the filter in `set_holder_build`. The text
+    /// with a space then stays, and the last assertion goes RED.
+    #[test]
+    fn the_holder_build_takes_a_build_text_only() {
+        let registry = ProcessRegistry::new();
+        assert_eq!(registry.holder_build(), None);
+        registry.set_holder_build(Some("0.1.0+012345678.dirty"));
+        assert_eq!(
+            registry.holder_build().as_deref(),
+            Some("0.1.0+012345678.dirty")
+        );
+        registry.set_holder_build(None);
+        assert_eq!(registry.holder_build(), None);
+        registry.set_holder_build(Some("0.1.0 /tmp/x"));
+        assert_eq!(registry.holder_build(), None, "a bad text reads as none");
     }
 }

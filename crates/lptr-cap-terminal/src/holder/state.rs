@@ -65,7 +65,7 @@ pub const MIN_DESCRIPTOR: i32 = 3;
 
 /// Report whether `text` has the form of a build text of a holder.
 ///
-/// A release build names its package version (`socket::BUILD`). A test
+/// A release build names its build text (`socket::BUILD`). A test
 /// build can name another text through its test variable, such as
 /// `build-a`. Both forms are 1 to [`MAX_LABEL_BYTES`] bytes of ASCII
 /// letters, digits, `.`, `+`, and `-`. The bound is the bound of a build

@@ -2403,8 +2403,8 @@ async fn serve_view(
     gone.abort();
     match end? {
         End::ClientGone | End::Closed => Ok(()),
-        End::Lagged => write_msg(writer, &lagged()).await,
-        End::Ended(reply) => write_msg(writer, &reply).await,
+        End::Lagged => crate::ipc_server::write_server_msg(writer, &lagged()).await,
+        End::Ended(reply) => crate::ipc_server::write_server_msg(writer, &reply).await,
     }
 }
 
@@ -3467,6 +3467,55 @@ mod tests {
                 .await
                 .expect("a message inside the bound")
         }
+    }
+
+    /// The `final` at the end of a watch names the build of the Service.
+    ///
+    /// A client watches the local network over the socket. The follower
+    /// of the host then fails, and the watch ends with the lag `final`.
+    /// That `final` names the build text of this Service.
+    ///
+    /// Falsification: let `serve_view` write its last `final` with
+    /// `write_msg`. The `final` then names no build, and the build
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_final_at_the_end_of_a_watch_names_the_build() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon.set_local_probe(Arc::new(|| LocalProbe {
+            primary_ip: Some("192.0.2.1".to_string()),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        }));
+        // SAFETY: `getuid` reads the real user of this process. It takes
+        // no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = crate::ipc_server::IpcServer::new(Arc::clone(&daemon), uid);
+        let path = tmp.path().join("watch.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket binds");
+        let mut client = Client::connect(&server, &listener, &path).await;
+        client.watch(CMD_NETWORK_LOCAL).await;
+        client.snapshot().await;
+        assert!(
+            daemon.fail_local_interface_events(),
+            "the follower takes the failure"
+        );
+        let end = loop {
+            match client.read().await.expect("a message of the watch") {
+                ServerMsg::Update { .. } => continue,
+                end => break end,
+            }
+        };
+        let ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            build,
+            ..
+        } = end
+        else {
+            panic!("an error final: {end:?}");
+        };
+        assert_eq!(error.code, ERR_WATCH_LAGGED, "the lag final");
+        assert_eq!(build.as_deref(), Some(lptr_build::BUILD));
     }
 
     /// The watch flow on the socket. The snapshot is the first update.
