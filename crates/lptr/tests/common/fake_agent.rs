@@ -865,10 +865,12 @@ new_id() {
 }
 # The start time, in seconds and milliseconds. A shell without
 # EPOCHREALTIME takes the next whole second. The time of a store entry is
-# thus never before the start of the process.
+# thus never before the start of the process. The script reads
+# EPOCHREALTIME once: two reads can fall on both sides of a second.
 if [ -n "${EPOCHREALTIME-}" ]; then
-  secs=${EPOCHREALTIME%.*}
-  micros=${EPOCHREALTIME#*.}
+  realtime=$EPOCHREALTIME
+  secs=${realtime%.*}
+  micros=${realtime#*.}
   millis=${micros:0:3}
 else
   secs=$(($(date +%s) + 1))

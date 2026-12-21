@@ -1032,6 +1032,10 @@ impl AgentSessions {
         if !flow.admit(true) {
             return Err(Refusal::code(lptr_ipc::ERR_NO_GRANT));
         }
+        // The start time of a session that the mirror does not hold yet.
+        // The clock read comes before the start form, so the time is never
+        // after the start of the process.
+        let sent_at = now_millis();
         let answer = match connection.send(request).await {
             Ok(()) => connection.recv().await,
             Err(error) => Err(error),
@@ -1052,7 +1056,7 @@ impl AgentSessions {
         let (pid, started) = entry
             .and_then(|entry| entry.summary)
             .map(|summary| (summary.shell_pid, summary.created))
-            .unwrap_or((0, now_millis()));
+            .unwrap_or((0, sent_at));
         Ok(Launched {
             session,
             name,

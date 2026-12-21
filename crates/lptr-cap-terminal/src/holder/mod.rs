@@ -634,12 +634,15 @@ impl Holder {
         // A test holds the start here, with no lock of the table.
         #[cfg(test)]
         tests::pause_before_start_blocking(&name);
+        // The clock read comes before the start. The program can write a
+        // time during the start call, and that time is then never before
+        // the start time of the session.
+        let created = now_millis();
         let pane = match &request.program {
             Some(program) => Pane::start_program(&shell, program, &cwd, request.cols, request.rows),
             None => Pane::start(&shell, &cwd, request.cols, request.rows),
         }
         .map_err(|error| error.code())?;
-        let created = now_millis();
         let summary = SessionSummary {
             id: id.clone(),
             name: name.clone(),
