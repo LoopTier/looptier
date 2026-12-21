@@ -3543,6 +3543,7 @@ fn start_holder(binary: &Path, data_dir: &Path, build: &str) -> TestHolder {
         .arg(data_dir)
         .arg("holder")
         .env("LPTR_TEST_HOLDER_BUILD", build)
+        .env_remove("RUST_LOG")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

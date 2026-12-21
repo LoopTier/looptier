@@ -673,6 +673,7 @@ mod wire {
             .env("LPTR_DATA_DIR", data_dir)
             .env("LC_ALL", "C")
             .env("LANG", "C")
+            .env_remove("RUST_LOG")
             .args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
