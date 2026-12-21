@@ -43,6 +43,10 @@ LPTR_TEST_HOLDER_EXEC_HOLD
 LPTR_TEST_HOLDER_PADDING_SESSIONS
 LPTR_TEST_HOLDER_CHILD_STOP_LATE
 LPTR_TEST_HOLDER_PROTOCOL_RANGE
+LPTR_TEST_HOLDER_ATTACH_HOLD
+LPTR_TEST_HOLDER_ENTRY_FD_LIST
+LPTR_TEST_HOLDER_REAP_LATE
+LPTR_TEST_TAILCAT_DIAL_HOLD
 LPTR_TEST_SLOW_LINK_STATE_SECS
 # test-hooks of lptr-cap-files
 LPTR_TEST_WALK_READ_ERROR
@@ -103,6 +107,18 @@ TsnetLastUpCode
 TsnetLogFilesCreated
 TsnetLogFileCloses
 TsnetTrackedPhase
+TsnetTestDroppedLogLines
+TsnetTestLogLine
+TsnetTestNodeLogLine
+TsnetTestPeerRekey
+TsnetTestRouteDroppedLines
+TsnetTestScrubLine
+TsnetTestVersion
+# tsnet-test-hooks of lptr-transport: the Rust variables of the cfg flag
+# looptier_test_hooks.
+LPTR_TEST_TAILCAT_MAP_URL
+LPTR_TEST_TAILCAT_NO_PATH_PURPOSE
+LPTR_TEST_TAILCAT_RELAY
 NAMES
 }
 
