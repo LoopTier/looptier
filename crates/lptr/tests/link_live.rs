@@ -101,6 +101,7 @@ fn two_service_live_link() {
     // Get device B's short ID from `point self`.
     let self_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["point", "self"])
         .output()
@@ -123,6 +124,7 @@ fn two_service_live_link() {
         std::thread::sleep(Duration::from_secs(2));
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", tmp_b.path())
             .args(["grant", "requests"])
             .output()
@@ -263,6 +265,7 @@ fn two_service_live_link() {
 
     let status_a = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["status", "--json"])
         .output()
@@ -271,6 +274,7 @@ fn two_service_live_link() {
 
     let status_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["status", "--json"])
         .output()
@@ -298,12 +302,14 @@ fn two_service_live_link() {
         std::thread::sleep(Duration::from_secs(1));
         let sa2 = Command::cargo_bin("lptr")
             .unwrap()
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", tmp_a.path())
             .args(["status", "--json"])
             .output()
             .expect("status A");
         let sb2 = Command::cargo_bin("lptr")
             .unwrap()
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", tmp_b.path())
             .args(["status", "--json"])
             .output()
@@ -334,6 +340,7 @@ fn two_service_wrong_pick_no_trust() {
 
     let self_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["point", "self"])
         .output()
@@ -355,6 +362,7 @@ fn two_service_wrong_pick_no_trust() {
         std::thread::sleep(Duration::from_secs(2));
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", tmp_b.path())
             .args(["grant", "requests"])
             .output()
@@ -468,6 +476,7 @@ fn two_service_wrong_pick_no_trust() {
     // Neither trust store must hold the peer.
     let status_a = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["status", "--json"])
         .output()
@@ -481,6 +490,7 @@ fn two_service_wrong_pick_no_trust() {
 
     let status_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["status", "--json"])
         .output()
@@ -513,6 +523,7 @@ fn ping_paths_and_remove_recovery() {
     // Get device IDs.
     let self_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["point", "self"])
         .output()
@@ -527,6 +538,7 @@ fn ping_paths_and_remove_recovery() {
 
     let self_a = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "self"])
         .output()
@@ -548,6 +560,7 @@ fn ping_paths_and_remove_recovery() {
         std::thread::sleep(Duration::from_secs(2));
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
+            .env_remove("RUST_LOG")
             .env("LPTR_DATA_DIR", tmp_b.path())
             .args(["grant", "requests"])
             .output()
@@ -651,6 +664,7 @@ fn ping_paths_and_remove_recovery() {
     // --- point ping from A ---
     let ping_out = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "ping", &short_b])
         .timeout(Duration::from_secs(30))
@@ -681,6 +695,7 @@ fn ping_paths_and_remove_recovery() {
     // --- point paths from A ---
     let paths_out = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "paths", &short_b])
         .timeout(Duration::from_secs(30))
@@ -706,6 +721,7 @@ fn ping_paths_and_remove_recovery() {
     // stories. The status overview holds the online count today.
     let status_a = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["status"])
         .output()
@@ -718,6 +734,7 @@ fn ping_paths_and_remove_recovery() {
 
     let status_b = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["status"])
         .output()
@@ -731,6 +748,7 @@ fn ping_paths_and_remove_recovery() {
     // --- point remove on B, then ping from A shows recovery hint ---
     let remove_out = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_b.path())
         .args(["point", "remove", &short_a])
         .output()
@@ -742,6 +760,7 @@ fn ping_paths_and_remove_recovery() {
 
     let ping2_out = Command::cargo_bin("lptr")
         .unwrap()
+        .env_remove("RUST_LOG")
         .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "ping", &short_b])
         .timeout(Duration::from_secs(30))
