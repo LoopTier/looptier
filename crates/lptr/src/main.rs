@@ -3767,7 +3767,7 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
                 }
                 result = listener.accept() => {
                     match result {
-                        Ok((stream, _addr, guard)) => {
+                        Ok((stream, address, guard)) => {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
                             let admission_daemon = Arc::clone(&daemon);
@@ -3775,9 +3775,14 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
                                 // The preamble of the dialer selects the
-                                // policy of this connection.
-                                let result =
-                                    lptr_secure::accept(stream, configs.as_ref()).await;
+                                // policy of this connection. The log line
+                                // of a version answer names the address.
+                                let result = lptr_secure::accept_from(
+                                    stream,
+                                    configs.as_ref(),
+                                    address,
+                                )
+                                .await;
 
                                 let (stream, outcome) = match result {
                                     Ok(streams) => streams,

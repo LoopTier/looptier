@@ -223,6 +223,11 @@ msg-link-cancelled-by-requester = 请求方取消了链接请求
 error-peer-rejected = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr control request`。
 error-dial-failed = 连接失败: { $detail }
 error-dial-walk-timeout = 没有候选地址在 { $secs } 秒内响应
+error-peer-version =
+    { $upgrade ->
+        [self] 对方运行协议版本 { $theirs }，此节点运行协议版本 { $ours }。请升级此节点上的 lptr。
+       *[peer] 对方运行协议版本 { $theirs }，此节点运行协议版本 { $ours }。请升级对方节点上的 lptr。
+    }
 
 # -- Link and grant output --
 header-link = 链接
@@ -665,7 +670,33 @@ service-manager-restarts = 重启次数 { $count }
 service-manager-last-exit = 上次退出代码 { $code }
 service-manager-last-signal = 上次退出信号 { $signal }
 service-binary-line = 二进制文件：{ $path }，磁盘上的版本 { $disk }，正在运行的版本 { $running }
+service-binary-missing-line = binary: { $path } 不存在，正在运行的构建为 { $running }
 service-value-unknown = 未知
+service-holder-line = holder: { $build }
+msg-service-upgrade-help = 将已安装的服务及其会话持有进程切换到单元指定路径上的构建。所有会话都继续运行。
+msg-service-upgrade-json-help = 以 JSON 格式输出结果。
+msg-service-upgrade-not-installed = 未安装服务；未做任何更改
+msg-service-upgrade-outside-manager = 有服务在服务管理器之外运行；不会启动第二个服务，未做任何更改
+msg-service-upgrade-other-binary = 单元指定的 { $path } 不是此程序；未做任何更改
+msg-service-upgrade-current = 构建 { $build } 已是当前构建；未做任何更改
+msg-service-upgraded =
+    { $count ->
+       *[other] 服务已从 { $before } 切换到 { $after }；{ $count } 个会话继续运行
+    }
+error-service-socket-not-started = { $error }；停止后启动 lptr-holder.socket 也失败了：{ $start }
+error-service-upgrade-count-unknown = 无法确定会话数量：{ $cause }
+error-service-upgrade-sessions-open =
+    { $count ->
+       *[other] 此节点上有 { $count } 个打开的会话，此次升级会结束这些会话；未做任何更改
+    }
+service-count-doubt-other-process = 响应的进程不是单元的主进程
+service-count-doubt-no-credential = 系统没有指明连接到服务的进程
+service-count-doubt-no-answer = 服务没有给出可用的响应
+service-count-doubt-holder-lock = 有会话持有进程在运行，但没有服务响应
+service-count-doubt-holder-state = 服务无法列出其会话持有进程中的会话
+msg-completions-help = 输出 命令解释器的补全脚本。之后可用 Tab 键补全 lptr 的命令、子命令和选项。
+msg-completions-shell-help = 脚本所用的命令解释器。
+msg-service-other-build-notice = notice: 服务运行构建 { $service }，此 lptr 的构建为 { $client }。要将服务切换到此构建，请运行：lptr service upgrade
 service-manual-setup = { $reason }；下面是用于手动设置的单元文件文本
 error-service-no-runtime-dir = XDG_RUNTIME_DIR 未设置；无法从此会话访问用户服务管理器
 error-service-no-user-manager = 此主机上没有 systemd 用户管理器（{ $condition }）

@@ -302,14 +302,15 @@ fn no_private_key_in_service_output() {
 /// The service rejects a version 1 preamble and stays up.
 ///
 /// The listener reads the preamble before any TLS byte. A version 1
-/// preamble closes the connection at once, and the service counts the
-/// refusal. The test waits for the summary line with a bound of 5
-/// seconds.
+/// preamble gets the version answer in place of TLS. The listener then
+/// closes the connection, and the service counts the refusal. The test
+/// waits for the summary line with a bound of 5 seconds. The Service
+/// stays away from the discovery daemon, so the case advertises nothing
+/// on the local network.
 ///
 /// Falsification: drop the `parse_preamble` check in `accept`
 /// (lptr-secure). The listener then waits for TLS bytes that never come.
-/// The read of the probe meets its bound, and the assertion on the close
-/// goes RED.
+/// No answer comes, and the read of the answer goes RED.
 #[test]
 fn rejects_version_one_preamble_and_stays_up() {
     let tmp = TempDir::new().unwrap();
@@ -326,18 +327,27 @@ fn rejects_version_one_preamble_and_stays_up() {
     use std::io::Write;
     probe.write_all(&v1_preamble).unwrap();
 
-    // The listener must close the connection before any TLS byte. The
-    // bound stays under the handshake deadline of 10 seconds. A listener
-    // that waits for a ClientHello holds the connection open past it.
+    // The listener sends the version answer in place of any TLS byte.
+    // It ends the stream when the dialer closes, or after 2 seconds. The
+    // bound stays under the handshake deadline of 10 seconds.
     use std::io::Read;
     probe
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();
-    let mut answer = [0u8; 1];
-    let read = probe.read(&mut answer);
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the listener must send the version answer");
+    assert_eq!(
+        lptr_proto::parse_version_answer(&answer).expect("the answer must parse"),
+        lptr_proto::PROTOCOL_VERSION,
+        "the answer names the version of the listener"
+    );
+    let mut rest = [0u8; 1];
+    let read = probe.read(&mut rest);
     assert!(
         matches!(read, Ok(0)),
-        "the listener must close before any TLS byte, got: {read:?}"
+        "the listener must close after the answer, before any TLS byte, got: {read:?}"
     );
     drop(probe);
 
@@ -365,7 +375,8 @@ fn rejects_version_one_preamble_and_stays_up() {
 /// The service refuses a version 3 preamble and logs the refusal word.
 ///
 /// A device of the earlier release dials with version 3. The listener
-/// closes the connection before any TLS byte. The Service log names the
+/// sends the version answer and closes the connection before any TLS
+/// byte. The Service log names the
 /// word `protocol_version_required`, and no line names the retired word.
 /// The Service stays away from the discovery daemon, so the case
 /// advertises nothing on the local network.
@@ -388,17 +399,27 @@ fn rejects_version_three_preamble_and_logs_the_word() {
     use std::io::Write;
     probe.write_all(&v3_preamble).unwrap();
 
-    // The listener closes the connection before any TLS byte. The bound
-    // stays under the handshake deadline of 10 seconds.
+    // The listener sends the version answer in place of any TLS byte.
+    // It ends the stream when the dialer closes, or after 2 seconds. The
+    // bound stays under the handshake deadline of 10 seconds.
     use std::io::Read;
     probe
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
-    let mut answer = [0u8; 1];
-    let read = probe.read(&mut answer);
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the listener must send the version answer");
+    assert_eq!(
+        lptr_proto::parse_version_answer(&answer).expect("the answer must parse"),
+        lptr_proto::PROTOCOL_VERSION,
+        "the answer names the version of the listener"
+    );
+    let mut rest = [0u8; 1];
+    let read = probe.read(&mut rest);
     assert!(
         matches!(read, Ok(0)),
-        "the listener must close before any TLS byte, got: {read:?}"
+        "the listener must close after the answer, before any TLS byte, got: {read:?}"
     );
     drop(probe);
 
@@ -422,6 +443,58 @@ fn rejects_version_three_preamble_and_logs_the_word() {
         svc.is_alive(),
         "the service must stay up after refusing a version 3 preamble"
     );
+}
+
+/// The line of a version answer names the address of the dialer.
+///
+/// A device of version 4 dials the real service from a loopback port.
+/// The listener sends the version answer and writes one `warn` line. The
+/// line names both versions and the address of that port. The Service
+/// stays away from the discovery daemon, so the case advertises nothing
+/// on the local network.
+///
+/// Falsification: call `accept` in place of `accept_from` in the Local
+/// accept of `service run`. The line then names the address `unknown`,
+/// and the assertion on the address goes RED.
+#[test]
+fn the_version_answer_line_names_the_dialer_address() {
+    let tmp = TempDir::new().unwrap();
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    let dialer = probe.local_addr().expect("the probe has a local address");
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("the read bound must apply");
+    use std::io::{Read, Write};
+    let mut preamble = lptr_proto::build_preamble(lptr_proto::DialKind::Linked);
+    preamble[4] = 4;
+    probe
+        .write_all(&preamble)
+        .expect("the preamble must go out");
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the service must send the version answer");
+    drop(probe);
+
+    let line = svc
+        .wait_for_log_line(
+            "inbound dial of another wire version",
+            std::time::Duration::from_secs(10),
+        )
+        .expect("the service must log the version answer");
+    assert!(
+        line.contains("ours 5, theirs 4"),
+        "the line names both versions: {line}"
+    );
+    assert!(
+        line.contains(&format!("(address {dialer})")),
+        "the line names the address {dialer} of the dialer: {line}"
+    );
+    assert!(svc.is_alive(), "the service keeps serving");
 }
 
 /// The service rejects a version 2 preamble and stays up.
@@ -544,7 +617,9 @@ fn rejects_bad_tls_probe_stays_up() {
 ///
 /// A device of version 4 dials the real service. The listener reads the
 /// preamble, refuses its version with the released word, and closes the
-/// connection. It sends no byte, and it keeps serving.
+/// connection. It sends the version answer and no TLS byte, and it keeps
+/// serving. The Service stays away from the discovery daemon, so the case
+/// advertises nothing on the local network.
 ///
 /// Falsification: accept version 4 next to 5 in `parse_preamble`
 /// (`lptr-proto`). The listener then waits for a TLS hello, no refusal
@@ -552,7 +627,9 @@ fn rejects_bad_tls_probe_stays_up() {
 #[test]
 fn a_version_four_preamble_is_refused() {
     let tmp = TempDir::new().unwrap();
-    let mut svc = ServiceProcess::start(tmp.path());
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
     let mut probe =
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
     probe
@@ -565,9 +642,18 @@ fn a_version_four_preamble_is_refused() {
     probe
         .write_all(&preamble)
         .expect("the preamble must go out");
-    let mut answer = [0u8; 1];
+    let mut answer = [0u8; lptr_proto::VERSION_ANSWER_LEN];
+    probe
+        .read_exact(&mut answer)
+        .expect("the service must send the version answer, not stall");
+    assert_eq!(
+        lptr_proto::parse_version_answer(&answer).expect("the answer must parse"),
+        5,
+        "the answer names version 5"
+    );
+    let mut rest = [0u8; 1];
     let read = probe
-        .read(&mut answer)
+        .read(&mut rest)
         .expect("the service must close, not stall");
     assert_eq!(read, 0, "the service sends no TLS byte to a version 4 dial");
     let line = svc.wait_for_log_line(

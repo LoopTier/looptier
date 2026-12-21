@@ -138,6 +138,11 @@ error-dial-walk-timeout =
         [one] no candidate answered within { $secs } second
        *[other] no candidate answered within { $secs } seconds
     }
+error-peer-version =
+    { $upgrade ->
+        [self] the peer runs wire version { $theirs }, and this point runs wire version { $ours }. Upgrade lptr on this point.
+       *[peer] the peer runs wire version { $theirs }, and this point runs wire version { $ours }. Upgrade lptr on the peer.
+    }
 
 # -- Network output --
 header-type = TYPE

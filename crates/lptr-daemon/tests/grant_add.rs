@@ -1874,6 +1874,75 @@ async fn overlay_ceremony_gives_both_ends_a_route() {
     accepts.abort();
 }
 
+/// A dial of another wire version on the overlay accept names the overlay
+/// address.
+///
+/// The overlay stack names the address of the dialer with no port. The
+/// dialer sends a preamble of the next wire version and closes its write
+/// side. The Service sends its version answer and no other byte. It
+/// writes one `warn` line, and the line names the overlay address of the
+/// stack.
+///
+/// Falsification: call `accept` in place of `accept_from_ip` in
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. The line then
+/// names the address `unknown`, and the case goes RED.
+#[test]
+fn an_overlay_dial_of_another_version_names_the_overlay_address() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime must build");
+    // The accept task runs on this thread, so the capture sees its line.
+    let (received, lines) = lptr_log::capture::lines(|| {
+        runtime.block_on(async {
+            let service = Service::software();
+            let (port, accepts) = serve_overlay_accepts(&service, Some(DIALER_ADDRESS)).await;
+            let mut dialer = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("the dial must reach the accept loop");
+            let mut preamble = lptr_proto::build_preamble(lptr_proto::DialKind::Linked);
+            preamble[4] = lptr_proto::PROTOCOL_VERSION + 1;
+            dialer
+                .write_all(&preamble)
+                .await
+                .expect("the preamble must go out");
+            dialer.shutdown().await.expect("the write side must close");
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), dialer.read_to_end(&mut received))
+                .await
+                .expect("the Service must close inside the bound")
+                .expect("the read must reach the end of the stream");
+            accepts.abort();
+            received
+        })
+    });
+
+    assert_eq!(
+        received,
+        lptr_proto::build_version_answer(lptr_proto::PROTOCOL_VERSION),
+        "the Service sends its version answer and no other byte"
+    );
+    let answer_lines: Vec<&(tracing::Level, String)> = lines
+        .iter()
+        .filter(|(_, line)| line.contains("inbound dial of another wire version"))
+        .collect();
+    assert_eq!(
+        answer_lines.len(),
+        1,
+        "one line names the answer: {lines:?}"
+    );
+    let (level, line) = answer_lines[0];
+    assert_eq!(
+        *level,
+        tracing::Level::WARN,
+        "the line is a warn line: {line}"
+    );
+    assert!(
+        line.contains(&format!("(address {DIALER_ADDRESS})")),
+        "the line names the overlay address {DIALER_ADDRESS}: {line}"
+    );
+}
+
 /// A denied overlay ceremony records no route.
 ///
 /// The person at the peer denies the request, so no ceremony verifies

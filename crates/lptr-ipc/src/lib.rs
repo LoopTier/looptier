@@ -1050,6 +1050,30 @@ pub const KEY_NO_PATH_ON_NETWORK: &str = "error-no-path-on-network";
 pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
 /// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
 pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
+/// Error code: the peer answered with another wire version.
+///
+/// The dial ended at the version answer of the peer, before TLS. The
+/// args are [`PEER_VERSION_OURS`], [`PEER_VERSION_THEIRS`], and
+/// [`PEER_VERSION_UPGRADE`].
+pub const ERR_PEER_VERSION: &str = "peer_version";
+/// The message key of [`ERR_PEER_VERSION`].
+pub const KEY_PEER_VERSION: &str = "error-peer-version";
+/// The arg of [`ERR_PEER_VERSION`] that holds the wire version of this
+/// Point, as a decimal number.
+pub const PEER_VERSION_OURS: &str = "ours";
+/// The arg of [`ERR_PEER_VERSION`] that holds the wire version of the
+/// peer, as a decimal number.
+pub const PEER_VERSION_THEIRS: &str = "theirs";
+/// The arg of [`ERR_PEER_VERSION`] that names the Point to upgrade:
+/// [`UPGRADE_SELF`] or [`UPGRADE_PEER`].
+pub const PEER_VERSION_UPGRADE: &str = "upgrade";
+/// The value of [`PEER_VERSION_UPGRADE`] when this Point has the lower
+/// wire version.
+pub const UPGRADE_SELF: &str = "self";
+/// The value of [`PEER_VERSION_UPGRADE`] when the peer has the lower
+/// wire version.
+pub const UPGRADE_PEER: &str = "peer";
+
 /// Error code: the clipboard of the Point holds no item.
 pub const ERR_CLIPBOARD_EMPTY: &str = "empty";
 /// Error code: the item holds an image and no text, and the client
@@ -5471,6 +5495,7 @@ mod tests {
             ERR_UNKNOWN_COMMAND,
             ERR_DIAL_FAILED,
             ERR_DIAL_WALK_TIMEOUT,
+            ERR_PEER_VERSION,
             ERR_UNKNOWN_NETWORK,
             ERR_PEERS_LOCAL,
             ERR_DUPLICATE_NAME,

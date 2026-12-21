@@ -1892,6 +1892,20 @@ pub fn dial_error_to_ipc(err: DialError) -> IpcError {
             args.insert("detail".to_string(), detail);
             IpcError::with_args("handshake_error", "error-handshake", args)
         }
+        DialError::PeerVersion { ours, theirs } => {
+            // The Point with the lower wire version upgrades. A peer of
+            // the same version sends no answer.
+            let upgrade = if ours < theirs {
+                UPGRADE_SELF
+            } else {
+                UPGRADE_PEER
+            };
+            let mut args = BTreeMap::new();
+            args.insert(PEER_VERSION_OURS.to_string(), ours.to_string());
+            args.insert(PEER_VERSION_THEIRS.to_string(), theirs.to_string());
+            args.insert(PEER_VERSION_UPGRADE.to_string(), upgrade.to_string());
+            IpcError::with_args(ERR_PEER_VERSION, KEY_PEER_VERSION, args)
+        }
         DialError::LockPoisoned => internal_ipc_error("lock poisoned"),
         DialError::NoPathOnNetwork { network, available } => {
             let mut args = BTreeMap::new();
@@ -10121,6 +10135,34 @@ mod tests {
         assert_eq!(error.code, ERR_UNKNOWN_NETWORK);
         assert_eq!(error.args.get("name").map(String::as_str), Some("nosuch"));
         assert_eq!(error.args.get("known").map(String::as_str), Some("local"));
+    }
+
+    /// A version answer keeps its own code, both versions, and the Point
+    /// to upgrade.
+    ///
+    /// The peer of version 4 is older, so the peer upgrades. The peer of
+    /// version 6 is newer, so this Point upgrades.
+    ///
+    /// Falsification: let the version answer fall into the handshake
+    /// branch of `dial_secure_error`. The code assertion then goes RED.
+    #[test]
+    fn a_version_answer_names_the_point_with_the_lower_version() {
+        let ours = lptr_proto::PROTOCOL_VERSION;
+        for (theirs, upgrade) in [(ours - 1, UPGRADE_PEER), (ours + 1, UPGRADE_SELF)] {
+            let error = dial_error_to_ipc(crate::dial_secure_error(
+                lptr_secure::SecureError::PeerVersion { theirs },
+            ));
+            assert_eq!(error.code, ERR_PEER_VERSION, "theirs {theirs}");
+            assert_eq!(error.key, KEY_PEER_VERSION, "theirs {theirs}");
+            let ours_text = ours.to_string();
+            let theirs_text = theirs.to_string();
+            let expected = BTreeMap::from([
+                (PEER_VERSION_OURS.to_string(), ours_text),
+                (PEER_VERSION_THEIRS.to_string(), theirs_text),
+                (PEER_VERSION_UPGRADE.to_string(), upgrade.to_string()),
+            ]);
+            assert_eq!(error.args, expected, "theirs {theirs}");
+        }
     }
 
     /// The two dial errors of a named network keep their codes and args.

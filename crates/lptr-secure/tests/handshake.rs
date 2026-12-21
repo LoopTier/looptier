@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
-use lptr_proto::{PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble};
+use lptr_proto::{MAGIC, PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble, build_version_answer};
 use lptr_secure::config::client_config;
 use lptr_secure::handshake::{SAS_MATERIAL_LEN, connect};
 use lptr_secure::mux::Mux;
@@ -814,8 +814,9 @@ async fn preamble_v3_refused() {
 /// refuses the preamble with the released version word. In the other
 /// direction, the dialer of this release meets the production listener
 /// with the version rule of version 4. That listener refuses the
-/// preamble of this release with the same word and sends no TLS byte.
-/// The dial fails as a closed connection, not as a peer refusal. The
+/// preamble of this release with the same word and sends no TLS byte. It
+/// sends the version answer, and the dial ends with the peer version 4,
+/// not with a peer refusal. The
 /// listener of this release also refuses a version above its own. No
 /// fallback for version 4 exists in either direction.
 ///
@@ -881,8 +882,8 @@ async fn a_version_four_preamble_is_refused() {
     }
     let error = dial_error_of(dialed, "the dial to a version 4 listener must fail");
     assert!(
-        !matches!(error, SecureError::PeerRejected),
-        "a closed connection is a dial failure, not a peer refusal: {error:?}"
+        matches!(error, SecureError::PeerVersion { theirs: 4 }),
+        "the version answer ends the dial, not a peer refusal: {error:?}"
     );
 
     // The listener of this release keeps the same rule one version up.
@@ -1411,16 +1412,19 @@ fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Send a preamble that the listener refuses and return its error.
 ///
-/// The check also proves that the listener sends no TLS byte back.
+/// The check also proves that the listener sends no TLS byte back. A
+/// preamble with the magic and another version gets the version answer.
 async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
     refuse_preamble_at(preamble, PROTOCOL_VERSION).await
 }
 
 /// Send one preamble to the listener of one protocol version.
 ///
-/// The call expects the refusal of the listener and no TLS byte. It
-/// returns the error of the listener. The version of this release runs
-/// the production `accept` itself.
+/// The call expects the refusal of the listener and no TLS byte. A
+/// preamble with the magic and another version gets the version answer.
+/// Each other preamble gets no byte. The call returns the
+/// error of the listener. The version of this release runs the production
+/// `accept` itself.
 async fn refuse_preamble_at(preamble: &[u8; PREAMBLE_LEN], version: u8) -> SecureError {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
@@ -1440,18 +1444,41 @@ async fn refuse_preamble_at(preamble: &[u8; PREAMBLE_LEN], version: u8) -> Secur
         .expect("the write must pass");
     client_io.flush().await.expect("the flush must pass");
 
-    let error = listen_error_of(
+    // A version answer comes in place of TLS, and the listener then waits
+    // for the close of the dialer. Each other refusal closes the stream.
+    // The dialer closes its write side and reads to the end, so each
+    // later byte shows.
+    let answered = preamble[0..4] == MAGIC && preamble[4] != version;
+    if answered {
+        client_io
+            .shutdown()
+            .await
+            .expect("the write side must close");
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must reach the end of the stream");
+        assert_eq!(
+            received,
+            build_version_answer(version),
+            "the listener sends the version answer and no other byte"
+        );
+    } else {
+        let mut received = Vec::new();
+        client_io
+            .read_to_end(&mut received)
+            .await
+            .expect("the read must finish");
+        assert!(received.is_empty(), "the listener must send no TLS byte");
+    }
+    // The dialer closes, so the listener ends its read of the stream.
+    drop(client_io);
+
+    listen_error_of(
         listen.await.expect("the listen task must finish"),
         "the listener must refuse the preamble",
-    );
-
-    let mut answer = [0u8; 1];
-    let read = client_io
-        .read(&mut answer)
-        .await
-        .expect("the read must finish");
-    assert_eq!(read, 0, "the listener must send no TLS byte");
-    error
+    )
 }
 
 /// Dial with a configuration that the channel does not build itself.
