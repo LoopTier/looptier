@@ -26,7 +26,7 @@ pub struct AddressHint {
     pub port: u16,
     /// The last successful use time (UTC Unix timestamp).
     pub last_success_utc: u64,
-    /// The profile add timestamp (for rule 4: later-added first).
+    /// The profile add timestamp. The order puts later-added profiles first.
     #[serde(default)]
     pub profile_added_utc: u64,
 }
@@ -138,9 +138,8 @@ impl HintStore {
     /// Insert or update a hint.
     ///
     /// `profile_added_utc` is the timestamp from `FileProfile.added_utc`
-    /// in the registry. The ordering puts later-added profiles first
-    /// (spec rule 4), then the most recent working hint within the same
-    /// add time.
+    /// in the registry. The ordering puts later-added profiles first,
+    /// then the most recent working hint within the same add time.
     pub fn put(
         &mut self,
         device_id: &str,
