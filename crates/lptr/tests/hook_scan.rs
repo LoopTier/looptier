@@ -60,10 +60,33 @@ fn rust_files(folder: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The Go build tag of the test hooks.
+const HOOKS_TAG: &str = "looptier_testhooks";
+
+/// Whether the build line of a Go file needs the tag [`HOOKS_TAG`].
+///
+/// The build line can stand after a comment, but always before the
+/// package clause. The check reads a list of tags with `&&` only. It
+/// refuses each other form that names the tag, so no file is lost.
+fn needs_hooks_tag(text: &str) -> bool {
+    let Some(rule) = text
+        .lines()
+        .take_while(|line| !line.starts_with("package "))
+        .find_map(|line| line.strip_prefix("//go:build "))
+    else {
+        return false;
+    };
+    assert!(
+        !rule.contains(HOOKS_TAG) || !rule.contains(['|', '(']),
+        "the check cannot read the build line {rule:?}"
+    );
+    rule.split("&&").any(|tag| tag.trim() == HOOKS_TAG)
+}
+
 /// The hook names of the source tree.
 ///
 /// - Each `//export` name and each `LOOPTIER_` variable of a Go file
-///   with the build tag `looptier_testhooks`.
+///   whose build line needs the tag `looptier_testhooks`.
 /// - Each `LPTR_TEST_` variable of a `src` folder of a crate. A test
 ///   feature reads its variables there. A name of a test module is in
 ///   the list too. No release build holds it, so the scan cannot fail
@@ -78,7 +101,7 @@ fn source_names() -> BTreeSet<String> {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("a Go file");
-        if !text.starts_with("//go:build looptier_testhooks\n") {
+        if !needs_hooks_tag(&text) {
             continue;
         }
         go_files += 1;
@@ -139,6 +162,7 @@ fn the_list_holds_each_hook_name_of_the_source() {
         "TsnetDialHoldArm",
         "TsnetSendTestConn",
         "TsnetTestTrackedConn",
+        "TailcatTestToken",
         "LPTR_TEST_SERVICE_MANAGER",
         "LOOPTIER_TSNET_TEST_START_DELAY_MS",
     ] {

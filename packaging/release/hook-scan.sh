@@ -114,6 +114,38 @@ TsnetTestPeerRekey
 TsnetTestRouteDroppedLines
 TsnetTestScrubLine
 TsnetTestVersion
+# tsnet-test-hooks with net-tailcat of lptr-transport: each export of
+# looptier_tailcat_testhooks.go.
+TailcatTestRelayAcceptHoldArm
+TailcatTestRelayAcceptHoldWait
+TailcatTestRelayAcceptHoldRelease
+TailcatTestRelayStart
+TailcatTestRelaySetDown
+TailcatTestRelayStop
+TailcatTestRelayRestart
+TailcatTestClientPing
+TailcatTestClientForward
+TailcatTestToken
+TailcatTestCallHoldArm
+TailcatTestCallHoldWait
+TailcatTestCallHoldRelease
+TailcatTestRunningCalls
+TailcatTestPanicNextHandOff
+TailcatTestTableSize
+TailcatTestRouteLine
+TailcatTestDialHoldArm
+TailcatTestDialHoldWait
+TailcatTestDialHoldRelease
+TailcatTestAcceptHoldArm
+TailcatTestAcceptHoldWait
+TailcatTestAcceptHoldRelease
+TailcatTestWaitingCloses
+TailcatTestGoroutines
+TailcatTestCallOrder
+TailcatTestFailNextDrops
+TailcatTestKeptConns
+TailcatTestForceRelay
+TailcatTestHandleLast
 # tsnet-test-hooks of lptr-transport: the Rust variables of the cfg flag
 # looptier_test_hooks.
 LPTR_TEST_TAILCAT_MAP_URL
