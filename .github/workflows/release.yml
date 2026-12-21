@@ -164,13 +164,14 @@ jobs:
           printf '%s\n' "$go_root/bin" >>"$GITHUB_PATH"
           printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$MACOS_FLOOR" >>"$GITHUB_ENV"
       # The build script of lptr-transport sets GOTOOLCHAIN from the go.mod
-      # file of the libtailscale submodule. It takes the toolchain line, else
-      # the go line. This step reads the same lines and shows that Go version. It
-      # also checks the Rust version and protoc, and it shows the awk of
-      # the runner.
+      # file of that crate. That file replaces the go.mod file of the
+      # libtailscale submodule in the build. The script takes the toolchain
+      # line, else the go line. This step reads the same lines and shows that
+      # Go version. It also checks the Rust version and protoc, and it shows
+      # the awk of the runner.
       - name: Check the build tools
         run: |
-          go_mod=third_party/libtailscale/go.mod
+          go_mod=crates/lptr-transport/go/go.mod
           want=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$go_mod")
           if [ -z "$want" ]; then
             want=$(awk '$1 == "go" { print $2; exit }' "$go_mod")
