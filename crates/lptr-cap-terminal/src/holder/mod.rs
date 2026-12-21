@@ -1838,6 +1838,17 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 #[cfg(feature = "test-util")]
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 
+/// The variable that names the file of the descriptor list at the entry of
+/// the load.
+///
+/// A test build reads it. The new image writes the four lines of
+/// [`FD_LIST_VAR`] into the file as the first step of [`resume`], before
+/// any other work. The line `kept` is empty. A test thus reads the open
+/// descriptors that a new image holds before its load starts. A release
+/// build never reads it.
+#[cfg(feature = "test-util")]
+pub const ENTRY_FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_ENTRY_FD_LIST";
+
 /// The variable that makes the new image of a restart open one descriptor
 /// of its own, with close-on-exec.
 ///
@@ -2018,7 +2029,16 @@ fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
 /// state pipe writes it too, with no kept number.
 #[cfg(feature = "test-util")]
 fn list_descriptors(kept: &[RawFd], resume_fd: RawFd) {
-    if let Some(path) = std::env::var_os(FD_LIST_VAR) {
+    write_descriptor_list(FD_LIST_VAR, kept, resume_fd);
+}
+
+/// Write the descriptor list into the file that the variable `var` names,
+/// with the kept numbers `kept` and the state pipe `resume_fd`.
+///
+/// The call writes nothing when the variable is not set.
+#[cfg(feature = "test-util")]
+fn write_descriptor_list(var: &str, kept: &[RawFd], resume_fd: RawFd) {
+    if let Some(path) = std::env::var_os(var) {
         let words = |fds: &[i32]| fds.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
         let mut kept = kept.to_vec();
         kept.sort_unstable();
@@ -2271,6 +2291,10 @@ pub unsafe fn resume(
     resume_fd: RawFd,
     keeper_pid: i32,
 ) -> Result<(), HolderError> {
+    // The list of the entry comes first, so it shows the descriptors that
+    // this image holds before any work of the load.
+    #[cfg(feature = "test-util")]
+    write_descriptor_list(ENTRY_FD_LIST_VAR, &[], resume_fd);
     #[cfg(feature = "test-util")]
     open_cloexec_hook();
     // The state pipe goes through the take as each descriptor of the

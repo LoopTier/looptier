@@ -2885,12 +2885,13 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
     );
 }
 
-/// The open descriptors of a new image at the start of its load.
+/// The open descriptors of a new image at the entry of its load.
 ///
 /// A probe start runs `holder run --resume-fd 21 --keeper-pid 1` with the
-/// descriptor list. Descriptor 21 is closed, so the take refuses it, and
-/// the refusal writes the list. The Go runtime of the embedded overlay
-/// opens its descriptors before `main`, so they are in the list.
+/// list of the entry. The new image writes that list as the first step of
+/// its load, before any other work. Descriptor 21 is closed, so the take
+/// then refuses it. The Go runtime of the embedded overlay opens its
+/// descriptors before `main`, so they are in the list.
 async fn open_descriptors_at_the_load() -> Vec<i32> {
     let probe = TempDir::new().expect("the probe folder must exist");
     let list = probe.path().join("probe-fds.txt");
@@ -2898,7 +2899,7 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
         .arg("--data-dir")
         .arg(probe.path())
         .args(["holder", "run", "--resume-fd", "21", "--keeper-pid", "1"])
-        .env("LPTR_TEST_HOLDER_FD_LIST", &list)
+        .env("LPTR_TEST_HOLDER_ENTRY_FD_LIST", &list)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -2935,9 +2936,11 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
 /// refuses the load with one error line: the low number is not open, with
 /// `restart_failed`. It exits 1, and no holder serves the folder.
 ///
-/// Falsification: let the resume build its runtime before the take. The
-/// runtime then holds the low number with close-on-exec, and the take
-/// refuses it for that flag. The assertion on the error line goes RED.
+/// Falsification: let the resume build its runtime before the take, also
+/// before the take of the state pipe. The probe lists the descriptors
+/// before that runtime, so the low number stays the same. The runtime
+/// then holds the low number with close-on-exec, and the take refuses it
+/// for that flag. The assertion on the error line goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     let open_at_probe = open_descriptors_at_the_load().await;
