@@ -644,8 +644,8 @@ impl Holder {
         #[cfg(test)]
         tests::pause_before_start_blocking(&name);
         // The clock read comes before the start. The program can write a
-        // time during the start call, and that time is then never before
-        // the start time of the session.
+        // time during the start call. That time is then never before the
+        // start time of the session.
         let created = now_millis();
         let pane = match &request.program {
             Some(program) => Pane::start_program(&shell, program, &cwd, request.cols, request.rows),
