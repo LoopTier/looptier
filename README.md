@@ -2,7 +2,7 @@
 
 Cross-platform, decentralized device connection and remote control tool.
 
-LoopTier gives remote desktop, terminal, file, clipboard, and agent access between
+LoopTier gives terminal, file, clipboard, and agent access between
 the devices of one user. The transport layer makes devices reachable. LoopTier owns
 device identity, trust, authorization, and end-to-end encryption in the application
 layer.
@@ -41,17 +41,19 @@ The oldest macOS for `lptr` is macOS 13, the floor of Go 1.27.
 The secure channel uses the `aws-lc-rs` crypto provider. Its build needs a C
 compiler on the host. It needs no cmake and no bindgen.
 
-No shipped build uses `--all-features`. Two features of `lptr-transport` serve
-its tests alone: `tsnet-test-hooks` and `close-test-hooks`. Cargo offers no way
-to keep a feature out of `--all-features`. That flag therefore puts both test
-hooks into the binary. Build a release artifact with the default features. The
-evidence runs use the default features and the feature-off sets.
+No shipped build uses `--all-features`. Three features of `lptr-transport` serve
+tests alone: `tsnet-test-hooks`, `close-test-hooks`, and `easytier-test-hooks`.
+Other crates have test features with the names `test-hooks` and `test-util`.
+Cargo offers no way to keep a feature out of `--all-features`. That flag
+therefore puts the test hooks into the binary. Build a release artifact with the
+default features. The evidence runs use the default features and the feature-off
+sets.
 
 The integration tests need the headscale test fixture. The tests read the
 `HEADSCALE_PATH` environment variable first. They then look for
-`~/.cache/looptier-test/net-env/headscale`. The pinned version is v0.29.3. An
-absent fixture fails the test suite. The failure is loud by design, because a
-skip hides the overlay tests on a broken host.
+`~/.cache/looptier-test/net-env/headscale`. An absent fixture fails the test
+suite. The failure is loud by design, because a skip hides the overlay tests on
+a broken host.
 
 ## Versions
 
@@ -86,14 +88,6 @@ The identity file is `identity/identity.toml` in the data directory. It carries
 the schema version 2 and the name of the signer. It also carries the public
 key, the display name, and the creation time. The software signer stores its
 private key in that file. Another signer holds the key itself and writes none.
-
-### An old identity
-
-The service refuses an identity file of the retired version 1. It creates no
-key, and it converts no key. Move three items away and start the service again:
-the `identity` directory, `trust.json`, and `paths.json`. The network profiles
-stay. The service then creates a new identity with a new Point ID. Link every
-device again after that move.
 
 ## Data directory
 
