@@ -35,7 +35,6 @@ import "C"
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,9 +96,9 @@ var serverCloses atomic.Int64
 
 // trackedNode holds the overlay state of one embedded node.
 type trackedNode struct {
-	// logFile is the write end of the log route of the host program,
-	// or nil.
-	logFile *os.File
+	// route is the log route of the host program, or nil. It owns the
+	// write end of the pipe.
+	route *logRoute
 	// cancel ends the context of the up call in flight, or nil.
 	cancel context.CancelFunc
 	// phase is the lifecycle position of the node. A close reads it
@@ -279,8 +278,8 @@ func finishDeferredClose(t *trackedNode, s *server) {
 	// server and the close of the log file. A test then reads the last
 	// lines of the teardown while the log route stands open.
 	holdDeferredLogClose()
-	if t.logFile != nil {
-		t.logFile.Close()
+	if t.route != nil {
+		t.route.close()
 		noteLogFileClosed()
 	}
 }
@@ -378,18 +377,23 @@ func serverPresent(sd C.int) bool {
 // therefore reads the phase under the record lock. It stops before
 // open when the node left that phase.
 //
-// open builds the log file, and route installs the loggers of the
+// open builds the log route, and route installs the loggers of the
 // server. The function calls open only when the phase allows the
 // install and the server table still holds sd. The descriptor of a
 // closed node therefore never becomes a file. A nil result of open
 // means "no file": route then installs the discard logger.
 //
-// The function closes the log file of an earlier call under the same
-// two locks, so a second call on one node leaves one file only.
+// The function closes the log route of an earlier call. A second call on
+// one node thus leaves one file only. That close can wait for its reader.
+// It therefore runs after the release of both locks.
 //
 // It returns 0 on success, EBUSY for a node that left the created
 // phase, and EBADF for an unknown server.
-func installLogFile(sd C.int, open func() *os.File, route func(*server, *os.File)) C.int {
+func installLogFile(sd C.int, open func() *logRoute, route func(*server, *logRoute)) C.int {
+	var earlier *logRoute
+	// The deferred calls run in the reverse order. This close is thus the
+	// last one, and it holds no lock.
+	defer func() { earlier.close() }()
 	trackedNodes.mu.Lock()
 	defer trackedNodes.mu.Unlock()
 	if t := trackedNodes.m[sd]; t != nil && t.phase != phaseCreated {
@@ -401,13 +405,11 @@ func installLogFile(sd C.int, open func() *os.File, route func(*server, *os.File
 	if s == nil {
 		return C.EBADF
 	}
-	f := open()
-	route(s, f)
+	r := open()
+	route(s, r)
 	t := trackedLocked(sd)
-	if t.logFile != nil {
-		t.logFile.Close()
-	}
-	t.logFile = f
+	earlier = t.route
+	t.route = r
 	return 0
 }
 
@@ -556,8 +558,9 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // of the server beside such a dial can leave an endpoint open. gVisor
 // states that rule for the netstack (stack.go:1903). The call of the
 // host program still stays bounded. The drain bound ends the wait of
-// this function. The close deadline of the daemon bounds the whole
-// FFI call.
+// this function. The close of the log route waits routeCloseBound at
+// most for its reader. The close deadline of the daemon bounds the
+// whole FFI call.
 //
 // It returns 0 on success and -1 when the close of the server failed.
 // A close that the last dial of the node takes returns 0. The close of
@@ -584,10 +587,10 @@ func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 			rc = -1
 		}
 	}
-	if !deferred && t.logFile != nil {
+	if !deferred && t.route != nil {
 		// The deferred close writes its own lines into the log file.
 		// The goroutine of that close therefore closes the file.
-		t.logFile.Close()
+		t.route.close()
 		noteLogFileClosed()
 	}
 	return rc

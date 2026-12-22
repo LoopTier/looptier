@@ -83,8 +83,10 @@ func TsnetLogUploadDisabled() C.int {
 // the scrub, and the log record of the host program. This function
 // therefore sets both loggers.
 //
-// The function writes each line with one call, so two goroutines
-// cannot mix the text and the line end of one line.
+// The route of the node is a logRoute, as the route of a tunnel server
+// is. A reader that does not read therefore never blocks the node. The
+// route writes each line with one call. Two goroutines therefore cannot
+// mix the text and the line end of one line.
 //
 // The Go runtime owns the descriptor after the call. TsnetCloseAlways
 // closes the file, so the reader of the other pipe end sees the end of
@@ -109,28 +111,24 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 	// descriptor of a node that a close already took must never become
 	// a Go file: the caller owns that descriptor and closes it itself.
 	made := false
-	open := func() *os.File {
-		if fd < 0 {
-			return nil
-		}
-		f := os.NewFile(uintptr(fd), "logfd")
-		made = f != nil
+	open := func() *logRoute {
+		r := newLogRoute(fd)
+		made = r != nil
 		if made {
 			// The test build counts the files of the overlay. A test
 			// of a rejected install asserts that the count stands.
 			noteLogFileCreated()
 		}
-		return f
+		return r
 	}
-	route := func(s *server, f *os.File) {
-		if f == nil {
+	route := func(s *server, r *logRoute) {
+		if r == nil {
 			s.s.Logf = logger.Discard
 			s.s.UserLogf = logger.Discard
 			return
 		}
-		write := fileLogf(f)
-		s.s.Logf = write
-		s.s.UserLogf = write
+		s.s.Logf = r.nodeLogf
+		s.s.UserLogf = r.nodeLogf
 	}
 	if rc := installLogFile(sd, open, route); rc != 0 {
 		return rc
@@ -141,17 +139,6 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 		return C.EBADF
 	}
 	return 0
-}
-
-// fileLogf gives a logger that writes each line to f.
-//
-// The logger writes each line with one call. Two goroutines then
-// cannot mix the text and the line end of one line. Each line passes
-// cleanLogLine first.
-func fileLogf(f *os.File) logger.Logf {
-	return func(format string, args ...any) {
-		io.WriteString(f, cleanLogLine(fmt.Sprintf(format, args...))+"\n")
-	}
 }
 
 // cleanLogLine removes the line end of one log line, and it escapes
@@ -333,9 +320,9 @@ const routeSendBound = 100 * time.Millisecond
 // In that time, the writer writes the lines of the queue.
 const routeCloseBound = time.Second
 
-// logRoute is the log file of one tunnel server.
+// logRoute is the log file of one tunnel server or of one node.
 //
-// A log line never blocks the tunnel. A call of the route puts the
+// A log line never blocks its owner. A call of the route puts the
 // line into a queue. One writer goroutine writes the queue to the
 // file. The route therefore holds no lock during a write to the pipe.
 //
@@ -372,7 +359,7 @@ func newLogRoute(fd C.int) *logRoute {
 	// A descriptor that refuses the mode stays blocking. The route
 	// works the same, but a close leaves a waiting write to the reader.
 	syscall.SetNonblock(int(fd), true)
-	f := os.NewFile(uintptr(fd), "tunnel-log")
+	f := os.NewFile(uintptr(fd), "log-route")
 	if f == nil {
 		return nil
 	}
@@ -415,10 +402,18 @@ func (r *logRoute) run() {
 	}
 }
 
-// write puts one line into the queue, unless it holds a secret.
+// write puts one line of the tunnel into the queue, unless it holds a
+// secret.
 func (r *logRoute) write(text string) {
-	line, ok := keptLogLine(text)
-	if !ok || r == nil {
+	if line, ok := keptLogLine(text); ok {
+		r.enqueue(line)
+	}
+}
+
+// enqueue puts one clean line into the queue. A line that finds no room
+// inside routeSendBound is dropped and counted.
+func (r *logRoute) enqueue(line string) {
+	if r == nil {
 		return
 	}
 	if r.failed.Load() {
@@ -448,9 +443,17 @@ func (r *logRoute) write(text string) {
 	}
 }
 
-// logf gives the route as a logger.
+// logf gives the route as a logger of the tunnel.
 func (r *logRoute) logf(format string, args ...any) {
 	r.write(fmt.Sprintf(format, args...))
+}
+
+// nodeLogf gives the route as the logger of a node.
+//
+// Each line passes cleanLogLine. The scrub of the tunnel does not read
+// it. The host program removes the secrets of a node from its log.
+func (r *logRoute) nodeLogf(format string, args ...any) {
+	r.enqueue(cleanLogLine(fmt.Sprintf(format, args...)))
 }
 
 // close closes the file of the route. The reader of the other pipe

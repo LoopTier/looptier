@@ -1512,8 +1512,9 @@ fn a_log_line_of_a_node_holds_no_nul_byte() {
     );
 }
 
-// SAFETY: `tailscale_new` and `TsnetCloseAlways` are exports of the
-// archive that take no pointer. `TsnetSetLogFDTracked` takes a node and
+// SAFETY: `tailscale_new`, `TsnetCloseAlways`, and
+// `TsnetTestRouteDroppedLines` are exports of the archive that take no
+// pointer. `TsnetSetLogFDTracked` takes a node and
 // a descriptor that it owns after a success. `TsnetTestNodeLogLine`
 // reads `n` bytes at `text`.
 unsafe extern "C" {
@@ -1528,6 +1529,7 @@ unsafe extern "C" {
         n: std::os::raw::c_int,
     ) -> std::os::raw::c_int;
     fn TsnetCloseAlways(sd: std::os::raw::c_int) -> std::os::raw::c_int;
+    fn TsnetTestRouteDroppedLines() -> std::os::raw::c_int;
 }
 
 /// A line through the installed log route of a node holds no NUL
@@ -1577,6 +1579,141 @@ fn a_line_through_the_route_of_a_node_holds_no_nul_byte() {
         text.lines().any(|l| l == "[v\\x00JSON]1{\"Hostinfo\":{}}"),
         "the route must write the escaped line: {text}"
     );
+}
+
+/// The longest time of all lines that fill the log route of a node.
+///
+/// One line of a full route waits 100 ms at most. The limit is far
+/// above that bound, so a busy host passes too.
+const FILL_LIMIT: Duration = Duration::from_secs(30);
+
+/// The longest time of one node close with a full log pipe.
+///
+/// The close of a route waits 1 s at most for its writer.
+const FULL_CLOSE_LIMIT: Duration = Duration::from_secs(15);
+
+/// The count of lines that fill a log route in each case.
+///
+/// The lines have 1000 bytes each. A pipe holds 64 KiB, and the queue
+/// of a route holds 64 lines.
+const FILL_LINES: usize = 1_000;
+
+/// Give the count of the lines that a full log route dropped.
+fn route_dropped_lines() -> c_int {
+    // SAFETY: the call takes no argument and reads one count.
+    unsafe { TsnetTestRouteDroppedLines() }
+}
+
+/// Write one line through the installed logger of a node.
+fn node_log_line(sd: c_int, line: &str) {
+    // SAFETY: the pointer names `line.len()` readable bytes.
+    let rc = unsafe { TsnetTestNodeLogLine(sd, line.as_ptr().cast(), line.len() as c_int) };
+    assert_eq!(rc, 0, "the node must have a logger");
+}
+
+/// Write lines through the logger of a node until its route drops one.
+///
+/// The lines run on a thread. A line that blocks its writer then fails
+/// the test at [`FILL_LIMIT`].
+fn fill_node_route(sd: c_int, line: &str) {
+    let drops = route_dropped_lines();
+    let line = line.to_owned();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..FILL_LINES {
+            if route_dropped_lines() > drops {
+                break;
+            }
+            node_log_line(sd, &line);
+        }
+    });
+    assert!(
+        wait_until(FILL_LIMIT, || writer.is_finished()),
+        "a log line of a node must not wait for the reader"
+    );
+    writer.join().expect("the writer must not panic");
+    assert!(
+        route_dropped_lines() > drops,
+        "a route with a full pipe must count a dropped line"
+    );
+}
+
+/// A log reader that reads nothing blocks no log line of a node.
+///
+/// The reader holds the pipe and reads nothing. The test writes lines
+/// through the logger of the node until the pipe and the queue are
+/// full. Each line returns, and the drop count of the route goes up. After
+/// the reader starts to read, a new line arrives whole. That line holds
+/// the text of a node key. The node route keeps such a line, because the
+/// host program removes the secrets of a node. The close of the node
+/// gives the reader its end of file. A second node with a full pipe
+/// closes inside a bound.
+///
+/// Falsification: let the logger of the node write to the file itself.
+/// The line that finds a full pipe then waits, and the assertion on the
+/// writer goes RED.
+#[test]
+fn a_full_log_pipe_blocks_no_log_line_of_a_node() {
+    use std::io::BufRead;
+
+    let start = || {
+        // SAFETY: the call takes no argument and makes one node.
+        let sd = unsafe { tailscale_new() };
+        let (read, write) = pipe_pair();
+        // SAFETY: the node exists, and the write end moves to the node.
+        assert_eq!(unsafe { TsnetSetLogFDTracked(sd, write) }, 0);
+        (sd, read)
+    };
+    let filler = "x".repeat(1_000);
+    let (sd, read) = start();
+    fill_node_route(sd, &filler);
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        // SAFETY: the read end is open, and this thread owns it.
+        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(read) };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let marker = format!("nodekey:{} {}", "a1".repeat(32), "m".repeat(900));
+    let deadline = Instant::now() + FILL_LIMIT;
+    let mut seen = Vec::new();
+    while !seen.contains(&marker) && Instant::now() < deadline {
+        node_log_line(sd, &marker);
+        while Instant::now() < deadline
+            && let Ok(line) = rx.recv_timeout(Duration::from_millis(100))
+        {
+            seen.push(line);
+        }
+    }
+    assert!(
+        seen.contains(&marker),
+        "a new line must arrive after the reader reads"
+    );
+    assert!(
+        seen.iter().all(|line| *line == filler || *line == marker),
+        "each line must arrive whole"
+    );
+    // SAFETY: the call takes one number.
+    assert_eq!(unsafe { TsnetCloseAlways(sd) }, 0, "the node must close");
+    assert!(
+        wait_until(CLEANUP_WAIT, || reader.is_finished()),
+        "the close of the node must give the end of file"
+    );
+    reader.join().expect("the reader must not panic");
+
+    let (sd, read) = start();
+    fill_node_route(sd, &filler);
+    let closing = std::thread::spawn(move || {
+        // SAFETY: the call takes one number.
+        unsafe { TsnetCloseAlways(sd) }
+    });
+    assert!(
+        wait_until(FULL_CLOSE_LIMIT, || closing.is_finished()),
+        "a full pipe must not hold the close of a node"
+    );
+    assert_eq!(closing.join().expect("the close must not panic"), 0);
+    close_fd(read);
 }
 
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`

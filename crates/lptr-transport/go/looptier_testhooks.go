@@ -1494,8 +1494,8 @@ func noteRouteDroppedLine() {
 	routeDroppedLines.Add(1)
 }
 
-// TsnetTestRouteDroppedLines reports the count of log lines that a
-// tunnel route dropped because its pipe and its queue were full.
+// TsnetTestRouteDroppedLines reports the count of log lines that the
+// routes dropped because a pipe and its queue were full.
 //
 // A test of a reader that reads nothing reads the count. A count of
 // zero shows that the route never filled, so the test proves nothing.
@@ -1543,9 +1543,9 @@ func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 	if err != nil {
 		return C.EBADF
 	}
-	f := os.NewFile(uintptr(dup), "test-log")
-	defer f.Close()
-	fileLogf(f)("%s", C.GoBytes(unsafe.Pointer(text), n))
+	r := newLogRoute(C.int(dup))
+	defer r.close()
+	r.nodeLogf("%s", C.GoBytes(unsafe.Pointer(text), n))
 	return 0
 }
 

@@ -2495,8 +2495,8 @@ fn push_cause(ring: &mut VecDeque<String>, line: String) {
 /// The route covers both loggers of the node: the backend logger, and
 /// the user logger that carries the backend state lines and the
 /// authentication URL. The overlay function `TsnetSetLogFDTracked`
-/// sets both, wraps the file descriptor in an `os.File`, and writes
-/// each line with one call. The Go runtime owns the descriptor after
+/// sets both. It gives the file descriptor to a bounded log route, which
+/// writes each line with one call. The Go runtime owns the descriptor after
 /// the call, so this function gives the write end away and keeps no
 /// copy.
 ///
@@ -2525,6 +2525,9 @@ fn push_cause(ring: &mut VecDeque<String>, line: String) {
 ///    documentation states the same rule. The c-archive build
 ///    installs the Go `SIGPIPE` handler at global constructor time, so
 ///    the rule holds in this process.
+/// 3. The log route of the overlay holds a queue of its own. A reader
+///    that gets no processor time costs the node one short wait. The
+///    route then drops each line that finds the queue full.
 ///
 /// A descriptor of -1 makes the node discard both logs. The function
 /// falls back to that value when it cannot build the route.
@@ -2575,8 +2578,8 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
             drain_node_log(reader, &log, &sender);
         });
     if let Err(e) = spawned {
-        // Without a reader the pipe would fill and the node would
-        // block on its own log. Send the node back to the discard
+        // Without a reader the route would drop each line of the node
+        // after a short wait. Send the node back to the discard
         // logger. The overlay closes the log file, so the sink thread
         // ends with the queue.
         tracing::debug!(target: "lptr::tsnet", "the node log reader did not start: {e}");
@@ -5379,11 +5382,10 @@ mod tests {
     /// `TsnetSetLogFDTracked` tests the server table and installs the
     /// file under both table locks, so a close of the node stands
     /// either before the install or after it. The two calls of this
-    /// test name the two ends of that rule: the second call must close
-    /// the file of the first one under the lock, and a call after the
-    /// close must report EBADF and make no file of its own. A file
-    /// that no record owns would stay open for the life of the
-    /// process.
+    /// test name the two ends of that rule. The second call must close
+    /// the file of the first one. A call after the close must report
+    /// EBADF and make no file of its own. A file that no record owns
+    /// would stay open for the life of the process.
     ///
     /// The test drives the FFI seam directly. The join path attaches
     /// the route inside the constructor, before any other thread can
