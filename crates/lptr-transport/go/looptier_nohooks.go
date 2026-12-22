@@ -1,6 +1,6 @@
 //go:build !looptier_testhooks
 
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 // The empty test hooks of the libtailscale overlay.
 //

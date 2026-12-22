@@ -23,7 +23,7 @@ exclude = ["vendor/zeroconf", "vendor/easytier-core", "vendor/signal-hook-regist
 version = "0.1.0-rc.4"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -24,7 +24,7 @@
 #             SHA-256 of the four archives that it names
 #
 # Each archive holds one folder lptr-<version>-<target>. It holds lptr,
-# lptr.1, LICENSE-APACHE, LICENSE-MIT, NOTICE, THIRD-PARTY.md, and the
+# lptr.1, LICENSE-APACHE, NOTICE, THIRD-PARTY.md, and the
 # folder completions. That folder holds lptr.bash, lptr.fish, and _lptr. The members
 # are in byte order of their names, with no "./" prefix. lptr and each
 # folder have the mode 755, and each other file has 644. The owner and
@@ -70,7 +70,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
 formula_targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 # The text files of the tree in each archive.
-licenses="LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY.md"
+licenses="LICENSE-APACHE NOTICE THIRD-PARTY.md"
 
 stop() {
     printf 'package: %s\n' "$1" >&2
@@ -189,7 +189,7 @@ for target in $targets; do
         chmod 644 "$stage/$folder/$name"
     done
     members=$(printf '%s\n' "$folder/" "$folder/completions/" "$folder/lptr" "$folder/lptr.1" \
-        "$folder/LICENSE-APACHE" "$folder/LICENSE-MIT" "$folder/NOTICE" "$folder/THIRD-PARTY.md" \
+        "$folder/LICENSE-APACHE" "$folder/NOTICE" "$folder/THIRD-PARTY.md" \
         "$folder/completions/lptr.bash" "$folder/completions/lptr.fish" "$folder/completions/_lptr" |
         LC_ALL=C sort | sed -e 's|/$||')
     # A member name holds no space, so the split of the list is safe.

@@ -41,7 +41,7 @@ class Lptr < Formula
       sha256 "@SHA256_x86_64-unknown-linux-gnu@"
     end
   end
-  license any_of: ["MIT", "Apache-2.0"]
+  license "Apache-2.0"
 
   def install
     bin.install "lptr"

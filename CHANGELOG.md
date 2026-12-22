@@ -22,3 +22,4 @@ Its form follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A status overview with a JSON form and a watch form (`lptr status`).
 - Completion scripts for bash, zsh, and fish (`lptr completions`).
 - `lptr --version` prints the version and the commit of the build.
+- The license of the project is Apache-2.0.

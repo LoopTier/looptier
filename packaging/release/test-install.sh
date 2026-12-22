@@ -494,7 +494,7 @@ case \${1:-} in
 esac
 EOF
     chmod 755 "$r_stage/$r_folder/lptr" || return 1
-    for file in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY.md; do
+    for file in LICENSE-APACHE NOTICE THIRD-PARTY.md; do
         printf 'A test file.\n' >"$r_stage/$r_folder/$file" || return 1
     done
     printf '.TH LPTR 1\n.\\" The manual page of the archive of %s\n' "$r_target" \
@@ -538,7 +538,7 @@ EOF
             ;;
         link:*)
             rm "$r_stage/$r_folder/${r_kind#*:}" &&
-                ln -s "$r_stage/$r_folder/LICENSE-MIT" "$r_stage/$r_folder/${r_kind#*:}" &&
+                ln -s "$r_stage/$r_folder/LICENSE-APACHE" "$r_stage/$r_folder/${r_kind#*:}" &&
                 tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder"
             ;;
         fifo:*)

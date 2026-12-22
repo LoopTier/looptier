@@ -122,7 +122,7 @@ make_inputs() {
         printf 'the lptr file of %s\n' "$target" >"$dir/build/lptr-$target/lptr" || return 1
         chmod 644 "$dir/build/lptr-$target/lptr" || return 1
     done
-    for name in LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY.md install.sh; do
+    for name in LICENSE-APACHE NOTICE THIRD-PARTY.md install.sh; do
         cp "$root/$name" "$dir/tree/$name" || return 1
     done
     cp "$root/packaging/homebrew/lptr.rb.in" "$dir/tree/packaging/homebrew/lptr.rb.in" || return 1
@@ -159,7 +159,6 @@ expected_listing() {
     cat <<EOF
 drwxr-xr-x 0/0 2023-11-14 22:13 $folder/
 -rw-r--r-- 0/0 2023-11-14 22:13 $folder/LICENSE-APACHE
--rw-r--r-- 0/0 2023-11-14 22:13 $folder/LICENSE-MIT
 -rw-r--r-- 0/0 2023-11-14 22:13 $folder/NOTICE
 -rw-r--r-- 0/0 2023-11-14 22:13 $folder/THIRD-PARTY.md
 drwxr-xr-x 0/0 2023-11-14 22:13 $folder/completions/
@@ -215,7 +214,7 @@ each_member_holds_its_input() {
         fi
         x=$dir/x-$target/$folder
         for pair in "lptr:$dir/build/lptr-$target/lptr" "LICENSE-APACHE:$root/LICENSE-APACHE" \
-            "LICENSE-MIT:$root/LICENSE-MIT" "NOTICE:$root/NOTICE" "THIRD-PARTY.md:$root/THIRD-PARTY.md"; do
+            "NOTICE:$root/NOTICE" "THIRD-PARTY.md:$root/THIRD-PARTY.md"; do
             if ! cmp -s "$x/${pair%%:*}" "${pair#*:}"; then
                 why="$target: ${pair%%:*} differs from its input"
                 return 1
