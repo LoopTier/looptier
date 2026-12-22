@@ -12,19 +12,22 @@ the targets of the build matrix in .github/workflows/release.yml:
 
 - The Rust crates: the normal dependencies of the package lptr with the
   default features, from "cargo tree". A crate that only a build script
-  uses runs at build time, so it is not in the list. The same rule holds
-  for a procedural macro, which runs inside the compiler.
+  uses runs at build time, so it is not in the list.
+- The procedural macros of these crates, with the crates that they link.
+  A macro runs inside the compiler, and the code that it writes is in the
+  program. "cargo tree" selects these crates for the system that runs the
+  script. So make the list on Linux.
 - The Rust standard library, with the crates that it links.
 - The Go modules of the packages that the c-archive links, from
   "go list -deps". The script uses the staged source, the module file,
   and the build tags of crates/lptr-transport/build.rs.
 - The Go standard library and runtime.
+- The web code and the fonts inside the Go modules.
 
 The license texts come from the source of each component. The file
 third-party.json beside this script records each exception:
 
-  license        the license expression of a crate that names none, or the
-                 one license that the archive takes from an offer
+  license        the license expression of a crate that names none
   texts          texts for a component whose source holds none.
                  "licenses/..." is a file beside this script, "tree:" starts
                  at the source tree, and "source:" at the component.
@@ -33,11 +36,23 @@ third-party.json beside this script records each exception:
                  that the program holds
   unused         license files of parts that the program does not hold
   xml_copyright  protocol files whose <copyright> element is a notice
+  embeds         each file that a Go module embeds, with its origin
 
-The script stops when a component has no text for its license, when a
-crate holds a license file below its top folder that no record names, or
-when a record names no component. A new version of a recorded component
-needs a new look at its record.
+The key "web" of the record lists the web code and the fonts that such
+files hold. The key "in" of an entry names the Go module.
+
+The script stops in each of these cases:
+
+- A component has no text for its license.
+- A crate holds a license file below its top folder that no record names.
+- A Go module embeds a file that no record names.
+- A record names no component.
+
+So a new version of a recorded component needs a new look at its record.
+
+A crate that offers a choice gives the text of the license that the
+archive uses. Another text of the crate can hold a copyright line that no
+used text holds. The list then has that text also.
 
 Exit codes:
   0  the script wrote the file, or the file is up to date (--check)
@@ -71,7 +86,21 @@ GO_TARGETS = {
 # offers with its text.
 PREFERENCE = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Zlib"]
 LICENSE_NAME = re.compile(
-    r"(^|[-_.])(licen[cs]es?|copying|copyright|notices?|unlicense|patents)([-_.]|$)", re.I
+    r"(^|[-_.])(licen[cs]es?|copying|copyright|notices?|unlicense|patents)([-_.]|$)"
+    r"|third[-_]?party",
+    re.I,
+)
+# A line that names a copyright owner. A template line of a license names
+# none, and the Free Software Foundation owns only the text of its license.
+COPYRIGHT_LINE = re.compile(
+    r"^[ \t#*/>-]*((?:Copyright|COPYRIGHT)[ \t]+(?:\([cC]\)|©|\d|by\b|[A-Z][a-z]).*"
+    r"|(?:\([cC]\)|©)[ \t]*\d{4}.*)$",
+    re.M,
+)
+NO_OWNER = re.compile(
+    r"yyyy|19yy|<year>|\[year\]|<name|copyright (license|notice|rights|holder)"
+    r"|free software foundation",
+    re.I,
 )
 # A file with one of these endings is code or configuration.
 CODE_ENDINGS = (".rs", ".go", ".c", ".h", ".yml", ".yaml", ".py", ".sh", ".json", ".toml", ".tmpl")
@@ -103,6 +132,10 @@ class Component:
         # The licenses of the parts that the used license does not name.
         self.part_licenses = []
         self.reason = ""
+        # The files that a Go module embeds, from the module folder.
+        self.embedded = set()
+        # The number of unused texts that stay for a copyright line.
+        self.extra = 0
 
     @property
     def key(self):
@@ -122,7 +155,8 @@ def identify(text):
             found.add("Apache-2.0 WITH LLVM-exception")
         else:
             found.add("Apache-2.0")
-    if "permission is hereby granted, free of charge, to any person obtaining a copy" in t:
+    # The Unicode license and the OFL grant data files and fonts, not software.
+    if re.search(r"free of charge, to any person obtaining a copy (?!of (data files|the font))", t):
         if "permission notice" in t:
             found.add("MIT")
         else:
@@ -145,11 +179,23 @@ def identify(text):
         ("gnu general public license version 2, june 1991", "GPL-2.0"),
         ("community data license agreement - permissive - version 2.0", "CDLA-Permissive-2.0"),
         ("cc0 1.0 universal", "CC0-1.0"),
+        ("sil open font license version 1.1", "OFL-1.1"),
+        ("apple public source license version 2.0", "APSL-2.0"),
         ("do what the fuck you want to public license", "WTFPL"),
     ):
         if phrase in t:
             found.add(name)
     return found
+
+
+def copyright_lines(text):
+    """Return the copyright lines of a text, without their form."""
+    found = set()
+    for line in COPYRIGHT_LINE.findall(text):
+        if not NO_OWNER.search(line):
+            line = re.sub(r"copyright|\(c\)|©|all rights reserved", " ", line, flags=re.I)
+            found.add(" ".join(re.findall(r"[\w@]+", line.lower())))
+    return found - {""}
 
 
 def base(name):
@@ -275,6 +321,10 @@ def fill(component, top, below, record, tree):
     """Read the texts of a component and choose its license."""
     record = record or {}
     parts, unused = record.get("parts", {}), record.get("unused", {})
+    embeds = set(record.get("embeds", {}))
+    if embeds != component.embedded:
+        raise Failure("the record and the source differ for the embedded files "
+                      + ", ".join(sorted(embeds ^ component.embedded)))
     for path in list(parts) + list(unused):
         if path not in below and path not in top:
             raise Failure(f"the record names {path}, and the source holds no such license file")
@@ -289,18 +339,19 @@ def fill(component, top, below, record, tree):
             raise Failure(f"the recorded text {entry} is missing")
         own.append((path.name, read_text(path)))
     own = [(label, text) for label, text in own if text]
+    left_out = []
     have = set().union(*(identify(text) for _, text in own)) if own else set()
 
-    # The record can select one license of the offer of the crate.
     expression = component.license or record.get("license")
     if expression:
         expression_tree = parse(expression)
-        used = choose(parse(record.get("license") or expression), have)
+        used = choose(expression_tree, have)
         if used is None:
             raise Failure(f"no license text for {expression}")
         # Leave out a text that belongs only to a license not used.
         refused = {base(n) for n in names(expression_tree)} - {base(n) for n in used}
-        own = [(la, te) for la, te in own if not identify(te) or not identify(te) <= refused]
+        left_out = [entry for entry in own if identify(entry[1]) and identify(entry[1]) <= refused]
+        own = [entry for entry in own if entry not in left_out]
     else:
         used = sorted(have)
         if not used:
@@ -309,7 +360,6 @@ def fill(component, top, below, record, tree):
     component.license = expression
     component.used = " AND ".join(used)
     component.texts = own
-    own_count = len(own)
 
     for path, what in sorted(parts.items()):
         component.texts.append((what, read_text(component.root / path)))
@@ -325,8 +375,15 @@ def fill(component, top, below, record, tree):
             notice = html.unescape(match.group(1)).strip()
             lines = [line.strip() for line in notice.splitlines()]
             component.texts.append((path.name, "\n".join(lines)))
-    in_parts = set().union(*(identify(text) for _, text in component.texts[own_count:]))
-    component.part_licenses = sorted(in_parts - {base(name) for name in used})
+    held = set().union(*(copyright_lines(text) for _, text in component.texts))
+    for label, text in left_out:
+        if copyright_lines(text) - held:
+            held |= copyright_lines(text)
+            component.texts.append((f"{label}, for its copyright line", text))
+            component.extra += 1
+    in_texts = set().union(*(identify(text) for _, text in component.texts))
+    offered = {base(name) for name in names(parse(expression))} | {base(name) for name in used}
+    component.part_licenses = sorted(in_texts - offered)
     # LGPL-3.0 adds its terms to GPL-3.0, so both texts are necessary.
     if any("LGPL-3.0" in identify(text) for _, text in component.texts):
         component.texts.append(("GPL-3.0", read_text(HERE / "licenses/GPL-3.0.txt")))
@@ -357,10 +414,19 @@ def release_facts(tree):
     text = (tree / ".github/workflows/release.yml").read_text()
     targets = re.findall(r"- target: (\S+)\n\s+runner:", text)
     rust = re.search(r'RUST_VERSION: "([^"]+)"', text)
-    unknown = [t for t in targets if t not in GO_TARGETS]
-    if not targets or not rust or unknown:
-        raise Failure(f"release.yml: cannot read the targets or the Rust version {unknown}")
+    if sorted(targets) != sorted(GO_TARGETS):
+        raise Failure(f"release.yml: the build targets are {targets}, not {list(GO_TARGETS)}")
+    if not rust:
+        raise Failure("release.yml: cannot read the Rust version")
     return targets, rust.group(1)
+
+
+def build_tags(script, features):
+    """Return the Go build tags that build.rs passes for the features."""
+    pairs = re.findall(r'cfg!\(feature = "([^"]+)"\), "([^"]+)"', script)
+    if not pairs or len(pairs) != len(re.findall(r"cfg!\(\s*feature", script)):
+        raise Failure("build.rs: cannot read each build tag of the Go archive")
+    return ",".join(tag for feature, tag in pairs if feature in features)
 
 
 def rust_components(tree, targets, fetch):
@@ -375,27 +441,34 @@ def rust_components(tree, targets, fetch):
         if key in packages:
             raise Failure(f"two sources give the crate {' '.join(key)}")
         packages[key] = package
-    components, features = {}, set()
-    for target in targets:
+
+    def crates(target, edges):
         lines = run(
             ["cargo", "tree", *flags, *manifest, "--package", "lptr", "--target", target,
-             "--edges", "normal,no-proc-macro", "--prefix", "none", "--no-dedupe",
-             "--format", "{p}|{f}"],
+             "--edges", edges, "--prefix", "none", "--no-dedupe", "--format", "{p}|{f}"],
             tree,
         ).splitlines()
-        for line in sorted(set(filter(None, lines))):
+        found = {}
+        for line in filter(None, lines):
             words, feature_list = line.rsplit("|", 1)
             name, version = words.split()[:2]
-            package = packages[(name, version[1:])]
-            if name == "lptr-transport":
-                features.update(feature_list.split(","))
+            found[(name, version[1:])] = feature_list.split(",")
+        return found
+
+    components, features = {}, set()
+    for target in targets:
+        linked = crates(target, "normal,no-proc-macro")
+        features.update(*(f for (name, _), f in linked.items() if name == "lptr-transport"))
+        for key in sorted(crates(target, "normal")):
+            package = packages[key]
             if package["id"] in members:
                 continue
-            if (name, version) not in components:
-                components[(name, version)] = Component(
-                    "rust", name, version[1:], Path(package["manifest_path"]).parent,
+            kind = "rust" if key in linked else "macro"
+            if (kind, key) not in components:
+                components[(kind, key)] = Component(
+                    kind, *key, Path(package["manifest_path"]).parent,
                     package["license"], crate_url(package, tree))
-            components[(name, version)].targets.add(target)
+            components[(kind, key)].targets.add(target)
     return list(components.values()), features
 
 
@@ -410,6 +483,17 @@ def crate_url(package, tree):
     return f"{url.split('?')[0]}, commit {commit[:7]}"
 
 
+def fetch_std(record, folder):
+    """Let cargo download the crates of the Rust standard library."""
+    folder.mkdir()
+    (folder / "lib.rs").write_text("")
+    lines = [f'{name} = "={number}"\n' for name, number in record["crates"].items()]
+    (folder / "Cargo.toml").write_text(
+        '[package]\nname = "std-crates"\nversion = "0.0.0"\nedition = "2021"\n'
+        '[lib]\npath = "lib.rs"\n[workspace]\n[dependencies]\n' + "".join(lines))
+    run(["cargo", "fetch", "--manifest-path", folder / "Cargo.toml"], folder)
+
+
 def std_components(record, version, targets):
     if record["version"] != version:
         raise Failure(
@@ -420,7 +504,7 @@ def std_components(record, version, targets):
     for name, number in record["crates"].items():
         root = next((s / f"{name}-{number}" for s in sources if (s / f"{name}-{number}").is_dir()), None)
         if root is None:
-            raise Failure(f"the cargo cache has no source of {name} {number}")
+            raise Failure(f"the cargo cache has no source of {name} {number}; use --fetch")
         license = re.search(r'^license = "([^"]+)"', (root / "Cargo.toml").read_text(), re.M)
         result.append(Component("rust-std", name, number, root, license and license.group(1),
                                 f"https://crates.io/crates/{name}/{number}", targets))
@@ -440,10 +524,9 @@ def go_components(tree, targets, features, fetch, stage):
         shutil.copyfile(path, stage / path.name)
     go_mod = (stage / "go.mod").read_text()
     go = re.search(r"^toolchain go(\S+)", go_mod, re.M) or re.search(r"^go (\S+)", go_mod, re.M)
-    pairs = re.findall(r'cfg!\(feature = "([^"]+)"\), "([^"]+)"', (crate / "build.rs").read_text())
-    if not go or not pairs:
-        raise Failure("cannot read the Go version or the build tags of lptr-transport")
-    tags = ",".join(tag for feature, tag in pairs if feature in features)
+    if not go:
+        raise Failure("go.mod: cannot read the Go version")
+    tags = build_tags((crate / "build.rs").read_text(), features)
     env = {"CGO_ENABLED": "1", "GOTOOLCHAIN": f"go{go.group(1)}", "GOFLAGS": "-mod=readonly",
            "GOARM": "7", "GOWORK": "off"}
     if not fetch:
@@ -452,7 +535,7 @@ def go_components(tree, targets, features, fetch, stage):
                   "third_party/libtailscale"], tree).split()[2]
     goroot = Path(run(["go", "env", "GOROOT"], stage, env).strip())
     form = ("{{if .Standard}}std||{{else}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Dir}}"
-            "{{end}}|{{.Dir}}")
+            "{{end}}|{{.Dir}}|{{range .EmbedFiles}}{{.}}:{{end}}")
     modules, std = {}, (Component("go-std", "Go standard library and runtime", go.group(1),
                                   goroot, None, "https://go.dev", targets), set())
     for target in targets:
@@ -460,7 +543,7 @@ def go_components(tree, targets, features, fetch, stage):
         output = run(["go", "list", "-deps", "-tags", tags, "-f", form, "."], stage,
                      {**env, "GOOS": system, "GOARCH": machine})
         for line in output.splitlines():
-            path, version, root, folder = line.split("|")
+            path, version, root, folder, embedded = line.split("|")
             if path == "std":
                 std[1].add(folder)
                 continue
@@ -471,7 +554,24 @@ def go_components(tree, targets, features, fetch, stage):
                 modules[path] = (Component("go", path, version, root, None, url), set())
             modules[path][0].targets.add(target)
             modules[path][1].add(folder)
+            for name in filter(None, embedded.split(":")):
+                file = (Path(folder) / name).relative_to(root)
+                modules[path][0].embedded.add(file.as_posix())
     return std, list(modules.values())
+
+
+def web_jobs(entries, modules):
+    """Return the jobs of the web code and the fonts inside the modules."""
+    known = {component.key: component for component in modules}
+    jobs = []
+    for entry in entries:
+        name, version, module = entry["name"], entry["version"], known.get(entry["in"])
+        if module is None:
+            raise Failure(f"{name} {version}: the record names no linked module: {entry['in']}")
+        component = Component("web", name, version, module.root, entry["license"],
+                              f"in {module.name}; {entry['url']}", module.targets)
+        jobs.append((component, [], [], entry))
+    return jobs
 
 
 def fence(text):
@@ -490,9 +590,11 @@ def scope(component, targets):
 
 SECTIONS = (
     ("rust", "Rust crates"),
+    ("macro", "Procedural macros and the crates that they link"),
     ("rust-std", "Rust standard library"),
     ("go", "Go modules"),
     ("go-std", "Go standard library and runtime"),
+    ("web", "Web code and fonts inside the Go modules"),
 )
 
 
@@ -524,7 +626,9 @@ def render(components, targets):
         "",
         *(f"- `{t}`" for t in targets),
         "",
-        "The list holds no crate that only runs at build time, and no procedural macro.",
+        "The list holds no crate that only a build script uses. A procedural macro runs",
+        "in the compiler and writes code for the program. So the macros have a group of",
+        "their own.",
     ]
     for kind, title in SECTIONS:
         members = [c for c in components if c.kind == kind]
@@ -555,6 +659,8 @@ def collect(tree, records, fetch, stage):
     """Return the filled components and the targets. Name each failure."""
     targets, rust = release_facts(tree)
     crates, features = rust_components(tree, targets, fetch)
+    if fetch:
+        fetch_std(records["rust_std"], stage.parent / "std")
     std, std_crates = std_components(records["rust_std"], rust, targets)
     go_std, modules = go_components(tree, targets, features, fetch, stage)
     named = records["components"]
@@ -564,6 +670,7 @@ def collect(tree, records, fetch, stage):
     jobs.append((std, [], [], records["rust_std"]))
     jobs += [(c, package_files(c.root, folders), [], named.get(c.key)) for c, folders in modules]
     jobs.append((go_std[0], package_files(go_std[0].root, go_std[1]), [], records["go_std"]))
+    jobs += web_jobs(records["web"], [c for c, _ in modules])
     failures = fill_all(jobs, named, tree)
     if failures:
         raise Failure("\n".join(failures))
@@ -590,6 +697,19 @@ def replace_generated(old, generated):
     return head + marker + "\n" + generated
 
 
+def write_file(path, text):
+    """Replace a file in one step, so a stop leaves no cut file."""
+    handle, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with open(handle, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.chmod(name, 0o644)
+        os.replace(name, path)
+    except BaseException:
+        os.unlink(name)
+        raise
+
+
 def main(arguments):
     parser = argparse.ArgumentParser(description="Write the license list of lptr.")
     parser.add_argument("--check", action="store_true")
@@ -614,14 +734,16 @@ def main(arguments):
     for target in targets:
         count = {kind: sum(c.kind == kind and target in c.targets for c in components)
                  for kind, _ in SECTIONS}
-        print(f"{target}: {count['rust']} crates, {count['go']} Go modules")
+        print(f"{target}: {count['rust']} crates, {count['macro']} macro crates, "
+              f"{count['go']} Go modules, {count['web']} web components")
+    print(f"unused texts that stay for a copyright line: {sum(c.extra for c in components)}")
     if options.check:
         if old != new:
             print("third-party: THIRD-PARTY.md is stale; run third-party.py", file=sys.stderr)
             return 1
         print("THIRD-PARTY.md is up to date")
         return 0
-    target_file.write_text(new, encoding="utf-8")
+    write_file(target_file, new)
     print(f"wrote THIRD-PARTY.md: {len(new.encode())} bytes")
     return 0
 

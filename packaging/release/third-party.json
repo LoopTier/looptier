@@ -32,10 +32,6 @@
     }
   },
   "components": {
-    "adler2 2.0.1": {
-      "license": "0BSD",
-      "reason": "The crate offers 0BSD, MIT, or Apache-2.0. Only its 0BSD text has a copyright line, so the archive uses that text."
-    },
     "aws-lc-sys 0.44.0": {
       "parts": {
         "aws-lc/LICENSE": "the C and assembly code of AWS-LC",
@@ -43,7 +39,9 @@
       }
     },
     "boringtun-easytier 0.6.1": {
-      "texts": ["licenses/boringtun-easytier-0.6.1.txt"],
+      "texts": [
+        "licenses/boringtun-easytier-0.6.1.txt"
+      ],
       "reason": "The crate holds no license text. The text is LICENSE.md of its repository at the commit of the crate."
     },
     "easytier 2.6.4": {
@@ -53,7 +51,9 @@
         "src/gateway/fast_socks5/LICENSE": "code of fast-socks5",
         "src/socket/fake_tcp/LICENSE": "code of phantun, used under Apache-2.0"
       },
-      "texts": ["tree:LICENSE-APACHE"],
+      "texts": [
+        "tree:LICENSE-APACHE"
+      ],
       "reason": "Two parts offer Apache-2.0 or MIT and hold no full text. The archive uses Apache-2.0 for them."
     },
     "easytier-core 2.6.4": {
@@ -61,31 +61,65 @@
     },
     "easytier-ffi 0.1.0": {
       "license": "LGPL-3.0-or-later",
-      "texts": ["source:../../LICENSE"],
+      "texts": [
+        "source:../../LICENSE"
+      ],
       "reason": "The folder of the crate holds no license text. The text is the LICENSE file of its repository."
     },
     "easytier-proto 2.6.4": {
       "license": "LGPL-3.0-or-later",
-      "texts": ["source:../LICENSE"],
+      "texts": [
+        "source:../LICENSE"
+      ],
       "reason": "The folder of the crate holds no license text. The text is the LICENSE file of its repository."
     },
     "encoding-utils 0.1.0": {
-      "texts": ["licenses/MIT.txt"],
+      "texts": [
+        "licenses/MIT.txt"
+      ],
       "reason": "The crate and its repository hold no license text and no copyright line. The crate names MIT. The standard MIT text stands here."
     },
     "fluent-langneg 0.13.1": {
-      "texts": ["licenses/fluent-langneg-0.13.1.txt"],
+      "texts": [
+        "licenses/fluent-langneg-0.13.1.txt"
+      ],
       "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
+    },
+    "github.com/tailscale/tailcat v0.8.0": {
+      "embeds": {
+        "README.md": "a file of the module"
+      }
+    },
+    "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea": {
+      "embeds": {
+        "build/assets/Inter.var.latin-Dxq58mVK.woff2": "the font Inter",
+        "build/assets/index-BbgPCR4_.js.zst": "the web code of the packages in the key web",
+        "build/assets/index-UKv3Effy.css.zst": "the style sheet, with the base styles of tailwindcss",
+        "build/index.html": "a file of the module"
+      }
     },
     "guarden 0.2.0": {
       "unused": {
         "LICENSE": "The file holds only the path of another file."
       },
-      "texts": ["licenses/guarden-0.2.0.txt"],
+      "texts": [
+        "licenses/guarden-0.2.0.txt"
+      ],
+      "reason": "The LICENSE file of the crate holds only a path. The text is the LICENSE file of its repository at the commit of the crate."
+    },
+    "guarden-macros 0.2.0": {
+      "unused": {
+        "LICENSE": "The file holds only the path of another file."
+      },
+      "texts": [
+        "licenses/guarden-0.2.0.txt"
+      ],
       "reason": "The LICENSE file of the crate holds only a path. The text is the LICENSE file of its repository at the commit of the crate."
     },
     "intl_pluralrules 7.0.2": {
-      "texts": ["licenses/intl_pluralrules-7.0.2.txt"],
+      "texts": [
+        "licenses/intl_pluralrules-7.0.2.txt"
+      ],
       "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
     },
     "kcp-sys 0.1.0": {
@@ -94,27 +128,39 @@
       }
     },
     "objc2 0.6.5": {
-      "texts": ["licenses/MIT.txt"],
+      "texts": [
+        "licenses/MIT.txt"
+      ],
       "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
     },
     "objc2-app-kit 0.3.2": {
-      "texts": ["tree:LICENSE-APACHE"],
+      "texts": [
+        "tree:LICENSE-APACHE"
+      ],
       "reason": "The crate and its repository hold no full license text. The crate offers Apache-2.0. The standard text stands here."
     },
     "objc2-encode 4.1.0": {
-      "texts": ["licenses/MIT.txt"],
+      "texts": [
+        "licenses/MIT.txt"
+      ],
       "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
     },
     "objc2-exception-helper 0.1.1": {
-      "texts": ["tree:LICENSE-APACHE"],
+      "texts": [
+        "tree:LICENSE-APACHE"
+      ],
       "reason": "The crate and its repository hold no full license text. The crate offers Apache-2.0. The standard text stands here."
     },
     "objc2-foundation 0.3.2": {
-      "texts": ["licenses/MIT.txt"],
+      "texts": [
+        "licenses/MIT.txt"
+      ],
       "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
     },
     "pbjson 0.9.0": {
-      "texts": ["licenses/pbjson-0.9.0.txt"],
+      "texts": [
+        "licenses/pbjson-0.9.0.txt"
+      ],
       "reason": "The crate holds no license text. The text is the LICENSE file of its repository at the commit of the crate."
     },
     "petgraph 0.8.3": {
@@ -123,11 +169,16 @@
       }
     },
     "prost-wkt 0.7.2": {
-      "texts": ["tree:LICENSE-APACHE"],
+      "texts": [
+        "tree:LICENSE-APACHE"
+      ],
       "reason": "The crate holds no license text. Its repository holds the standard Apache-2.0 text."
     },
     "prost-wkt-types 0.7.2": {
-      "texts": ["tree:LICENSE-APACHE", "licenses/protobuf-BSD-3-Clause.txt"],
+      "texts": [
+        "tree:LICENSE-APACHE",
+        "licenses/protobuf-BSD-3-Clause.txt"
+      ],
       "reason": "The crate holds no license text. Its repository holds the standard Apache-2.0 text. The BSD-3-Clause text is the header of its Google proto files."
     },
     "regex-syntax 0.8.11": {
@@ -144,21 +195,45 @@
         "src/polyfill/once_cell/LICENSE-APACHE": "The archive uses this part under MIT."
       }
     },
+    "rust-i18n-macro 3.1.5": {
+      "texts": [
+        "source:../rust-i18n-3.1.5/LICENSE"
+      ],
+      "reason": "The crate holds no license text. The text is the LICENSE file of rust-i18n 3.1.5, from the same repository."
+    },
     "rust-i18n-support 3.1.5": {
-      "texts": ["source:../rust-i18n-3.1.5/LICENSE"],
+      "texts": [
+        "source:../rust-i18n-3.1.5/LICENSE"
+      ],
       "reason": "The crate holds no license text. The text is the LICENSE file of rust-i18n 3.1.5, from the same repository."
     },
     "seahash 4.1.0": {
-      "texts": ["licenses/seahash-4.1.0.txt"],
+      "texts": [
+        "licenses/seahash-4.1.0.txt"
+      ],
       "reason": "The crate holds no license text. The text is the LICENSE file on the main branch of its repository."
     },
     "siphasher 1.0.3": {
-      "texts": ["tree:LICENSE-APACHE"],
+      "texts": [
+        "tree:LICENSE-APACHE"
+      ],
       "reason": "The crate holds a notice and no full license text. The crate offers Apache-2.0. The standard text stands here."
     },
-    "tinyvec 1.12.0": {
-      "license": "Zlib",
-      "reason": "The crate offers Zlib, Apache-2.0, or MIT. Only its Zlib text has a copyright line, so the archive uses that text."
+    "tailscale.com v1.106.3": {
+      "embeds": {
+        "ALPINE.txt": "a file of the module",
+        "VERSION.txt": "a file of the module",
+        "go.toolchain.next.rev": "a file of the module",
+        "go.toolchain.rev": "a file of the module",
+        "net/dns/resolvconf-workaround.sh": "a file of the module",
+        "net/dnsfallback/dns-fallback-servers.json": "a file of the module",
+        "util/eventbus/assets/event.html": "a file of the module",
+        "util/eventbus/assets/main.html": "a file of the module",
+        "util/eventbus/assets/monitor.html": "a file of the module",
+        "util/eventbus/assets/style.css": "a file of the module",
+        "util/eventbus/assets/htmx.min.js.gz": "the web code of htmx.org",
+        "util/eventbus/assets/htmx-websocket.min.js.gz": "the web code of htmx-ext-ws"
+      }
     },
     "tracing-core 0.1.36": {
       "parts": {
@@ -166,23 +241,34 @@
       }
     },
     "tun-easytier 1.1.1": {
-      "texts": ["licenses/WTFPL.txt"],
+      "texts": [
+        "licenses/WTFPL.txt"
+      ],
       "reason": "The crate and its repository hold no license text. The crate names WTFPL. The standard text stands here."
     },
     "wayland-client 0.31.15": {
-      "xml_copyright": ["wayland.xml"]
+      "xml_copyright": [
+        "wayland.xml"
+      ]
     },
     "wayland-protocols 0.32.13": {
       "parts": {
         "protocols/COPYING": "the protocol files"
       },
-      "xml_copyright": ["protocols/stable/**/*.xml", "protocols/staging/**/*.xml"]
+      "xml_copyright": [
+        "protocols/stable/**/*.xml",
+        "protocols/staging/**/*.xml"
+      ]
     },
     "wayland-protocols-wlr 0.3.12": {
-      "xml_copyright": ["wlr-protocols/unstable/*.xml"]
+      "xml_copyright": [
+        "wlr-protocols/unstable/*.xml"
+      ]
     },
     "yasna 0.5.2": {
-      "texts": ["licenses/yasna-0.5.2.txt"],
+      "texts": [
+        "licenses/yasna-0.5.2.txt"
+      ],
       "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
     },
     "zerocopy 0.7.35": {
@@ -201,5 +287,578 @@
         "zstd/COPYING": "Zstandard offers BSD-3-Clause or GPL-2.0. The archive uses BSD-3-Clause."
       }
     }
-  }
+  },
+  "web": [
+    {
+      "name": "Inter",
+      "version": "3.019",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "OFL-1.1",
+      "url": "https://github.com/rsms/inter",
+      "texts": [
+        "licenses/web/inter-3.19.txt"
+      ],
+      "reason": "The text is LICENSE.txt of the Inter repository at the tag v3.19. The font names its version."
+    },
+    {
+      "name": "@babel/runtime",
+      "version": "7.28.2",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@babel/runtime/v/7.28.2",
+      "texts": [
+        "licenses/web/babel-runtime-7.28.2.txt"
+      ]
+    },
+    {
+      "name": "@floating-ui/core",
+      "version": "1.5.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@floating-ui/core/v/1.5.0",
+      "texts": [
+        "licenses/web/floating-ui-core-1.5.0.txt"
+      ]
+    },
+    {
+      "name": "@floating-ui/dom",
+      "version": "1.5.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@floating-ui/dom/v/1.5.3",
+      "texts": [
+        "licenses/web/floating-ui-core-1.5.0.txt"
+      ]
+    },
+    {
+      "name": "@floating-ui/react-dom",
+      "version": "2.0.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@floating-ui/react-dom/v/2.0.4",
+      "texts": [
+        "licenses/web/floating-ui-core-1.5.0.txt"
+      ]
+    },
+    {
+      "name": "@floating-ui/utils",
+      "version": "0.1.6",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@floating-ui/utils/v/0.1.6",
+      "texts": [
+        "licenses/web/floating-ui-core-1.5.0.txt"
+      ]
+    },
+    {
+      "name": "@radix-ui/primitive",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/primitive/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-arrow",
+      "version": "1.0.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-arrow/v/1.0.3",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-collapsible",
+      "version": "1.0.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-collapsible/v/1.0.3",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-compose-refs",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-compose-refs/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-context",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-context/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-dialog",
+      "version": "1.0.5",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-dialog/v/1.0.5",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-dismissable-layer",
+      "version": "1.0.5",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-dismissable-layer/v/1.0.5",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-focus-guards",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-focus-guards/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-focus-scope",
+      "version": "1.0.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-focus-scope/v/1.0.4",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-id",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-id/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-popover",
+      "version": "1.0.7",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-popover/v/1.0.7",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-popper",
+      "version": "1.1.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-popper/v/1.1.3",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-portal",
+      "version": "1.0.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-portal/v/1.0.4",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-presence",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-presence/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-primitive",
+      "version": "1.0.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-primitive/v/1.0.3",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-slot",
+      "version": "1.0.2",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-slot/v/1.0.2",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-callback-ref",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-callback-ref/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-controllable-state",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-controllable-state/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-escape-keydown",
+      "version": "1.0.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-escape-keydown/v/1.0.3",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-layout-effect",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-layout-effect/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-rect",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-rect/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/react-use-size",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/react-use-size/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "@radix-ui/rect",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/@radix-ui/rect/v/1.0.1",
+      "texts": [
+        "licenses/web/radix-ui.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "aria-hidden",
+      "version": "1.2.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/aria-hidden/v/1.2.3",
+      "texts": [
+        "licenses/web/aria-hidden-1.2.3.txt"
+      ]
+    },
+    {
+      "name": "classnames",
+      "version": "2.3.2",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/classnames/v/2.3.2",
+      "texts": [
+        "licenses/web/classnames-2.3.2.txt"
+      ]
+    },
+    {
+      "name": "client-only",
+      "version": "0.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/client-only/v/0.0.1",
+      "texts": [
+        "licenses/MIT.txt"
+      ],
+      "reason": "The package holds no license text and names no repository. It names MIT. The standard MIT text stands here."
+    },
+    {
+      "name": "detect-node-es",
+      "version": "1.1.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/detect-node-es/v/1.1.0",
+      "texts": [
+        "licenses/web/detect-node-es-1.1.0.txt"
+      ]
+    },
+    {
+      "name": "get-nonce",
+      "version": "1.0.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/get-nonce/v/1.0.1",
+      "texts": [
+        "licenses/web/get-nonce-1.0.1.txt"
+      ]
+    },
+    {
+      "name": "invariant",
+      "version": "2.2.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/invariant/v/2.2.4",
+      "texts": [
+        "licenses/web/invariant-2.2.4.txt"
+      ]
+    },
+    {
+      "name": "js-tokens",
+      "version": "4.0.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/js-tokens/v/4.0.0",
+      "texts": [
+        "licenses/web/js-tokens-4.0.0.txt"
+      ]
+    },
+    {
+      "name": "loose-envify",
+      "version": "1.4.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/loose-envify/v/1.4.0",
+      "texts": [
+        "licenses/web/loose-envify-1.4.0.txt"
+      ]
+    },
+    {
+      "name": "react-dom",
+      "version": "18.2.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/react-dom/v/18.2.0",
+      "texts": [
+        "licenses/web/react-dom-18.2.0.txt"
+      ]
+    },
+    {
+      "name": "react-remove-scroll-bar",
+      "version": "2.3.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/react-remove-scroll-bar/v/2.3.4",
+      "texts": [
+        "licenses/web/react-remove-scroll-bar-2.3.4.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "react-remove-scroll",
+      "version": "2.5.5",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/react-remove-scroll/v/2.5.5",
+      "texts": [
+        "licenses/web/aria-hidden-1.2.3.txt"
+      ]
+    },
+    {
+      "name": "react-style-singleton",
+      "version": "2.2.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/react-style-singleton/v/2.2.1",
+      "texts": [
+        "licenses/web/aria-hidden-1.2.3.txt"
+      ],
+      "reason": "The package holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    {
+      "name": "react",
+      "version": "18.2.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/react/v/18.2.0",
+      "texts": [
+        "licenses/web/react-dom-18.2.0.txt"
+      ]
+    },
+    {
+      "name": "scheduler",
+      "version": "0.23.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/scheduler/v/0.23.0",
+      "texts": [
+        "licenses/web/react-dom-18.2.0.txt"
+      ]
+    },
+    {
+      "name": "swr",
+      "version": "2.2.4",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/swr/v/2.2.4",
+      "texts": [
+        "licenses/web/swr-2.2.4.txt"
+      ]
+    },
+    {
+      "name": "tailwindcss",
+      "version": "3.3.3",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/tailwindcss/v/3.3.3",
+      "texts": [
+        "licenses/web/tailwindcss-3.3.3.txt",
+        "licenses/web/tailwindcss-3.3.3-css.txt"
+      ],
+      "reason": "The style sheet holds the base styles of tailwindcss. The second text covers the code of modern-normalize in them."
+    },
+    {
+      "name": "tslib",
+      "version": "2.6.2",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "0BSD",
+      "url": "https://www.npmjs.com/package/tslib/v/2.6.2",
+      "texts": [
+        "licenses/web/tslib-2.6.2.txt"
+      ]
+    },
+    {
+      "name": "use-callback-ref",
+      "version": "1.3.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/use-callback-ref/v/1.3.0",
+      "texts": [
+        "licenses/web/aria-hidden-1.2.3.txt"
+      ]
+    },
+    {
+      "name": "use-sidecar",
+      "version": "1.1.2",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/use-sidecar/v/1.1.2",
+      "texts": [
+        "licenses/web/aria-hidden-1.2.3.txt"
+      ]
+    },
+    {
+      "name": "use-sync-external-store",
+      "version": "1.2.0",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/use-sync-external-store/v/1.2.0",
+      "texts": [
+        "licenses/web/react-dom-18.2.0.txt"
+      ]
+    },
+    {
+      "name": "vite",
+      "version": "6.4.6",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/vite/v/6.4.6",
+      "texts": [
+        "licenses/web/vite-6.4.6.txt"
+      ],
+      "reason": "The build tool vite adds a small helper to the web code. The text is the license of its core."
+    },
+    {
+      "name": "wouter",
+      "version": "2.12.1",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "ISC",
+      "url": "https://www.npmjs.com/package/wouter/v/2.12.1",
+      "texts": [
+        "licenses/web/ISC.txt"
+      ],
+      "reason": "The package holds no license text, and its repository has none at that version. The package names ISC and the author Alexey Taktarov. The standard ISC text stands here."
+    },
+    {
+      "name": "zustand",
+      "version": "4.4.7",
+      "in": "github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea",
+      "license": "MIT",
+      "url": "https://www.npmjs.com/package/zustand/v/4.4.7",
+      "texts": [
+        "licenses/web/zustand-4.4.7.txt"
+      ]
+    },
+    {
+      "name": "htmx.org",
+      "version": "2.0.4",
+      "in": "tailscale.com v1.106.3",
+      "license": "0BSD",
+      "url": "https://www.npmjs.com/package/htmx.org/v/2.0.4",
+      "texts": [
+        "licenses/web/htmx.org-2.0.4.txt"
+      ]
+    },
+    {
+      "name": "htmx-ext-ws",
+      "version": "2.0.2",
+      "in": "tailscale.com v1.106.3",
+      "license": "0BSD",
+      "url": "https://www.npmjs.com/package/htmx-ext-ws/v/2.0.2",
+      "texts": [
+        "licenses/web/htmx-ext-ws-2.0.2.txt"
+      ]
+    }
+  ]
 }
