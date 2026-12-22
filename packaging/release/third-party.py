@@ -291,10 +291,11 @@ def fill(component, top, below, record, tree):
     own = [(label, text) for label, text in own if text]
     have = set().union(*(identify(text) for _, text in own)) if own else set()
 
-    expression = record.get("license") or component.license
+    # The record can select one license of the offer of the crate.
+    expression = component.license or record.get("license")
     if expression:
         expression_tree = parse(expression)
-        used = choose(expression_tree, have)
+        used = choose(parse(record.get("license") or expression), have)
         if used is None:
             raise Failure(f"no license text for {expression}")
         # Leave out a text that belongs only to a license not used.

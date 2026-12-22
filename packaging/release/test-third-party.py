@@ -115,6 +115,14 @@ class ThirdPartyTest(unittest.TestCase):
         self.assertEqual(self.fill([dual]), [])
         self.assertEqual(dual.used, "Apache-2.0")
 
+    def test_a_record_selects_one_license_of_the_offer(self):
+        files = {"LICENSE-MIT": MIT, "LICENSE-APACHE": APACHE}
+        dual = self.component("dual", "MIT OR Apache-2.0", files)
+        self.assertEqual(self.fill([dual], {"dual 1.0.0": {"license": "Apache-2.0"}}), [])
+        text = tool.render([dual], TARGETS)
+        self.assertIn("- dual 1.0.0: Apache-2.0 [MIT OR Apache-2.0]; texts 1; ", text)
+        self.assertNotIn("Permission is hereby granted", text)
+
     def test_a_license_file_of_a_part_needs_a_record(self):
         files = {"LICENSE": MIT, "c/COPYING": "Copyright 2020 Part\n" + MIT}
         crate = self.component("crate", "MIT", files)
