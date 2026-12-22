@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+//
+// Parts of this file follow cmd/tailcat/tailcat.go and internal/capitest/main.go of Tailcat.
+// Copyright (c) 2020 Tailscale Inc & contributors. License: BSD-3-Clause.
+//
+// Parts of this file follow tstest/integration/integration.go of Tailscale.
+// Copyright (c) 2020 Tailscale Inc & contributors. License: BSD-3-Clause.
+// The file THIRD-PARTY.md holds the license text.
 
 //go:build looptier_tailcat && looptier_testhooks
 
