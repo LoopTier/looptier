@@ -1,5 +1,7 @@
 # looptier
 
+English | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
 Cross-platform, decentralized device connection and remote control tool.
 
 LoopTier gives terminal, file, clipboard, and agent access between
