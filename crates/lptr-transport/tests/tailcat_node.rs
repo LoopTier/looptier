@@ -5172,11 +5172,10 @@ const RESTART_DIALS_LIMIT: Duration = Duration::from_secs(40);
 /// keys. The near node does not restart.
 ///
 /// B dials A once, so the entry of B holds a client. B then gets the
-/// same peer list again. Its entry keeps the client and the mark of
-/// its passed dial. A then closes, and a new node starts with the same
-/// keys and the same token. The new node takes the entry of B again. B
-/// keeps its node and its entry. A dial of B must pass inside two
-/// dials, and its connection must pass bytes.
+/// same peer list again. Its entry keeps the client. A then closes, and
+/// a new node starts with the same keys and the same token. The new node
+/// takes the entry of B again. B keeps its node and its entry. A dial of
+/// B must pass inside two dials, and its connection must pass bytes.
 #[test]
 fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() {
     let region = start_test_relay();
@@ -5254,11 +5253,10 @@ fn lan_tailscale_tunnel_a_node_dials_a_peer_that_restarted_with_the_same_keys() 
 ///
 /// A starts once to give its token, and it closes. B then starts, and
 /// it takes the entry of A. The first dial of B finds no server of A, so
-/// it fails. The entry of B keeps the client of that dial: no dial of
-/// the client passed. A then starts with its stored keys and the same
-/// token, and it takes the entry of B. The next dial of B is one dial
-/// on the kept client. It must pass inside the dial bound, and its
-/// connection must pass bytes.
+/// it fails. The entry of B gives up the client of that dial. A then
+/// starts with its stored keys and the same token, and it takes the
+/// entry of B. The next dial of B is the first dial of a new client. It
+/// must pass inside the dial bound, and its connection must pass bytes.
 ///
 /// Falsification: let the failed first dial close its client, and let
 /// the entry keep the handle. The next dial then fails, and its
@@ -5318,6 +5316,80 @@ fn lan_tailscale_tunnel_a_node_dials_a_peer_that_started_after_a_failed_first_di
             "the connection must pass bytes"
         );
         a.close().await;
+        b.close().await;
+    });
+}
+
+/// A node dials a restarted peer again after a first dial that failed in
+/// its connect. The peer restarts with the same keys. The near node does
+/// not restart.
+///
+/// The first dial of B goes to a port of A with no listener. Its ping
+/// passes, so the far server knows the client. The far stack then
+/// refuses the connect, and the dial fails before the bound of a ping.
+/// No dial of that client passed. A then closes, and a new node starts
+/// with the same keys and the same token. It takes the entry of B again.
+/// B keeps its node and its entry. The next dial of B must pass inside
+/// the dial bound, and its connection must pass bytes.
+///
+/// Falsification: let a failed dial keep a client that never passed a
+/// dial. The next dial then fails at its bound, and its assertion goes
+/// RED.
+#[test]
+fn lan_tailscale_tunnel_a_node_dials_a_restarted_peer_after_a_refused_first_dial() {
+    let region = start_test_relay();
+    let rt = runtime();
+    let (node_key, psk) = new_keys();
+    let (check_key, _) = new_keys();
+    let config = || TailcatConfig {
+        node_key: node_key.clone().into(),
+        psk: psk.clone().into(),
+        check_key: check_key.clone().into(),
+        relay: TailcatRelay::Region(region.clone()),
+    };
+    let start_a =
+        || TailcatNode::start(&config()).unwrap_or_else(|e| panic!("the node must start: {e}"));
+    let (a_out, _) = new_keys();
+    let (b_out, _) = new_keys();
+    rt.block_on(async {
+        let a = start_a();
+        let b = start_node(&region);
+        a.set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+            .expect("the peers of a must set");
+        b.set_peers(vec![entry_of(&a, "a", &a_out, &b_out)])
+            .expect("the peers of b must set");
+        let dialing = Instant::now();
+        let first = b.dial(a.address(), OTHER_PORT).await;
+        let first = first.map(|_| ()).map_err(|e| e.to_string());
+        println!("the first dial: {first:?} in {:?}", dialing.elapsed());
+        assert!(
+            matches!(&first, Err(text) if text.contains("refused")),
+            "the far stack must refuse the first dial: {first:?}"
+        );
+
+        let token = a.token();
+        a.close().await;
+        drop(a);
+        let again = start_a();
+        assert_eq!(*again.token(), *token, "the same keys give the same token");
+        again
+            .set_peers(vec![entry_of(&b, "b", &b_out, &a_out)])
+            .expect("the peers of the new node must set");
+        let dialing = Instant::now();
+        let next = b.dial(again.address(), DEFAULT_PORT).await;
+        println!("the next dial took {:?}", dialing.elapsed());
+        let mut dialed =
+            next.unwrap_or_else(|e| panic!("the dial after the restart of a must pass: {e}"));
+        let accepted = tokio::time::timeout(ACCEPT_WAIT, again.listen(DEFAULT_PORT))
+            .await
+            .expect("the accept must end")
+            .expect("the accept");
+        let mut conn = accepted.conn;
+        assert!(
+            pass(&mut dialed, &mut conn, b"again").await,
+            "the connection must pass bytes"
+        );
+        again.close().await;
         b.close().await;
     });
 }

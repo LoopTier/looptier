@@ -7,8 +7,9 @@
 //! for each peer entry. The tunnel server of a peer knows one tunnel
 //! for each client key. The node therefore makes the client of an
 //! entry at its first dial, and each later dial to that entry uses the
-//! same client. The removal of the entry and the close of the node end
-//! the client and each connection of it.
+//! same client. A failed dial, the removal of the entry, and the close
+//! of the node end the client and each connection of it. The next dial
+//! after a failed dial makes a new client.
 //!
 //! The tunnel server admits a tunnel client by its public key. The
 //! allow list holds the client key of each linked Point and the check
@@ -381,8 +382,6 @@ struct PeerEntry {
     /// The handle of the tunnel client of the entry, after its first
     /// dial. The entry owns it.
     client: Option<c_int>,
-    /// True after a dial on `client` passed.
-    passed: bool,
     /// True when the token holds the relay nodes of the own server. The
     /// far server then uses the relay region of this node.
     own_relay: bool,
@@ -1368,7 +1367,6 @@ impl TailcatNode {
                 client_key: entry.client_key,
                 own_client_key: entry.own_client_key,
                 client: None,
-                passed: false,
                 own_relay: info.region_id == 0 && info.relays == self.shared.relays,
                 region_id: map_region_of(info.region_id, &info.relays, &self.shared.map_regions),
                 carrier: None,
@@ -1411,10 +1409,7 @@ impl TailcatNode {
                     .iter_mut()
                     .find(|new| new.client.is_none() && new.same_dial(old))
                 {
-                    Some(new) => {
-                        new.client = Some(handle);
-                        new.passed = old.passed;
-                    }
+                    Some(new) => new.client = Some(handle),
                     None => stale.push(handle),
                 }
             }
@@ -1516,8 +1511,8 @@ impl TailcatNode {
     /// left or changed before its end gives an error, and it keeps no
     /// connection.
     ///
-    /// A failed dial on a client that passed a dial before gives that
-    /// client up. The next dial of the entry makes a new one. The far
+    /// A failed dial gives its client up, also when no dial of that
+    /// client passed. The next dial of the entry makes a new one. The far
     /// server can restart with the same keys. It then has no record of
     /// the client, and the client does not register again. A thread of
     /// the node closes the given-up client, and the close also ends
@@ -1579,18 +1574,15 @@ impl TailcatNode {
                     {
                         None => (false, false),
                         Some(peer) if dialed.is_ok() => {
-                            peer.passed = true;
                             peer.carrier = Some(Side::Out);
                             (true, false)
                         }
-                        Some(peer) if peer.passed => {
+                        Some(peer) => {
                             // The entry gives up its client. The next
                             // dial makes a new one.
                             peer.client = None;
-                            peer.passed = false;
                             (true, true)
                         }
-                        Some(_) => (true, false),
                     };
                     let unstarted = broken && !give_up_client(&shared, &mut inner, client);
                     (owned, unstarted)
