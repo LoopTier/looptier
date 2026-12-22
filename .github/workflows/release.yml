@@ -498,16 +498,16 @@ jobs:
           path: release-files
       # The folder release must hold the five archives, install.sh, and
       # SHA256SUMS, and no other file. Each checksum must match. A wrong
-      # download stops the job before a release exists.
+      # download stops the job before a release exists. The job has no
+      # checkout, so the step holds the platform names of platforms.sh.
       - name: Check the release files
         env:
           TAG: ${{ github.ref_name }}
         run: |
           version=${TAG#v}
           want=$(
-            for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu \
-              aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
-              printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"
+            for platform in macos-aarch64 macos-x86_64 linux-x86_64 linux-aarch64 linux-armv7; do
+              printf 'lptr-%s-%s.tar.gz\n' "$version" "$platform"
             done
             printf '%s\n' install.sh SHA256SUMS
           )

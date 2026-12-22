@@ -14,16 +14,18 @@
 #                  completion scripts and the manual page
 #
 # The script runs on a Linux runner only. It needs GNU tar, "gzip -n",
-# sha256sum, and the render script beside it.
+# sha256sum, and the files render.sh and platforms.sh beside it.
 #
 # The output folder gets two folders:
-#   release/  the archive lptr-<version>-<target>.tar.gz of each target,
+#   release/  the archive lptr-<version>-<platform>.tar.gz of each target,
 #             install.sh with the version, and SHA256SUMS. SHA256SUMS has
 #             one sha256sum line for each archive and for install.sh.
 #   formula/  lptr.rb, the Homebrew formula with the version and the
 #             SHA-256 of the four archives that it names
 #
-# Each archive holds one folder lptr-<version>-<target>. It holds lptr,
+# platforms.sh gives the platform name of each target.
+#
+# Each archive holds one folder lptr-<version>-<platform>. It holds lptr,
 # lptr.1, LICENSE-APACHE, NOTICE, THIRD-PARTY.md, and the
 # folder completions. That folder holds lptr.bash, lptr.fish, and _lptr. The members
 # are in byte order of their names, with no "./" prefix. lptr and each
@@ -65,6 +67,8 @@ tree=$4
 output=$5
 native=$6
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=platforms.sh
+. "$here/platforms.sh"
 
 # The five targets of the release, and the four of the formula.
 targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
@@ -172,7 +176,7 @@ mkdir "$result" "$result/release" "$result/formula"
 # One archive for each target. The members go to tar in byte order, and
 # tar does not descend into a folder.
 for target in $targets; do
-    folder=lptr-$version-$target
+    folder=lptr-$version-$(platform_of "$target")
     stage=$work/stage-$target
     mkdir "$stage" "$stage/$folder" "$stage/$folder/completions"
     cp "$build/lptr-$target/lptr" "$stage/$folder/lptr"
@@ -213,8 +217,9 @@ fi
 chmod 644 "$result/release/install.sh"
 set --
 for target in $formula_targets; do
-    sum=$(sha256sum <"$result/release/lptr-$version-$target.tar.gz")
-    set -- "$@" "$target=${sum%% *}"
+    platform=$(platform_of "$target")
+    sum=$(sha256sum <"$result/release/lptr-$version-$platform.tar.gz")
+    set -- "$@" "$platform=${sum%% *}"
 done
 if ! "$here/render.sh" "$tree/packaging/homebrew/lptr.rb.in" "$result/formula/lptr.rb" "$version" "$@"; then
     echo "package: the render of lptr.rb failed" >&2
@@ -224,7 +229,7 @@ chmod 644 "$result/formula/lptr.rb"
 
 # SHA256SUMS: one line for each archive and for install.sh, in byte
 # order of the names.
-names=$(for target in $targets; do printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"; done |
+names=$(for target in $targets; do printf 'lptr-%s-%s.tar.gz\n' "$version" "$(platform_of "$target")"; done |
     { cat; echo install.sh; } | LC_ALL=C sort)
 # shellcheck disable=SC2086
 if ! (cd "$result/release" && sha256sum -- $names) >"$work/SHA256SUMS"; then

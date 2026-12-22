@@ -15,6 +15,7 @@
 #   2. the glibc version that each of the three Linux files needs;
 #   3. the line "macOS 13 or later";
 #   4. two sentences about the first start of the macOS file.
+# The text names each Linux file by the platform name of platforms.sh.
 # glibc-floor.sh measures the glibc version of each Linux file. These are
 # the files of the archives. The variable READELF names another readelf
 # program for that script. The script prints the text on stdout only
@@ -42,6 +43,8 @@ changelog=$3
 floor=$4
 build=$5
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=platforms.sh
+. "$here/platforms.sh"
 
 # The three Linux targets, in the order of the text.
 linux_targets="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
@@ -80,7 +83,7 @@ for target in $linux_targets; do
     # On exit 0, the version has the form <number>.<number>...; the tests
     # compare the whole text, so they see another form.
     version=${line##* needs glibc }
-    floors="$floors- $target: glibc $version or later
+    floors="$floors- $(platform_of "$target"): glibc $version or later
 "
 done
 

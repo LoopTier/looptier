@@ -86,6 +86,8 @@ if [ ! -d "$clone" ]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=platforms.sh
+. "$here/platforms.sh"
 template=$here/../homebrew/lptr.rb.in
 # The four targets of the formula, as in package.sh.
 formula_targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
@@ -104,14 +106,15 @@ trap 'exit 143' TERM
 # takes these values in the form of package.sh.
 set --
 for target in $formula_targets; do
-    sum=$(LC_ALL=C awk -v name="lptr-$version-$target.tar.gz" '
+    platform=$(platform_of "$target")
+    sum=$(LC_ALL=C awk -v name="lptr-$version-$platform.tar.gz" '
         $0 ~ /^[0-9a-f]+  [^ ]+$/ && length($1) == 64 && $2 == name { print $1; lines++ }
         END { exit lines != 1 }
     ' "$sums") || {
-        printf 'update-tap: SHA256SUMS holds no single line for lptr-%s-%s.tar.gz; no commit was made\n' "$version" "$target" >&2
+        printf 'update-tap: SHA256SUMS holds no single line for lptr-%s-%s.tar.gz; no commit was made\n' "$version" "$platform" >&2
         exit 1
     }
-    set -- "$@" "$target=$sum"
+    set -- "$@" "$platform=$sum"
 done
 if ! "$here/render.sh" "$template" "$work/lptr.rb" "$version" "$@" >/dev/null; then
     printf 'update-tap: the render of the template %s failed\n' "$template" >&2

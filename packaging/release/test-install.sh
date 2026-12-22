@@ -455,7 +455,7 @@ make_toolbin() {
     done
 }
 
-# Write the release <version> of <target> into the served folder $name.
+# Write the release <version> of <platform> into the served folder $name.
 # The kind gives the form of the archive. The kinds are plain,
 # two-folders, dotdot, inner-dotdot, dot-prefix, symlink, no-lptr,
 # dash-folder, not-gzip, missing:<member>, link:<member>, and
@@ -465,16 +465,16 @@ make_toolbin() {
 # STANDIN_EXIT, and STANDIN_FAIL=version makes "--version" fail.
 make_release() {
     r_version=$1
-    r_target=$2
+    r_platform=$2
     r_kind=${3:-plain}
     r_dir=$served/$name/v$r_version
-    r_folder=lptr-$r_version-$r_target
+    r_folder=lptr-$r_version-$r_platform
     r_archive=$r_folder.tar.gz
-    r_stage=$cdir/stage/$r_version-$r_target
+    r_stage=$cdir/stage/$r_version-$r_platform
     mkdir -p "$r_dir" "$r_stage/$r_folder/completions" || { why="cannot make $r_dir"; return 1; }
     cat >"$r_stage/$r_folder/lptr" <<EOF
 #!/bin/sh
-# The stand-in lptr of $r_target.
+# The stand-in lptr of $r_platform.
 case \${1:-} in
     --version)
         if [ -e /proc/\$\$/fd/0 ]; then input=open; else input=closed; fi
@@ -497,13 +497,13 @@ EOF
     for file in LICENSE-APACHE NOTICE THIRD-PARTY.md; do
         printf 'A test file.\n' >"$r_stage/$r_folder/$file" || return 1
     done
-    printf '.TH LPTR 1\n.\\" The manual page of the archive of %s\n' "$r_target" \
+    printf '.TH LPTR 1\n.\\" The manual page of the archive of %s\n' "$r_platform" \
         >"$r_stage/$r_folder/lptr.1" &&
-        printf '# The bash completion of the archive of %s\n' "$r_target" \
+        printf '# The bash completion of the archive of %s\n' "$r_platform" \
             >"$r_stage/$r_folder/completions/lptr.bash" &&
-        printf '# The fish completion of the archive of %s\n' "$r_target" \
+        printf '# The fish completion of the archive of %s\n' "$r_platform" \
             >"$r_stage/$r_folder/completions/lptr.fish" &&
-        printf '#compdef lptr\n# The zsh completion of the archive of %s\n' "$r_target" \
+        printf '#compdef lptr\n# The zsh completion of the archive of %s\n' "$r_platform" \
             >"$r_stage/$r_folder/completions/_lptr" || return 1
     case $r_kind in
         plain) tar -czf "$r_dir/$r_archive" -C "$r_stage" "$r_folder" ;;
@@ -731,7 +731,7 @@ installed() {
 }
 
 wrong_checksum_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     sums=$served/$name/v9.8.7/SHA256SUMS
     other=$(printf 'another file\n' | sha256sum)
     if ! sed "s/^[0-9a-f]*  lptr-/${other%% *}  lptr-/" "$sums" >"$sums.new" ||
@@ -768,7 +768,7 @@ an_unknown_platform_stops() {
 }
 
 old_glibc_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     for case in "2.31:has glibc 2.31" "2.34:has glibc 2.34"; do
         set_ldd_version "${case%%:*}" || return 1
         keep_home
@@ -800,7 +800,7 @@ an_old_glibc_stops() {
 }
 
 old_macos_case() {
-    set_uname Darwin arm64 && make_release 9.8.7 aarch64-apple-darwin || return 1
+    set_uname Darwin arm64 && make_release 9.8.7 macos-aarch64 || return 1
     for case in "12.7:runs macOS 12.7" ":cannot read the macOS version" "x:cannot read the macOS version" \
         "13.x:cannot read the macOS version"; do
         set_sw_vers "${case%%:*}" || return 1
@@ -820,7 +820,7 @@ an_old_macos_stops() {
 }
 
 folder_off_the_path_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     run_install
     installed "off the path" &&
         has_out "The folder $home/.local/bin is not on PATH." "off the path" &&
@@ -843,7 +843,7 @@ a_folder_off_the_path_prints_the_line() {
 }
 
 no_shell_file_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     mkdir -p "$home/.config/fish" || return 1
     for file in .profile .bashrc .bash_profile .bash_login .zshrc .zprofile .zshenv .config/fish/config.fish; do
         printf '# the text of %s\n' "$file" >"$home/$file" || return 1
@@ -900,7 +900,7 @@ cut_runs_nothing() {
 }
 
 cut_copy_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     # A cut at each line end.
     total=$(grep -c '' "$rendered")
     n=1
@@ -944,7 +944,7 @@ a_cut_copy_runs_nothing() {
 # A good install with each default, in one shell. The curl configuration
 # file of the person is not read.
 good_install_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     printf 'write-out = "the curl configuration file was read\\n"\n' >"$home/.curlrc" || return 1
     run_install
     installed "$shell" && lacks_out "the curl configuration file was read" "$shell" &&
@@ -985,29 +985,29 @@ the_script_runs_under_bash() {
 }
 
 each_system_case() {
-    for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf \
-        aarch64-apple-darwin x86_64-apple-darwin; do
-        make_release 9.8.7 "$target" || return 1
+    for platform in linux-x86_64 linux-aarch64 linux-armv7 \
+        macos-aarch64 macos-x86_64; do
+        make_release 9.8.7 "$platform" || return 1
     done
-    for case in Linux:x86_64:no:x86_64-unknown-linux-gnu Linux:aarch64:no:aarch64-unknown-linux-gnu \
-        Linux:armv7l:no:armv7-unknown-linux-gnueabihf Darwin:arm64:no:aarch64-apple-darwin \
-        Darwin:x86_64:no:x86_64-apple-darwin Darwin:x86_64:yes:aarch64-apple-darwin; do
+    for case in Linux:x86_64:no:linux-x86_64 Linux:aarch64:no:linux-aarch64 \
+        Linux:armv7l:no:linux-armv7 Darwin:arm64:no:macos-aarch64 \
+        Darwin:x86_64:no:macos-x86_64 Darwin:x86_64:yes:macos-aarch64; do
         system=${case%%:*}
         rest=${case#*:}
         cpu=${rest%%:*}
         rest=${rest#*:}
         rosetta=${rest%%:*}
-        target=${rest#*:}
+        platform=${rest#*:}
         rm -rf "$home" && mkdir "$home" || return 1
         set_uname "$system" "$cpu" && set_rosetta "$rosetta" || return 1
         run_install
-        installed "$case" || return 1
-        if ! grep -F -q -e "# The stand-in lptr of $target." "$home/.local/bin/lptr"; then
-            why="$case: the installed lptr is not the file of $target"
+        installed "$case" && has_out "Downloading lptr 9.8.7 for $platform" "$case" || return 1
+        if ! grep -F -q -e "# The stand-in lptr of $platform." "$home/.local/bin/lptr"; then
+            why="$case: the installed lptr is not the file of $platform"
             return 1
         fi
-        if ! grep -F -q -e "of the archive of $target" "$home/.local/share/zsh/site-functions/_lptr"; then
-            why="$case: the zsh completion is not the file of $target"
+        if ! grep -F -q -e "of the archive of $platform" "$home/.local/share/zsh/site-functions/_lptr"; then
+            why="$case: the zsh completion is not the file of $platform"
             return 1
         fi
     done
@@ -1018,7 +1018,7 @@ each_system_gets_its_archive() {
 }
 
 version_option_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu && make_release 9.8.6-rc.1 x86_64-unknown-linux-gnu ||
+    make_release 9.8.7 linux-x86_64 && make_release 9.8.6-rc.1 linux-x86_64 ||
         return 1
     # Each case: LPTR_VERSION, the value of --version, the installed version.
     for case in "|9.8.6-rc.1|9.8.6-rc.1" "9.8.6-rc.1||9.8.6-rc.1" \
@@ -1045,7 +1045,7 @@ the_version_option_selects_the_version() {
 }
 
 bad_argument_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     keep_home
     run_install --version
     stopped "the option --version needs a version" "--version alone" && one_err_line "--version alone" ||
@@ -1085,11 +1085,11 @@ a_missing_home_stops() {
 }
 
 failed_download_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     keep_home
     x_version=9.9.9
     run_install
-    stopped "cannot download $base/v9.9.9/lptr-9.9.9-x86_64-unknown-linux-gnu.tar.gz" "no release" ||
+    stopped "cannot download $base/v9.9.9/lptr-9.9.9-linux-x86_64.tar.gz" "no release" ||
         return 1
     x_version=
     rm "$served/$name/v9.8.7/SHA256SUMS" || return 1
@@ -1102,7 +1102,7 @@ a_failed_download_stops() {
 }
 
 redirect_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     base=https://127.0.0.1:$tls_port/to-http/$name
     keep_home
     run_install
@@ -1122,7 +1122,7 @@ a_redirect_to_http_is_refused() {
 }
 
 http_address_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     base=http://127.0.0.1:$plain_port/$name
     keep_home
     run_install
@@ -1138,14 +1138,14 @@ an_http_address_is_refused() {
 # @SUM@ stands for the SHA-256 value of the archive, and @NAME@ for its name.
 write_sums() {
     sums=$served/$name/v9.8.7/SHA256SUMS
-    archive=lptr-9.8.7-x86_64-unknown-linux-gnu.tar.gz
+    archive=lptr-9.8.7-linux-x86_64.tar.gz
     sum=$(sha256sum <"$served/$name/v9.8.7/$archive") || return 1
     printf '%s\n' "$1" | sed -e "s/@SUM@/${sum%% *}/g" -e "s/@NAME@/$archive/g" >"$sums"
 }
 
 sums_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
-    upper=$(sha256sum <"$served/$name/v9.8.7/lptr-9.8.7-x86_64-unknown-linux-gnu.tar.gz" | tr 'a-f' 'A-F')
+    make_release 9.8.7 linux-x86_64 || return 1
+    upper=$(sha256sum <"$served/$name/v9.8.7/lptr-9.8.7-linux-x86_64.tar.gz" | tr 'a-f' 'A-F')
     for case in \
         "0 lines:@SUM@  install.sh" \
         "2 lines:@SUM@  @NAME@
@@ -1175,11 +1175,11 @@ archive_form_case() {
     for case in "two-folders:holds a name outside the folder" \
         "dotdot:holds a name outside the folder" \
         "symlink:is not a plain file" \
-        "no-lptr:holds no lptr-9.8.7-x86_64-unknown-linux-gnu/lptr" \
-        "dash-folder:holds a name outside the folder lptr-9.8.7-x86_64-unknown-linux-gnu" \
+        "no-lptr:holds no lptr-9.8.7-linux-x86_64/lptr" \
+        "dash-folder:holds a name outside the folder lptr-9.8.7-linux-x86_64" \
         "not-gzip:cannot read the archive"; do
         rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
-        make_release 9.8.7 x86_64-unknown-linux-gnu "${case%%:*}" || return 1
+        make_release 9.8.7 linux-x86_64 "${case%%:*}" || return 1
         keep_home
         run_install
         stopped "${case#*:}" "${case%%:*}" || return 1
@@ -1199,11 +1199,11 @@ member_kind_case() {
     for kind in $1; do
         for member in $members; do
             case $kind in
-                missing) expected="holds no lptr-9.8.7-x86_64-unknown-linux-gnu/$member" ;;
-                *) expected="$member in the archive lptr-9.8.7-x86_64-unknown-linux-gnu.tar.gz is not a plain file" ;;
+                missing) expected="holds no lptr-9.8.7-linux-x86_64/$member" ;;
+                *) expected="$member in the archive lptr-9.8.7-linux-x86_64.tar.gz is not a plain file" ;;
             esac
             rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
-            make_release 9.8.7 x86_64-unknown-linux-gnu "$kind:$member" || return 1
+            make_release 9.8.7 linux-x86_64 "$kind:$member" || return 1
             keep_home
             run_install
             stopped "$expected" "$kind $member" && one_err_line "$kind $member" || return 1
@@ -1230,10 +1230,10 @@ a_member_that_is_a_link_or_another_kind_stops() {
 outside_case() {
     for kind in two-folders dotdot inner-dotdot dot-prefix dash-folder; do
         rm -rf "${served:?}/${name:?}" "$cdir/stage" || return 1
-        make_release 9.8.7 x86_64-unknown-linux-gnu "$kind" || return 1
+        make_release 9.8.7 linux-x86_64 "$kind" || return 1
         keep_home
         run_install
-        stopped "holds a name outside the folder lptr-9.8.7-x86_64-unknown-linux-gnu" "$kind" || return 1
+        stopped "holds a name outside the folder lptr-9.8.7-linux-x86_64" "$kind" || return 1
         # GNU tar adds its own line for a name with "../" when it lists the
         # archive.
         case $kind in
@@ -1248,7 +1248,7 @@ a_member_outside_the_folder_stops() {
 }
 
 missing_tool_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     for case in "curl:the tool curl is missing" "tar:the tool tar is missing" \
         "mktemp:the tool mktemp is missing" "grep:the tool grep is missing" \
         "sha256sum shasum:the tool sha256sum or shasum is missing"; do
@@ -1277,7 +1277,7 @@ a_missing_tool_stops() {
 }
 
 temporary_folder_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     x_tmp=$cdir/absent
     keep_home
     run_install
@@ -1294,7 +1294,7 @@ unwritable_case() {
         why="the test cannot make a folder that root cannot write"
         return 1
     fi
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     for case in "install-ro:cannot write lptr in the folder $home/ro" \
         "install-ro-bin:cannot write lptr in the folder $home/ro/bin" \
         "data-ro:cannot write the bash completion script" \
@@ -1330,7 +1330,7 @@ a_folder_that_cannot_be_written_stops() {
 }
 
 broken_program_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     mkdir -p "$home/.local/bin" && printf 'the bytes of an installed lptr\n' >"$home/.local/bin/lptr" ||
         return 1
     # A failed start of --version stops the script before each other call.
@@ -1354,7 +1354,7 @@ a_new_program_that_does_not_run_stops() {
 }
 
 exit_code_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     x_standin_exit=3
     run_install
     want 3 "the step exits 3" && has_out "stand-in: service upgrade" "the step exits 3" &&
@@ -1378,7 +1378,7 @@ end_group() {
 }
 
 folder_variables_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     # A relative install folder is below the folder where the script runs.
     x_install_dir=apps
     run_install
@@ -1495,7 +1495,7 @@ group_ended() {
 signal_case() {
     name=slow-$name
     base=https://127.0.0.1:$tls_port/$name
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     keep_home
     start_group || return 1
     if ! wait_for 200 grep -F -q -e "GET /$name/v9.8.7/lptr-" "$server_log"; then
@@ -1540,7 +1540,7 @@ EOF
 # Start the group run with the slow cp. Wait until the copy of lptr runs
 # and its temporary file exists.
 start_slow_copy() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu && write_slow_cp && start_group || return 1
+    make_release 9.8.7 linux-x86_64 && write_slow_cp && start_group || return 1
     if ! wait_for 200 test -e "$cdir/cp-started"; then
         why="the copy did not start in 20 s"
         end_group
@@ -1601,7 +1601,7 @@ a_second_signal_does_not_stop_the_cleanup() {
 # A folder at one of the five targets stops the script before its first
 # write below the home. A link to a folder does the same.
 target_folder_case() {
-    make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    make_release 9.8.7 linux-x86_64 || return 1
     for target in .local/bin/lptr link:.local/bin/lptr \
         .local/share/bash-completion/completions/lptr \
         .local/share/fish/vendor_completions.d/lptr.fish \
@@ -1631,15 +1631,15 @@ a_target_that_is_a_folder_stops() {
 # /usr/sbin/sysctl. A stand-in that names an arm64 processor replaces that
 # file in a namespace of the run. So the test needs unshare and mount.
 system_sysctl_case() {
-    set_uname Darwin x86_64 && make_release 9.8.7 aarch64-apple-darwin &&
-        make_release 9.8.7 x86_64-apple-darwin || return 1
+    set_uname Darwin x86_64 && make_release 9.8.7 macos-aarch64 &&
+        make_release 9.8.7 macos-x86_64 || return 1
     printf '#!/bin/sh\necho "hw.optional.arm64: 1"\n' >"$cdir/system-sysctl" &&
         chmod 755 "$cdir/system-sysctl" && x_sysctl=$cdir/system-sysctl || return 1
     # The fake sysctl on PATH names no arm64 processor, and it comes first.
     run_install
     installed "sysctl on PATH" || return 1
-    if ! grep -F -q -e "# The stand-in lptr of x86_64-apple-darwin." "$home/.local/bin/lptr"; then
-        why="sysctl on PATH: the installed lptr is not the file of x86_64-apple-darwin"
+    if ! grep -F -q -e "# The stand-in lptr of macos-x86_64." "$home/.local/bin/lptr"; then
+        why="sysctl on PATH: the installed lptr is not the file of macos-x86_64"
         return 1
     fi
     # No sysctl on PATH: the system file names the arm64 processor.
@@ -1647,8 +1647,8 @@ system_sysctl_case() {
         rm "$fakebin/sysctl" || return 1
     run_install
     installed "no sysctl on PATH" || return 1
-    if ! grep -F -q -e "# The stand-in lptr of aarch64-apple-darwin." "$home/.local/bin/lptr"; then
-        why="no sysctl on PATH: the installed lptr is not the file of aarch64-apple-darwin"
+    if ! grep -F -q -e "# The stand-in lptr of macos-aarch64." "$home/.local/bin/lptr"; then
+        why="no sysctl on PATH: the installed lptr is not the file of macos-aarch64"
         return 1
     fi
 }
@@ -1683,10 +1683,10 @@ a_stalled_server_stops_the_download() {
 
 # A 64-bit kernel names aarch64 also under a system of 32-bit programs.
 word_size_case() {
-    for target in aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
-        make_release 9.8.7 "$target" || return 1
+    for platform in linux-aarch64 linux-armv7; do
+        make_release 9.8.7 "$platform" || return 1
     done
-    for case in 32:armv7-unknown-linux-gnueabihf 64:aarch64-unknown-linux-gnu; do
+    for case in 32:linux-armv7 64:linux-aarch64; do
         rm -rf "$home" && mkdir "$home" || return 1
         set_uname Linux aarch64 && set_long_bit "${case%%:*}" || return 1
         run_install
@@ -1703,7 +1703,7 @@ a_32_bit_system_on_a_64_bit_kernel_gets_the_armv7_archive() {
 }
 
 no_word_size_case() {
-    make_release 9.8.7 aarch64-unknown-linux-gnu && make_release 9.8.7 armv7-unknown-linux-gnueabihf ||
+    make_release 9.8.7 linux-aarch64 && make_release 9.8.7 linux-armv7 ||
         return 1
     set_uname Linux aarch64 || return 1
     for value in "" 16 "64 bit" x; do
@@ -1720,7 +1720,7 @@ no_word_size_case() {
     stopped "cannot tell if the programs of this system are 32-bit or 64-bit" "no getconf" &&
         one_err_line "no getconf" && no_request "no getconf" || return 1
     # Another processor does not need getconf.
-    set_uname Linux x86_64 && make_release 9.8.7 x86_64-unknown-linux-gnu || return 1
+    set_uname Linux x86_64 && make_release 9.8.7 linux-x86_64 || return 1
     run_install
     installed "x86_64 with no getconf"
 }

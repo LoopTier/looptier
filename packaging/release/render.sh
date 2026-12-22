@@ -6,7 +6,7 @@
 # The template holds placeholders of two kinds:
 #   @VERSION@        the release version, for example 0.1.0 or 0.1.0-rc.1
 #   @SHA256_<name>@  the SHA-256 value of <name>, for example
-#                    @SHA256_aarch64-apple-darwin@
+#                    @SHA256_macos-aarch64@
 # A name has letters, digits, "_", and "-". A SHA-256 value has 64
 # lowercase hex digits. The script replaces each placeholder and writes
 # the result to <output>. The template does not change, so the output

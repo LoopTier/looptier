@@ -467,9 +467,9 @@ release_text() {
 # the x86_64, aarch64, and armv7 files, and the macOS lines.
 requirements() {
     printf '%s\n' '' '### Requirements' '' \
-        "- x86_64-unknown-linux-gnu: glibc $1 or later" \
-        "- aarch64-unknown-linux-gnu: glibc $2 or later" \
-        "- armv7-unknown-linux-gnueabihf: glibc $3 or later" \
+        "- linux-x86_64: glibc $1 or later" \
+        "- linux-aarch64: glibc $2 or later" \
+        "- linux-armv7: glibc $3 or later" \
         '- macOS 13 or later' '' \
         'A bare program takes no stapled ticket, so macOS gets the ticket online at the first start.' \
         'So the first start of the macOS file needs a network path to Apple.'
@@ -743,9 +743,9 @@ hook_scan_prints_a_path_with_a_backslash_whole() {
 write_template() {
     cat >"$dir/template" <<'EOF'
 version="@VERSION@"
-url "https://example.invalid/v@VERSION@/lptr-@VERSION@-aarch64-apple-darwin.tar.gz"
-sha256 "@SHA256_aarch64-apple-darwin@"
-sha256 "@SHA256_x86_64-unknown-linux-gnu@"
+url "https://example.invalid/v@VERSION@/lptr-@VERSION@-macos-aarch64.tar.gz"
+sha256 "@SHA256_macos-aarch64@"
+sha256 "@SHA256_linux-x86_64@"
 an @ sign alone and @OTHER@ stay
 EOF
     cp "$dir/template" "$dir/template.before"
@@ -755,13 +755,13 @@ render_writes_the_version_and_the_checksums() {
     write_template
     cat >"$dir/expected" <<EOF
 version="0.1.0-rc.1"
-url "https://example.invalid/v0.1.0-rc.1/lptr-0.1.0-rc.1-aarch64-apple-darwin.tar.gz"
+url "https://example.invalid/v0.1.0-rc.1/lptr-0.1.0-rc.1-macos-aarch64.tar.gz"
 sha256 "$sum_a"
 sha256 "$sum_b"
 an @ sign alone and @OTHER@ stay
 EOF
     run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0-rc.1 \
-        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+        "macos-aarch64=$sum_a" "linux-x86_64=$sum_b"
     want 0 "render a template" || return 1
     if ! cmp -s "$dir/expected" "$dir/output"; then
         why="render a template: the output differs: $(diff "$dir/expected" "$dir/output" | tr '\n' ' ')"
@@ -782,7 +782,7 @@ render_refuses_the_template_as_output() {
     ln -s template "$dir/link" || { why="cannot make the link"; return 1; }
     for output in "$dir/template" "$dir/link"; do
         run "$here/render.sh" "$dir/template" "$output" 0.1.0 \
-            "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+            "macos-aarch64=$sum_a" "linux-x86_64=$sum_b"
         want 2 "output $output" &&
             has_err "is the template" "output $output" || return 1
         if ! cmp -s "$dir/template.before" "$dir/template"; then
@@ -795,9 +795,9 @@ render_refuses_the_template_as_output() {
 render_refuses_a_name_given_twice() {
     write_template
     run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 \
-        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b" "aarch64-apple-darwin=$sum_b"
+        "macos-aarch64=$sum_a" "linux-x86_64=$sum_b" "macos-aarch64=$sum_b"
     want 2 "a name given twice" &&
-        has_err "the name aarch64-apple-darwin is given twice" "a name given twice" || return 1
+        has_err "the name macos-aarch64 is given twice" "a name given twice" || return 1
     if [ -e "$dir/output" ]; then
         why="a name given twice: the script wrote the output"
         return 1
@@ -811,7 +811,7 @@ render_refuses_an_existing_temporary_path() {
     write_template
     cp "$dir/template" "$dir/rendered.tmp"
     run "$here/render.sh" "$dir/rendered.tmp" "$dir/rendered" 0.1.0 \
-        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+        "macos-aarch64=$sum_a" "linux-x86_64=$sum_b"
     want 2 "the template as the temporary path" &&
         has_err "the temporary path $dir/rendered.tmp exists" "the template as the temporary path" || return 1
     if ! cmp -s "$dir/template.before" "$dir/rendered.tmp" || [ -e "$dir/rendered" ]; then
@@ -822,7 +822,7 @@ render_refuses_an_existing_temporary_path() {
     ln -s absent "$dir/link.tmp" || { why="cannot make the link"; return 1; }
     for output in "$dir/output" "$dir/link"; do
         run "$here/render.sh" "$dir/template" "$output" 0.1.0 \
-            "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+            "macos-aarch64=$sum_a" "linux-x86_64=$sum_b"
         want 2 "the path $output.tmp" &&
             has_err "the temporary path $output.tmp exists" "the path $output.tmp" || return 1
         if [ -e "$output" ]; then
@@ -850,9 +850,9 @@ a_template_with_no_placeholder_fails() {
 a_checksum_with_no_placeholder_fails() {
     write_template
     run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 \
-        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b" "armv7-unknown-linux-gnueabihf=$sum_a"
+        "macos-aarch64=$sum_a" "linux-x86_64=$sum_b" "linux-armv7=$sum_a"
     want 1 "a name with no placeholder" &&
-        has_err "@SHA256_armv7-unknown-linux-gnueabihf@" "a name with no placeholder" || return 1
+        has_err "@SHA256_linux-armv7@" "a name with no placeholder" || return 1
     if [ -e "$dir/output" ]; then
         why="a name with no placeholder: the script wrote the output"
         return 1
@@ -861,9 +861,9 @@ a_checksum_with_no_placeholder_fails() {
 
 a_placeholder_with_no_value_fails() {
     write_template
-    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "aarch64-apple-darwin=$sum_a"
+    run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "macos-aarch64=$sum_a"
     want 1 "a placeholder with no value" &&
-        has_err "@SHA256_x86_64-unknown-linux-gnu@" "a placeholder with no value" || return 1
+        has_err "@SHA256_linux-x86_64@" "a placeholder with no value" || return 1
     if [ -e "$dir/output" ]; then
         why="a placeholder with no value: the script wrote the output"
         return 1
@@ -882,8 +882,8 @@ render_usage_errors_exit_2() {
         want 2 "version '$version'" &&
             has_err "does not have the form <x>.<y>.<z>" "version '$version'" || return 1
     done
-    for pair in "aarch64-apple-darwin=$(printf '%s' "$sum_a" | tr a-f A-F)" \
-        "aarch64-apple-darwin=${sum_a%?}" "=$sum_a" "a.b=$sum_a" "a b=$sum_a" "aarch64-apple-darwin"; do
+    for pair in "macos-aarch64=$(printf '%s' "$sum_a" | tr a-f A-F)" \
+        "macos-aarch64=${sum_a%?}" "=$sum_a" "a.b=$sum_a" "a b=$sum_a" "macos-aarch64"; do
         run "$here/render.sh" "$dir/template" "$dir/output" 0.1.0 "$pair"
         want 2 "checksum argument '$pair'" &&
             has_err "does not have the form <name>=" "checksum argument '$pair'" || return 1
@@ -891,7 +891,7 @@ render_usage_errors_exit_2() {
     run "$here/render.sh" "$dir/absent" "$dir/output" 0.1.0
     want 2 "a missing template" && has_err "cannot read" "a missing template" || return 1
     run "$here/render.sh" "$dir/template" "$dir/no-folder/output" 0.1.0 \
-        "aarch64-apple-darwin=$sum_a" "x86_64-unknown-linux-gnu=$sum_b"
+        "macos-aarch64=$sum_a" "linux-x86_64=$sum_b"
     want 2 "an output in a missing folder" &&
         has_err "cannot write" "an output in a missing folder" || return 1
     if [ -e "$dir/output" ]; then
@@ -903,29 +903,29 @@ render_usage_errors_exit_2() {
 # The Homebrew formula template and four different checksum values, one
 # for each archive of the formula.
 formula=$root/packaging/homebrew/lptr.rb.in
-f_targets="aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+f_platforms="macos-aarch64 macos-x86_64 linux-aarch64 linux-x86_64"
 f_sums="1111111111111111111111111111111111111111111111111111111111111111
 2222222222222222222222222222222222222222222222222222222222222222
 3333333333333333333333333333333333333333333333333333333333333333
 4444444444444444444444444444444444444444444444444444444444444444"
 
-# Print the checksum of the target $1 in the list f_sums.
+# Print the checksum of the platform $1 in the list f_sums.
 f_sum_of() {
     n=0
-    for target in $f_targets; do
+    for platform in $f_platforms; do
         n=$((n + 1))
-        if [ "$target" = "$1" ]; then
+        if [ "$platform" = "$1" ]; then
             printf '%s\n' "$f_sums" | sed -n "${n}p"
         fi
     done
 }
 
 # Render the formula as the release workflow does, into $dir/lptr.rb. Use
-# the version 0.1.0-rc.1 and the checksum of each of the four targets.
+# the version 0.1.0-rc.1 and the checksum of each of the four archives.
 render_formula() {
     set --
-    for target in $f_targets; do
-        set -- "$@" "$target=$(f_sum_of "$target")"
+    for platform in $f_platforms; do
+        set -- "$@" "$platform=$(f_sum_of "$platform")"
     done
     run "$here/render.sh" "$formula" "$dir/lptr.rb" 0.1.0-rc.1 "$@"
 }
@@ -957,9 +957,9 @@ the_formula_gets_the_version_and_four_checksums() {
         why="the formula has no one line version \"0.1.0-rc.1\""
         return 1
     fi
-    for target in $f_targets; do
-        url_line="url \"https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.1/lptr-0.1.0-rc.1-$target.tar.gz\""
-        sum_line="sha256 \"$(f_sum_of "$target")\""
+    for platform in $f_platforms; do
+        url_line="url \"https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.1/lptr-0.1.0-rc.1-$platform.tar.gz\""
+        sum_line="sha256 \"$(f_sum_of "$platform")\""
         found=0
         previous=
         while IFS= read -r line; do
@@ -970,7 +970,7 @@ the_formula_gets_the_version_and_four_checksums() {
             previous=$line
         done <"$dir/lptr.rb"
         if [ "$found" -ne 1 ]; then
-            why="$target: the formula has $found address lines with the checksum line after it, not one"
+            why="$platform: the formula has $found address lines with the checksum line after it, not one"
             return 1
         fi
     done
@@ -1006,10 +1006,10 @@ the_formula_selects_the_archive_of_each_platform() {
         }
     ' "$dir/lptr.rb" >"$dir/selected"
     cat >"$dir/expected" <<'EOF'
-on_macos do > on_arm do: aarch64-apple-darwin
-on_macos do > on_intel do: x86_64-apple-darwin
-on_linux do > on_arm do > if Hardware::CPU.is_64_bit?: aarch64-unknown-linux-gnu
-on_linux do > on_intel do: x86_64-unknown-linux-gnu
+on_macos do > on_arm do: macos-aarch64
+on_macos do > on_intel do: macos-x86_64
+on_linux do > on_arm do > if Hardware::CPU.is_64_bit?: linux-aarch64
+on_linux do > on_intel do: linux-x86_64
 EOF
     if ! cmp -s "$dir/expected" "$dir/selected"; then
         why="the archives of the conditions differ: $(diff "$dir/expected" "$dir/selected" | tr '\n' ' ')"
@@ -1026,11 +1026,11 @@ the_rendered_formula_holds_no_placeholder() {
         why="the rendered formula keeps an @: $(tr '\n' ' ' <"$dir/at-lines")"
         return 1
     fi
-    for missing in $f_targets; do
+    for missing in $f_platforms; do
         set --
-        for target in $f_targets; do
-            if [ "$target" != "$missing" ]; then
-                set -- "$@" "$target=$(f_sum_of "$target")"
+        for platform in $f_platforms; do
+            if [ "$platform" != "$missing" ]; then
+                set -- "$@" "$platform=$(f_sum_of "$platform")"
             fi
         done
         rm -f "$dir/short.rb"
@@ -1039,9 +1039,9 @@ the_rendered_formula_holds_no_placeholder() {
             has_err "@SHA256_$missing@" "no checksum of $missing" || return 1
     done
     run "$here/render.sh" "$formula" "$dir/armv7.rb" 0.1.0 \
-        "armv7-unknown-linux-gnueabihf=$(f_sum_of aarch64-apple-darwin)"
+        "linux-armv7=$(f_sum_of macos-aarch64)"
     want 1 "the armv7 checksum" &&
-        has_err "has no placeholder @SHA256_armv7-unknown-linux-gnueabihf@" "the armv7 checksum"
+        has_err "has no placeholder @SHA256_linux-armv7@" "the armv7 checksum"
 }
 
 # No service block and no step after the install.

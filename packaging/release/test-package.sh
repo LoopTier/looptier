@@ -26,6 +26,8 @@ if [ "$#" -ne 0 ]; then
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR source=platforms.sh
+. "$here/platforms.sh"
 root=$(cd "$here/../.." && pwd)
 testdata=$here/testdata
 if ! work=$(mktemp -d "${TMPDIR:-/tmp}/package-test.XXXXXX"); then
@@ -38,6 +40,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
+# The platform names of the archives, and the four of the formula.
+platforms="linux-aarch64 linux-armv7 linux-x86_64 macos-aarch64 macos-x86_64"
+formula_platforms="linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64"
 version=0.1.0-rc.1
 # 2023-11-14 22:13:20 UTC.
 time=1700000000
@@ -176,7 +181,7 @@ package_writes_the_release_files() {
     want 0 "package the release files" || return 1
     got=$(cd "$dir/out1" && find . | LC_ALL=C sort | tr '\n' ' ')
     expected=$( (printf '%s\n' . ./formula ./formula/lptr.rb ./release ./release/SHA256SUMS ./release/install.sh
-        for target in $targets; do printf './release/lptr-%s-%s.tar.gz\n' "$version" "$target"; done) |
+        for platform in $platforms; do printf './release/lptr-%s-%s.tar.gz\n' "$version" "$platform"; done) |
         LC_ALL=C sort | tr '\n' ' ')
     if [ "$got" != "$expected" ]; then
         why="the output files are: $got; not: $expected"
@@ -188,15 +193,15 @@ each_archive_has_the_members_modes_and_owner_of_the_layout() {
     make_inputs || { why="cannot make the inputs"; return 1; }
     package "$dir/out1"
     want 0 "package the release files" || return 1
-    for target in $targets; do
-        archive=$dir/out1/release/lptr-$version-$target.tar.gz
+    for platform in $platforms; do
+        archive=$dir/out1/release/lptr-$version-$platform.tar.gz
         if ! got=$(listing "$archive"); then
             why="tar cannot list $archive"
             return 1
         fi
-        expected=$(expected_listing "$target")
+        expected=$(expected_listing "$platform")
         if [ "$got" != "$expected" ]; then
-            why="the listing of $target differs: $(printf '%s\n' "$got" | tr '\n' ' ')"
+            why="the listing of $platform differs: $(printf '%s\n' "$got" | tr '\n' ' ')"
             return 1
         fi
     done
@@ -207,7 +212,7 @@ each_member_holds_its_input() {
     package "$dir/out1"
     want 0 "package the release files" || return 1
     for target in $targets; do
-        folder=lptr-$version-$target
+        folder=lptr-$version-$(platform_of "$target")
         if ! mkdir "$dir/x-$target" || ! tar -xzf "$dir/out1/release/$folder.tar.gz" -C "$dir/x-$target"; then
             why="cannot unpack the archive of $target"
             return 1
@@ -247,8 +252,8 @@ two_runs_give_the_same_files() {
             return 1
         fi
     done
-    for target in $targets; do
-        name=release/lptr-$version-$target.tar.gz
+    for platform in $platforms; do
+        name=release/lptr-$version-$platform.tar.gz
         if ! cmp -s "$dir/out1/$name" "$dir/out2/$name"; then
             why="the two runs give another $name"
             return 1
@@ -265,7 +270,7 @@ the_checksum_file_names_each_release_file() {
         return 1
     fi
     got=$(awk '{ print $2 }' "$dir/out1/release/SHA256SUMS" | tr '\n' ' ')
-    expected=$( (for target in $targets; do printf 'lptr-%s-%s.tar.gz\n' "$version" "$target"; done
+    expected=$( (for platform in $platforms; do printf 'lptr-%s-%s.tar.gz\n' "$version" "$platform"; done
         echo install.sh) | LC_ALL=C sort | tr '\n' ' ')
     if [ "$got" != "$expected" ]; then
         why="SHA256SUMS names: $got; not: $expected"
@@ -289,10 +294,10 @@ the_install_script_and_the_formula_get_the_version_and_the_checksums() {
         why="a rendered file holds a placeholder"
         return 1
     fi
-    for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-        sum=$(awk -v n="lptr-$version-$target.tar.gz" '$2 == n { print $1 }' "$dir/out1/release/SHA256SUMS")
+    for platform in $formula_platforms; do
+        sum=$(awk -v n="lptr-$version-$platform.tar.gz" '$2 == n { print $1 }' "$dir/out1/release/SHA256SUMS")
         if [ -z "$sum" ] || ! grep -F -q -e "sha256 \"$sum\"" "$dir/out1/formula/lptr.rb"; then
-            why="lptr.rb holds no checksum of the $target archive"
+            why="lptr.rb holds no checksum of the $platform archive"
             return 1
         fi
     done
@@ -300,6 +305,53 @@ the_install_script_and_the_formula_get_the_version_and_the_checksums() {
         why="lptr.rb names the armv7 archive"
         return 1
     fi
+}
+
+# The archive of each platform name holds the lptr file of its build target.
+each_archive_has_the_platform_name_of_its_target() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    for pair in x86_64-unknown-linux-gnu:linux-x86_64 aarch64-unknown-linux-gnu:linux-aarch64 \
+        armv7-unknown-linux-gnueabihf:linux-armv7 aarch64-apple-darwin:macos-aarch64 \
+        x86_64-apple-darwin:macos-x86_64; do
+        folder=lptr-$version-${pair#*:}
+        got=$(tar -xzOf "$dir/out1/release/$folder.tar.gz" "$folder/lptr" 2>/dev/null)
+        if [ "$got" != "the lptr file of ${pair%%:*}" ]; then
+            why="the archive $folder.tar.gz holds \"$got\", not the lptr file of ${pair%%:*}"
+            return 1
+        fi
+    done
+}
+
+# Compare the names on stdin with the list $1. $2 names their source. The
+# order of the names and a name that comes twice make no difference.
+same_names() {
+    got=$(LC_ALL=C sort -u | tr '\n' ' ')
+    if [ "$got" != "$1 " ]; then
+        why="$2 has the platform names: $got; not: $1"
+        return 1
+    fi
+}
+
+# package.sh, install.sh, the formula, and the release workflow name the
+# same archives. The formula has no armv7 archive. The names come from the
+# archives, from the choice of install.sh, and from the addresses of the
+# rendered formula. In the workflow, they come from the list of the step
+# that checks the release files.
+the_platform_names_of_each_file_agree() {
+    make_inputs || { why="cannot make the inputs"; return 1; }
+    package "$dir/out1"
+    want 0 "package the release files" || return 1
+    (cd "$dir/out1/release" && ls) | sed -n "s/^lptr-$version-\(.*\)\.tar\.gz\$/\1/p" >"$dir/package-names"
+    sed -n "s/^.* platform='\\(.*\\)' ;;\$/\\1/p" "$root/install.sh" >"$dir/install-names"
+    sed -n "s|^ *url \".*/lptr-$version-\(.*\)\.tar\.gz\"\$|\1|p" "$dir/out1/formula/lptr.rb" >"$dir/formula-names"
+    sed -n 's/^ *for platform in \(.*\); do$/\1/p' "$root/.github/workflows/release.yml" |
+        tr ' ' '\n' >"$dir/workflow-names"
+    same_names "$platforms" package.sh <"$dir/package-names" &&
+        same_names "$platforms" install.sh <"$dir/install-names" &&
+        same_names "$formula_platforms" lptr.rb <"$dir/formula-names" &&
+        same_names "$platforms" release.yml <"$dir/workflow-names"
 }
 
 a_missing_target_stops_the_script() {
@@ -429,7 +481,7 @@ the_lptr_of_each_archive_has_the_digest_of_its_input() {
     package "$dir/out1"
     want 0 "package the release files" || return 1
     for target in $targets; do
-        folder=lptr-$version-$target
+        folder=lptr-$version-$(platform_of "$target")
         want_sum=$(sha256sum <"$dir/build/lptr-$target/lptr")
         if ! got_sum=$(tar -xzOf "$dir/out1/release/$folder.tar.gz" "$folder/lptr" | sha256sum); then
             why="cannot read lptr from the archive of $target"
@@ -470,6 +522,8 @@ each_member_holds_its_input
 two_runs_give_the_same_files
 the_checksum_file_names_each_release_file
 the_install_script_and_the_formula_get_the_version_and_the_checksums
+each_archive_has_the_platform_name_of_its_target
+the_platform_names_of_each_file_agree
 a_missing_target_stops_the_script
 a_missing_license_stops_the_script
 an_empty_completion_text_stops_the_script

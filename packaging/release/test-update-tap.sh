@@ -36,8 +36,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir "$work/home" || exit 2
 
-targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf"
-formula_targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
+platforms="macos-aarch64 macos-x86_64 linux-x86_64 linux-aarch64 linux-armv7"
+formula_platforms="macos-aarch64 macos-x86_64 linux-x86_64 linux-aarch64"
 bot_name='github-actions[bot]'
 bot_email='41898282+github-actions[bot]@users.noreply.github.com'
 
@@ -83,16 +83,16 @@ seed_tap() {
 write_release() {
     release=$dir/files/release
     mkdir -p "$release" "$dir/files/formula" || return 1
-    for target in $targets; do
-        printf 'test archive of %s for %s\n' "$1" "$target" >"$release/lptr-$1-$target.tar.gz" || return 1
+    for platform in $platforms; do
+        printf 'test archive of %s for %s\n' "$1" "$platform" >"$release/lptr-$1-$platform.tar.gz" || return 1
     done
     printf 'test install script\n' >"$release/install.sh" &&
         (cd "$release" && sha256sum -- lptr-*.tar.gz install.sh) >"$dir/files/SHA256SUMS" &&
         mv "$dir/files/SHA256SUMS" "$release/SHA256SUMS" || return 1
     set --
-    for target in $formula_targets; do
-        sum=$(sha256sum <"$release/lptr-$version-$target.tar.gz") || return 1
-        set -- "$@" "$target=${sum%% *}"
+    for platform in $formula_platforms; do
+        sum=$(sha256sum <"$release/lptr-$version-$platform.tar.gz") || return 1
+        set -- "$@" "$platform=${sum%% *}"
     done
     "$here/render.sh" "$template" "$dir/files/formula/lptr.rb" "$version" "$@" >/dev/null
 }
@@ -285,7 +285,7 @@ a_swapped_value_stops_the_script() {
 an_address_of_another_host_stops_the_script() {
     version=0.2.0
     seed_tap && write_release "$version" || return 1
-    url=$(grep -F 'aarch64-apple-darwin.tar.gz"' "$dir/files/formula/lptr.rb") &&
+    url=$(grep -F 'macos-aarch64.tar.gz"' "$dir/files/formula/lptr.rb") &&
         sum=$(awk '$2 == "install.sh" { print $1 }' "$dir/files/release/SHA256SUMS") &&
         old_sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
     edit_formula "$url" '      url "https://example.invalid/x/install.sh"' &&
@@ -293,13 +293,13 @@ an_address_of_another_host_stops_the_script() {
     stops_before_any_commit "$differs"
 }
 
-# The Mac ARM block names the archive of the 32-bit ARM Linux target, with
+# The Mac ARM block names the archive of 32-bit ARM Linux, with
 # its value in SHA256SUMS.
-an_archive_of_another_target_in_a_block_stops_the_script() {
+an_archive_of_another_platform_in_a_block_stops_the_script() {
     version=0.2.0
     seed_tap && write_release "$version" || return 1
-    name=lptr-0.2.0-armv7-unknown-linux-gnueabihf.tar.gz
-    url=$(grep -F 'aarch64-apple-darwin.tar.gz"' "$dir/files/formula/lptr.rb") &&
+    name=lptr-0.2.0-linux-armv7.tar.gz
+    url=$(grep -F 'macos-aarch64.tar.gz"' "$dir/files/formula/lptr.rb") &&
         sum=$(awk -v name="$name" '$2 == name { print $1 }' "$dir/files/release/SHA256SUMS") &&
         old_sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
     edit_formula "$url" "      url \"https://github.com/LoopTier/looptier/releases/download/v0.2.0/$name\"" &&
@@ -307,13 +307,13 @@ an_archive_of_another_target_in_a_block_stops_the_script() {
     stops_before_any_commit "$differs"
 }
 
-# SHA256SUMS holds no line for the archive of one target of the formula.
+# SHA256SUMS holds no line for one archive of the formula.
 a_sha256sums_without_an_archive_of_the_formula_stops_the_script() {
     version=0.2.0
     seed_tap && write_release "$version" || return 1
-    grep -v -F 'lptr-0.2.0-x86_64-unknown-linux-gnu.tar.gz' "$dir/files/release/SHA256SUMS" >"$dir/sums" &&
+    grep -v -F 'lptr-0.2.0-linux-x86_64.tar.gz' "$dir/files/release/SHA256SUMS" >"$dir/sums" &&
         mv "$dir/sums" "$dir/files/release/SHA256SUMS" || return 1
-    stops_before_any_commit "SHA256SUMS holds no single line for lptr-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+    stops_before_any_commit "SHA256SUMS holds no single line for lptr-0.2.0-linux-x86_64.tar.gz"
 }
 
 # The test block of the formula keeps its template mark. The version
@@ -453,7 +453,7 @@ a_wrong_version_stops_the_script_before_any_commit
 a_checksum_that_sha256sums_does_not_hold_stops_the_script
 a_swapped_value_stops_the_script
 an_address_of_another_host_stops_the_script
-an_archive_of_another_target_in_a_block_stops_the_script
+an_archive_of_another_platform_in_a_block_stops_the_script
 a_sha256sums_without_an_archive_of_the_formula_stops_the_script
 a_template_mark_stops_the_script
 a_push_that_the_tap_refuses_fails_the_script

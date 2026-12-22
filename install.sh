@@ -152,32 +152,32 @@ need_tools() {
     fi
 }
 
-# Select the archive from the system and the processor. Set os and target.
-detect_target() {
+# Select the archive from the system and the processor. Set os and platform.
+detect_platform() {
     os=$(uname -s)
     cpu=$(uname -m)
     case $os in
         Linux)
             case $cpu in
-                x86_64) target=x86_64-unknown-linux-gnu ;;
+                x86_64) platform='linux-x86_64' ;;
                 aarch64)
                     # A 64-bit kernel can run a system of 32-bit programs.
                     # uname then names aarch64, but only the armv7 file
                     # runs. getconf of the system gives the word size of its
                     # programs.
                     case $(getconf LONG_BIT 2>/dev/null) in
-                        64) target=aarch64-unknown-linux-gnu ;;
-                        32) target=armv7-unknown-linux-gnueabihf ;;
+                        64) platform='linux-aarch64' ;;
+                        32) platform='linux-armv7' ;;
                         *) stop "the script cannot tell if the programs of this system are 32-bit or 64-bit: getconf LONG_BIT gives no 32 or 64" ;;
                     esac
                     ;;
-                armv7l) target=armv7-unknown-linux-gnueabihf ;;
+                armv7l) platform='linux-armv7' ;;
                 *) stop "no release archive exists for the processor $cpu on Linux" ;;
             esac
             ;;
         Darwin)
             case $cpu in
-                arm64) target=aarch64-apple-darwin ;;
+                arm64) platform='macos-aarch64' ;;
                 x86_64)
                     # A shell under Rosetta sees x86_64 on Apple silicon.
                     # sysctl names the real processor. A short PATH can
@@ -187,8 +187,8 @@ detect_target() {
                         sysctl_tool=sysctl
                     fi
                     case $("$sysctl_tool" hw.optional.arm64 2>/dev/null) in
-                        *": 1") target=aarch64-apple-darwin ;;
-                        *) target=x86_64-apple-darwin ;;
+                        *": 1") platform='macos-aarch64' ;;
+                        *) platform='macos-x86_64' ;;
                     esac
                     ;;
                 *) stop "no release archive exists for the processor $cpu on macOS" ;;
@@ -323,7 +323,7 @@ unpack() {
     if ! tar -tzf "$work/$archive" >"$work/list"; then
         stop "cannot read the archive $archive"
     fi
-    folder=lptr-$version-$target
+    folder=lptr-$version-$platform
     while IFS= read -r entry || [ -n "$entry" ]; do
         case $entry in
             */../* | */..) stop "the archive $archive holds a name outside the folder $folder" ;;
@@ -506,7 +506,7 @@ main() {
 
     need_tools
     parse_args "$@"
-    detect_target
+    detect_platform
     check_floor
     check_targets
 
@@ -514,8 +514,8 @@ main() {
         work=
         stop "cannot make a temporary folder"
     fi
-    archive=lptr-$version-$target.tar.gz
-    printf 'Downloading lptr %s for %s\n' "$version" "$target"
+    archive=lptr-$version-$platform.tar.gz
+    printf 'Downloading lptr %s for %s\n' "$version" "$platform"
     download "$base/v$version/$archive" "$work/$archive"
     download "$base/v$version/SHA256SUMS" "$work/SHA256SUMS"
     verify
