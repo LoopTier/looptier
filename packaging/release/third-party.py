@@ -23,7 +23,8 @@ the targets of the build matrix in .github/workflows/release.yml:
 The license texts come from the source of each component. The file
 third-party.json beside this script records each exception:
 
-  license        the license expression of a crate that names none
+  license        the license expression of a crate that names none, or the
+                 one license that the archive takes from an offer
   texts          texts for a component whose source holds none.
                  "licenses/..." is a file beside this script, "tree:" starts
                  at the source tree, and "source:" at the component.
@@ -46,6 +47,7 @@ Exit codes:
 """
 
 import argparse
+import html
 import json
 import os
 import re
@@ -318,7 +320,9 @@ def fill(component, top, below, record, tree):
             match = re.search(r"<copyright>(.*?)</copyright>", read_text(path), re.S)
             if not match:
                 raise Failure(f"no copyright element in {path.name}")
-            lines = [line.strip() for line in match.group(1).strip().splitlines()]
+            # The element holds XML text, for example "&lt;" for "<".
+            notice = html.unescape(match.group(1)).strip()
+            lines = [line.strip() for line in notice.splitlines()]
             component.texts.append((path.name, "\n".join(lines)))
     in_parts = set().union(*(identify(text) for _, text in component.texts[own_count:]))
     component.part_licenses = sorted(in_parts - {base(name) for name in used})

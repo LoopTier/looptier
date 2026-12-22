@@ -124,6 +124,12 @@ class ThirdPartyTest(unittest.TestCase):
         self.assertIn("- crate 1.0.0 (the C code)", text)
         self.assertIn("Copyright 2020 Part", text)
 
+    def test_a_protocol_file_gives_its_copyright_element(self):
+        protocol = "<protocol>\n<copyright>\n  Copyright 2020 A &lt;a@example.org&gt;\n</copyright>\n"
+        crate = self.component("crate", "MIT", {"LICENSE": MIT, "p/a.xml": protocol})
+        self.assertEqual(self.fill([crate], {"crate 1.0.0": {"xml_copyright": ["p/*.xml"]}}), [])
+        self.assertIn("\nCopyright 2020 A <a@example.org>\n", tool.render([crate], TARGETS))
+
     def test_lgpl_brings_the_text_of_gpl(self):
         lgpl = (TREE / "vendor/easytier-core/LICENSE").read_text()
         crate = self.component("crate", "LGPL-3.0-or-later", {"LICENSE": lgpl})

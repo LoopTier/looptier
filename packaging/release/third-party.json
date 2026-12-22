@@ -32,6 +32,10 @@
     }
   },
   "components": {
+    "adler2 2.0.1": {
+      "license": "0BSD",
+      "reason": "The crate offers 0BSD, MIT, or Apache-2.0. Only its 0BSD text has a copyright line, so the archive uses that text."
+    },
     "aws-lc-sys 0.44.0": {
       "parts": {
         "aws-lc/LICENSE": "the C and assembly code of AWS-LC",
@@ -151,6 +155,10 @@
     "siphasher 1.0.3": {
       "texts": ["tree:LICENSE-APACHE"],
       "reason": "The crate holds a notice and no full license text. The crate offers Apache-2.0. The standard text stands here."
+    },
+    "tinyvec 1.12.0": {
+      "license": "Zlib",
+      "reason": "The crate offers Zlib, Apache-2.0, or MIT. Only its Zlib text has a copyright line, so the archive uses that text."
     },
     "tracing-core 0.1.36": {
       "parts": {
