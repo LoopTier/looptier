@@ -7,15 +7,16 @@
 //!
 //! # The test features
 //!
-//! Two cargo features of this crate serve its tests alone:
-//! `tsnet-test-hooks` and `close-test-hooks`. Each one adds a knob or
-//! an observer to a build. The crate turns `tsnet-test-hooks` on for
-//! its own tests through a dev dependency on itself. The `lptr` crate
-//! turns `close-test-hooks` on for its own tests in the same way.
+//! Three cargo features of this crate serve tests alone:
+//! `tsnet-test-hooks`, `close-test-hooks`, and `easytier-test-hooks`.
+//! Each one adds a knob or an observer to a build. The crate turns
+//! `tsnet-test-hooks` on for its own tests through a dev dependency on
+//! itself. The `lptr` crate turns `close-test-hooks` and
+//! `easytier-test-hooks` on for its own tests through a dev dependency.
 //!
-//! A shipped build must leave both features off. Cargo offers no way
-//! to keep a feature out of `--all-features`. A workspace build with
-//! that flag turns them on. Build a release artifact with the default
+//! A shipped build must leave the three features off. Cargo offers no
+//! way to keep a feature out of `--all-features`. A workspace build
+//! with that flag turns them on. Build a release artifact with the default
 //! features. The review gate of this crate reads the built binary. It
 //! asserts that the binary holds no knob name. The README of the
 //! repository holds the same rule for a build.

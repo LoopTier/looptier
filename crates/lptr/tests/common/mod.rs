@@ -1141,8 +1141,8 @@ pub fn headscale_bin() -> std::path::PathBuf {
         checked.push(path.display().to_string());
     }
     panic!(
-        "the headscale test fixture is absent. Set HEADSCALE_PATH to \
-         the binary, or install it at \
+        "the headscale test fixture is absent. The tests need headscale \
+         v0.29.3. Set HEADSCALE_PATH to the binary, or install it at \
          $HOME/.cache/looptier-test/net-env/headscale. Checked: {}",
         checked.join(", ")
     );
