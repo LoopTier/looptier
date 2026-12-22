@@ -13,9 +13,10 @@
 # signing secrets, each in the env of the step that uses it. Only the job
 # release makes a release. The job release reads the release list with
 # one gh api call. The job package needs sign-macos, and
-# sign-macos needs build. In sign-macos, the cleanup step comes directly
-# after the notarize step, and the check step comes after the cleanup
-# step. No line holds a YAML anchor or alias. The job update-tap needs
+# sign-macos needs build. The job sign-macos runs on the Intel runner, so
+# only the entry of the x86_64 file has "starts: true". In that job, the
+# cleanup step comes directly after the notarize step, and the check step
+# comes after the cleanup step. No line holds a YAML anchor or alias. The job update-tap needs
 # release. Only its checkout step of the tap names TAP_DEPLOY_KEY, in the
 # input ssh-key. Its one run block starts update-tap.sh only. The jobs
 # sign-macos and update-tap have the environment release, since 2026-12-22.
@@ -69,7 +70,14 @@ jobs:
   sign-macos:
     needs: [build]
     environment: release
-    runs-on: macos-15
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            starts: false
+          - target: x86_64-apple-darwin
+            starts: true
+    runs-on: macos-15-intel
     permissions:
       contents: read
     steps:

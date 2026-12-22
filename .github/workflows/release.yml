@@ -291,11 +291,14 @@ jobs:
   # notarize step deletes the keychain and the key files, also after a
   # failed step. The check and the upload come after it. So no file of
   # the build starts while the job holds a credential. The check only
-  # reads the signature, so it needs no keychain. The arm64 runner cannot
-  # start the x86_64 file, so only the arm64 file starts in the check.
-  # The signed file goes into the artifact "signed-lptr-<target>". The key
-  # "environment" lets the job read the secrets of the environment
-  # "release". A protection rule of that environment holds for each entry.
+  # reads the signature, so it needs no keychain. The job "build" starts
+  # the arm64 file on its own runner before the signature. The Intel
+  # runner of this job cannot start the arm64 file. So the check starts
+  # only the x86_64 file after the signature. "starts" tells that the
+  # runner can start the file. The signed file goes into the artifact
+  # "signed-lptr-<target>". The key "environment" lets the job read the
+  # secrets of the environment "release". A protection rule of that
+  # environment holds for each entry.
   sign-macos:
     needs: [build]
     environment: release
@@ -304,10 +307,10 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            starts: true
-          - target: x86_64-apple-darwin
             starts: false
-    runs-on: macos-15
+          - target: x86_64-apple-darwin
+            starts: true
+    runs-on: macos-15-intel
     timeout-minutes: 60
     permissions:
       contents: read

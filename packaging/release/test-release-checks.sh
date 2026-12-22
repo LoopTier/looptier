@@ -1389,17 +1389,16 @@ read_downloads() {
     fi
 }
 
-# The build matrix names the five targets, each with its runner. The
-# build job runs on the runner of its entry. An entry starts at a line
-# "- <key>:" below "include:" of the job build. The first such line sets
-# the indent of the list, and a deeper "- " line starts no entry. The
-# keys of an entry can come in any order. awk takes a "target" or a
-# "runner" key only at the indent of the first key of the entry. So a
-# key of a nested mapping does not count. awk prints "<target> <runner>"
-# for each entry and the runs-on value of the job. A matrix outside
-# "include:" is not read.
-read_targets() {
-    pairs=$(awk '
+# Print "<target> <value>" for each matrix entry of the job $2 of the file
+# $1, and "runs-on <value>" for the job. <value> is the value of the key
+# $3 of the entry. The lines are in byte order. An entry starts at a line
+# "- <key>:" below "include:" of the job. The first such line sets the
+# indent of the list, and a deeper "- " line starts no entry. The keys of
+# an entry can come in any order. awk takes the two keys only at the
+# indent of the first key of the entry. So a key of a nested mapping does
+# not count. A matrix outside "include:" is not read.
+matrix_pairs() {
+    awk -v want_job="$2" -v want_key="$3" '
         function key_of(line,    k) {
             k = line
             sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
@@ -1418,17 +1417,17 @@ read_targets() {
         }
         function flush() {
             if (entry) {
-                print target " " runner
+                print target " " value
             }
             entry = 0
             target = ""
-            runner = ""
+            value = ""
         }
         /^[[:space:]]*(#|$)/ { next }
         { indent = match($0, /[^ ]/) - 1 }
         indent == 0 { flush(); in_jobs = ($0 ~ /^jobs:/); in_include = 0; job = ""; next }
         in_jobs && indent == 2 { flush(); in_include = 0; job = key_of($0); next }
-        job != "build" { next }
+        job != want_job { next }
         indent == 4 && key_of($0) == "runs-on" { print "runs-on " value_of($0) }
         in_include && indent <= include_indent { flush(); in_include = 0 }
         key_of($0) == "include" { in_include = 1; include_indent = indent; dash_indent = -1; next }
@@ -1450,9 +1449,15 @@ read_targets() {
             }
         }
         entry && key_at == entry_key && key_of($0) == "target" { target = value_of($0) }
-        entry && key_at == entry_key && key_of($0) == "runner" { runner = value_of($0) }
+        entry && key_at == entry_key && key_of($0) == want_key { value = value_of($0) }
         END { flush() }
-    ' "$1" | LC_ALL=C sort)
+    ' "$1" | LC_ALL=C sort
+}
+
+# The build matrix names the five targets, each with its runner. The
+# build job runs on the runner of its entry.
+read_targets() {
+    pairs=$(matrix_pairs "$1" build runner)
     # The text ${{ matrix.runner }} is a workflow expression. The shell
     # must not expand it, so it stays in single quotes.
     # shellcheck disable=SC2016
@@ -1933,6 +1938,36 @@ read_sign_needs() {
     if ! printf '%s\n' "$needs" | grep -q -x 'package sign-macos' ||
         ! printf '%s\n' "$needs" | grep -q -x 'sign-macos build'; then
         why="$1: package does not need sign-macos, or sign-macos does not need build: $(printf '%s' "$needs" | tr '\n' ';')"
+        return 1
+    fi
+}
+
+# The job sign-macos runs on the Intel runner of macOS 15.
+read_sign_runner() {
+    runner=$(matrix_pairs "$1" sign-macos starts | grep '^runs-on ')
+    if [ "$runner" != "runs-on macos-15-intel" ]; then
+        why="$1: the job sign-macos has the runner line \"$runner\", not \"runs-on macos-15-intel\""
+        return 1
+    fi
+}
+
+# The job sign-macos has one matrix entry for each macOS target. The value
+# "starts" of an entry is true only when the target has the processor of
+# the runner of the job.
+read_sign_starts() {
+    pairs=$(matrix_pairs "$1" sign-macos starts)
+    case $(printf '%s\n' "$pairs" | sed -n 's/^runs-on //p') in
+        macos-15-intel) intel=true arm=false ;;
+        macos-15) intel=false arm=true ;;
+        *)
+            why="$1: the processor of the runner of sign-macos is not known: $(printf '%s' "$pairs" | tr '\n' ';')"
+            return 1
+            ;;
+    esac
+    starts=$(printf '%s\n' "$pairs" | grep -v '^runs-on ')
+    if [ "$starts" != "aarch64-apple-darwin $arm
+x86_64-apple-darwin $intel" ]; then
+        why="$1: the starts values of sign-macos do not agree with its runner: $(printf '%s' "$pairs" | tr '\n' ';')"
         return 1
     fi
 }
@@ -2480,6 +2515,25 @@ the_package_job_needs_the_signed_files() {
     check_reader read_sign_needs workflow-good.yml "$dir/package-no-sign.yml" "$dir/sign-no-build.yml"
 }
 
+the_signing_job_runs_on_the_intel_runner() {
+    variant_in_job sign-runner-arm.yml sign-macos replace '^    runs-on: ' '    runs-on: macos-15 # not macos-15-intel' &&
+        variant_in_job sign-runner-latest.yml sign-macos replace '^    runs-on: ' '    runs-on: macos-latest' &&
+        variant_in_job sign-runner-none.yml sign-macos replace '^    runs-on: ' '    timeout-minutes: 60' || return 1
+    check_reader read_sign_runner workflow-good.yml "$dir/sign-runner-arm.yml" \
+        "$dir/sign-runner-latest.yml" "$dir/sign-runner-none.yml"
+}
+
+only_the_file_of_the_signing_runner_starts() {
+    variant_in_job sign-arm-starts.yml sign-macos replace '^            starts: false$' '            starts: true' &&
+        variant_in_job sign-intel-no-start.yml sign-macos replace '^            starts: true$' '            starts: false' &&
+        variant_in_job sign-starts-none.yml sign-macos replace '^            starts: true$' '            os: macos' &&
+        variant_in_job sign-one-target.yml sign-macos replace '^          - target: aarch64-apple-darwin$' '          - target: x86_64-apple-darwin' &&
+        variant_in_job sign-other-runner.yml sign-macos replace '^    runs-on: ' '    runs-on: macos-15' || return 1
+    check_reader read_sign_starts workflow-good.yml "$dir/sign-arm-starts.yml" \
+        "$dir/sign-intel-no-start.yml" "$dir/sign-starts-none.yml" "$dir/sign-one-target.yml" \
+        "$dir/sign-other-runner.yml"
+}
+
 no_file_of_the_build_starts_while_the_job_holds_a_credential() {
     check_line='      - run: packaging/release/sign-macos.sh check signed/lptr true'
     # The variant puts the check step before the cleanup step, the order
@@ -2735,6 +2789,8 @@ only_the_release_job_makes_a_release
 the_release_job_drafts_uploads_and_publishes_in_order
 no_step_of_sign_macos_or_package_skips_a_failure
 the_package_job_needs_the_signed_files
+the_signing_job_runs_on_the_intel_runner
+only_the_file_of_the_signing_runner_starts
 no_file_of_the_build_starts_while_the_job_holds_a_credential
 only_the_tap_checkout_step_reads_the_tap_key
 the_tap_job_needs_the_release_and_starts_no_file_of_an_artifact
