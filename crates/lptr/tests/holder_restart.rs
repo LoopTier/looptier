@@ -207,17 +207,21 @@ impl Bench {
     /// One more key goes to the pane each time. The holder answers
     /// `input_stalled` when the key finds no room in 5 s. The program of
     /// the pane then reads no input, and the keys before it fill the pane.
+    /// One bound covers the whole wait, also a holder with no answer.
     async fn wait_for_stall(&self, id: &str) {
-        let mut connection = connect(self.dir()).await.expect("the holder must answer");
-        let started = std::time::Instant::now();
-        loop {
-            match connection.input(&format!("${id}"), b"k".to_vec()).await {
-                Err(InputError::Holder(code)) if code == ERR_INPUT_STALLED => return,
-                Ok(_) => assert!(started.elapsed() < BOUND, "the pane must stall"),
-                Err(error) => panic!("the input must answer: {error}"),
+        let stalled = async {
+            let mut connection = connect(self.dir()).await.expect("the holder must answer");
+            loop {
+                match connection.input(&format!("${id}"), b"k".to_vec()).await {
+                    Err(InputError::Holder(code)) if code == ERR_INPUT_STALLED => return,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(error) => panic!("the input must answer: {error}"),
+                }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        };
+        tokio::time::timeout(BOUND, stalled)
+            .await
+            .expect("the pane must stall");
     }
 
     /// The IDs of the exec children of one session, from the holder.

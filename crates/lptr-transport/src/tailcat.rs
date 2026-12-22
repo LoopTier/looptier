@@ -1437,7 +1437,8 @@ impl TailcatNode {
     /// connection.
     ///
     /// A failed dial gives its client up, also when no dial of that
-    /// client passed. The next dial of the entry makes a new one. The far
+    /// client passed. A failed dial also ends each other dial that runs
+    /// on its client. The next dial of the entry makes a new one. The far
     /// server can restart with the same keys. It then has no record of
     /// the client, and the client does not register again. A thread of
     /// the node closes the given-up client, and the close also ends
