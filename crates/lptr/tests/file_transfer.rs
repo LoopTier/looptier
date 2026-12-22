@@ -544,9 +544,9 @@ fn code_of(guard: &mut Guard) -> Option<i32> {
 /// The test sends the signal when the hidden name exists. The file is
 /// still empty at that time, and the command sent no request.
 ///
-/// Falsification: register the handler of Ctrl-C after the temporary
-/// file in `run_get`. On a busy host the signal then ends the process.
-/// The code is -1, and the temporary file stays.
+/// Falsification: call `on_interrupt` after the temporary file in
+/// `run_get`, and register the handler inside its task. The signal then
+/// ends the process. The code is -1, and the temporary file stays.
 #[test]
 fn get_interrupt_at_the_temporary_file_leaves_nothing() {
     let (data, _listener) = silent_service();

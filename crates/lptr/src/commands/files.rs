@@ -1078,7 +1078,11 @@ fn on_interrupt(
     // `tokio::signal::ctrl_c` makes its handler at the first poll only.
     let signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     let interrupt = tokio::spawn(async move {
-        let Ok(mut signals) = signals else { return };
+        let Ok(mut signals) = signals else {
+            // The end of this task drops `stop_tx`, and a stream reads
+            // that as a stop.
+            return std::future::pending().await;
+        };
         if signals.recv().await.is_some() {
             let _ = stop_tx.send(());
             if signals.recv().await.is_some() {
