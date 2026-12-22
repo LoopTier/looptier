@@ -2197,12 +2197,14 @@ read_yaml_form() {
 }
 
 # Write the file $dir/<name>: the good fixture, with <text> after the
-# first line that matches the pattern <ERE>. awk -v reads "\n" in <text>
-# as a new line.
+# first line that matches the pattern <ERE>. awk reads the pattern from
+# the environment: -v would change a backslash. With -v, GNU awk makes
+# "*" of "\*", and mawk does not. The text stays with -v, which reads
+# "\n" as a new line and "\\" as one backslash.
 variant() {
-    if ! awk -v pattern="$2" -v text="$3" '
+    if ! PATTERN=$2 awk -v text="$3" '
         { print }
-        !done && $0 ~ pattern { print text; done = 1 }
+        !done && $0 ~ ENVIRON["PATTERN"] { print text; done = 1 }
         END { exit done ? 0 : 1 }
     ' "$testdata/workflow-good.yml" >"$dir/$1"; then
         why="the good fixture has no line $2 for the variant $1"
@@ -2211,10 +2213,11 @@ variant() {
 }
 
 # Write the file $dir/<name>: the good fixture, with <text> in place of
-# the first line that matches the pattern <ERE>.
+# the first line that matches the pattern <ERE>. awk gets the pattern and
+# the text as in variant.
 variant_replace() {
-    if ! awk -v pattern="$2" -v text="$3" '
-        !done && $0 ~ pattern { print text; done = 1; next }
+    if ! PATTERN=$2 awk -v text="$3" '
+        !done && $0 ~ ENVIRON["PATTERN"] { print text; done = 1; next }
         { print }
         END { exit done ? 0 : 1 }
     ' "$testdata/workflow-good.yml" >"$dir/$1"; then
@@ -2226,11 +2229,12 @@ variant_replace() {
 # Write the file $dir/<name>: the good fixture with one change in the
 # job <job>. The change is at the first line of the job that matches the
 # pattern <ERE>. Mode after puts <text> after that line. Mode replace
-# puts <text> in its place.
+# puts <text> in its place. awk gets the pattern and the text as in
+# variant.
 variant_in_job() {
-    if ! awk -v job="$2" -v mode="$3" -v pattern="$4" -v text="$5" '
+    if ! PATTERN=$4 awk -v job="$2" -v mode="$3" -v text="$5" '
         /^  [^ ]/ { in_job = ($0 == "  " job ":") }
-        !done && in_job && $0 ~ pattern {
+        !done && in_job && $0 ~ ENVIRON["PATTERN"] {
             if (mode == "after") {
                 print
             }
