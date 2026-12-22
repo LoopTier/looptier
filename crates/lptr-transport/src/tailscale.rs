@@ -1522,13 +1522,6 @@ const CAUSE_RING_LINES: usize = 3;
 /// The most bytes that one failure cause carries.
 const CAUSE_BYTES: usize = 512;
 
-/// The most bytes that the reader takes for one log line.
-///
-/// The node writes the line text and the newline in two calls, so a
-/// crash between the two can leave a line without an end. The bound
-/// keeps the reader buffer small in that case.
-const READ_LINE_BYTES: u64 = 8 * 1024;
-
 /// The stack size of one log reader thread (bytes).
 const LOG_THREAD_STACK: usize = 128 * 1024;
 
@@ -2616,41 +2609,21 @@ fn attach_log_route(sd: TailscaleHandle, _log: Arc<NodeLog>) {
 /// the rings of the record, and then hands the line to the sink
 /// thread. A full queue costs the tracing of the line: the node must
 /// never wait for the tracing sink of the service. The rings still
-/// hold the line.
+/// hold the line. The reader takes whole lines only. It drops an
+/// overlong line, and it drops a last line with no line end.
 #[cfg(unix)]
 fn drain_node_log(
     reader: std::io::PipeReader,
     log: &NodeLog,
     sink: &std::sync::mpsc::SyncSender<String>,
 ) {
-    use std::io::{BufRead, Read};
-
-    let mut buffered = std::io::BufReader::new(reader);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = (&mut buffered)
-            .take(READ_LINE_BYTES)
-            .read_until(b'\n', &mut line);
-        match read {
-            // The write end closed: the node is gone.
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-        while matches!(line.last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let text = log.scrub(&String::from_utf8_lossy(&line));
+    crate::log_lines::read_log_lines(reader, |line| {
+        let text = log.scrub(&line);
         log.push_rings(&text);
         if sink.try_send(text).is_err() {
             log.note_dropped_line();
         }
-    }
+    });
 }
 
 /// Write each queued log line to the tracing sink.
@@ -5594,6 +5567,41 @@ mod tests {
             log.dropped_lines() + receiver.try_iter().count(),
             lines,
             "the reader must account for every line"
+        );
+    }
+
+    /// The reader of the node log gives no part of a line.
+    ///
+    /// The close of a log route can cut a line. The reader drops a last
+    /// line with no line end. It drops an overlong line through its line
+    /// end, and the next line arrives whole. The sink and the rings get
+    /// the same lines.
+    ///
+    /// Falsification: give the last part of the stream to the callback
+    /// in `read_log_lines` -> the sink gets the cut line.
+    #[cfg(unix)]
+    #[test]
+    fn the_node_log_reader_gives_no_part_of_a_line() {
+        use std::io::Write;
+
+        let log = NodeLog::new(TEST_CONTROL_URL);
+        let (reader, mut writer) = std::io::pipe().expect("the pipe must open");
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(LOG_QUEUE_LINES);
+        // The stream is smaller than the pipe, so one thread is enough.
+        writeln!(writer, "one\r\n").expect("the pipe must take the line");
+        writeln!(writer, "{}", "x".repeat(20_000)).expect("the pipe must take the line");
+        write!(writer, "after\ncut par").expect("the pipe must take the line");
+        drop(writer);
+        super::drain_node_log(reader, &log, &sender);
+
+        let sink: Vec<String> = receiver.try_iter().collect();
+        let long = sink.iter().filter(|line| line.contains("xx")).count();
+        assert_eq!(long, 0, "an overlong line must give no part");
+        assert_eq!(sink, ["one", "after"], "the sink must get whole lines only");
+        assert_eq!(
+            log.recent(),
+            ["one", "after"],
+            "the ring must get whole lines only"
         );
     }
 
