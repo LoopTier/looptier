@@ -325,9 +325,9 @@ each_archive_has_the_platform_name_of_its_target() {
 }
 
 # Compare the names on stdin with the list $1. $2 names their source. The
-# order of the names and a name that comes twice make no difference.
+# order of the names makes no difference. A name that comes twice fails.
 same_names() {
-    got=$(LC_ALL=C sort -u | tr '\n' ' ')
+    got=$(LC_ALL=C sort | tr '\n' ' ')
     if [ "$got" != "$1 " ]; then
         why="$2 has the platform names: $got; not: $1"
         return 1
@@ -337,17 +337,27 @@ same_names() {
 # package.sh, install.sh, the formula, and the release workflow name the
 # same archives. The formula has no armv7 archive. The names come from the
 # archives, from the choice of install.sh, and from the addresses of the
-# rendered formula. In the workflow, they come from the list of the step
-# that checks the release files.
+# rendered formula. install.sh can choose one name in two branches, so its
+# names count once. In the workflow, they come from the list of the step
+# that checks the release files. The line after that list makes the name of
+# an archive, so the test reads its format too.
 the_platform_names_of_each_file_agree() {
     make_inputs || { why="cannot make the inputs"; return 1; }
     package "$dir/out1"
     want 0 "package the release files" || return 1
     (cd "$dir/out1/release" && ls) | sed -n "s/^lptr-$version-\(.*\)\.tar\.gz\$/\1/p" >"$dir/package-names"
-    sed -n "s/^.* platform='\\(.*\\)' ;;\$/\\1/p" "$root/install.sh" >"$dir/install-names"
+    sed -n "s/^.* platform='\\(.*\\)' ;;\$/\\1/p" "$root/install.sh" |
+        LC_ALL=C sort -u >"$dir/install-names"
     sed -n "s|^ *url \".*/lptr-$version-\(.*\)\.tar\.gz\"\$|\1|p" "$dir/out1/formula/lptr.rb" >"$dir/formula-names"
     sed -n 's/^ *for platform in \(.*\); do$/\1/p' "$root/.github/workflows/release.yml" |
         tr ' ' '\n' >"$dir/workflow-names"
+    got=$(sed -n '/^ *for platform in .*; do$/{n;s/^ *//;p;}' "$root/.github/workflows/release.yml")
+    # The line is shell text of the workflow. This shell must not expand it.
+    # shellcheck disable=SC2016
+    if [ "$got" != 'printf '\''lptr-%s-%s.tar.gz\n'\'' "$version" "$platform"' ]; then
+        why="release.yml makes the name of an archive with the line: $got"
+        return 1
+    fi
     same_names "$platforms" package.sh <"$dir/package-names" &&
         same_names "$platforms" install.sh <"$dir/install-names" &&
         same_names "$formula_platforms" lptr.rb <"$dir/formula-names" &&
