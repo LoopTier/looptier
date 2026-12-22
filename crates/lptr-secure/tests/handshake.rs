@@ -1247,6 +1247,43 @@ async fn handshake_deadline() {
     );
 }
 
+/// The dialer refuses a plaintext handshake message behind the ServerHello.
+///
+/// The keys change after the ServerHello. RFC 8446, section 5.1, forbids a
+/// handshake message that follows it in the same record. The case gives the
+/// dialer such a record, with complete encrypted extensions in plaintext.
+/// Anyone on the path can write that record, because no key protects it.
+///
+/// The dialer must end the dial at once, and it must send the
+/// `unexpected_message` alert. The control case sends the ServerHello alone.
+/// The dialer accepts it and waits for the next message until the deadline.
+/// The refusal is therefore a fact about the second message.
+///
+/// Falsification: build with `rustls` 0.23.43. The dialer then takes the
+/// plaintext message and waits, and the first case ends with a timeout.
+#[tokio::test(start_paused = true)]
+async fn plaintext_behind_server_hello_refused() {
+    let (error, answer) = dial_plaintext_listener(&plaintext_encrypted_extensions()).await;
+    match &error {
+        SecureError::HandshakeFailed { detail } => assert!(
+            detail.contains("KeyEpochWithPendingFragment"),
+            "the dialer must name the message behind the key change: {detail}"
+        ),
+        other => panic!("the dialer must refuse the plaintext message: {other:?}"),
+    }
+    assert_eq!(
+        answer,
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a],
+        "the listener must read one fatal unexpected_message alert"
+    );
+
+    let (error, _) = dial_plaintext_listener(&[]).await;
+    assert!(
+        matches!(error, SecureError::HandshakeTimeout { .. }),
+        "the dialer must accept the ServerHello alone: {error:?}"
+    );
+}
+
 /// A peer that drops during the handshake leaves no session and no task.
 ///
 /// Each side ends at once with an error. Neither side waits for the handshake
@@ -1496,6 +1533,113 @@ async fn dial_raw(
     stream.flush().await?;
     let name = server_name().expect("the fixed server name must build");
     TlsConnector::from(config).connect(name, stream).await
+}
+
+/// Dial a raw listener that holds no key.
+///
+/// The listener answers the ClientHello with one plaintext record. The record
+/// holds a ServerHello and then the bytes of `tail`. The return value is the
+/// error of the dial and every byte that the dialer sent after that record.
+async fn dial_plaintext_listener(tail: &[u8]) -> (SecureError, Vec<u8>) {
+    let dialer = Party::new();
+    let config = client_config(dialer.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
+    let tail = tail.to_vec();
+    let listen = tokio::spawn(async move {
+        let mut opening = [0u8; PREAMBLE_LEN + 5];
+        server_io
+            .read_exact(&mut opening)
+            .await
+            .expect("the preamble and the record header must arrive");
+        let [.., high, low] = opening;
+        let mut hello = vec![0u8; usize::from(u16::from_be_bytes([high, low]))];
+        server_io
+            .read_exact(&mut hello)
+            .await
+            .expect("the ClientHello must arrive");
+
+        // The session ID follows the message header, the version, and the
+        // random value of the ClientHello.
+        let id_len = usize::from(hello[38]);
+        let mut messages = server_hello(&hello[39..39 + id_len]);
+        messages.extend_from_slice(&tail);
+        let mut record = vec![0x16, 0x03, 0x03];
+        record.extend_from_slice(&be16(messages.len()));
+        record.extend_from_slice(&messages);
+        server_io
+            .write_all(&record)
+            .await
+            .expect("the record must go out");
+
+        let mut answer = Vec::new();
+        server_io
+            .read_to_end(&mut answer)
+            .await
+            .expect("the dialer must close the connection");
+        answer
+    });
+    let dialed = connect(client_io, config, DialKind::Link).await;
+    let error = dial_error_of(
+        dialed,
+        "a listener without a key must not complete the dial",
+    );
+    (error, listen.await.expect("the listen task must finish"))
+}
+
+/// Build a TLS 1.3 ServerHello that answers `session_id`.
+///
+/// It selects TLS_AES_128_GCM_SHA256 and X25519. The key share is the base
+/// point of the curve, a valid public key.
+fn server_hello(session_id: &[u8]) -> Vec<u8> {
+    // supported_versions: TLS 1.3.
+    let mut extensions = vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+    // key_share: X25519 with a public key of 32 bytes.
+    extensions.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    extensions.push(0x09);
+    extensions.extend_from_slice(&[0u8; 31]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x5a; 32]);
+    body.push(u8::try_from(session_id.len()).expect("a session ID holds 32 bytes at most"));
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&[0x13, 0x01, 0x00]);
+    body.extend_from_slice(&be16(extensions.len()));
+    body.extend_from_slice(&extensions);
+    handshake_message(0x02, &body)
+}
+
+/// Build the encrypted extensions of a LoopTier listener, in plaintext.
+///
+/// The extensions select [`ALPN_V2`] and a raw public key on both sides.
+fn plaintext_encrypted_extensions() -> Vec<u8> {
+    let mut extensions = vec![0x00, 0x10];
+    extensions.extend_from_slice(&be16(ALPN_V2.len() + 3));
+    extensions.extend_from_slice(&be16(ALPN_V2.len() + 1));
+    extensions.push(u8::try_from(ALPN_V2.len()).expect("the protocol name is short"));
+    extensions.extend_from_slice(ALPN_V2);
+    // client_certificate_type and server_certificate_type: raw public key.
+    extensions.extend_from_slice(&[0x00, 0x13, 0x00, 0x01, 0x02]);
+    extensions.extend_from_slice(&[0x00, 0x14, 0x00, 0x01, 0x02]);
+
+    let mut body = be16(extensions.len()).to_vec();
+    body.extend_from_slice(&extensions);
+    handshake_message(0x08, &body)
+}
+
+/// Put the header of a TLS handshake message before `body`.
+fn handshake_message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![kind, 0x00];
+    message.extend_from_slice(&be16(body.len()));
+    message.extend_from_slice(body);
+    message
+}
+
+/// Return a TLS length field of two bytes.
+fn be16(len: usize) -> [u8; 2] {
+    u16::try_from(len)
+        .expect("the test messages are short")
+        .to_be_bytes()
 }
 
 /// Assert that the listener failed inside the handshake for the named
