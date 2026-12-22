@@ -1549,6 +1549,26 @@ func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 	return 0
 }
 
+// TsnetTestLogDrops closes a log route that dropped n lines and wrote no
+// line after them.
+//
+// A real route reaches this state only when a drop and the last write
+// run at one time. The call makes that state on a copy of fd, so the
+// test needs no race. It returns 0 on success, and EBADF for a bad
+// descriptor.
+//
+//export TsnetTestLogDrops
+func TsnetTestLogDrops(fd C.int, n C.int) C.int {
+	dup, err := dupCloseOnExec(int(fd))
+	if err != nil {
+		return C.EBADF
+	}
+	r := newLogRoute(C.int(dup))
+	r.dropped.Store(int64(n))
+	r.close()
+	return 0
+}
+
 // TsnetTestNodeLogLine writes one line through the logger of the node
 // sd.
 //

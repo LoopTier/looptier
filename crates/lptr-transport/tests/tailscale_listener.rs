@@ -1516,7 +1516,8 @@ fn a_log_line_of_a_node_holds_no_nul_byte() {
 // `TsnetTestRouteDroppedLines` are exports of the archive that take no
 // pointer. `TsnetSetLogFDTracked` takes a node and
 // a descriptor that it owns after a success. `TsnetTestNodeLogLine`
-// reads `n` bytes at `text`.
+// reads `n` bytes at `text`. `TsnetTestLogDrops` takes two numbers, and
+// the descriptor stays with the caller.
 unsafe extern "C" {
     fn tailscale_new() -> std::os::raw::c_int;
     fn TsnetSetLogFDTracked(
@@ -1530,6 +1531,7 @@ unsafe extern "C" {
     ) -> std::os::raw::c_int;
     fn TsnetCloseAlways(sd: std::os::raw::c_int) -> std::os::raw::c_int;
     fn TsnetTestRouteDroppedLines() -> std::os::raw::c_int;
+    fn TsnetTestLogDrops(fd: std::os::raw::c_int, n: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 /// A line through the installed log route of a node holds no NUL
@@ -1614,27 +1616,29 @@ fn node_log_line(sd: c_int, line: &str) {
 /// Write lines through the logger of a node until its route drops one.
 ///
 /// The lines run on a thread. A line that blocks its writer then fails
-/// the test at [`FILL_LIMIT`].
-fn fill_node_route(sd: c_int, line: &str) {
+/// the test at [`FILL_LIMIT`]. The function gives the count of the
+/// written lines.
+fn fill_node_route(sd: c_int, line: &str) -> usize {
     let drops = route_dropped_lines();
     let line = line.to_owned();
     let writer = std::thread::spawn(move || {
-        for _ in 0..FILL_LINES {
-            if route_dropped_lines() > drops {
-                break;
-            }
+        let mut written = 0;
+        while written < FILL_LINES && route_dropped_lines() == drops {
             node_log_line(sd, &line);
+            written += 1;
         }
+        written
     });
     assert!(
         wait_until(FILL_LIMIT, || writer.is_finished()),
         "a log line of a node must not wait for the reader"
     );
-    writer.join().expect("the writer must not panic");
+    let written = writer.join().expect("the writer must not panic");
     assert!(
         route_dropped_lines() > drops,
         "a route with a full pipe must count a dropped line"
     );
+    written
 }
 
 /// A log reader that reads nothing blocks no log line of a node.
@@ -1691,7 +1695,8 @@ fn a_full_log_pipe_blocks_no_log_line_of_a_node() {
         "a new line must arrive after the reader reads"
     );
     assert!(
-        seen.iter().all(|line| *line == filler || *line == marker),
+        seen.iter()
+            .all(|line| *line == filler || *line == marker || dropped_in(line).is_some()),
         "each line must arrive whole"
     );
     // SAFETY: the call takes one number.
@@ -1714,6 +1719,99 @@ fn a_full_log_pipe_blocks_no_log_line_of_a_node() {
     );
     assert_eq!(closing.join().expect("the close must not panic"), 0);
     close_fd(read);
+}
+
+/// The count of dropped lines in the summary line of a log route.
+///
+/// Another line gives nothing.
+fn dropped_in(line: &str) -> Option<usize> {
+    line.strip_prefix("log route: dropped lines: ")?
+        .parse()
+        .ok()
+}
+
+/// A log route that dropped lines names their count in the log.
+///
+/// The reader holds the pipe and reads nothing, so the route drops
+/// lines. After the reader starts to read, one line of the route names
+/// a count. The node is still open at that time, and it writes no new
+/// line. After the close, each written line arrived, or a summary line
+/// counts it.
+///
+/// Falsification: let the writer of the route put no summary line after
+/// a write. The wait for that line then ends at its limit.
+#[test]
+fn a_log_route_of_a_node_names_the_count_of_its_dropped_lines() {
+    use std::io::BufRead;
+
+    /// The lines that the full route drops after its first drop.
+    const LATER: usize = 10;
+
+    // SAFETY: the call takes no argument and makes one node.
+    let sd = unsafe { tailscale_new() };
+    let (read, write) = pipe_pair();
+    // SAFETY: the node exists, and the write end moves to the node.
+    assert_eq!(unsafe { TsnetSetLogFDTracked(sd, write) }, 0);
+    let filler = "x".repeat(1_000);
+    let written = fill_node_route(sd, &filler) + LATER;
+    for _ in 0..LATER {
+        node_log_line(sd, &filler);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        // SAFETY: the read end is open, and this thread owns it.
+        let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(read) };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + FILL_LIMIT;
+    let mut seen = Vec::new();
+    while !seen.iter().any(|line: &String| dropped_in(line).is_some()) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx
+            .recv_timeout(left)
+            .expect("a route that takes lines again must name its dropped lines");
+        seen.push(line);
+    }
+    // SAFETY: the call takes one number.
+    assert_eq!(unsafe { TsnetCloseAlways(sd) }, 0, "the node must close");
+    assert!(
+        wait_until(CLEANUP_WAIT, || reader.is_finished()),
+        "the close of the node must give the end of file"
+    );
+    reader.join().expect("the reader must not panic");
+    seen.extend(rx.try_iter());
+
+    let arrived = seen.iter().filter(|line| **line == filler).count();
+    let dropped: usize = seen.iter().filter_map(|line| dropped_in(line)).sum();
+    assert!(dropped >= LATER, "the route dropped {dropped} lines");
+    assert_eq!(
+        arrived + dropped,
+        written,
+        "each line must arrive or stand in a count"
+    );
+}
+
+/// The close of a log route names the lines that no summary counts yet.
+///
+/// The route dropped seven lines, and no write came after them. The
+/// close puts the summary line into the pipe before the end of file.
+///
+/// Falsification: let the writer end at the close without the summary
+/// line. The read then gives no byte.
+#[test]
+fn the_close_of_a_log_route_names_the_last_dropped_lines() {
+    let (read, write) = pipe_pair();
+    // SAFETY: the descriptor is open, and the call works on a copy.
+    assert_eq!(unsafe { TsnetTestLogDrops(write, 7) }, 0);
+    close_fd(write);
+    let mut text = String::new();
+    // SAFETY: the read end is open, and this test owns it.
+    let mut file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(read) };
+    std::io::Read::read_to_string(&mut file, &mut text).expect("the pipe must read");
+    assert_eq!(text, "log route: dropped lines: 7\n");
 }
 
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`

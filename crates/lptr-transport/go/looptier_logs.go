@@ -313,7 +313,8 @@ const routeQueueLines = 64
 // A reader that does not read fills the pipe, and then the queue. The
 // first line after that costs its writer this bound. The route then
 // drops each line at once and counts it, until the pipe takes bytes
-// again. A dropped line is no error.
+// again. The writer then writes one summary line with the count. A
+// dropped line is no error.
 const routeSendBound = 100 * time.Millisecond
 
 // routeCloseBound is the longest wait of a route close for its writer.
@@ -343,6 +344,9 @@ type logRoute struct {
 	// failed is true after a write of the writer failed. The writer
 	// then ends, and the route drops each later line and counts it.
 	failed atomic.Bool
+	// dropped counts the lines that the route dropped since its last
+	// summary line.
+	dropped atomic.Int64
 }
 
 // newLogRoute makes a route on the file descriptor fd. A descriptor
@@ -375,18 +379,24 @@ func newLogRoute(fd C.int) *logRoute {
 
 // run writes each line of the queue to the file, until the close.
 //
-// At the close, it writes the lines that the queue still holds, and it
-// ends. A failed write ends it as well, and it marks the route failed.
+// After a write, it writes a summary line when the route dropped lines.
+// At the close, it writes the lines that the queue still holds and the
+// last summary line, and it ends. A failed write ends it as well, and it
+// marks the route failed.
 func (r *logRoute) run() {
 	defer close(r.exited)
 	for {
 		select {
 		case line := <-r.lines:
-			if _, err := io.WriteString(r.f, line); err != nil {
+			_, err := io.WriteString(r.f, line)
+			if err == nil {
+				r.stalled.Store(false)
+				err = r.writeDropped()
+			}
+			if err != nil {
 				r.failed.Store(true)
 				return
 			}
-			r.stalled.Store(false)
 		case <-r.done:
 			for {
 				select {
@@ -395,11 +405,31 @@ func (r *logRoute) run() {
 						return
 					}
 				default:
+					// The writer ends here, also after a failed write.
+					_ = r.writeDropped()
 					return
 				}
 			}
 		}
 	}
+}
+
+// writeDropped writes one summary line with the count of the dropped
+// lines, and it starts the count again. A count of zero writes nothing.
+// Only the writer of the route calls it.
+func (r *logRoute) writeDropped() error {
+	n := r.dropped.Swap(0)
+	if n == 0 {
+		return nil
+	}
+	_, err := fmt.Fprintf(r.f, "log route: dropped lines: %d\n", n)
+	return err
+}
+
+// drop counts one line that the route dropped.
+func (r *logRoute) drop() {
+	r.dropped.Add(1)
+	noteRouteDroppedLine()
 }
 
 // write puts one line of the tunnel into the queue, unless it holds a
@@ -417,7 +447,7 @@ func (r *logRoute) enqueue(line string) {
 		return
 	}
 	if r.failed.Load() {
-		noteRouteDroppedLine()
+		r.drop()
 		return
 	}
 	line += "\n"
@@ -429,7 +459,7 @@ func (r *logRoute) enqueue(line string) {
 	default:
 	}
 	if r.stalled.Load() {
-		noteRouteDroppedLine()
+		r.drop()
 		return
 	}
 	bound := time.NewTimer(routeSendBound)
@@ -439,7 +469,7 @@ func (r *logRoute) enqueue(line string) {
 	case <-r.done:
 	case <-bound.C:
 		r.stalled.Store(true)
-		noteRouteDroppedLine()
+		r.drop()
 	}
 }
 

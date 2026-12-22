@@ -2232,7 +2232,8 @@ fn dial_args_ok(token: &str, key: &str) -> (c_int, c_int) {
 /// through the route until the pipe and the queue are full. The route
 /// then drops lines and counts them, and later lines cost nothing. The
 /// tunnel still passes bytes, and its client logs through the same
-/// route. After the reader starts to read, a new line arrives whole.
+/// route. After the reader starts to read, a new line arrives whole. One
+/// more line names the count of the dropped lines.
 /// The close of the server returns. A second server closes inside a
 /// bound with a full pipe.
 #[test]
@@ -2304,6 +2305,12 @@ fn lan_tailscale_tunnel_a_full_log_pipe_blocks_no_call() {
     assert!(
         seen.contains(&marker),
         "a new line must arrive after the reader reads"
+    );
+    assert!(
+        seen.iter().any(|line| line
+            .strip_prefix("log route: dropped lines: ")
+            .is_some_and(|count| count.parse::<u32>().is_ok_and(|count| count >= 100))),
+        "the route must name the count of its dropped lines"
     );
     for line in &seen {
         if line.starts_with('x') {
