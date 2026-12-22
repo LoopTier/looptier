@@ -525,6 +525,114 @@ async fn get_cancel_cleans_up() {
     transfer.files().release_read();
 }
 
+/// A stand-in for the Service: a folder with a socket that takes a
+/// connection and answers nothing.
+fn silent_service() -> (tempfile::TempDir, std::os::unix::net::UnixListener) {
+    let dir = tempfile::TempDir::new().expect("the data folder must exist");
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("lptr.sock"))
+        .expect("the socket must bind");
+    (dir, listener)
+}
+
+/// Wait for the exit code of a command, inside the bound of a cleanup
+/// and a removal without a count.
+///
+/// A command that a signal ended has the code -1.
+fn code_of(guard: &mut Guard) -> Option<i32> {
+    let start = Instant::now();
+    while start.elapsed() < 2 * CLEANUP_BOUND {
+        if let Some(code) = guard.try_code() {
+            return Some(code);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// Ctrl-C at the first sign of the temporary file exits 130, and no
+/// file remains.
+///
+/// The test sends the signal when the hidden name exists. The file is
+/// still empty at that time, and the command sent no request.
+///
+/// Falsification: register the handler of Ctrl-C after the temporary
+/// file in `run_get`. On a busy host the signal then ends the process.
+/// The code is -1, and the temporary file stays.
+#[test]
+fn get_interrupt_at_the_temporary_file_leaves_nothing() {
+    let (data, _listener) = silent_service();
+    let local = tempfile::TempDir::new().expect("the local folder must exist");
+    let mut guard = Guard::new(
+        Fixture::command(data.path(), "C")
+            .current_dir(local.path())
+            .args(["file", "get", "point:big.bin"])
+            .spawn()
+            .expect("the lptr binary must start"),
+    );
+    let pid = guard.pid().expect("the command runs");
+    let start = Instant::now();
+    while names_in(local.path()).is_empty() {
+        assert!(start.elapsed() < STATE_BOUND, "the temporary file comes");
+    }
+    common::holders::send_signal(pid, libc::SIGINT);
+    let code = code_of(&mut guard);
+    assert_eq!(
+        (code, names_in(local.path())),
+        (Some(130), BTreeSet::new()),
+        "Ctrl-C exits 130 and leaves no file"
+    );
+}
+
+/// Ctrl-C at the first byte of the request reaches each file command
+/// that has a stop.
+///
+/// The stand-in Service reads one byte of the request, and the test
+/// then sends the signal. Each get and each put exits 130. A removal
+/// waits for its count, and it then exits 1.
+///
+/// Falsification: register the handler of Ctrl-C after the request in
+/// `run_put`. On a busy host the signal then ends the process, and the
+/// code is -1.
+#[test]
+fn an_interrupt_at_the_request_reaches_each_file_command() {
+    let (data, listener) = silent_service();
+    let local = tempfile::TempDir::new().expect("the local folder must exist");
+    std::fs::write(local.path().join("one.txt"), b"one").expect("write");
+    std::fs::create_dir(local.path().join("tree")).expect("the tree must exist");
+    let forms: [(&[&str], i32); 6] = [
+        (&["get", "point:big.bin"], 130),
+        (&["get", "--recursive", "point:folder"], 130),
+        (&["put", "one.txt", "point:one.txt"], 130),
+        (&["put", "-", "point:stdin.txt"], 130),
+        (&["put", "--recursive", "tree", "point:tree"], 130),
+        (&["rm", "point:one.txt"], 1),
+    ];
+    let mut ends = Vec::new();
+    for (arguments, _) in &forms {
+        let mut guard = Guard::new(
+            Fixture::command(data.path(), "C")
+                .current_dir(local.path())
+                .stdin(std::process::Stdio::piped())
+                .arg("file")
+                .args(*arguments)
+                .spawn()
+                .expect("the lptr binary must start"),
+        );
+        let pid = guard.pid().expect("the command runs");
+        let (mut request, _) = listener.accept().expect("the command must connect");
+        request
+            .set_read_timeout(Some(STATE_BOUND))
+            .expect("the bound must apply");
+        request
+            .read_exact(&mut [0])
+            .expect("the request must arrive");
+        common::holders::send_signal(pid, libc::SIGINT);
+        ends.push(code_of(&mut guard));
+    }
+    let codes: Vec<Option<i32>> = forms.iter().map(|(_, code)| Some(*code)).collect();
+    assert_eq!(ends, codes, "the forms: {:?}", forms.map(|(form, _)| form));
+}
+
 /// A chunk that changes on the way makes `file get` fail with
 /// `hash_mismatch` and the name. No temporary file and no final file
 /// remain.

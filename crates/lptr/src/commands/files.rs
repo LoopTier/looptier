@@ -334,16 +334,8 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEn
         return Ok(RmEnd::Done);
     }
     let params = params.map_err(|error| ClientError::Protocol(error.to_string()))?;
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = stop_tx.send(());
-            // The second Ctrl-C does not wait for the count.
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(EXIT_INTERRUPTED);
-            }
-        }
-    });
+    // The second Ctrl-C does not wait for the count.
+    let (interrupt, stop_rx) = on_interrupt(|| std::process::exit(EXIT_INTERRUPTED));
     let mut partial = false;
     let end = client::call_stream_stoppable(
         data_dir,
@@ -1068,15 +1060,30 @@ fn print_end_json(path: &[u8], size: u64, sha256: &[u8]) {
     print_line(serde_json::Value::Object(object));
 }
 
-/// Wait for Ctrl-C and send the stop.
-fn on_interrupt() -> (
+/// Take Ctrl-C from now on, and send the stop at the first one.
+///
+/// The handler exists when this call returns. A caller therefore calls
+/// it before its first side effect, such as a temporary file or a
+/// request. A later Ctrl-C then never ends the process without the
+/// cleanup. The second Ctrl-C runs `second`.
+///
+/// Without a handler, Ctrl-C keeps the default action of the system.
+fn on_interrupt(
+    second: impl FnOnce() + Send + 'static,
+) -> (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    // `tokio::signal::ctrl_c` makes its handler at the first poll only.
+    let signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
     let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        let Ok(mut signals) = signals else { return };
+        if signals.recv().await.is_some() {
             let _ = stop_tx.send(());
+            if signals.recv().await.is_some() {
+                second();
+            }
         }
     });
     (interrupt, stop_rx)
@@ -1106,15 +1113,14 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
     if !args.overwrite && std::fs::symlink_metadata(&final_path).is_ok() {
         return Err(local_error(ERR_EXISTS, &final_path));
     }
+    // Ctrl-C ends the stream. The temporary file then goes with its
+    // guard, and the command returns 130.
+    let (interrupt, stop_rx) = on_interrupt(|| {});
     let mut temp = TempFile::create(&final_path)?;
     let mut hasher = Sha256::new();
     let mut progress = Progress::new(cat, args.json);
     let mut received = 0u64;
     let mut head = None;
-
-    // Ctrl-C ends the stream. The temporary file then goes with its
-    // guard, and the command returns 130.
-    let (interrupt, stop_rx) = on_interrupt();
     let end = client::call_stream(
         data_dir,
         CMD_FILE_GET,
@@ -1315,9 +1321,9 @@ pub async fn run_put(cat: &Catalog, data_dir: &Path, args: PutArgs) -> Result<Ge
     })
     .map_err(|error| ClientError::Protocol(error.to_string()))?;
     let (reader, mut writer) = client::open_connection(data_dir).await?;
+    let (interrupt, mut stop) = on_interrupt(|| {});
     client::send_request(&mut writer, CMD_FILE_PUT, &params).await?;
     let mut messages = client::spawn_server_reader(reader);
-    let (interrupt, mut stop) = on_interrupt();
     let ended = send_put_bytes(
         &mut messages,
         &mut writer,
@@ -1883,7 +1889,7 @@ async fn run_get_tree(
     // arrived. The final counts of the Target must match them.
     let (mut sent_files, mut sent_skipped) = (0u64, 0u64);
     let mut progress: Option<Progress<'_, std::io::Stderr>> = None;
-    let (interrupt, stop_rx) = on_interrupt();
+    let (interrupt, stop_rx) = on_interrupt(|| {});
     let end = client::call_stream(
         data_dir,
         CMD_FILE_GET,
@@ -2099,9 +2105,9 @@ async fn run_put_tree(
     })
     .map_err(|error| ClientError::Protocol(error.to_string()))?;
     let (reader, mut writer) = client::open_connection(data_dir).await?;
+    let (interrupt, mut stop) = on_interrupt(|| {});
     client::send_request(&mut writer, CMD_FILE_PUT, &params).await?;
     let mut messages = client::spawn_server_reader(reader);
-    let (interrupt, mut stop) = on_interrupt();
     let secs =
         client::first_reply_deadline(CMD_FILE_PUT).unwrap_or(client::FILES_FIRST_READ_TIMEOUT_SECS);
     let first = tokio::select! {
