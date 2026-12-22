@@ -248,8 +248,8 @@ the_tree_version_has_a_tag_and_a_section() {
     run "$here/check-tag.sh" "v$version" "$dir/Cargo.toml" "$dir/CHANGELOG.md"
     want 0 "tag v$version on the tree" &&
         has_out "equals the workspace version" "tag v$version on the tree" || return 1
-    # The other form of the same version: a pre-release version gets its
-    # release tag, and a release version gets a pre-release tag.
+    # The second tag has the other form of the same version. A pre-release
+    # version gets its release tag. A release version gets a pre-release tag.
     case $version in
         *-rc.*) other=${version%%-rc.*} ;;
         *) other=$version-rc.1 ;;
