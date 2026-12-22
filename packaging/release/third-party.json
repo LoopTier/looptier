@@ -1,0 +1,197 @@
+{
+  "rust_std": {
+    "version": "1.99.0",
+    "crates": {
+      "addr2line": "0.27.1",
+      "adler2": "2.0.1",
+      "cfg-if": "1.0.4",
+      "gimli": "0.34.0",
+      "hashbrown": "0.17.1",
+      "libc": "0.2.189",
+      "memchr": "2.8.3",
+      "miniz_oxide": "0.9.1",
+      "object": "0.39.1",
+      "rustc-demangle": "0.1.28"
+    },
+    "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
+    "texts": [
+      "licenses/rust-1.99.0/LICENSE-MIT",
+      "licenses/rust-1.99.0/COPYRIGHT",
+      "licenses/rust-1.99.0/compiler-builtins-LICENSE.txt",
+      "licenses/rust-1.99.0/portable-simd-LICENSE-MIT",
+      "licenses/rust-1.99.0/stdarch-LICENSE-MIT",
+      "licenses/Unicode-3.0.txt",
+      "source:rustc-demangle-0.1.28/LICENSE-MIT",
+      "source:crossbeam-utils-0.8.22/LICENSE-MIT"
+    ],
+    "reason": "The texts come from the Rust source at the tag 1.99.0. The backtrace code has the text of rustc-demangle. The channel code has the text of crossbeam."
+  },
+  "go_std": {
+    "unused": {
+      "src/crypto/internal/boring/LICENSE": "It covers an object file that only a build with GOEXPERIMENT=boringcrypto links."
+    }
+  },
+  "components": {
+    "aws-lc-sys 0.44.0": {
+      "parts": {
+        "aws-lc/LICENSE": "the C and assembly code of AWS-LC",
+        "aws-lc/third_party/fiat/LICENSE": "the fiat-crypto code of AWS-LC"
+      }
+    },
+    "boringtun-easytier 0.6.1": {
+      "texts": ["licenses/boringtun-easytier-0.6.1.txt"],
+      "reason": "The crate holds no license text. The text is LICENSE.md of its repository at the commit of the crate."
+    },
+    "easytier 2.6.4": {
+      "license": "LGPL-3.0-or-later",
+      "parts": {
+        "src/common/tracing_rolling_appender/LICENSE": "code of tracing-rolling-file, used under Apache-2.0",
+        "src/gateway/fast_socks5/LICENSE": "code of fast-socks5",
+        "src/socket/fake_tcp/LICENSE": "code of phantun, used under Apache-2.0"
+      },
+      "texts": ["tree:LICENSE-APACHE"],
+      "reason": "Two parts offer Apache-2.0 or MIT and hold no full text. The archive uses Apache-2.0 for them."
+    },
+    "easytier-core 2.6.4": {
+      "license": "LGPL-3.0-or-later"
+    },
+    "easytier-ffi 0.1.0": {
+      "license": "LGPL-3.0-or-later",
+      "texts": ["source:../../LICENSE"],
+      "reason": "The folder of the crate holds no license text. The text is the LICENSE file of its repository."
+    },
+    "easytier-proto 2.6.4": {
+      "license": "LGPL-3.0-or-later",
+      "texts": ["source:../LICENSE"],
+      "reason": "The folder of the crate holds no license text. The text is the LICENSE file of its repository."
+    },
+    "encoding-utils 0.1.0": {
+      "texts": ["licenses/MIT.txt"],
+      "reason": "The crate and its repository hold no license text and no copyright line. The crate names MIT. The standard MIT text stands here."
+    },
+    "fluent-langneg 0.13.1": {
+      "texts": ["licenses/fluent-langneg-0.13.1.txt"],
+      "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
+    },
+    "guarden 0.2.0": {
+      "unused": {
+        "LICENSE": "The file holds only the path of another file."
+      },
+      "texts": ["licenses/guarden-0.2.0.txt"],
+      "reason": "The LICENSE file of the crate holds only a path. The text is the LICENSE file of its repository at the commit of the crate."
+    },
+    "intl_pluralrules 7.0.2": {
+      "texts": ["licenses/intl_pluralrules-7.0.2.txt"],
+      "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
+    },
+    "kcp-sys 0.1.0": {
+      "parts": {
+        "kcp/LICENSE": "the C code of KCP"
+      }
+    },
+    "objc2 0.6.5": {
+      "texts": ["licenses/MIT.txt"],
+      "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
+    },
+    "objc2-app-kit 0.3.2": {
+      "texts": ["tree:LICENSE-APACHE"],
+      "reason": "The crate and its repository hold no full license text. The crate offers Apache-2.0. The standard text stands here."
+    },
+    "objc2-encode 4.1.0": {
+      "texts": ["licenses/MIT.txt"],
+      "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
+    },
+    "objc2-exception-helper 0.1.1": {
+      "texts": ["tree:LICENSE-APACHE"],
+      "reason": "The crate and its repository hold no full license text. The crate offers Apache-2.0. The standard text stands here."
+    },
+    "objc2-foundation 0.3.2": {
+      "texts": ["licenses/MIT.txt"],
+      "reason": "The crate and its repository hold no full license text and no copyright line. The crate names MIT. The standard MIT text stands here."
+    },
+    "pbjson 0.9.0": {
+      "texts": ["licenses/pbjson-0.9.0.txt"],
+      "reason": "The crate holds no license text. The text is the LICENSE file of its repository at the commit of the crate."
+    },
+    "petgraph 0.8.3": {
+      "unused": {
+        "assets/images/LICENSE.md": "It covers images of the documentation."
+      }
+    },
+    "prost-wkt 0.7.2": {
+      "texts": ["tree:LICENSE-APACHE"],
+      "reason": "The crate holds no license text. Its repository holds the standard Apache-2.0 text."
+    },
+    "prost-wkt-types 0.7.2": {
+      "texts": ["tree:LICENSE-APACHE", "licenses/protobuf-BSD-3-Clause.txt"],
+      "reason": "The crate holds no license text. Its repository holds the standard Apache-2.0 text. The BSD-3-Clause text is the header of its Google proto files."
+    },
+    "regex-syntax 0.8.11": {
+      "parts": {
+        "src/unicode_tables/LICENSE-UNICODE": "the Unicode tables"
+      }
+    },
+    "ring 0.17.14": {
+      "parts": {
+        "src/polyfill/once_cell/LICENSE-MIT": "code of once_cell, used under MIT",
+        "third_party/fiat/LICENSE": "the fiat-crypto code"
+      },
+      "unused": {
+        "src/polyfill/once_cell/LICENSE-APACHE": "The archive uses this part under MIT."
+      }
+    },
+    "rust-i18n-support 3.1.5": {
+      "texts": ["source:../rust-i18n-3.1.5/LICENSE"],
+      "reason": "The crate holds no license text. The text is the LICENSE file of rust-i18n 3.1.5, from the same repository."
+    },
+    "seahash 4.1.0": {
+      "texts": ["licenses/seahash-4.1.0.txt"],
+      "reason": "The crate holds no license text. The text is the LICENSE file on the main branch of its repository."
+    },
+    "siphasher 1.0.3": {
+      "texts": ["tree:LICENSE-APACHE"],
+      "reason": "The crate holds a notice and no full license text. The crate offers Apache-2.0. The standard text stands here."
+    },
+    "tracing-core 0.1.36": {
+      "parts": {
+        "src/spin/LICENSE": "code of spin"
+      }
+    },
+    "tun-easytier 1.1.1": {
+      "texts": ["licenses/WTFPL.txt"],
+      "reason": "The crate and its repository hold no license text. The crate names WTFPL. The standard text stands here."
+    },
+    "wayland-client 0.31.15": {
+      "xml_copyright": ["wayland.xml"]
+    },
+    "wayland-protocols 0.32.13": {
+      "parts": {
+        "protocols/COPYING": "the protocol files"
+      },
+      "xml_copyright": ["protocols/stable/**/*.xml", "protocols/staging/**/*.xml"]
+    },
+    "wayland-protocols-wlr 0.3.12": {
+      "xml_copyright": ["wlr-protocols/unstable/*.xml"]
+    },
+    "yasna 0.5.2": {
+      "texts": ["licenses/yasna-0.5.2.txt"],
+      "reason": "The crate holds no license text. The text is LICENSE-MIT of its repository at the commit of the crate."
+    },
+    "zerocopy 0.7.35": {
+      "parts": {
+        "src/third_party/rust/LICENSE-MIT": "code of the Rust project, used under MIT"
+      },
+      "unused": {
+        "src/third_party/rust/LICENSE-APACHE": "The archive uses this part under MIT."
+      }
+    },
+    "zstd-sys 2.0.16+zstd.1.5.7": {
+      "parts": {
+        "zstd/LICENSE": "the C code of Zstandard, used under BSD-3-Clause"
+      },
+      "unused": {
+        "zstd/COPYING": "Zstandard offers BSD-3-Clause or GPL-2.0. The archive uses BSD-3-Clause."
+      }
+    }
+  }
+}
