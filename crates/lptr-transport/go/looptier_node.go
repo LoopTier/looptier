@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+//
+// Parts of this file follow tailscale.go of libtailscale.
+// Copyright (c) Tailscale Inc & AUTHORS. License: BSD-3-Clause.
+// The file THIRD-PARTY.md holds the license text.
 
 // An overlay file for the libtailscale c-archive.
 //
