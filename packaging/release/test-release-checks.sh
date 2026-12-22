@@ -1461,7 +1461,7 @@ read_targets() {
     # The text ${{ matrix.runner }} is a workflow expression. The shell
     # must not expand it, so it stays in single quotes.
     # shellcheck disable=SC2016
-    expected='aarch64-apple-darwin macos-15
+    expected='aarch64-apple-darwin macos-26
 aarch64-unknown-linux-gnu ubuntu-22.04-arm
 armv7-unknown-linux-gnueabihf ubuntu-22.04
 runs-on ${{ matrix.runner }}
@@ -2403,9 +2403,10 @@ each_outside_action_has_a_commit_pin() {
 the_build_matrix_has_the_five_targets_and_their_runners() {
     variant target-sixth.yml '^        include:$' '          - target: riscv64gc-unknown-linux-gnu\n            runner: ubuntu-22.04' &&
         variant target-runner.yml '^        include:$' '          - target: x86_64-apple-darwin\n            runner: macos-15' &&
-        variant_replace target-nested.yml '^            runner: macos-15-intel$' '            runner: macos-15\n            meta:\n              runner: macos-15-intel' || return 1
+        variant_replace target-nested.yml '^            runner: macos-15-intel$' '            runner: macos-15\n            meta:\n              runner: macos-15-intel' &&
+        variant_replace target-arm.yml '^          - runner: "macos-26"$' '          - runner: "macos-15"' || return 1
     check_reader read_targets workflow-good.yml "$dir/target-sixth.yml" "$dir/target-runner.yml" \
-        "$dir/target-nested.yml"
+        "$dir/target-nested.yml" "$dir/target-arm.yml"
 }
 
 only_sign_macos_reads_the_signing_secrets_and_only_release_reads_the_token() {

@@ -89,7 +89,7 @@ jobs:
             protoc_asset: protoc-28.3-linux-x86_64.zip
             protoc_sha256: 0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-26
             os: macos
             starts: true
             protoc_asset: protoc-28.3-osx-aarch_64.zip
