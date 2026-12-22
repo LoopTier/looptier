@@ -9,37 +9,149 @@ layer.
 
 ## Status
 
-LoopTier is under development. The `lptr` command runs on Linux and macOS. It has
-these command groups:
+LoopTier is under development. The `lptr` command runs on Linux and macOS.
+The first release is the pre-release `v0.1.0-rc.4`. It has an archive for each of
+these platforms:
 
-- `lptr service` -- manage the Service.
-- `lptr point` -- the device identity and the operations of a Point.
-- `lptr control` -- the Points that this Point controls.
-- `lptr grant` -- the Points that control this Point.
-- `lptr network` -- the network profiles.
-- `lptr process` -- the processes that this Point runs for Controllers.
-- `lptr status` -- the status overview.
-- `lptr terminal` -- commands and terminal sessions on a Point.
-- `lptr clipboard` -- the clipboard of a Point.
-- `lptr file` -- the files of a Point.
-- `lptr agent` -- the coding agents of a Point.
-- `lptr holder` -- restart or stop the session holder of a Point.
-- `lptr completions` -- print the completion script of a shell.
+| System | Processor | Needs |
+| --- | --- | --- |
+| Linux | x86_64, aarch64, armv7 | glibc 2.35 or later |
+| macOS | Apple silicon, Intel | macOS 13 or later |
+
+## Install
+
+This command installs the pre-release `v0.1.0-rc.4`:
+
+```
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
+```
+
+The next command installs the latest stable release. It works from the first
+stable release, because a pre-release is never the latest release:
+
+```
+curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+```
+
+The script downloads the archive of your platform and compares its SHA-256 value
+with the file `SHA256SUMS` of the release. If the values differ, it installs nothing.
+It puts `lptr` into `~/.local/bin`. It puts the completion scripts and the manual
+page below your home folder. It needs no root right, and it edits no shell file. If
+the install folder is not on your `PATH`, the script prints the line to add. At the
+end, it runs `lptr service upgrade`. That command moves an installed Service to the
+new build.
+
+The script reads these variables:
+
+- `LPTR_INSTALL_DIR` -- the install folder.
+- `LPTR_VERSION` -- the version to install, for example `0.1.0-rc.4`.
+
+Set a variable for `sh`, after the pipe character:
+
+```
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+```
+
+### Homebrew
+
+The repository `LoopTier/homebrew-tap` holds the Homebrew formula of `lptr`. The
+formula covers each platform of the table except armv7. The formula of a pre-release
+is on the branch `prerelease`. The default branch gets the formula of each stable
+release. Homebrew does not start or move the Service. After the first install, do
+the first steps below. After each upgrade, run `lptr service upgrade`.
+
+### First steps
+
+1. Show the version and the commit of the build:
+
+   ```
+   lptr --version
+   ```
+
+2. Install the Service and start it. On Linux, it runs under the systemd user
+   manager. On macOS, it runs under launchd.
+
+   ```
+   lptr service install
+   ```
+
+3. Show the state of the Service:
+
+   ```
+   lptr service status
+   ```
+
+4. Show the Point ID of this device:
+
+   ```
+   lptr point self
+   ```
+
+On macOS, a limit applies to the embedded networks of the installed Service. Read
+[macOS local network permission](#macos-local-network-permission).
+
+## Usage
+
+A Point is one device of the user. Before a Point can control another Point, link
+the two Points. In these steps, the Controller is the Point that gets control. The
+Target is the other Point. The Service must run on both.
+
+1. On the Controller, run `lptr point discover`. It finds the Points on the local
+   network. On Linux, local discovery needs the Avahi daemon on both Points.
+2. On the Controller, run `lptr control request k7qm`. Replace `k7qm` with the first
+   four or more characters of the Point ID of the Target.
+3. On the Target, run `lptr grant requests`. It lists the request with its ID.
+4. On the Target, run `lptr grant allow 3fa9c01b`. Replace `3fa9c01b` with the
+   request ID.
+5. The Controller shows a row of symbols. On the Target, pick the card with the same
+   symbols.
+
+This table has one example for each command group. `k7qm` stands for the linked Point:
+
+| Example | Result |
+| --- | --- |
+| `lptr service logs` | Reads the log of the Service. |
+| `lptr point ping k7qm` | Sends ping probes to a Point through the secure channel. |
+| `lptr control list` | Lists the Points that this Point controls. |
+| `lptr grant list` | Lists the Points that control this Point. |
+| `lptr network list` | Lists the network profiles. |
+| `lptr process list` | Lists the processes that this Point runs for Controllers. |
+| `lptr status` | Shows the status overview. |
+| `lptr terminal exec k7qm -- uname -a` | Runs one command on a Point and prints its output. |
+| `lptr clipboard set k7qm hello` | Sets the clipboard of a Point to a text. |
+| `lptr file ls k7qm:~` | Lists the home folder of the Point user. |
+| `lptr agent list k7qm` | Lists the coding agents of a Point. |
+| `lptr holder restart --dry-run` | Runs the checks of a session holder restart, and changes nothing. |
+| `lptr completions bash` | Prints the completion script for bash. |
 
 `lptr <group> --help` lists the commands or the options of a group.
+`lptr <group> <command> --help` shows one command. The manual page `lptr.1` lists the
+command groups.
 
-Build and test:
+## Build and test from source
+
+The build needs these tools:
+
+- Rust 1.95 or later. The release build uses Rust 1.99.0.
+- Go on the `PATH`. The embedded Tailscale node is Tailscale v1.106.3, and its build
+  needs Go 1.27.4. If your Go has another version, the build downloads Go 1.27.4.
+  The oldest macOS for `lptr` is macOS 13, the floor of Go 1.27.
+- A C compiler. The `aws-lc-rs` crypto provider of the secure channel needs it. The
+  provider needs no cmake and no bindgen.
+- libclang. The build of the EasyTier network uses bindgen, and bindgen needs it.
+- `protoc`. The release build uses version 28.3. Set the variable `PROTOC` to the
+  path of the program.
+- The Git submodule `third_party/libtailscale`.
+
+Get the source and build `lptr`:
 
 ```
-cargo build --workspace
-cargo nextest run
+git clone --recurse-submodules https://github.com/LoopTier/looptier
+cd looptier
+cargo build --locked --release --package lptr
 ```
 
-The embedded Tailscale node is Tailscale v1.106.3. Its build needs Go 1.27.4.
-The oldest macOS for `lptr` is macOS 13, the floor of Go 1.27.
-
-The secure channel uses the `aws-lc-rs` crypto provider. Its build needs a C
-compiler on the host. It needs no cmake and no bindgen.
+The program is `target/release/lptr`.
 
 No shipped build uses `--all-features`. Three features of `lptr-transport` serve
 tests alone: `tsnet-test-hooks`, `close-test-hooks`, and `easytier-test-hooks`.
@@ -48,6 +160,13 @@ Cargo offers no way to keep a feature out of `--all-features`. That flag
 therefore puts the test hooks into the binary. Build a release artifact with the
 default features. The evidence runs use the default features and the feature-off
 sets.
+
+Build the workspace and run the tests. The tests need `cargo-nextest`:
+
+```
+cargo build --workspace
+cargo nextest run
+```
 
 The integration tests need the headscale test fixture. The tests read the
 `HEADSCALE_PATH` environment variable first. They then look for
