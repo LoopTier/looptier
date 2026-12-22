@@ -144,6 +144,10 @@ case. It drops the LAN unicast traffic of the service in silence. The embedded
 network then fails to reach a control server on the local network. The join
 reports a dial failure.
 
+## Security
+
+To report a vulnerability, read [SECURITY.md](SECURITY.md).
+
 ## License
 
 Licensed under either of
