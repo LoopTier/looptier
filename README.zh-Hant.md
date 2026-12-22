@@ -9,23 +9,23 @@ LoopTier 讓同一位使用者的裝置之間可以存取終端機、檔案、�
 
 ## 狀態
 
-LoopTier 正在開發中。`lptr` 指令可在 Linux 與 macOS 上執行。
+LoopTier 正在開發中。`lptr` 命令可在 Linux 與 macOS 上執行。
 首個發行版本是預先發行版 `v0.1.0-rc.4`。它為下列各平台提供封存檔：
 
 | 系統 | 處理器 | 需求 |
 | --- | --- | --- |
-| Linux | x86_64, aarch64, armv7 | glibc 2.35 或更新版本 |
-| macOS | Apple silicon, Intel | macOS 13 或更新版本 |
+| Linux | x86_64、aarch64、armv7 | glibc 2.35 或更新版本 |
+| macOS | Apple silicon、Intel | macOS 13 或更新版本 |
 
 ## 安裝
 
-以下指令會安裝預先發行版 `v0.1.0-rc.4`：
+以下命令會安裝預先發行版 `v0.1.0-rc.4`：
 
 ```
 curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
 ```
 
-以下指令會安裝最新穩定版。首個穩定版發行後，才能使用此指令，因為預先發行版不會成為最新發行版：
+以下命令會安裝最新穩定版。首個穩定版發行後，才能使用此命令，因為預先發行版不會成為最新發行版：
 
 ```
 curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
@@ -33,10 +33,10 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install
 
 指令碼會下載適用於你所用平台的封存檔，並將其 SHA-256 值與發行版的 `SHA256SUMS` 檔案比對。
 如果兩者不同，指令碼不會安裝任何內容。
-它將 `lptr` 放入 `~/.local/bin`，並將自動完成指令碼與手冊頁放在你的家目錄下。
-它不需要 root 權限，也不會編輯任何 shell 檔案。
+它將 `lptr` 放入 `~/.local/bin`，並將自動完成指令碼與手冊頁放在你的主資料夾下。
+它不需要 root 權限，也不會編輯任何 shell 設定檔。
 如果安裝資料夾不在 `PATH` 中，指令碼會輸出需要加入的一行文字。
-最後，指令碼會執行 `lptr service upgrade`。此指令會將已安裝的服務切換至新組建。
+最後，指令碼會執行 `lptr service upgrade`。此命令會將已安裝的服務切換至新組建。
 
 指令碼會讀取下列變數：
 
@@ -90,14 +90,14 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/in
 節點是使用者的一台裝置。一個節點要控制另一個節點，必須先連結這兩個節點。
 在以下步驟中，控制方是取得控制權的節點。目標是另一個節點。兩個節點都必須執行服務。
 
-1. 在控制方執行 `lptr point discover`。此指令會尋找區域網路上的節點。
+1. 在控制方執行 `lptr point discover`。此命令會尋找區域網路上的節點。
    在 Linux 上，區域探索需要兩個節點都執行 Avahi 常駐程式。
 2. 在控制方執行 `lptr control request k7qm`。將 `k7qm` 替換成目標的節點 ID 的前四個或更多字元。
-3. 在目標執行 `lptr grant requests`。此指令會列出請求及其 ID。
+3. 在目標執行 `lptr grant requests`。此命令會列出請求及其 ID。
 4. 在目標執行 `lptr grant allow 3fa9c01b`。將 `3fa9c01b` 替換成請求 ID。
 5. 控制方會顯示一列符號。在目標選擇具有相同符號的卡片。
 
-下表為各指令群組提供一個範例。`k7qm` 代表已連結的節點：
+下表為各命令群組提供一個範例。`k7qm` 代表已連結的節點：
 
 | 範例 | 結果 |
 | --- | --- |
@@ -108,15 +108,15 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/in
 | `lptr network list` | 列出網路設定檔。 |
 | `lptr process list` | 列出此節點為控制方執行的處理程序。 |
 | `lptr status` | 顯示狀態概覽。 |
-| `lptr terminal exec k7qm -- uname -a` | 在節點執行一個指令，並輸出其結果。 |
+| `lptr terminal exec k7qm -- uname -a` | 在節點執行一個命令，並輸出其結果。 |
 | `lptr clipboard set k7qm hello` | 將節點的剪貼簿設為一段文字。 |
-| `lptr file ls k7qm:~` | 列出節點使用者的家目錄內容。 |
+| `lptr file ls k7qm:~` | 列出節點使用者的主資料夾內容。 |
 | `lptr agent list k7qm` | 列出節點上的程式設計智慧體。 |
 | `lptr holder restart --dry-run` | 執行工作階段持有處理程序的重新啟動檢查，不做任何變更。 |
 | `lptr completions bash` | 輸出 bash 的自動完成指令碼。 |
 
-`lptr <group> --help` 列出指令群組的指令或選項。
-`lptr <group> <command> --help` 顯示一個指令的說明。手冊頁 `lptr.1` 列出各指令群組。
+`lptr <group> --help` 列出命令群組的命令或選項。
+`lptr <group> <command> --help` 顯示一個命令的說明。手冊頁 `lptr.1` 列出各命令群組。
 
 ## 從原始碼組建與測試
 
@@ -146,7 +146,7 @@ cargo build --locked --release --package lptr
 `tsnet-test-hooks`、`close-test-hooks` 與 `easytier-test-hooks`。
 其他 crate 含有名為 `test-hooks` 與 `test-util` 的測試功能。
 Cargo 沒有提供從 `--all-features` 排除功能的方法。因此，此旗標會將測試掛鉤加入二進位檔案。
-請使用預設功能組建發行成品。證據執行使用預設功能組合，以及停用功能的組合。
+請使用預設功能組建發行成品。留存證據的測試執行使用預設功能組合，以及停用功能的組合。
 
 組建工作區並執行測試。測試需要 `cargo-nextest`：
 
@@ -155,9 +155,9 @@ cargo build --workspace
 cargo nextest run
 ```
 
-整合測試需要 headscale 測試治具。測試會先讀取 `HEADSCALE_PATH` 環境變數，
+整合測試需要 headscale 測試 fixture。測試會先讀取 `HEADSCALE_PATH` 環境變數，
 接著尋找 `~/.cache/looptier-test/net-env/headscale`。
-缺少測試治具會使測試套件失敗。這是刻意設計的明確失敗，因為略過測試會掩蓋故障主機上的覆疊網路測試。
+缺少測試 fixture會使測試套件失敗。這是刻意設計的明確失敗，因為略過測試會掩蓋故障主機上的覆疊網路測試。
 
 ## 版本
 
@@ -221,7 +221,7 @@ macOS 會將權限授予應用程式。服務二進位檔案沒有自己的套�
 
 ssh 工作階段與啟動代理程式沒有授權。在這種情況下，macOS 不會顯示提示。
 它會直接丟棄服務的 LAN 單點傳播流量，不顯示訊息。因此，內嵌網路無法連上區域網路的控制伺服器。
-加入作業會回報撥號失敗。
+加入作業會回報連線失敗。
 
 ## 安全性
 

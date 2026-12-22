@@ -15,8 +15,8 @@ LoopTier は開発中です。`lptr` コマンドは Linux と macOS で動作�
 
 | システム | プロセッサー | 要件 |
 | --- | --- | --- |
-| Linux | x86_64, aarch64, armv7 | glibc 2.35 以降 |
-| macOS | Apple silicon, Intel | macOS 13 以降 |
+| Linux | x86_64、aarch64、armv7 | glibc 2.35 以降 |
+| macOS | Apple silicon、Intel | macOS 13 以降 |
 
 ## インストール
 
@@ -36,7 +36,7 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install
 スクリプトは、使用するプラットフォームのアーカイブをダウンロードします。
 その SHA-256 値を、リリースの `SHA256SUMS` ファイルと比較します。値が異なる場合は、何もインストールしません。
 `lptr` を `~/.local/bin` に配置します。補完スクリプトとマニュアルページは、ユーザーのホームフォルダの下に配置します。
-root 権限は不要で、シェルのファイルは編集しません。
+root 権限は不要で、シェルの設定ファイルは編集しません。
 インストール先のフォルダが `PATH` にない場合は、追加する行を表示します。
 最後に、`lptr service upgrade` を実行します。このコマンドは、インストール済みのサービスを新しいビルドに切り替えます。
 
@@ -45,7 +45,7 @@ root 権限は不要で、シェルのファイルは編集しません。
 - `LPTR_INSTALL_DIR`：インストール先のフォルダ。
 - `LPTR_VERSION`：インストールするバージョン。例：`0.1.0-rc.4`。
 
-パイプ文字の後で、`sh` の変数を設定してください。
+変数は、パイプ文字の後ろで、`sh` に対して設定してください。
 
 ```
 curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
@@ -133,7 +133,7 @@ macOS では、インストール済みサービスの組み込みネットワ�
 - Rust 1.95 以降。リリースビルドでは Rust 1.99.0 を使用します。
 - `PATH` 上の Go。組み込み Tailscale ノードは Tailscale v1.106.3 で、ビルドには Go 1.27.4 が必要です。
   Go のバージョンが異なる場合、ビルド時に Go 1.27.4 をダウンロードします。
-  `lptr` の最低対応バージョンは macOS 13 です。これは Go 1.27 の最低要件です。
+  `lptr` が対応する最も古い macOS は macOS 13 です。これは Go 1.27 の最低要件です。
 - C コンパイラー。セキュアチャネルの暗号プロバイダー `aws-lc-rs` に必要です。
   このプロバイダーに cmake と bindgen は不要です。
 - libclang。EasyTier ネットワークのビルドでは bindgen を使用し、bindgen に libclang が必要です。
@@ -169,7 +169,7 @@ cargo nextest run
 テストは、まず環境変数 `HEADSCALE_PATH` を読み取ります。
 次に `~/.cache/looptier-test/net-env/headscale` を探します。
 フィクスチャーがない場合、テストスイートは失敗します。この失敗を明示するのは意図した動作です。
-スキップすると、問題があるホストでオーバーレイのテストが実行されないことが隠れるためです。
+スキップすると、問題があるホストでオーバーレイのテストが実行されていないことに気付けなくなるためです。
 
 ## バージョン
 
@@ -210,7 +210,7 @@ LoopTier は、Linux では `$XDG_DATA_HOME/looptier/identity/` の下にデバ�
 macOS では、`~/Library/Application Support/LoopTier/identity/` の下に保存します。
 
 Linux では、`looptier/identity/` ディレクトリをシステムバックアップから除外してください。
-このディレクトリには、複製してはならない秘密鍵の材料が含まれます。
+このディレクトリには、複製してはならない秘密鍵の鍵素材が含まれます。
 macOS では、サービスが Time Machine の除外属性を自動で設定します。
 
 ## 組み込みネットワークの状態とログ
@@ -240,15 +240,15 @@ macOS はアプリケーションにアクセス権を付与します。サー�
 
 次のいずれかの方法で、サービスを起動してください。
 
-1. Terminal.app で `lptr service run` を実行します。Terminal.app が許可を持ち、その許可でサービスが動作します。
+1. Terminal.app で `lptr service run` を実行します。Terminal.app がアクセス権を持ち、そのアクセス権でサービスが動作します。
 2. バイナリをアプリケーションバンドルに含めて配布します。
    バンドルの `Info.plist` に `NSLocalNetworkUsageDescription` を宣言します。
    これにより、macOS がユーザーにアクセス権を求めます。
 
-ssh セッションと起動エージェントには、許可がありません。この場合、macOS はプロンプトを表示しません。
+ssh セッションと起動エージェントには、アクセス権がありません。この場合、macOS はプロンプトを表示しません。
 サービスの LAN ユニキャスト通信を、通知せずに破棄します。
 その結果、組み込みネットワークはローカルネットワーク上のコントロールサーバーに到達できません。
-参加処理は、ダイヤル失敗を報告します。
+参加処理は、接続の失敗を報告します。
 
 ## セキュリティ
 
@@ -256,4 +256,4 @@ ssh セッションと起動エージェントには、許可がありません�
 
 ## ライセンス
 
-LoopTier は、[Apache ライセンス、バージョン 2.0](LICENSE-APACHE)で提供されます。
+LoopTier は、[Apache ライセンス、バージョン 2.0](LICENSE-APACHE) で提供されます。

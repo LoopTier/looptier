@@ -14,8 +14,8 @@ LoopTier 正在开发中。`lptr` 命令可在 Linux 和 macOS 上运行。
 
 | 系统 | 处理器 | 要求 |
 | --- | --- | --- |
-| Linux | x86_64, aarch64, armv7 | glibc 2.35 或更高版本 |
-| macOS | Apple silicon, Intel | macOS 13 或更高版本 |
+| Linux | x86_64、aarch64、armv7 | glibc 2.35 或更高版本 |
+| macOS | Apple silicon、Intel | macOS 13 或更高版本 |
 
 ## 安装
 
@@ -25,7 +25,7 @@ LoopTier 正在开发中。`lptr` 命令可在 Linux 和 macOS 上运行。
 curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
 ```
 
-以下命令安装最新稳定版。它从首个稳定版发布后开始可用，因为预发布版不会成为最新发布版：
+以下命令安装最新稳定版。首个稳定版发布后，此命令才可用，因为预发布版不会成为最新发布版：
 
 ```
 curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
@@ -33,8 +33,8 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install
 
 脚本会下载适合你所用平台的归档包，并将其 SHA-256 值与发布版的 `SHA256SUMS` 文件进行比较。
 如果值不同，脚本不会安装任何内容。
-它将 `lptr` 放入 `~/.local/bin`。它将补全脚本和手册页放在你的主文件夹下。
-它不需要 root 权限，也不会编辑任何 shell 文件。
+脚本将 `lptr` 放入 `~/.local/bin`，并将补全脚本和手册页放在你的主文件夹下。
+它不需要 root 权限，也不会编辑任何 shell 配置文件。
 如果安装文件夹不在 `PATH` 中，脚本会输出需要添加的一行文本。
 最后，脚本运行 `lptr service upgrade`。该命令将已安装的服务切换到新构建。
 
@@ -221,7 +221,7 @@ macOS 将权限授予应用程序。服务二进制文件没有自己的应用�
 
 ssh 会话和启动代理不持有授权。在这种情况下，macOS 不会显示提示。
 它会静默丢弃服务的 LAN 单播流量。因此，内嵌网络无法访问本地网络上的控制服务器。
-加入操作会报告拨号失败。
+加入操作会报告连接失败。
 
 ## 安全
 
