@@ -390,7 +390,7 @@ their own.
 - rustc-hash 2.1.3: MIT [Apache-2.0 OR MIT]; texts 93; https://crates.io/crates/rustc-hash/2.1.3
 - rustix 0.38.44: MIT [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT]; texts 93, 392; https://crates.io/crates/rustix/0.38.44
 - rustix 1.1.4: MIT [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT]; texts 93, 392; https://crates.io/crates/rustix/1.1.4
-- rustls 0.23.43: MIT [Apache-2.0 OR ISC OR MIT]; texts 258; https://crates.io/crates/rustls/0.23.43
+- rustls 0.23.46: MIT [Apache-2.0 OR ISC OR MIT]; texts 258; https://crates.io/crates/rustls/0.23.46
 - rustls-native-certs 0.8.4 (Linux only): MIT [Apache-2.0 OR ISC OR MIT]; texts 258, 393; https://crates.io/crates/rustls-native-certs/0.8.4
 - rustls-pki-types 1.15.1: MIT [MIT OR Apache-2.0]; texts 18, 259; https://crates.io/crates/rustls-pki-types/1.15.1
 - rustls-platform-verifier 0.7.0: MIT [MIT OR Apache-2.0]; texts 260; https://crates.io/crates/rustls-platform-verifier/0.7.0
@@ -15695,7 +15695,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- rustls 0.23.43 (LICENSE-MIT)
+- rustls 0.23.46 (LICENSE-MIT)
 - rustls-native-certs 0.8.4 (LICENSE-MIT)
 
 ```text
