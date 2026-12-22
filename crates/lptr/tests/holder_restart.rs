@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use common::holders::{alive, holder_pids, wait_until};
 use common::services::{Fixture, Guard, Output, wait_for_output};
-use lptr_cap_terminal::client::connect;
-use lptr_cap_terminal::session_msg::SessionMsg;
+use lptr_cap_terminal::client::{InputError, connect};
+use lptr_cap_terminal::session_msg::{ERR_INPUT_STALLED, SessionMsg};
 use tempfile::TempDir;
 
 /// The bound of one wait of a case.
@@ -199,6 +199,24 @@ impl Bench {
             if let SessionMsg::Attached { pane, .. } = next(&mut connection).await {
                 return (connection, pane);
             }
+        }
+    }
+
+    /// Wait until the pane of a session takes no more keys.
+    ///
+    /// One more key goes to the pane each time. The holder answers
+    /// `input_stalled` when the key finds no room in 5 s. The program of
+    /// the pane then reads no input, and the keys before it fill the pane.
+    async fn wait_for_stall(&self, id: &str) {
+        let mut connection = connect(self.dir()).await.expect("the holder must answer");
+        let started = std::time::Instant::now();
+        loop {
+            match connection.input(&format!("${id}"), b"k".to_vec()).await {
+                Err(InputError::Holder(code)) if code == ERR_INPUT_STALLED => return,
+                Ok(_) => assert!(started.elapsed() < BOUND, "the pane must stall"),
+                Err(error) => panic!("the input must answer: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -2800,20 +2818,29 @@ async fn a_new_image_that_ends_before_the_load_leaves_no_keeper() {
 
 /// `--force` after a stalled quiesce stops the old holder.
 ///
-/// The program of the session never reads, and the keys fill the pane.
-/// `holder restart --force` then stops the old holder after the bound of
-/// the quiesce, as after a failed check. It exits 0 with the forced line
-/// and the count 1, and it prints no line with the `--force` form. A new
-/// holder runs with no session.
+/// The program of the session sets its pty raw and never reads. The keys
+/// of a client then fill the pane, until the holder answers
+/// `input_stalled` to one more key. `holder restart --force` then stops
+/// the old holder after the bound of the quiesce, as after a failed
+/// check. It exits 0 with the forced line and the count 1, and it prints
+/// no line with the `--force` form. A new holder runs with no session.
 ///
 /// Falsification: let a failed quiesce answer its code also with `force`.
 /// The command then exits 1, and the exit code goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_after_a_stalled_input_starts_a_new_holder() {
     let bench = Bench::empty().await;
+    let raw = bench.file("raw");
     let id = bench
-        .new_session("stalled", "stty raw -echo\nexec sleep 60")
+        .new_session(
+            "stalled",
+            &format!("stty raw -echo\n: > '{}'\nexec sleep 60", raw.display()),
+        )
         .await;
+    assert!(
+        wait_until(BOUND, || raw.exists()),
+        "the program sets its pty raw"
+    );
     let holder = bench.holder_pid();
     let (mut client, pane) = bench.attach(&id, false).await;
     let flood = tokio::spawn(async move {
@@ -2831,7 +2858,7 @@ async fn force_after_a_stalled_input_starts_a_new_holder() {
             }
         }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.wait_for_stall(&id).await;
     bench.install("build-b");
     let forced = bench.target(&["holder", "restart", "--force"]).await;
     assert_eq!(forced.code, 0, "{}", forced.stderr);

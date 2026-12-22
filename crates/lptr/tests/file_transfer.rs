@@ -249,6 +249,17 @@ async fn wait_until(bound: Duration, what: &str, mut condition: impl FnMut() -> 
     }
 }
 
+/// Whether the process `pid` has a handler for SIGINT.
+fn catches_interrupt(pid: i32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "caught=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    let caught = String::from_utf8_lossy(&output.stdout);
+    // Bit n - 1 stands for signal n, and SIGINT is 2.
+    u64::from_str_radix(caught.trim(), 16).is_ok_and(|mask| mask & 0b10 != 0)
+}
+
 /// `file cat` reads a 3 MiB random file and a UTF-8 text file. Each
 /// time it writes the bytes unchanged, exits 0, and prints nothing on
 /// stderr.
@@ -1378,6 +1389,10 @@ async fn put_reads_the_client_inside_the_credit() {
 /// Ctrl-C with exit 130. An error of the Target ends such a put at once
 /// with exit 1 and the error text. Stdin stays open in both cases.
 ///
+/// The command sends its request first, and then a task of its runtime
+/// installs the handler of Ctrl-C. A signal before the handler ends the
+/// process with no exit code. The test therefore waits for the handler.
+///
 /// Falsification: drop the background shutdown of `run_async`. The
 /// command then waits for the end of stdin, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1398,9 +1413,13 @@ async fn put_stdin_open_ends_at_once() {
             .any(|name| is_temporary_of(name, "idle.bin"))
     })
     .await;
-    let pid = guard.pid().expect("the command runs").to_string();
+    let pid = guard.pid().expect("the command runs");
+    wait_until(STATE_BOUND, "the command catches Ctrl-C", || {
+        catches_interrupt(pid)
+    })
+    .await;
     let status = std::process::Command::new("kill")
-        .args(["-INT", &pid])
+        .args(["-INT", &pid.to_string()])
         .status()
         .expect("kill must run");
     assert!(status.success());
