@@ -545,8 +545,9 @@ fn code_of(guard: &mut Guard) -> Option<i32> {
 /// still empty at that time, and the command sent no request.
 ///
 /// Falsification: call `on_interrupt` after the temporary file in
-/// `run_get`, and register the handler inside its task. The signal then
-/// ends the process. The code is -1, and the temporary file stays.
+/// `run_get`, and register the handler inside its task. On a busy host
+/// the signal then ends the process. The code is -1, and the temporary
+/// file stays.
 #[test]
 fn get_interrupt_at_the_temporary_file_leaves_nothing() {
     let (data, _listener) = silent_service();
