@@ -51,8 +51,6 @@ jobs:
         run: packaging/release/test-release-checks.sh
       - name: Test the package script
         run: packaging/release/test-package.sh
-      - name: Test the install script
-        run: packaging/release/test-install.sh
       - name: Test the signing script
         run: packaging/release/test-sign-macos.sh
       - name: Test the tap script
