@@ -1534,6 +1534,10 @@ func TsnetTestScrubLine(text *C.char) C.int {
 //
 // It returns 0 on success, and EBADF for a descriptor below zero.
 //
+// A null text writes no line. The route then dropped n lines before its
+// close. A real route reaches this state only when a drop and its last
+// write run at one time. The test thus needs no race.
+//
 //export TsnetTestLogLine
 func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 	if fd < 0 || n < 0 {
@@ -1545,27 +1549,11 @@ func TsnetTestLogLine(fd C.int, text *C.char, n C.int) C.int {
 	}
 	r := newLogRoute(C.int(dup))
 	defer r.close()
-	r.nodeLogf("%s", C.GoBytes(unsafe.Pointer(text), n))
-	return 0
-}
-
-// TsnetTestLogDrops closes a log route that dropped n lines and wrote no
-// line after them.
-//
-// A real route reaches this state only when a drop and the last write
-// run at one time. The call makes that state on a copy of fd, so the
-// test needs no race. It returns 0 on success, and EBADF for a bad
-// descriptor.
-//
-//export TsnetTestLogDrops
-func TsnetTestLogDrops(fd C.int, n C.int) C.int {
-	dup, err := dupCloseOnExec(int(fd))
-	if err != nil {
-		return C.EBADF
+	if text == nil {
+		r.dropped.Store(int64(n))
+		return 0
 	}
-	r := newLogRoute(C.int(dup))
-	r.dropped.Store(int64(n))
-	r.close()
+	r.nodeLogf("%s", C.GoBytes(unsafe.Pointer(text), n))
 	return 0
 }
 

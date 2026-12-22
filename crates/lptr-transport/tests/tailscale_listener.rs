@@ -1470,6 +1470,7 @@ fn a_close_under_an_accept_loop_leaves_no_listener() {
 
 // SAFETY: the export of the overlay file `go/looptier_testhooks.go`
 // reads `n` bytes at `text`. It writes to a duplicate of `fd`.
+// A null text makes `n` a count, and the call then reads no text.
 unsafe extern "C" {
     fn TsnetTestLogLine(
         fd: std::os::raw::c_int,
@@ -1516,8 +1517,7 @@ fn a_log_line_of_a_node_holds_no_nul_byte() {
 // `TsnetTestRouteDroppedLines` are exports of the archive that take no
 // pointer. `TsnetSetLogFDTracked` takes a node and
 // a descriptor that it owns after a success. `TsnetTestNodeLogLine`
-// reads `n` bytes at `text`. `TsnetTestLogDrops` takes two numbers, and
-// the descriptor stays with the caller.
+// reads `n` bytes at `text`.
 unsafe extern "C" {
     fn tailscale_new() -> std::os::raw::c_int;
     fn TsnetSetLogFDTracked(
@@ -1531,7 +1531,6 @@ unsafe extern "C" {
     ) -> std::os::raw::c_int;
     fn TsnetCloseAlways(sd: std::os::raw::c_int) -> std::os::raw::c_int;
     fn TsnetTestRouteDroppedLines() -> std::os::raw::c_int;
-    fn TsnetTestLogDrops(fd: std::os::raw::c_int, n: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 /// A line through the installed log route of a node holds no NUL
@@ -1804,8 +1803,10 @@ fn a_log_route_of_a_node_names_the_count_of_its_dropped_lines() {
 #[test]
 fn the_close_of_a_log_route_names_the_last_dropped_lines() {
     let (read, write) = pipe_pair();
-    // SAFETY: the descriptor is open, and the call works on a copy.
-    assert_eq!(unsafe { TsnetTestLogDrops(write, 7) }, 0);
+    // SAFETY: the descriptor is open, and the call works on a copy. A
+    // null text names no memory.
+    let rc = unsafe { TsnetTestLogLine(write, std::ptr::null(), 7) };
+    assert_eq!(rc, 0);
     close_fd(write);
     let mut text = String::new();
     // SAFETY: the read end is open, and this test owns it.
