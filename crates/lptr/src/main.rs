@@ -3430,6 +3430,10 @@ fn cmd_holder_group(
             resume_fd: Some(resume_fd),
             keeper_pid,
         }) => {
+            // The list of a test shows the descriptors of this image before
+            // the resume does any work.
+            #[cfg(feature = "test-util")]
+            lptr_cap_terminal::holder::write_entry_descriptor_list(resume_fd);
             // SAFETY: the holder runs on the main thread. This program has
             // started no thread of its own. The Go runtime of the embedded
             // overlay has its threads already, and they own only descriptors

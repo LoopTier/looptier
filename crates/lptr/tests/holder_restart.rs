@@ -3148,11 +3148,11 @@ async fn the_resume_refuses_a_document_that_names_its_pipe() {
     );
 }
 
-/// The open descriptors of a new image at the entry of its load.
+/// The open descriptors of a new image before the call of its resume.
 ///
 /// A probe start runs `holder run --resume-fd 21 --keeper-pid 1` with the
-/// list of the entry. The new image writes that list as the first step of
-/// its load, before any other work. Descriptor 21 is closed, so the take
+/// list of the entry. The command writes that list as its first step,
+/// before it calls the resume. Descriptor 21 is closed, so the take
 /// then refuses it. The Go runtime of the embedded overlay opens its
 /// descriptors before `main`, so they are in the list.
 async fn open_descriptors_at_the_load() -> Vec<i32> {
@@ -3201,10 +3201,10 @@ async fn open_descriptors_at_the_load() -> Vec<i32> {
 /// `restart_failed`. It exits 1, and no holder serves the folder.
 ///
 /// Falsification: let the resume build its runtime before the take, also
-/// before the take of the state pipe. The probe lists the descriptors
-/// before that runtime, so the low number stays the same. The runtime
-/// then holds the low number with close-on-exec, and the take refuses it
-/// for that flag. The assertion on the error line goes RED.
+/// as its first statement. The probe lists the descriptors before the
+/// resume, so the low number stays the same. The runtime then holds the
+/// low number with close-on-exec. The descriptor list of the load shows
+/// the number open, and the assertion on the closed numbers goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_resume_refuses_a_closed_descriptor_before_its_runtime() {
     let open_at_probe = open_descriptors_at_the_load().await;

@@ -1839,13 +1839,12 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
 
 /// The variable that names the file of the descriptor list at the entry of
-/// the load.
+/// a new image.
 ///
-/// A test build reads it. The new image writes the four lines of
-/// [`FD_LIST_VAR`] into the file. It does this as the first step of
-/// [`resume`], before any other work. The line `kept` is empty. A test thus reads the open
-/// descriptors that a new image holds before its load starts. A release
-/// build never reads it.
+/// A test build reads it. [`write_entry_descriptor_list`] writes the four
+/// lines of [`FD_LIST_VAR`] into the file, before the call of [`resume`].
+/// The line `kept` is empty. A test thus reads the open descriptors that a
+/// new image holds before its load starts. A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const ENTRY_FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_ENTRY_FD_LIST";
 
@@ -2030,6 +2029,17 @@ fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
 #[cfg(feature = "test-util")]
 fn list_descriptors(kept: &[RawFd], resume_fd: RawFd) {
     write_descriptor_list(FD_LIST_VAR, kept, resume_fd);
+}
+
+/// Write the open descriptors of a new image at its entry, for a test.
+///
+/// The command that starts a new image calls this before [`resume`]. A
+/// descriptor that the resume opens too early is thus not in the list.
+/// `resume_fd` is the number of the state pipe. The call writes nothing
+/// when [`ENTRY_FD_LIST_VAR`] is not set.
+#[cfg(feature = "test-util")]
+pub fn write_entry_descriptor_list(resume_fd: RawFd) {
+    write_descriptor_list(ENTRY_FD_LIST_VAR, &[], resume_fd);
 }
 
 /// Write the descriptor list into the file that the variable `var` names.
@@ -2291,10 +2301,6 @@ pub unsafe fn resume(
     resume_fd: RawFd,
     keeper_pid: i32,
 ) -> Result<(), HolderError> {
-    // The list of the entry comes first. It thus shows the descriptors that
-    // this image holds before any work of the load.
-    #[cfg(feature = "test-util")]
-    write_descriptor_list(ENTRY_FD_LIST_VAR, &[], resume_fd);
     #[cfg(feature = "test-util")]
     open_cloexec_hook();
     // The state pipe goes through the take as each descriptor of the
