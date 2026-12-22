@@ -31,7 +31,7 @@ section "License and notice texts" holds each text one time.
 - Pin: commit 81487c3
 - Usage: embedded userspace EasyTier instance (Rust crate, linked when
   the `net-easytier` feature is on)
-- Compliance: the entire lptr source is public (Apache-2.0 + MIT).
+- Compliance: the entire lptr source is public (Apache-2.0).
   LGPL-3.0 section 4(d)(0) is satisfied because recombination is
   possible from the published source. The project decision record covers the
   acceptance. The texts of LGPL-3.0 and GPL-3.0 are below.
