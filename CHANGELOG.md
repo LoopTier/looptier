@@ -3,7 +3,7 @@
 This file lists the notable changes of each release.
 Its form follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0-rc.4]
+## [0.1.0-rc.5]
 
 ### Added
 
@@ -22,4 +22,5 @@ Its form follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A status overview with a JSON form and a watch form (`lptr status`).
 - Completion scripts for bash, zsh, and fish (`lptr completions`).
 - `lptr --version` prints the version and the commit of the build.
+- The release archives carry platform names: `linux-x86_64`, `linux-aarch64`, `linux-armv7`, `macos-x86_64`, and `macos-aarch64`.
 - The license of the project is Apache-2.0.

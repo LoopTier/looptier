@@ -11,7 +11,7 @@ LoopTier はアプリケーション層で、デバイス ID、信頼、認可�
 ## 状態
 
 LoopTier は開発中です。`lptr` コマンドは Linux と macOS で動作します。
-最初のリリースはプレリリースの `v0.1.0-rc.4` です。次の各プラットフォーム向けのアーカイブがあります。
+最初のリリースはプレリリースの `v0.1.0-rc.5` です。次の各プラットフォーム向けのアーカイブがあります。
 
 | システム | プロセッサー | 要件 |
 | --- | --- | --- |
@@ -20,10 +20,10 @@ LoopTier は開発中です。`lptr` コマンドは Linux と macOS で動作�
 
 ## インストール
 
-次のコマンドで、プレリリースの `v0.1.0-rc.4` をインストールします。
+次のコマンドで、プレリリースの `v0.1.0-rc.5` をインストールします。
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | sh
 ```
 
 次のコマンドは、最新の安定版をインストールします。
@@ -43,12 +43,12 @@ root 権限は不要で、シェルの設定ファイルは編集しません。
 スクリプトは、次の変数を読み取ります。
 
 - `LPTR_INSTALL_DIR`：インストール先のフォルダ。
-- `LPTR_VERSION`：インストールするバージョン。例：`0.1.0-rc.4`。
+- `LPTR_VERSION`：インストールするバージョン。例：`0.1.0-rc.5`。
 
 変数は、パイプ文字の後ろで、`sh` に対して設定してください。
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew

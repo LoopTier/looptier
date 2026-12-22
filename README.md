@@ -12,7 +12,7 @@ layer.
 ## Status
 
 LoopTier is under development. The `lptr` command runs on Linux and macOS.
-The first release is the pre-release `v0.1.0-rc.4`. It has an archive for each of
+The first release is the pre-release `v0.1.0-rc.5`. It has an archive for each of
 these platforms:
 
 | System | Processor | Needs |
@@ -22,10 +22,10 @@ these platforms:
 
 ## Install
 
-This command installs the pre-release `v0.1.0-rc.4`:
+This command installs the pre-release `v0.1.0-rc.5`:
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | sh
 ```
 
 The next command installs the latest stable release. It works from the first
@@ -46,12 +46,12 @@ new build.
 The script reads these variables:
 
 - `LPTR_INSTALL_DIR` -- the install folder.
-- `LPTR_VERSION` -- the version to install, for example `0.1.0-rc.4`.
+- `LPTR_VERSION` -- the version to install, for example `0.1.0-rc.5`.
 
 Set a variable for `sh`, after the pipe character:
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew

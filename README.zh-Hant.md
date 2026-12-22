@@ -10,7 +10,7 @@ LoopTier 讓同一位使用者的裝置之間可以存取終端機、檔案、�
 ## 狀態
 
 LoopTier 正在開發中。`lptr` 命令可在 Linux 與 macOS 上執行。
-首個發行版本是預先發行版 `v0.1.0-rc.4`。它為下列各平台提供封存檔：
+首個發行版本是預先發行版 `v0.1.0-rc.5`。它為下列各平台提供封存檔：
 
 | 系統 | 處理器 | 需求 |
 | --- | --- | --- |
@@ -19,10 +19,10 @@ LoopTier 正在開發中。`lptr` 命令可在 Linux 與 macOS 上執行。
 
 ## 安裝
 
-以下命令會安裝預先發行版 `v0.1.0-rc.4`：
+以下命令會安裝預先發行版 `v0.1.0-rc.5`：
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | sh
 ```
 
 以下命令會安裝最新穩定版。首個穩定版發行後，才能使用此命令，因為預先發行版不會成為最新發行版：
@@ -41,12 +41,12 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install
 指令碼會讀取下列變數：
 
 - `LPTR_INSTALL_DIR`：安裝資料夾。
-- `LPTR_VERSION`：要安裝的版本，例如 `0.1.0-rc.4`。
+- `LPTR_VERSION`：要安裝的版本，例如 `0.1.0-rc.5`。
 
 請在管線字元後面，為 `sh` 設定變數：
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.4/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew
