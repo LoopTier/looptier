@@ -2181,6 +2181,59 @@ read_tap_job() {
     fi
 }
 
+# The jobs sign-macos and update-tap read the secrets of the environment
+# "release". awk prints a line for each break of these rules:
+#   - each of the two jobs has one line "environment: release";
+#   - no other job has the key "environment";
+#   - each of the two jobs has only the keys needs, environment, strategy,
+#     runs-on, timeout-minutes, permissions, and steps. So a new key of a
+#     job with a secret needs a change of this reader.
+# The reader skips comment lines.
+read_environment() {
+    found=$(awk '
+        function key_of(line,    k) {
+            k = line
+            sub(/^[[:space:]]*(-[[:space:]]+)?/, "", k)
+            if (k !~ /:/) {
+                return ""
+            }
+            sub(/:.*$/, "", k)
+            gsub(/["'\'']/, "", k)
+            sub(/[[:space:]]+$/, "", k)
+            return k
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        { indent = match($0, /[^ ]/) - 1 }
+        indent == 0 { in_jobs = ($0 ~ /^jobs:/); job = ""; next }
+        in_jobs && indent == 2 { job = key_of($0); next }
+        !in_jobs || indent != 4 { next }
+        {
+            key = key_of($0)
+            secret_job = (job == "sign-macos" || job == "update-tap")
+        }
+        key == "environment" {
+            if (!secret_job) {
+                print FNR ": the job " job " has the key environment"
+            } else if ($0 != "    environment: release") {
+                print FNR ": the environment of the job " job " is not release: " $0
+            }
+            count[job]++
+        }
+        secret_job && index(" needs environment strategy runs-on timeout-minutes permissions steps ", " " key " ") == 0 {
+            print FNR ": the job " job " has the key " key
+        }
+        END {
+            if (count["sign-macos"] != 1 || count["update-tap"] != 1) {
+                print "the jobs sign-macos and update-tap have " count["sign-macos"] + 0 " and " count["update-tap"] + 0 " keys environment, not one each"
+            }
+        }
+    ' "$1")
+    if [ -n "$found" ]; then
+        why="$1: the environment of the jobs breaks these rules: $(printf '%s' "$found" | tr '\n' ' ')"
+        return 1
+    fi
+}
+
 # The workspace reader of the secrets reads a subset of YAML. It cannot
 # place a line with an anchor or an alias in a value place, also inside
 # a quoted value. So no line other than a comment line has ": &x",
@@ -2587,6 +2640,25 @@ the_workflow_has_no_env_key_at_the_top_level() {
     check_reader read_tap_job workflow-good.yml "$dir/top-env.yml"
 }
 
+only_the_two_secret_jobs_have_the_environment_release() {
+    variant_in_job env-none.yml sign-macos replace '^    environment: ' '    timeout-minutes: 60' &&
+        variant_in_job env-none-tap.yml update-tap replace '^    environment: ' '    timeout-minutes: 15' &&
+        variant_in_job env-other-name.yml sign-macos replace '^    environment: ' '    environment: test' &&
+        variant_in_job env-object.yml update-tap replace '^    environment: ' '    environment:\n      name: release\n      deployment: false' &&
+        variant_in_job env-build.yml build after '^    needs:' '    environment: release' || return 1
+    check_reader read_environment workflow-good.yml "$dir/env-none.yml" "$dir/env-none-tap.yml" \
+        "$dir/env-other-name.yml" "$dir/env-object.yml" "$dir/env-build.yml"
+}
+
+a_job_with_a_secret_has_no_new_key() {
+    variant_in_job key-container.yml sign-macos after '^    environment: ' '    container: example.invalid/image' &&
+        variant_in_job key-services.yml update-tap after '^    environment: ' '    services:\n      a:\n        image: example.invalid/image' &&
+        variant_in_job key-env.yml sign-macos after '^    environment: ' '    "env":\n      BASH_ENV: signed/lptr' &&
+        variant_in_job key-outputs.yml update-tap after '^    environment: ' '    outputs :\n      a: b' || return 1
+    check_reader read_environment workflow-good.yml "$dir/key-container.yml" "$dir/key-services.yml" \
+        "$dir/key-env.yml" "$dir/key-outputs.yml"
+}
+
 the_workflow_has_no_anchor_and_no_alias() {
     variant yaml-anchor.yml '^  check:$' '    env: &shared\n      A: b' &&
         variant yaml-alias.yml '^  build:$' '    env: *shared' &&
@@ -2670,6 +2742,8 @@ the_tap_job_has_only_the_allowed_keys
 each_step_of_the_tap_job_has_only_the_with_keys_of_its_action
 a_dash_line_with_wide_spaces_starts_a_step_of_the_tap_job
 the_workflow_has_no_env_key_at_the_top_level
+only_the_two_secret_jobs_have_the_environment_release
+a_job_with_a_secret_has_no_new_key
 the_workflow_has_no_anchor_and_no_alias
 "
 

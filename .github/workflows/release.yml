@@ -3,6 +3,7 @@
 # A push of a tag v* starts this workflow. No branch, no schedule, and no
 # manual start starts it. The job "check" compares the tag with the
 # workspace version and the change log, and it tests the check scripts.
+# The x86_64 Linux entry of the job "build" also checks the license list.
 # The job "build" gets protoc and Rust at pinned versions. It builds lptr
 # for each of the five targets and checks the file. It keeps the file as
 # an artifact of the run. The job "sign-macos" signs each macOS file and
@@ -54,6 +55,8 @@ jobs:
         run: packaging/release/test-sign-macos.sh
       - name: Test the tap script
         run: packaging/release/test-update-tap.sh
+      - name: Test the license list script
+        run: packaging/release/test-third-party.py
 
   build:
     needs: [check]
@@ -231,6 +234,12 @@ jobs:
             HOST_CC=gcc \
             CC=arm-linux-gnueabihf-gcc \
             GOOS=linux GOARCH=arm GOARM=7 >>"$GITHUB_ENV"
+      # The archives ship THIRD-PARTY.md. A dependency can change without a
+      # new list. So this step makes the list again and compares it with the
+      # file. The list covers the five targets, so one entry checks it.
+      - name: Check the license list
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: packaging/release/third-party.py --fetch --check
       - name: Build lptr
         env:
           TARGET: ${{ matrix.target }}
@@ -284,9 +293,12 @@ jobs:
   # the build starts while the job holds a credential. The check only
   # reads the signature, so it needs no keychain. The arm64 runner cannot
   # start the x86_64 file, so only the arm64 file starts in the check.
-  # The signed file goes into the artifact "signed-lptr-<target>".
+  # The signed file goes into the artifact "signed-lptr-<target>". The key
+  # "environment" lets the job read the secrets of the environment
+  # "release". A protection rule of that environment holds for each entry.
   sign-macos:
     needs: [build]
+    environment: release
     strategy:
       fail-fast: true
       matrix:
@@ -570,9 +582,11 @@ jobs:
   # key reaches only the checkout step of the tap. That action keeps strict
   # host key checking by default. With "persist-credentials: true", it sets
   # the ssh command of the clone, so the push of the script uses the key.
-  # Its post step removes the key.
+  # Its post step removes the key. The key "environment" lets the job read
+  # the secrets of the environment "release".
   update-tap:
     needs: [release]
+    environment: release
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
