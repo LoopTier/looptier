@@ -20,7 +20,7 @@ members = [
 exclude = ["vendor/zeroconf", "vendor/easytier-core", "vendor/signal-hook-registry"]
 
 [workspace.package]
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
