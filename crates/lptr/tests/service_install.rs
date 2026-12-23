@@ -4437,6 +4437,57 @@ fn upgrade_with_no_unit_reads_no_manager_state() {
     assert_not_installed(&UnreachableManager::refused_state());
 }
 
+/// The restore of the mode of a folder at the end of a case.
+struct ModeGuard(PathBuf);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// A unit folder that the user cannot search hides the unit file. The
+/// step cannot say that the file is absent, so the manager check runs.
+/// With no `XDG_RUNTIME_DIR`, that check refuses and the exit code is 1.
+/// With a manager that answers, the step gives the result of no
+/// installed Service, after the manager check alone.
+///
+/// Wrong product: a step that reads each lookup error as an absent file.
+/// It exits 0 on the first host, and the exit code assertion goes RED. A
+/// step that goes on after the manager check with a hidden file prints
+/// another line. The assertion on that line goes RED.
+#[test]
+fn upgrade_with_a_hidden_unit_runs_the_manager_check() {
+    if uid() == 0 {
+        eprintln!("skip: the user root searches a folder of mode 000");
+        return;
+    }
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let units = unit_texts(&case);
+    let folder = case.unit_path().parent().unwrap().to_path_buf();
+    let guard = ModeGuard(folder.clone());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let host = UnreachableManager::no_runtime_dir();
+    for args in [&[][..], &["--json"][..]] {
+        let (code, stdout, stderr) = host.upgrade(&case, args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        assert_eq!(stderr, refusal_line(host.cause), "{args:?}");
+        assert!(!stdout.contains("not_installed"), "{args:?}: {stdout}");
+        assert!(!stdout.contains(NOT_INSTALLED_LINE), "{args:?}: {stdout}");
+    }
+
+    let tools = FakeTools::builder().write();
+    let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, NOT_INSTALLED_LINE);
+    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+
+    drop(guard);
+    assert_eq!(unit_texts(&case), units, "the units stay");
+}
+
 /// With a unit file and no reachable manager, the step refuses in both
 /// forms. It prints the refusal line of the install, then the unit text,
 /// and exits 1. The units stay.

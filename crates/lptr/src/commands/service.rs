@@ -174,7 +174,8 @@ impl UpgradeReason {
 /// command with exit 0 and no change:
 ///
 /// 1. No unit file or plist exists. This check runs before each probe and
-///    before the manager check. Its result names no count.
+///    before the manager check. Its result names no count. A lookup error
+///    other than "not found" goes to the manager check first.
 /// 2. A process that is not the main process of the unit took the
 ///    connection. That Service runs outside the manager, and the step
 ///    counts none of its sessions. The kernel names the process, so a
@@ -206,20 +207,32 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(path) => path,
         Err(error) => return report_error(cat, &error),
     };
-    // With no unit, the step reads nothing more. It needs no manager, and
-    // the result names no count and no build.
-    if !path.is_file() {
+    // The result names no count and no build.
+    let not_installed = || {
         if json {
             print_upgrade_json(UpgradeReason::NotInstalled, None, None, None);
         } else {
             println!("{}", cat.get("msg-service-upgrade-not-installed"));
         }
-        return 0;
+        0
+    };
+    // With no unit, the step reads nothing more, and it needs no manager.
+    // Another lookup error, such as a refused access, does not prove that
+    // the file is absent. The manager check then runs first.
+    let absent = match std::fs::metadata(&path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if absent {
+        return not_installed();
     }
     let preflight = match manager.preflight() {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
+    if !preflight.is_installed() {
+        return not_installed();
+    }
     let status = match manager.status() {
         Ok(status) => status,
         Err(error) => return report_error(cat, &error),
