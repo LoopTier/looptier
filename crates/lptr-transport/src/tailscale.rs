@@ -5587,12 +5587,15 @@ mod tests {
         let log = NodeLog::new(TEST_CONTROL_URL);
         let (reader, mut writer) = std::io::pipe().expect("the pipe must open");
         let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(LOG_QUEUE_LINES);
-        // The stream is smaller than the pipe, so one thread is enough.
-        writeln!(writer, "one\r\n").expect("the pipe must take the line");
-        writeln!(writer, "{}", "x".repeat(20_000)).expect("the pipe must take the line");
-        write!(writer, "after\ncut par").expect("the pipe must take the line");
-        drop(writer);
+        // The stream can be larger than the pipe, so the writer has its
+        // own thread.
+        let writing = std::thread::spawn(move || {
+            writeln!(writer, "one\r\n").expect("the pipe must take the line");
+            writeln!(writer, "{}", "x".repeat(20_000)).expect("the pipe must take the line");
+            write!(writer, "after\ncut par").expect("the pipe must take the line");
+        });
         super::drain_node_log(reader, &log, &sender);
+        writing.join().expect("the writer must not panic");
 
         let sink: Vec<String> = receiver.try_iter().collect();
         let long = sink.iter().filter(|line| line.contains("xx")).count();
