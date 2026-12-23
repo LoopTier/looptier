@@ -583,9 +583,13 @@ fn get_interrupt_at_the_temporary_file_leaves_nothing() {
 /// Falsification: register the handler of Ctrl-C after the request in
 /// `run_put`. On a busy host the signal then ends the process, and the
 /// code is -1.
-#[test]
-fn an_interrupt_at_the_request_reaches_each_file_command() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_at_the_request_reaches_each_file_command() {
     let (data, listener) = silent_service();
+    listener
+        .set_nonblocking(true)
+        .expect("the listener must not block");
+    let listener = tokio::net::UnixListener::from_std(listener).expect("the listener must move");
     let local = tempfile::TempDir::new().expect("the local folder must exist");
     std::fs::write(local.path().join("one.txt"), b"one").expect("write");
     std::fs::create_dir(local.path().join("tree")).expect("the tree must exist");
@@ -609,7 +613,16 @@ fn an_interrupt_at_the_request_reaches_each_file_command() {
                 .expect("the lptr binary must start"),
         );
         let pid = guard.pid().expect("the command runs");
-        let (mut request, _) = listener.accept().expect("the command must connect");
+        // The accept wakes at once. A poll with a pause gives the command
+        // time to register its handler. The test then misses a late one.
+        let (request, _) = tokio::time::timeout(STATE_BOUND, listener.accept())
+            .await
+            .expect("the command must connect inside the bound")
+            .expect("the accept must work");
+        let mut request = request.into_std().expect("the request must move");
+        request
+            .set_nonblocking(false)
+            .expect("the request must block");
         request
             .set_read_timeout(Some(STATE_BOUND))
             .expect("the bound must apply");
