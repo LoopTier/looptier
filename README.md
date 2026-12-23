@@ -25,14 +25,14 @@ these platforms:
 This command installs the pre-release `v0.1.0-rc.6`:
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | sh
 ```
 
 The next command installs the latest stable release. It works from the first
 stable release, because a pre-release is never the latest release:
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/latest/download/install.sh | sh
 ```
 
 The script downloads the archive of your platform and compares its SHA-256 value
@@ -51,7 +51,7 @@ The script reads these variables:
 Set a variable for `sh`, after the pipe character:
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew
@@ -148,8 +148,8 @@ The build needs these tools:
 Get the source and build `lptr`:
 
 ```
-git clone --recurse-submodules https://github.com/LoopTier/looptier
-cd looptier
+git clone --recurse-submodules https://github.com/LoopTier/looptier-core
+cd looptier-core
 cargo build --locked --release --package lptr
 ```
 

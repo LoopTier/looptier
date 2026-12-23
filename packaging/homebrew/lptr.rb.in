@@ -15,15 +15,15 @@
 # caveat text gives the commands of the Service to the person.
 class Lptr < Formula
   desc "Cross-platform, decentralized device connection and remote control tool"
-  homepage "https://github.com/LoopTier/looptier"
+  homepage "https://github.com/LoopTier/looptier-core"
   version "@VERSION@"
   on_macos do
     on_arm do
-      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-macos-aarch64.tar.gz"
+      url "https://github.com/LoopTier/looptier-core/releases/download/v@VERSION@/lptr-@VERSION@-macos-aarch64.tar.gz"
       sha256 "@SHA256_macos-aarch64@"
     end
     on_intel do
-      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-macos-x86_64.tar.gz"
+      url "https://github.com/LoopTier/looptier-core/releases/download/v@VERSION@/lptr-@VERSION@-macos-x86_64.tar.gz"
       sha256 "@SHA256_macos-x86_64@"
     end
   end
@@ -32,12 +32,12 @@ class Lptr < Formula
       # A 32-bit ARM system also takes the block on_arm. No archive of this
       # formula runs there.
       if Hardware::CPU.is_64_bit?
-        url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-linux-aarch64.tar.gz"
+        url "https://github.com/LoopTier/looptier-core/releases/download/v@VERSION@/lptr-@VERSION@-linux-aarch64.tar.gz"
         sha256 "@SHA256_linux-aarch64@"
       end
     end
     on_intel do
-      url "https://github.com/LoopTier/looptier/releases/download/v@VERSION@/lptr-@VERSION@-linux-x86_64.tar.gz"
+      url "https://github.com/LoopTier/looptier-core/releases/download/v@VERSION@/lptr-@VERSION@-linux-x86_64.tar.gz"
       sha256 "@SHA256_linux-x86_64@"
     end
   end

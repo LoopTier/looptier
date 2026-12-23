@@ -958,7 +958,7 @@ the_formula_gets_the_version_and_four_checksums() {
         return 1
     fi
     for platform in $f_platforms; do
-        url_line="url \"https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.1/lptr-0.1.0-rc.1-$platform.tar.gz\""
+        url_line="url \"https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.1/lptr-0.1.0-rc.1-$platform.tar.gz\""
         sum_line="sha256 \"$(f_sum_of "$platform")\""
         found=0
         previous=
@@ -2581,7 +2581,7 @@ only_the_tap_checkout_step_reads_the_tap_key() {
     # shellcheck disable=SC2016
     variant_in_job tap-key-twice.yml update-tap after '^          repository:' "$key_line" &&
         variant_in_job tap-key-in-env.yml update-tap after '^          TAG:' '          TAP_KEY: ${{ secrets.TAP_DEPLOY_KEY }}' &&
-        variant_in_job tap-key-other-repo.yml update-tap replace '^          repository:' '          repository: LoopTier/looptier' ||
+        variant_in_job tap-key-other-repo.yml update-tap replace '^          repository:' '          repository: LoopTier/looptier-core' ||
         return 1
     check_reader read_secrets workflow-good.yml "$dir/tap-key-other-job.yml" "$dir/tap-key-other-step.yml" \
         "$dir/tap-key-twice.yml" "$dir/tap-key-in-env.yml" "$dir/tap-key-other-repo.yml"

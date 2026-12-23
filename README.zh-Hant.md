@@ -22,13 +22,13 @@ LoopTier 正在開發中。`lptr` 命令可在 Linux 與 macOS 上執行。
 以下命令會安裝預先發行版 `v0.1.0-rc.6`：
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | sh
 ```
 
 以下命令會安裝最新穩定版。首個穩定版發行後，才能使用此命令，因為預先發行版不會成為最新發行版：
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/latest/download/install.sh | sh
 ```
 
 指令碼會下載適用於你所用平台的封存檔，並將其 SHA-256 值與發行版的 `SHA256SUMS` 檔案比對。
@@ -46,7 +46,7 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install
 請在管線字元後面，為 `sh` 設定變數：
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew
@@ -135,8 +135,8 @@ curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/in
 取得原始碼並組建 `lptr`：
 
 ```
-git clone --recurse-submodules https://github.com/LoopTier/looptier
-cd looptier
+git clone --recurse-submodules https://github.com/LoopTier/looptier-core
+cd looptier-core
 cargo build --locked --release --package lptr
 ```
 

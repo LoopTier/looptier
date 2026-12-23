@@ -302,7 +302,7 @@ an_archive_of_another_platform_in_a_block_stops_the_script() {
     url=$(grep -F 'macos-aarch64.tar.gz"' "$dir/files/formula/lptr.rb") &&
         sum=$(awk -v name="$name" '$2 == name { print $1 }' "$dir/files/release/SHA256SUMS") &&
         old_sum=$(grep -E -m 1 '^ +sha256 "' "$dir/files/formula/lptr.rb") || return 1
-    edit_formula "$url" "      url \"https://github.com/LoopTier/looptier/releases/download/v0.2.0/$name\"" &&
+    edit_formula "$url" "      url \"https://github.com/LoopTier/looptier-core/releases/download/v0.2.0/$name\"" &&
         edit_formula "$old_sum" "      sha256 \"$sum\"" || return 1
     stops_before_any_commit "$differs"
 }

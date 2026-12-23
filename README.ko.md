@@ -23,14 +23,14 @@ LoopTier는 개발 중입니다. `lptr` 명령은 Linux와 macOS에서 실행됩
 다음 명령은 사전 릴리스인 `v0.1.0-rc.6`를 설치합니다.
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | sh
 ```
 
 다음 명령은 최신 안정 릴리스를 설치합니다. 첫 안정 릴리스가 나온 뒤부터 사용할 수 있습니다.
 사전 릴리스는 최신 릴리스로 취급되지 않기 때문입니다.
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/latest/download/install.sh | sh
 ```
 
 스크립트는 사용자의 플랫폼용 아카이브를 다운로드합니다.
@@ -48,7 +48,7 @@ root 권한이 필요하지 않으며 셸 설정 파일을 편집하지 않습�
 파이프 문자 뒤에서 `sh`에 변수를 설정하세요.
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew
@@ -141,8 +141,8 @@ macOS에서는 설치된 서비스의 내장 네트워크에 제한이 적용됩
 소스를 받아 `lptr`을 빌드합니다.
 
 ```
-git clone --recurse-submodules https://github.com/LoopTier/looptier
-cd looptier
+git clone --recurse-submodules https://github.com/LoopTier/looptier-core
+cd looptier-core
 cargo build --locked --release --package lptr
 ```
 

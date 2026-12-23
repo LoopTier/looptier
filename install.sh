@@ -2,7 +2,7 @@
 # Install lptr from a LoopTier release.
 #
 # Usage:
-#   curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/LoopTier/looptier-core/releases/latest/download/install.sh | sh
 #   sh install.sh [--version <version>]
 #
 # The script selects the release archive of this system and processor. It
@@ -128,7 +128,7 @@ parse_args() {
         *) data_dir=$HOME/.local/share ;;
     esac
 
-    base=${LPTR_INSTALL_BASE_URL:-https://github.com/LoopTier/looptier/releases/download}
+    base=${LPTR_INSTALL_BASE_URL:-https://github.com/LoopTier/looptier-core/releases/download}
     case $base in
         https://*) ;;
         *) stop "LPTR_INSTALL_BASE_URL must start with https://" ;;

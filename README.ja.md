@@ -23,14 +23,14 @@ LoopTier は開発中です。`lptr` コマンドは Linux と macOS で動作�
 次のコマンドで、プレリリースの `v0.1.0-rc.6` をインストールします。
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | sh
 ```
 
 次のコマンドは、最新の安定版をインストールします。
 最初の安定版がリリースされると使用できます。プレリリースは最新リリースとして扱われないためです。
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/latest/download/install.sh | sh
 ```
 
 スクリプトは、使用するプラットフォームのアーカイブをダウンロードします。
@@ -48,7 +48,7 @@ root 権限は不要で、シェルの設定ファイルは編集しません。
 変数は、パイプ文字の後ろで、`sh` に対して設定してください。
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier-core/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew
@@ -143,8 +143,8 @@ macOS では、インストール済みサービスの組み込みネットワ�
 ソースを取得し、`lptr` をビルドします。
 
 ```
-git clone --recurse-submodules https://github.com/LoopTier/looptier
-cd looptier
+git clone --recurse-submodules https://github.com/LoopTier/looptier-core
+cd looptier-core
 cargo build --locked --release --package lptr
 ```
 
