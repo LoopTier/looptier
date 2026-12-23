@@ -116,6 +116,11 @@ impl Case {
 /// The record of the manager check, the first call of each command.
 const MANAGER_CHECK: &str = "systemctl --user is-system-running";
 
+/// The line of `service upgrade` on a host with no unit file. It names
+/// the command that installs the Service.
+const NOT_INSTALLED_LINE: &str = "no service is installed; nothing changed. \
+                                  To install the service, run: lptr service install\n";
+
 /// The record of the check for a Service outside the manager.
 const ACTIVE_CHECK: &str = "systemctl --user show -p ActiveState lptr.service";
 
@@ -4293,7 +4298,7 @@ fn upgrade_with_no_unit_changes_nothing() {
         let tools = FakeTools::builder().write();
         let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
         assert_eq!(code, Some(0), "held {held}: {stderr}");
-        assert_eq!(stdout, "no service is installed; nothing changed\n");
+        assert_eq!(stdout, NOT_INSTALLED_LINE);
         assert_eq!(tools.records(), [""; 0]);
         assert!(!case.unit_path().exists(), "no write");
 
@@ -4383,7 +4388,7 @@ fn assert_not_installed(host: &UnreachableManager) {
     let case = Case::new();
     let (code, stdout, stderr) = host.upgrade(&case, &[]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout, "no service is installed; nothing changed\n");
+    assert_eq!(stdout, NOT_INSTALLED_LINE);
     assert_eq!(stderr, "");
 
     let (code, stdout, stderr) = host.upgrade(&case, &["--json"]);
@@ -4942,7 +4947,7 @@ fn upgrade_with_no_unit_and_a_service_changes_nothing() {
     let tools = FakeTools::builder().write();
     let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout, "no service is installed; nothing changed\n");
+    assert_eq!(stdout, NOT_INSTALLED_LINE);
     assert_eq!(tools.records(), [""; 0]);
     assert!(!case.unit_path().exists(), "no write");
 }
