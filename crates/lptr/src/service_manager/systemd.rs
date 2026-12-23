@@ -241,6 +241,10 @@ impl Manager for Systemd {
         self.unit.text()
     }
 
+    fn file_path(&self) -> Result<PathBuf, ManagerError> {
+        self.unit_path()
+    }
+
     fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
         Ok(vec![
             (self.unit_path()?, self.unit.text()),

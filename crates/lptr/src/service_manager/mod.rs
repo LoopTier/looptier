@@ -646,6 +646,8 @@ pub trait Manager {
     fn name(&self) -> &'static str;
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
+    /// The path of the unit file or the plist. The call runs no tool.
+    fn file_path(&self) -> Result<PathBuf, ManagerError>;
     /// The path and the text of each file that the install writes.
     ///
     /// On Linux these are the Service unit and the two holder units. On
@@ -653,9 +655,10 @@ pub trait Manager {
     fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError>;
     /// Run the manager check and look for the unit file or the plist.
     ///
-    /// Every command except `status` starts here. A command applies its
-    /// own rules, such as the terminal session rule, after this check
-    /// and before the manager call.
+    /// Every command except `status` starts here. The upgrade first looks
+    /// for the file at [`Manager::file_path`]. A command applies its own
+    /// rules, such as the terminal session rule, after this check and
+    /// before the manager call.
     fn preflight(&self) -> Result<Preflight, ManagerError>;
     /// True when `command` under this manager ends the session holder
     /// and its sessions.

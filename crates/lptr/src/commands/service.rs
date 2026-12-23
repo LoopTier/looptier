@@ -173,8 +173,8 @@ impl UpgradeReason {
 /// checks then run in this order. The first check that holds ends the
 /// command with exit 0 and no change:
 ///
-/// 1. No unit file or plist exists. This check runs before each probe,
-///    and its result names no count.
+/// 1. No unit file or plist exists. This check runs before each probe and
+///    before the manager check. Its result names no count.
 /// 2. A process that is not the main process of the unit took the
 ///    connection. That Service runs outside the manager, and the step
 ///    counts none of its sessions. The kernel names the process, so a
@@ -202,13 +202,13 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         Ok(manager) => manager,
         Err(code) => return code,
     };
-    let preflight = match manager.preflight() {
-        Ok(preflight) => preflight,
-        Err(error) => return install_refusal(cat, manager.as_ref(), &error),
+    let path = match manager.file_path() {
+        Ok(path) => path,
+        Err(error) => return report_error(cat, &error),
     };
-    // With no unit, the step reads nothing more. The result names no
-    // count and no build.
-    if !preflight.is_installed() {
+    // With no unit, the step reads nothing more. It needs no manager, and
+    // the result names no count and no build.
+    if !path.is_file() {
         if json {
             print_upgrade_json(UpgradeReason::NotInstalled, None, None, None);
         } else {
@@ -216,6 +216,10 @@ pub fn run_upgrade(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         }
         return 0;
     }
+    let preflight = match manager.preflight() {
+        Ok(preflight) => preflight,
+        Err(error) => return install_refusal(cat, manager.as_ref(), &error),
+    };
     let status = match manager.status() {
         Ok(status) => status,
         Err(error) => return report_error(cat, &error),

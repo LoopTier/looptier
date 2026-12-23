@@ -352,6 +352,10 @@ impl Manager for Launchd {
         self.plist.text()
     }
 
+    fn file_path(&self) -> Result<PathBuf, ManagerError> {
+        self.plist_path()
+    }
+
     fn install_files(&self) -> Result<Vec<(PathBuf, String)>, ManagerError> {
         Ok(vec![(self.plist_path()?, self.plist.text())])
     }

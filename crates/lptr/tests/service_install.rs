@@ -4270,8 +4270,8 @@ fn upgrade_with_equal_builds_changes_nothing() {
 }
 
 /// With no unit file, the step says that no Service is installed and
-/// exits 0. It runs the manager check alone. The JSON result names no
-/// count and no build.
+/// exits 0. It calls no manager tool. The JSON result names no count and
+/// no build.
 ///
 /// The second case holds the holder lock, and no Service answers. A probe
 /// would read an unknown count there. The step reads no count, so each
@@ -4294,7 +4294,7 @@ fn upgrade_with_no_unit_changes_nothing() {
         let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
         assert_eq!(code, Some(0), "held {held}: {stderr}");
         assert_eq!(stdout, "no service is installed; nothing changed\n");
-        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+        assert_eq!(tools.records(), [""; 0]);
         assert!(!case.unit_path().exists(), "no write");
 
         let tools = FakeTools::builder().write();
@@ -4312,7 +4312,156 @@ fn upgrade_with_no_unit_changes_nothing() {
             }),
             "held {held}"
         );
-        assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+        assert_eq!(tools.records(), [""; 0]);
+    }
+}
+
+/// A host where the manager check fails.
+struct UnreachableManager {
+    /// The cause that the refusal line names.
+    cause: &'static str,
+    /// The fake tools of the host.
+    tools: FakeTools,
+    /// True when `XDG_RUNTIME_DIR` is set.
+    runtime_dir: bool,
+}
+
+impl UnreachableManager {
+    /// A host with no `XDG_RUNTIME_DIR`.
+    fn no_runtime_dir() -> Self {
+        UnreachableManager {
+            cause: "XDG_RUNTIME_DIR is not set; \
+                    no user service manager is reachable from this session",
+            tools: FakeTools::builder().write(),
+            runtime_dir: false,
+        }
+    }
+
+    /// A host with no `systemctl` on `PATH`.
+    fn no_systemctl() -> Self {
+        UnreachableManager {
+            cause: "no systemd user manager on this host (systemctl is not on PATH)",
+            tools: FakeTools::builder().without_systemctl().write(),
+            runtime_dir: true,
+        }
+    }
+
+    /// A host whose manager gives a state word that the check refuses.
+    fn refused_state() -> Self {
+        UnreachableManager {
+            cause: "no systemd user manager on this host \
+                    (systemctl --user is-system-running answered \"offline\")",
+            tools: FakeTools::builder().state("offline").write(),
+            runtime_dir: true,
+        }
+    }
+
+    /// Run `service upgrade` with `args` on this host and give the exit
+    /// code, stdout, and stderr. `PATH` holds the fake tools alone.
+    fn upgrade(&self, case: &Case, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut cmd = case.cmd(&self.tools, &lptr_bin());
+        cmd.env("PATH", self.tools.path_env(true));
+        if !self.runtime_dir {
+            cmd.env_remove("XDG_RUNTIME_DIR");
+        }
+        let output = cmd
+            .args(["service", "upgrade"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+/// With no unit file, `service upgrade` on `host` prints the line or the
+/// JSON result of no installed Service. It exits 0 and calls no tool.
+fn assert_not_installed(host: &UnreachableManager) {
+    let case = Case::new();
+    let (code, stdout, stderr) = host.upgrade(&case, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "no service is installed; nothing changed\n");
+    assert_eq!(stderr, "");
+
+    let (code, stdout, stderr) = host.upgrade(&case, &["--json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "action": "none",
+            "reason": "not_installed",
+            "before": null,
+            "after": null,
+            "sessions": null,
+        })
+    );
+    assert_eq!(stderr, "");
+
+    assert_eq!(host.tools.records(), [""; 0], "no tool call");
+    assert!(!case.unit_path().exists(), "no write");
+}
+
+/// With no unit file, the step needs no `XDG_RUNTIME_DIR`.
+///
+/// Wrong product: a step that runs the manager check before it looks for
+/// the unit file. It refuses, and the exit code assertion goes RED.
+#[test]
+fn upgrade_with_no_unit_needs_no_runtime_dir() {
+    assert_not_installed(&UnreachableManager::no_runtime_dir());
+}
+
+/// With no unit file, the step needs no `systemctl`.
+///
+/// Wrong product: a step that runs the manager check before it looks for
+/// the unit file. It refuses, and the exit code assertion goes RED.
+#[test]
+fn upgrade_with_no_unit_needs_no_systemctl() {
+    assert_not_installed(&UnreachableManager::no_systemctl());
+}
+
+/// With no unit file, the step does not read the state of the manager.
+///
+/// Wrong product: a step that runs the manager check before it looks for
+/// the unit file. It refuses, and the exit code assertion goes RED.
+#[test]
+fn upgrade_with_no_unit_reads_no_manager_state() {
+    assert_not_installed(&UnreachableManager::refused_state());
+}
+
+/// With a unit file and no reachable manager, the step refuses in both
+/// forms. It prints the refusal line of the install, then the unit text,
+/// and exits 1. The units stay.
+///
+/// Wrong product: a step that reads each failed manager check as no
+/// installed Service. It exits 0, and the exit code assertion goes RED.
+#[test]
+fn upgrade_with_a_unit_and_no_manager_refuses() {
+    let case = Case::new();
+    case.write_units(&lptr_bin());
+    let units = unit_texts(&case);
+    let expected = UnitFile {
+        binary: lptr_bin(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    }
+    .text();
+    for host in [
+        UnreachableManager::no_runtime_dir(),
+        UnreachableManager::no_systemctl(),
+        UnreachableManager::refused_state(),
+    ] {
+        let cause = host.cause;
+        for args in [&[][..], &["--json"][..]] {
+            let (code, stdout, stderr) = host.upgrade(&case, args);
+            assert_eq!(code, Some(1), "{cause} {args:?}: {stdout}");
+            assert_eq!(stderr, refusal_line(cause), "{args:?}");
+            assert_eq!(stdout, expected, "{cause} {args:?}");
+        }
+        assert!(!changes_a_unit(&host.tools.records()), "{cause}");
+        assert_eq!(unit_texts(&case), units, "{cause}: the units stay");
     }
 }
 
@@ -4794,7 +4943,7 @@ fn upgrade_with_no_unit_and_a_service_changes_nothing() {
     let (code, stdout, stderr) = run_upgrade(&case, &tools, &[]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "no service is installed; nothing changed\n");
-    assert_eq!(tools.records(), [MANAGER_CHECK.to_string()]);
+    assert_eq!(tools.records(), [""; 0]);
     assert!(!case.unit_path().exists(), "no write");
 }
 
