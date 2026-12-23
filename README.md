@@ -12,7 +12,7 @@ layer.
 ## Status
 
 LoopTier is under development. The `lptr` command runs on Linux and macOS.
-The first release is the pre-release `v0.1.0-rc.6`. It has an archive for each of
+The present release is the pre-release `v0.1.0-rc.6`. It has an archive for each of
 these platforms:
 
 | System | Processor | Needs |
