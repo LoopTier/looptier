@@ -11,7 +11,7 @@ LoopTier는 애플리케이션 계층에서 장치 ID, 신뢰, 인가, 종단 �
 ## 상태
 
 LoopTier는 개발 중입니다. `lptr` 명령은 Linux와 macOS에서 실행됩니다.
-첫 릴리스는 사전 릴리스인 `v0.1.0-rc.5`입니다. 다음 각 플랫폼용 아카이브가 있습니다.
+첫 릴리스는 사전 릴리스인 `v0.1.0-rc.6`입니다. 다음 각 플랫폼용 아카이브가 있습니다.
 
 | 시스템 | 프로세서 | 요구 사항 |
 | --- | --- | --- |
@@ -20,10 +20,10 @@ LoopTier는 개발 중입니다. `lptr` 명령은 Linux와 macOS에서 실행됩
 
 ## 설치
 
-다음 명령은 사전 릴리스인 `v0.1.0-rc.5`를 설치합니다.
+다음 명령은 사전 릴리스인 `v0.1.0-rc.6`를 설치합니다.
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | sh
 ```
 
 다음 명령은 최신 안정 릴리스를 설치합니다. 첫 안정 릴리스가 나온 뒤부터 사용할 수 있습니다.
@@ -43,12 +43,12 @@ root 권한이 필요하지 않으며 셸 설정 파일을 편집하지 않습�
 스크립트는 다음 변수를 읽습니다.
 
 - `LPTR_INSTALL_DIR`: 설치 폴더.
-- `LPTR_VERSION`: 설치할 버전. 예: `0.1.0-rc.5`.
+- `LPTR_VERSION`: 설치할 버전. 예: `0.1.0-rc.6`.
 
 파이프 문자 뒤에서 `sh`에 변수를 설정하세요.
 
 ```
-curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.5/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://github.com/LoopTier/looptier/releases/download/v0.1.0-rc.6/install.sh | LPTR_INSTALL_DIR="$HOME/bin" sh
 ```
 
 ### Homebrew

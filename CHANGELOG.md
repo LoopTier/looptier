@@ -3,6 +3,18 @@
 This file lists the notable changes of each release.
 Its form follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.0-rc.6]
+
+### Changed
+
+- With no installed service, `lptr service upgrade` names the next step: `lptr service install`.
+
+### Fixed
+
+- On a Tailcat network, connections to a Point could fail until the local Service restarted. The cause was a failed first connection, followed by a restart of the other Point.
+- With no installed service, `lptr service upgrade` failed on a host with no reachable user service manager. The install script then ended with an error too.
+- Ctrl-C at the start of `lptr file get`, `lptr file put`, or `lptr file rm` could end the command with no cleanup. A `get` could then leave its hidden temporary file.
+
 ## [0.1.0-rc.5]
 
 ### Added
