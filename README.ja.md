@@ -1,4 +1,4 @@
-# looptier
+# looptier-core
 
 [English](README.md) | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | 日本語 | [한국어](README.ko.md)
 
